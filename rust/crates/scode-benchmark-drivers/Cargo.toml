@@ -24,8 +24,11 @@ path = "../rusty-sudocode-cli/tests/pty_prompt_viewport.rs"
 test = false
 
 [dev-dependencies]
+a2a.workspace = true
+nexus-vfs-client = { path = "../nexus-vfs-client" }
 mock-anthropic-service = { path = "../mock-anthropic-service" }
 pty-expect.workspace = true
+rcgen = "0.14"
 runtime = { path = "../runtime" }
 serde_json.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread"] }

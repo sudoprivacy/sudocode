@@ -296,6 +296,43 @@ pub struct QuestionPromptAnswer {
     pub label: Option<String>,
 }
 
+impl QuestionPromptRequest {
+    /// Validate the declared fields before an answer may consume a live request.
+    /// Labels are presentation only; option identity is the declared value.
+    #[must_use]
+    pub fn accepts_answers(&self, answers: &[QuestionPromptAnswer]) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        for answer in answers {
+            let Some(field) = self.fields.iter().find(|field| field.id == answer.id) else {
+                return false;
+            };
+            if !seen.insert(answer.id.as_str()) || !field.accepts_value(&answer.value) {
+                return false;
+            }
+        }
+        self.fields
+            .iter()
+            .all(|field| !field.required || seen.contains(field.id.as_str()))
+    }
+}
+
+impl QuestionField {
+    /// The same field contract governs local editing and engine admission.
+    #[must_use]
+    pub fn accepts_value(&self, value: &str) -> bool {
+        if value.trim().is_empty() {
+            return !self.required;
+        }
+        self.allow_custom_input
+            || self.options.is_empty()
+            || !matches!(
+                self.kind,
+                QuestionKind::SingleSelect | QuestionKind::Boolean
+            )
+            || self.options.iter().any(|option| option.value == value)
+    }
+}
+
 pub trait QuestionPrompter: Send {
     fn cancel_pending(&mut self) {}
     fn ask(&mut self, request: &QuestionPromptRequest)

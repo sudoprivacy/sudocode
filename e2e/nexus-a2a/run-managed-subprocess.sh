@@ -90,3 +90,62 @@ NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$SESSION_BUNDLE" \
   -- --ignored --exact --nocapture | tee "$AUTHON_DATA_DIR/managed-subprocess.log"
 grep -F 'test result: ok. 1 passed; 0 failed;' "$AUTHON_DATA_DIR/managed-subprocess.log" >/dev/null
 echo 'MANAGED SCODE PROCESS E2E OK'
+
+echo '== existing terminal: managed native CLI, real file read and retirement =='
+NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$SESSION_BUNDLE" \
+  SCODE_TEST_BIN="$(native_path "$SCODE_BIN")" \
+  NEXUS_A2A_MODEL_URL="$NEXUS_A2A_MODEL_URL" NEXUS_A2A_TEST_MODEL="$MODEL" \
+  cargo_in_workspace test "${MANIFEST[@]}" --locked -q -p rusty-sudocode-cli --test pty_managed_native_live \
+  managed_cli_ -- --ignored --test-threads=1 --nocapture | tee "$AUTHON_DATA_DIR/managed-native.log"
+grep -F 'test result: ok. 3 passed; 0 failed;' "$AUTHON_DATA_DIR/managed-native.log" >/dev/null
+echo 'MANAGED NATIVE CLI E2E OK'
+
+echo '== native terminal and external ACP: shared prompts, approvals and teardown =='
+NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$SESSION_BUNDLE" \
+  SCODE_TEST_BIN="$(native_path "$SCODE_BIN")" \
+  cargo_in_workspace test "${MANIFEST[@]}" --locked -q -p rusty-sudocode-cli --test pty_managed_native \
+  -- --ignored --skip native_host_fixture --test-threads=1 --nocapture \
+  | tee "$AUTHON_DATA_DIR/managed-dual-input.log"
+grep -F 'test result: ok. 12 passed; 0 failed;' "$AUTHON_DATA_DIR/managed-dual-input.log" >/dev/null
+echo 'MANAGED DUAL INPUT E2E OK'
+
+# Additional migration acceptance. This does not replace the fixed-baseline
+# rendering gate. Reuse this exact authenticated daemon and session controller.
+if [ -n "${NEXUS_A2A_NATIVE_BENCHMARK_DIR:-}" ]; then
+  PYTHON="$(python3_bin)"
+  mkdir -p "$NEXUS_A2A_NATIVE_BENCHMARK_DIR"
+  cargo_in_workspace build "${MANIFEST[@]}" --locked --release -p rusty-sudocode-cli --bin scode
+  cargo_in_workspace test "${MANIFEST[@]}" --locked -p scode-benchmark-drivers \
+    --test benchmark_render_performance --test benchmark_hyperlinks --no-run --message-format=json \
+    >"$NEXUS_A2A_NATIVE_BENCHMARK_DIR/build-drivers.jsonl"
+  driver_artifact() {
+    "$JQ" -ers --arg name "$1" \
+      '[.[] | select(.reason == "compiler-artifact" and .target.name == $name and .executable != null) | .executable] | unique | if length == 1 then .[0] else error("expected one compiled measurement driver") end' \
+      "$NEXUS_A2A_NATIVE_BENCHMARK_DIR/build-drivers.jsonl"
+  }
+  export NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$SESSION_BUNDLE"
+  export NEXUS_A2A_DAEMON_PID="$AUTHON_DAEMON_PID"
+  RELEASE_BIN="$MANAGED_TARGET_DIR/release/scode"
+  [ -x "$RELEASE_BIN" ] || RELEASE_BIN="$RELEASE_BIN.exe"
+  BENCHMARK_FAILED=0
+  for CONTROL in passive observed; do
+    OBSERVE=()
+    if [ "$CONTROL" = observed ]; then OBSERVE=(--observe-control); fi
+    # Retain each independent workload's result, including when another
+    # metric fails. Any failure still fails this entire acceptance command.
+    for PROFILE in core stress; do
+      if ! "$PYTHON" ../terminal-resize/benchmark.py --compare-hosting "${OBSERVE[@]}" \
+        --driver "$(driver_artifact benchmark_render_performance)" \
+        --base "$RELEASE_BIN" --candidate "$RELEASE_BIN" --profile "$PROFILE" \
+        --output "$NEXUS_A2A_NATIVE_BENCHMARK_DIR/$CONTROL/rendering-$PROFILE"; then
+        BENCHMARK_FAILED=1
+      fi
+    done
+    if ! "$PYTHON" ../terminal-resize/managed-benchmark.py "${OBSERVE[@]}" \
+      --driver "$(driver_artifact benchmark_hyperlinks)" --candidate "$RELEASE_BIN" \
+      --output "$NEXUS_A2A_NATIVE_BENCHMARK_DIR/$CONTROL/browser"; then
+      BENCHMARK_FAILED=1
+    fi
+  done
+  [ "$BENCHMARK_FAILED" -eq 0 ] || exit 1
+fi

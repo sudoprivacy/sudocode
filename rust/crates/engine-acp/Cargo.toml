@@ -20,6 +20,7 @@ tools = { path = "../tools" }
 # The slash-command SSOT (AcpSlashCommandSpec + the command table) the ACP server
 # advertises. `commands` sits below the renderer, so this is a forward edge.
 commands = { path = "../commands" }
+contracts.workspace = true
 # Below the seam: the single-session engine each ACP session wraps
 # (SessionEngine = EngineDelegate + SessionLifecycle) and the seam itself
 # (EngineCommand / EngineEvent / EngineHandle). Neither depends on engine-acp.
@@ -33,7 +34,7 @@ a2a = { workspace = true, optional = true }
 managed-agent = { workspace = true, optional = true }
 kernel = { workspace = true, optional = true }
 futures = "0.3"
-tokio-util = { version = "0.7", features = ["compat"] }
+tokio-util = { version = "0.7", features = ["compat", "codec"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { workspace = true }
 tokio = { version = "1", features = ["io-std", "io-util", "macros", "process", "rt", "rt-multi-thread", "sync", "time"] }

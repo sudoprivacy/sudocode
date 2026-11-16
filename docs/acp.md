@@ -59,15 +59,16 @@ an ACP client/server round trip.
 
 ### Managed hosting
 
-Nexus `ManagedAgentService` supports two placements through the same managed
+Nexus `ManagedAgentService` supports three placements through the same managed
 session endpoint:
 
 | Placement | Start request | ACP connection |
 | --- | --- | --- |
-| Engine inside `nexusd-cohost` | `managed_agent.start_session_v1` without `spawn_spec` | The shared handler reads the managed session transport directly. |
+| Engine inside `nexusd-cohost` | `managed_agent.start_session_v1` without `spawn_spec` or `local_host` | The shared handler reads the managed session transport directly. |
 | Independent scode process | The same method with `spawn_spec.cmd` naming scode and `spawn_spec.args` including `acp` | The service bridges the child's private ACP stdio to the same managed session transport. |
+| Native CLI in an existing terminal | `scode managed` submits a one-use `local_host` offer to the same method | The same terminal-owned process completes admission and runs the CLI; a private connection carries ACP prompts, answers and management. |
 
-The controller uses the returned `session_endpoint` for ACP initialization,
+For the first two placements, the controller uses the returned `session_endpoint` for ACP initialization,
 session creation/loading, prompts, notifications and turn cancellation. The
 child's stdio belongs to that protocol; it is not a terminal stream. An ACP
 frontend connects through its Nexus transport adapter and provides its own UI,
@@ -80,8 +81,10 @@ Keep process and conversation identities separate:
   `os_pid`, when supplied, identifies the actual child process.
 - ACP `sessionId` identifies the engine conversation. Cancel a turn with the
   `session/cancel` notification; this leaves the process available for further
-  requests. Ending the managed session terminates its host and retires the
-  management handle. Retain the ACP conversation ID separately for recovery.
+  requests. Ending the managed session closes its control transport and retires
+  the management handle. A daemon-owned subprocess is killed and reaped; a
+  terminal-owned host performs cooperative cleanup. Retain the ACP conversation
+  ID separately for recovery.
 - Independent scode recovery uses ACP `session/load` with the saved conversation
   ID and its available session store. It restores model context without replaying
   earlier chat updates to the client. The current Nexus subprocess contract
@@ -92,6 +95,44 @@ required executable search path, home, scode configuration root and provider
 configuration; it must not assume the daemon's environment is inherited.
 This placement retains standalone scode's host filesystem and provider setup;
 it does not implicitly adopt the cohost's kernel filesystem or model mount.
+
+#### Native terminal control
+
+`scode managed --controller <existing-controller> -- [native options]` keeps
+native terminal I/O local while ACP clients can interact with the same engine.
+Its `initialize` response advertises
+`_meta.sudocode.nativeTerminalControl = { "version": 1, "inputOwner": "shared", "answers": "firstValid" }`.
+Use `session/list` to discover the existing session. `session/prompt` queues a
+turn; `_sudocode/session/input` uses the same engine-owned queue for steering,
+explicit queueing, recall and flush. Terminal key editing and rendering stay
+local. Neither frontend owns another copy of the conversation or scheduler.
+
+Both frontends may answer a permission or question. The first valid answer for
+the engine's request ID wins. The terminal dismisses only the matching field;
+ACP sends the optional, currently unstable `$/cancel_request` notification
+with the original JSON-RPC request ID to dismiss
+the other client's prompt. Clients that ignore this optional notification may
+keep showing a stale dialog, but its late reply cannot answer another request.
+A failed or malformed ACP response leaves the terminal's prompt available.
+An ACP client that initializes while the terminal already awaits an answer
+receives that unresolved question or permission request. This synchronizes the
+current interaction only; it does not replay completed turns or terminal history.
+
+Status, cancellation and close use the existing handlers. Session creation,
+loading and configuration changes remain terminal operations in this placement;
+regular `scode acp` serves those operations for an external frontend.
+
+The control `sessionId` remains valid across native clear/resume/fork commands.
+The current transcript is reported separately as `durableSessionId` in
+`_sudocode/session/status` and `durable_session_id` in the managed-service snapshot.
+Use that current durable ID with native `--resume` in a later host. The logical
+managed instance ID is neither this transcript ID nor a daemon-attested OS PID;
+the invoking shell owns the OS process and observes its actual exit. Managed
+admission and native execution share that one scode process; there is no resident
+launcher or terminal relay. Terminal bytes never travel through ACP. Management
+EOF requests normal CLI shutdown and terminal restoration; it is not proof of
+OS exit and cannot forcibly kill a suspended or deadlocked host. This placement
+provides no terminal attach or history replay service.
 
 ## Use cases
 
@@ -183,6 +224,11 @@ including turns started by background completion or peer input. Active native
 turns reject destructive lifecycle changes such as session reload or model
 switching while leaving queue controls and cancellation responsive. Legacy
 clients receive no input-delivery notifications until they use this extension.
+The subscription belongs to that connection and ends when it disconnects;
+ordinary `session/prompt` requests and native terminal input do not opt it in.
+Snapshots whose projected contents have not changed are omitted from the wire;
+revisions can therefore skip values. Request replies still return the current
+revision, and committed-input and turn-end notifications remain distinct events.
 
 Pending drafts and request deduplication live in session memory. A snapshot can
 restore a host's view while the engine survives; it is not recovery after engine

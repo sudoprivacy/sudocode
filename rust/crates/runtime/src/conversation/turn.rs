@@ -226,18 +226,9 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                 break;
             }
             let view = input.view();
-            // Resolve human references through the session filesystem;
-            // peer and task notifications keep their literal text.
-            let prepared = if input.source == crate::turn_input::InputSource::Human {
-                crate::image_input::prompt_blocks(input.text, self.session.fs_handle().as_ref())
-                    .map_err(|error| RuntimeError::new(error.to_string()))
-                    .and_then(|mut blocks| {
-                        blocks.extend(input.attachments);
-                        self.prepare_input_blocks(blocks)
-                    })
-            } else {
-                Ok(vec![ContentBlock::Text { text: input.text }])
-            };
+            let prepared = input
+                .prepare_blocks(self.session.fs_handle().as_ref())
+                .and_then(|blocks| self.prepare_input_blocks(blocks));
             // Preparation can perform I/O; cancellation still owns admission.
             if self.hook_abort_signal.is_aborted() {
                 break;

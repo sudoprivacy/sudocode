@@ -2,8 +2,9 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
-const { resources } = require('./resources.cjs');
+const { createApplicationSampler, incrementalApplication } = require('./resources.cjs');
 const { performance } = require('node:perf_hooks');
+const { waitForControl } = require('./host.cjs');
 
 function percentile(values, fraction) {
   assert(values.length, 'no latency samples');
@@ -22,10 +23,20 @@ async function run(host, config) {
     metrics: {}, contracts: {}, input_samples_ms: {}, turns: [] };
   const samples = {}, turnCosts = [], resizeSamples = [], cancelSamples = [];
   let peak = 0;
+  const resourceScope = config.resourceScope || 'process';
+  const applicationResource = createApplicationSampler(child.pid, config);
+  report.resource_scope = resourceScope;
+  report.cpu_scope = 'application plus configured independent daemon process trees; differences around each phase';
+  report.memory_scope = 'launcher/descendant RSS plus positive daemon RSS growth from pre-launch; shared pages may be counted twice; absolute daemon samples retained';
+  report.peers_before_launch = child.peersBeforeLaunch;
+  report.hosting = config.hosting || 'direct';
+  report.process_samples = [];
   const sampleResource = () => {
-    const resource = resources(child.pid);
+    const sampled = applicationResource();
+    const resource = incrementalApplication(sampled, child.peersBeforeLaunch);
     assert(Object.values(resource).every(Number.isFinite), 'invalid process accounting');
     peak = Math.max(peak, resource.peak_mib);
+    report.process_samples.push(sampled);
     return resource;
   };
   // Resource snapshots surround phases; no ps/getconf subprocesses run while
@@ -72,6 +83,18 @@ async function run(host, config) {
   function remove(name) { fs.rmSync(path.join(config.root, name), { force: true }); }
   const ready = name => fs.existsSync(path.join(config.root, name));
   try {
+    if (config.resourceScope === 'tree') {
+      // Measure actual native input readiness rather than a --version process.
+      // Exclude observer/module setup; include the launcher and admission.
+      await fastWait(() => state.frames > 0 && hasDraft(''));
+      const prompt = performance.now() - host.launchedAt;
+      child.write('StartupProbe');
+      await fastWait(() => hasDraft('StartupProbe'));
+      report.startup = { prompt_ms: prompt, usable_input_ms: performance.now() - host.launchedAt,
+        cache_scope: 'fresh fixture/config; already running daemon; OS file cache not evicted' };
+      await clear();
+    }
+    await waitForControl(config);
     await settle(text => text.includes('❯'));
     await sleep(100);
     const idle = { bytes: state.bytes, frames: state.frames, ...sampleResource() };

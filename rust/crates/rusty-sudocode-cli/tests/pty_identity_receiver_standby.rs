@@ -20,8 +20,7 @@
 mod common;
 #[path = "support/freeze.rs"]
 mod freeze;
-#[path = "support/node_home.rs"]
-mod node_home;
+use common::node_home;
 
 use std::time::{Duration, Instant};
 

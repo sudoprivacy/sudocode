@@ -497,7 +497,7 @@ impl EngineEventRenderer {
                 }
                 RenderOutcome::Continue
             }
-            EngineEvent::Error { message } | EngineEvent::TurnFailed { message, .. } | EngineEvent::PromptRejected { message } => {
+            EngineEvent::Error { message } | EngineEvent::TurnFailed { message, .. } | EngineEvent::PromptRejected { message, .. } => {
                 // Flush any partial assistant text first, then surface the error.
                 // `end_thinking` first so a turn that failed while still
                 // reasoning closes its dim block rather than letting the error
@@ -546,8 +546,12 @@ impl EngineEventRenderer {
             EngineEvent::PermissionDenied { .. }
             | EngineEvent::HostContextRequest { .. }
             | EngineEvent::TurnStarted { .. }
+            | EngineEvent::SessionDisplay(_)
             | EngineEvent::State(_)
+            | EngineEvent::SessionChanged { .. }
             | EngineEvent::InputState(_)
+            | EngineEvent::PromptAccepted { .. }
+            | EngineEvent::InteractionResolved { .. }
             | EngineEvent::ModelResolved { .. }
             | EngineEvent::Usage(_)
             | EngineEvent::PromptCache(_)

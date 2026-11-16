@@ -35,12 +35,14 @@ rustyline = "=19.0.0"
 runtime = { path = "../runtime" }
 # ACP renderer (server + stdio/ws transports) moved out of `runtime`.
 engine-acp = { path = "../engine-acp" }
+a2a.workspace = true
 nexus-vfs-client = { path = "../nexus-vfs-client" }
 plugins = { path = "../plugins" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 telemetry = { path = "../telemetry" }
 serde = { version = "1", features = ["derive"] }
 smol = "2"
+subprocess.workspace = true
 shell-words = "1"
 serde_json.workspace = true
 service-host = { path = "../service-host" }
@@ -63,6 +65,7 @@ vte = "0.15"
 workspace = true
 
 [dev-dependencies]
+contracts.workspace = true
 flate2 = "1"
 futures-util = "0.3"
 mock-anthropic-service = { path = "../mock-anthropic-service" }

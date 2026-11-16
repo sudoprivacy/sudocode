@@ -69,9 +69,22 @@ use crate::subagent_completion::{CompletionState, EventSink};
 /// The driver never inspects engine internals — it only calls these methods and
 /// forwards the results as [`EngineEvent`]s.
 pub trait EngineDelegate: Send + Sync + 'static {
+    /// Bind out-of-turn lifecycle changes to this pump's existing event route.
+    fn attach_lifecycle(&self, _events: crate::LifecycleEvents) {}
+
     /// Whether this session requires fresh caller-owned context before each turn.
     fn requires_host_context(&self) -> bool {
         false
+    }
+
+    /// Lightweight turn label metadata, captured before execution takes a lock.
+    fn model_name(&self) -> Option<String> {
+        None
+    }
+
+    /// Optional presentation data. Requested only for session input consumers.
+    fn display_snapshot(&self) -> Option<engine_events::SessionDisplay> {
+        None
     }
 
     /// Replace only caller-owned appended context, retaining history and policy.
@@ -99,6 +112,12 @@ pub trait EngineDelegate: Send + Sync + 'static {
         prompter: &mut dyn PermissionPrompter,
     ) -> Result<TurnComplete, RuntimeError>;
 
+    /// Persist accepted human input for editor recall, without starting a turn.
+    /// The pump calls this only outside execution and external lifecycle leases.
+    fn record_prompt_history(&self, _prompts: Vec<String>) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Prepare model-specific input after admission, before the model turn.
     fn prepare_prompt(
         &self,
@@ -106,6 +125,20 @@ pub trait EngineDelegate: Send + Sync + 'static {
         _image_policy: engine_events::ImageInputPolicy,
     ) -> Result<Vec<ContentBlock>, RuntimeError> {
         Ok(blocks)
+    }
+
+    /// Prepare a batch admitted by the session's common input queue.
+    fn prepare_inputs(
+        &self,
+        inputs: Vec<engine_events::TurnInput>,
+        image_policy: engine_events::ImageInputPolicy,
+    ) -> Result<Vec<ContentBlock>, RuntimeError> {
+        let mut blocks = Vec::new();
+        for input in inputs {
+            blocks.push(ContentBlock::Text { text: input.text });
+            blocks.extend(input.attachments);
+        }
+        self.prepare_prompt(blocks, image_policy)
     }
 
     /// Execute session management under the same admission and commit boundary.
@@ -212,9 +245,38 @@ pub struct EngineHandle {
     /// Receive [`EngineEvent`]s from the engine (deltas, requests, completion, …).
     pub events: std_mpsc::Receiver<EngineEvent>,
     stopped: std_mpsc::Receiver<()>,
+    control: Arc<crate::control_observer::ControlObserver>,
+    request_sequence: Arc<AtomicU64>,
 }
 
 impl EngineHandle {
+    /// Correlate replies without assigning overlapping IDs to multiple frontends.
+    #[must_use]
+    pub fn command_requests(&self) -> crate::CommandRequests {
+        crate::CommandRequests::new(Arc::clone(&self.request_sequence))
+    }
+
+    /// Subscribe the optional observer to output on the same ordered route.
+    /// The primary renderer's receiver and execution path remain direct.
+    pub fn observe_output(&self, enabled: bool) {
+        self.control.observe_output(enabled);
+    }
+
+    /// Attach one management consumer to this running pump. It receives state
+    /// transitions and command replies, while terminal input and streamed output
+    /// retain their original direct path. This does not start another engine.
+    /// A transport reconnect reuses this handle rather than attaching again.
+    pub fn observe_control(&self) -> Result<Self, String> {
+        let (events, stopped) = self.control.attach()?;
+        Ok(Self {
+            commands: self.commands.clone(),
+            events,
+            stopped,
+            control: Arc::clone(&self.control),
+            request_sequence: Arc::clone(&self.request_sequence),
+        })
+    }
+
     /// Close and await engine teardown, including delegate-owned resources.
     /// The caller must release any other lifecycle/delegate owners first.
     #[must_use]
@@ -249,6 +311,11 @@ impl EngineSession {
         let (cmd_tx, cmd_rx) = std_mpsc::channel::<EngineCommand>();
         let (evt_tx, evt_rx) = std_mpsc::channel::<EngineEvent>();
         let (stopped_tx, stopped_rx) = std_mpsc::channel();
+        let control = Arc::new(crate::control_observer::ControlObserver::default());
+        let running_control = crate::control_observer::RunningControl(Arc::clone(&control));
+        let route = Arc::new(evt_tx);
+        let sink = Arc::new(EventSink::new(&route, completions, Arc::clone(&control)));
+        delegate.attach_lifecycle(crate::LifecycleEvents(Arc::downgrade(&sink)));
 
         std::thread::Builder::new()
             .name("engine-session".into())
@@ -256,6 +323,7 @@ impl EngineSession {
                 // One executor for every session, including multi-session ACP.
                 // A new renderer must not multiply worker pools per conversation.
                 static EXECUTOR: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+                let running_control = running_control;
                 let runtime = EXECUTOR.get_or_init(|| {
                     tokio::runtime::Builder::new_multi_thread()
                         .worker_threads(2)
@@ -263,10 +331,11 @@ impl EngineSession {
                         .build()
                         .expect("engine-session tokio runtime")
                 });
-                let route = Arc::new(evt_tx);
-                runtime.block_on(drive(delegate, cmd_rx, EventSink::new(&route, completions)));
+                runtime.block_on(drive(delegate, cmd_rx, (*sink).clone()));
+                drop(sink);
                 drop(route);
                 let _ = stopped_tx.send(());
+                drop(running_control);
             })
             .expect("spawn engine-session thread");
 
@@ -274,6 +343,8 @@ impl EngineSession {
             commands: cmd_tx,
             events: evt_rx,
             stopped: stopped_rx,
+            control,
+            request_sequence: Arc::new(AtomicU64::new(1)),
         }
     }
 }
@@ -284,7 +355,10 @@ impl EngineSession {
 enum PendingAnswer {
     HostContext(oneshot::Sender<Result<String, String>>),
     Permission(oneshot::Sender<PermissionPromptDecision>),
-    Question(oneshot::Sender<Result<Vec<QuestionPromptAnswer>, String>>),
+    Question {
+        sender: oneshot::Sender<Result<Vec<QuestionPromptAnswer>, String>>,
+        request: QuestionPromptRequest,
+    },
 }
 
 /// Shared awaiting table + id allocator, threaded through the prompt adapters
@@ -313,14 +387,23 @@ impl RequestTable {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn take(&self, id: RequestId) -> Option<PendingAnswer> {
-        self.requests
+    fn take(
+        &self,
+        id: RequestId,
+        accepts: impl FnOnce(&PendingAnswer) -> bool,
+    ) -> Option<PendingAnswer> {
+        let mut requests = self
+            .requests
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pending
-            .get_mut(&id)?
-            .answer
-            .take()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let answer = &mut requests.pending.get_mut(&id)?.answer;
+        // A wrong-kind reply must not consume a valid request. Matching and
+        // taking share the same lock, so exactly one valid answer can win.
+        if answer.as_ref().is_some_and(accepts) {
+            answer.take()
+        } else {
+            None
+        }
     }
 
     /// Dropping answer senders wakes host-context and user-prompt waits. Input
@@ -335,6 +418,11 @@ impl RequestTable {
             .pending
             .values()
             .any(|request| request.input_reason.is_some());
+        for (id, request) in &requests.pending {
+            if request.input_reason.is_some() {
+                let _ = tx.send(EngineEvent::InteractionResolved { id: *id });
+            }
+        }
         requests.pending.clear();
         if had_input {
             let _ = tx.send(EngineEvent::State(EngineState::Running));
@@ -406,6 +494,7 @@ async fn drive(
 
     let mut shutdown = ShutdownReason::Disconnected;
     while let Some(cmd) = next_session_command(&mut tcmd_rx, &evt_tx).await {
+        flush_prompt_history(delegate.as_ref(), &evt_tx);
         let tasks = delegate.background_tasks().unwrap_or_default();
         match cmd {
             EngineCommand::RuntimeStatus { request_id } => {
@@ -427,7 +516,10 @@ async fn drive(
                 if let Err(message) = evt_tx.completions.begin(context.as_ref()) {
                     // Admission failed before the turn began; do not mutate the
                     // previous completion transaction.
-                    let _ = evt_tx.reject_prompt(message);
+                    let _ = evt_tx.reject_prompt(
+                        message,
+                        input.inputs.iter().map(|input| input.id).collect(),
+                    );
                     continue;
                 }
                 if let Some(context) = &context {
@@ -497,10 +589,26 @@ async fn drive(
             }
         }
     }
-    finish_engine_session(delegate.as_ref(), shutdown);
+    finish_engine_session(delegate.as_ref(), &evt_tx, shutdown);
 }
 
-fn finish_engine_session(delegate: &dyn EngineDelegate, shutdown: ShutdownReason) {
+fn flush_prompt_history(delegate: &dyn EngineDelegate, sink: &EventSink) {
+    let prompts = sink.inputs.take_prompt_history();
+    if !prompts.is_empty() {
+        if let Err(error) = delegate.record_prompt_history(prompts) {
+            let _ = sink.send(EngineEvent::Notice {
+                text: format!("Could not save prompt history: {error}"),
+            });
+        }
+    }
+}
+
+fn finish_engine_session(
+    delegate: &dyn EngineDelegate,
+    sink: &EventSink,
+    shutdown: ShutdownReason,
+) {
+    flush_prompt_history(delegate, sink);
     if let Some(tasks) = delegate.background_tasks() {
         tasks.shutdown();
     }
@@ -599,12 +707,29 @@ fn handle_input(
             .action(action, delegate.turn_input_inbox().as_ref())
     };
     let (result, cancelled) = match result {
-        Ok((receipt, state, cancelled)) => {
+        Ok(crate::session_inputs::InputActionResult {
+            receipt,
+            state,
+            cancel: cancelled,
+            prompt,
+            lifecycle_released,
+        }) => {
             if cancelled {
                 delegate.abort_signal().abort();
             }
+            if let Some(text) = prompt {
+                let _ = sink.send(EngineEvent::PromptAccepted { text });
+            }
             if let Some(state) = state {
                 let _ = sink.send(EngineEvent::InputState(state));
+            }
+            // A host may have changed settings or replaced its transcript
+            // under this lease. Refresh presentation from the engine after
+            // releasing ownership, before any queued turn can start.
+            if lifecycle_released && sink.inputs.enabled() {
+                if let Some(view) = delegate.display_snapshot() {
+                    let _ = sink.send(EngineEvent::SessionDisplay(Box::new(view)));
+                }
             }
             if sink.inputs.watch_background() {
                 if let Some(tasks) = delegate.background_tasks() {
@@ -627,10 +752,22 @@ struct TurnInput {
     blocks: Vec<ContentBlock>,
     management: Option<(String, engine_events::ManagementContext)>,
     image_policy: engine_events::ImageInputPolicy,
-    input_views: Vec<engine_events::InputView>,
+    inputs: Vec<engine_events::TurnInput>,
 }
 
 impl TurnInput {
+    fn label(&self) -> String {
+        self.management.as_ref().map_or_else(
+            || {
+                self.inputs.first().map_or_else(
+                    || turn_label(&self.blocks),
+                    |input| input.display.chars().take(80).collect(),
+                )
+            },
+            |(line, _)| line.chars().take(80).collect(),
+        )
+    }
+
     fn from_command(command: EngineCommand) -> (Self, Option<engine_events::PromptContext>) {
         let (blocks, context, management) = match command {
             EngineCommand::Prompt { blocks, context } => (blocks, context, None),
@@ -651,9 +788,9 @@ impl TurnInput {
                 blocks,
                 management,
                 image_policy,
-                input_views: context
+                inputs: context
                     .as_ref()
-                    .map_or_else(Vec::new, |context| context.input_views.clone()),
+                    .map_or_else(Vec::new, |context| context.inputs.clone()),
             },
             context,
         )
@@ -697,11 +834,14 @@ fn spawn_turn_worker(
     let subagents = subagents.clone();
     let turn_tasks = tasks.clone();
     tokio::task::spawn_blocking(move || {
-        let mut input = input;
         let mut observer = ObserverAdapter::with_sink(turn_tx.clone())
             .with_subagent_relay(subagents)
             .with_background_tasks(turn_tasks);
-        observer.initial_inputs = std::mem::take(&mut input.input_views);
+        observer.initial_inputs = input
+            .inputs
+            .iter()
+            .map(engine_events::TurnInput::view)
+            .collect();
         let mut prompter = PrompterAdapter {
             tx: turn_tx,
             table: turn_table,
@@ -739,10 +879,7 @@ async fn run_one_turn(
         next_id: Arc::clone(next_request_id),
         ..RequestTable::default()
     };
-    let label = input.management.as_ref().map_or_else(
-        || turn_label(&input.blocks),
-        |(line, _)| line.chars().take(80).collect(),
-    );
+    let label = input.label();
 
     let abort = delegate.abort_signal();
     abort.reset();
@@ -750,7 +887,17 @@ async fn run_one_turn(
     if let Some(inbox) = &inbox {
         inbox.begin();
     }
-    let _ = evt_tx.send(EngineEvent::TurnStarted { label });
+    let model = evt_tx
+        .inputs
+        .enabled()
+        .then(|| delegate.model_name())
+        .flatten();
+    let input_ids = input.inputs.iter().map(|input| input.id).collect();
+    let _ = evt_tx.send(EngineEvent::TurnStarted {
+        label,
+        model,
+        inputs: input_ids,
+    });
     let _ = evt_tx.send(EngineEvent::State(EngineState::Running));
 
     let mut handle = spawn_turn_worker(delegate, input, evt_tx, &table, subagents, tasks);
@@ -775,17 +922,20 @@ async fn run_one_turn(
                     }
                 }
                 Some(EngineCommand::PermissionAnswer { id, decision }) => {
-                    if let Some(PendingAnswer::Permission(tx)) = table.take(id) {
+                    if let Some(PendingAnswer::Permission(tx)) = table.take(id, |answer| matches!(answer, PendingAnswer::Permission(_))) {
                         let _ = tx.send(decision);
                     }
                 }
                 Some(EngineCommand::QuestionAnswer { id, answers }) => {
-                    if let Some(PendingAnswer::Question(tx)) = table.take(id) {
-                        let _ = tx.send(answers);
+                    if let Some(PendingAnswer::Question { sender, .. }) = table.take(id, |pending| match pending {
+                        PendingAnswer::Question { request, .. } => answers.as_ref().map_or(true, |answers| answers.is_empty() || request.accepts_answers(answers)),
+                        _ => false,
+                    }) {
+                        let _ = sender.send(answers);
                     }
                 }
                 Some(EngineCommand::HostContextAnswer { id, context }) => {
-                    if let Some(PendingAnswer::HostContext(tx)) = table.take(id) {
+                    if let Some(PendingAnswer::HostContext(tx)) = table.take(id, |answer| matches!(answer, PendingAnswer::HostContext(_))) {
                         let _ = tx.send(context);
                     }
                 }
@@ -820,18 +970,36 @@ async fn run_one_turn(
             },
             () = evt_tx.completions.delivery_changed() => evt_tx.completions.deliver(evt_tx),
             result = &mut handle => {
-                table.cancel_all(evt_tx);
-                if let Some(inbox) = &inbox {
-                    let unapplied = inbox.finish();
-                    if !unapplied.is_empty() { let _ = evt_tx.send(EngineEvent::InputDeferred(unapplied)); }
-                }
-                report_turn_worker_result(evt_tx, result);
-                let _ = evt_tx.send(EngineEvent::State(EngineState::Idle));
+                finish_turn_worker(delegate.as_ref(), evt_tx, &table, inbox.as_ref(), result);
                 break;
             }
         }
     }
     shutdown
+}
+
+fn finish_turn_worker(
+    delegate: &dyn EngineDelegate,
+    sink: &EventSink,
+    table: &RequestTable,
+    inbox: Option<&runtime::turn_input::TurnInputInbox>,
+    result: Result<Result<TurnComplete, RuntimeError>, tokio::task::JoinError>,
+) {
+    flush_prompt_history(delegate, sink);
+    table.cancel_all(sink);
+    if let Some(inbox) = inbox {
+        let unapplied = inbox.finish();
+        if !unapplied.is_empty() {
+            let _ = sink.send(EngineEvent::InputDeferred(unapplied));
+        }
+    }
+    if sink.inputs.enabled() {
+        if let Some(view) = delegate.display_snapshot() {
+            let _ = sink.send(EngineEvent::SessionDisplay(Box::new(view)));
+        }
+    }
+    report_turn_worker_result(sink, result);
+    let _ = sink.send(EngineEvent::State(EngineState::Idle));
 }
 
 /// Why a direct tool call has no result. Only a refusal proves that nothing
@@ -900,7 +1068,7 @@ async fn run_direct_tool(
                     if handle_input(delegate.as_ref(), id, action, evt_tx) { table.cancel_all(evt_tx); }
                 }
                 Some(EngineCommand::PermissionAnswer { id, decision }) => {
-                    if let Some(PendingAnswer::Permission(tx)) = table.take(id) {
+                    if let Some(PendingAnswer::Permission(tx)) = table.take(id, |answer| matches!(answer, PendingAnswer::Permission(_))) {
                         let _ = tx.send(decision);
                     }
                 }
@@ -934,6 +1102,7 @@ async fn run_direct_tool(
                 Some(_) => {}
             },
             result = &mut handle => {
+                flush_prompt_history(delegate.as_ref(), evt_tx);
                 table.cancel_all(evt_tx);
                 let result = match result {
                     Ok(Ok(result)) => Ok(serde_json::json!({
@@ -977,7 +1146,11 @@ fn execute_input(
             auto_compaction: None,
         });
     }
-    let blocks = delegate.prepare_prompt(input.blocks, input.image_policy)?;
+    let blocks = if input.inputs.is_empty() {
+        delegate.prepare_prompt(input.blocks, input.image_policy)?
+    } else {
+        delegate.prepare_inputs(input.inputs, input.image_policy)?
+    };
     // Host context and image preparation can rebuild the runtime. Install the
     // question bridge only once preparation has selected the runtime to execute.
     delegate.set_question_prompter(Box::new(QuestionAdapter {
@@ -1269,9 +1442,14 @@ impl QuestionPrompter for QuestionAdapter {
         let request = request.clone();
         self.table.interaction.enqueue(move || async move {
             let (answer_tx, answer_rx) = oneshot::channel();
-            let _lease = table.begin_request(&tx, PendingAnswer::Question(answer_tx), |id| {
-                EngineEvent::QuestionRequest { id, request }
-            });
+            let _lease = table.begin_request(
+                &tx,
+                PendingAnswer::Question {
+                    sender: answer_tx,
+                    request: request.clone(),
+                },
+                |id| EngineEvent::QuestionRequest { id, request },
+            );
             answer_rx.await.unwrap_or_else(|_| {
                 Err("engine session closed before the question was answered".to_string())
             })
@@ -1300,6 +1478,9 @@ impl Drop for RequestLease {
             .is_some_and(|request| request.input_reason.is_some())
             && !requests.cancelled
         {
+            let _ = self
+                .tx
+                .send(EngineEvent::InteractionResolved { id: self.id });
             let _ = self.tx.send(EngineEvent::State(EngineState::Running));
         }
     }
@@ -1323,7 +1504,7 @@ impl RequestTable {
             let input_reason = match &answer {
                 PendingAnswer::HostContext(_) => None,
                 PendingAnswer::Permission(_) => Some(InputReason::Permission),
-                PendingAnswer::Question(_) => Some(InputReason::Question),
+                PendingAnswer::Question { .. } => Some(InputReason::Question),
             };
             requests.pending.insert(
                 id,

@@ -251,6 +251,14 @@ impl<R> TurnInputCoordinator<R> {
             Phase::Idle
         };
     }
+    /// Observing the stopped worker must not overwrite a newer explicit resume.
+    /// A fresh cancellation command still resets that intent in `cancel_turn`.
+    pub(crate) fn finish_interrupted_turn(&mut self) {
+        if !matches!(self.phase, Phase::Cancelling { .. }) {
+            self.cancel_turn();
+        }
+        self.finish_turn();
+    }
     pub fn resume(&mut self) {
         match &mut self.phase {
             Phase::Cancelling { resume_requested } => *resume_requested = true,
@@ -281,8 +289,19 @@ impl<R> TurnInputCoordinator<R> {
     }
 
     pub fn flush(&mut self) -> Vec<TurnInput> {
-        let queued = self.queue.drain(..).collect::<Vec<_>>();
-        queued.into_iter().map(|input| self.steer(input)).collect()
+        self.flush_matching(|_| true)
+    }
+
+    pub(crate) fn flush_matching(
+        &mut self,
+        mut accepts: impl FnMut(&QueuedInput<R>) -> bool,
+    ) -> Vec<TurnInput> {
+        let mut inputs = Vec::new();
+        while self.queue.front().is_some_and(&mut accepts) {
+            let item = self.queue.pop_front().expect("checked queue front");
+            inputs.push(self.steer(item));
+        }
+        inputs
     }
 
     #[must_use]
@@ -342,10 +361,13 @@ impl<R> TurnInputCoordinator<R> {
     }
 
     /// Recall preserves the full input payload and never removes machine input.
-    pub(crate) fn recall_human(&mut self) -> Vec<QueuedInput<R>> {
+    pub(crate) fn recall_human(&mut self, text_only: bool) -> Vec<QueuedInput<R>> {
         let (humans, rest) = std::mem::take(&mut self.queue)
             .into_iter()
-            .partition(|item| item.input.source == QueuedKind::Human);
+            .partition(|item| {
+                item.input.source == QueuedKind::Human
+                    && (!text_only || item.input.attachments.is_empty())
+            });
         self.queue = rest;
         humans.into()
     }

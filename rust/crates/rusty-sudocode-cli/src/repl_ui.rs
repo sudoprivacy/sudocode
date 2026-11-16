@@ -106,6 +106,8 @@ pub struct QuestionOptionView {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuestionPromptView {
+    /// Identity of this displayed field; answers and dismissal retain it.
+    pub question_id: Option<u64>,
     pub presentation: runtime::QuestionPresentation,
     pub title: Option<String>,
     pub description: Option<runtime::PromptText>,
@@ -130,6 +132,13 @@ pub struct QuestionPromptView {
 pub const QUESTION_BACK: &str = "\x00__back__";
 
 impl QuestionPromptView {
+    fn answer(&self, text: String) -> InputEvent {
+        InputEvent::QuestionAnswer {
+            question_id: self.question_id,
+            text,
+        }
+    }
+
     /// The earlier answer's option when there is one, else the recommended one.
     fn initial_cursor(&self) -> usize {
         self.initial_option()
@@ -317,6 +326,8 @@ impl ToolCard {
 
 #[derive(Clone, Debug)]
 pub enum UiCommand {
+    /// Stop the render loop even when shutdown originates outside its input UI.
+    Shutdown,
     BackgroundTask(engine_events::BackgroundTaskEvent),
     BackgroundTaskError(String),
     OpenTasks,
@@ -326,7 +337,7 @@ pub enum UiCommand {
         input: String,
     },
     ShowQuestion(QuestionPromptView),
-    ClearQuestion,
+    ClearQuestion(Option<u64>),
     SetTurnResult {
         text: Arc<StyledText>,
         turn: u32,
@@ -362,7 +373,8 @@ pub enum UiCommand {
         delivery: engine_events::InputDelivery,
     },
     InputRemove(u64),
-    PendingInputsClear,
+    PromptAccepted(String),
+    PermissionMode(engine_events::PermissionMode),
 }
 
 #[derive(Clone)]
@@ -371,6 +383,18 @@ pub struct UiCommandSender {
 }
 
 impl UiCommandSender {
+    pub fn permission_mode(&self, mode: engine_events::PermissionMode) {
+        let _ = self.tx.send(UiCommand::PermissionMode(mode));
+    }
+
+    pub fn prompt_accepted(&self, text: String) {
+        let _ = self.tx.send(UiCommand::PromptAccepted(text));
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.tx.send(UiCommand::Shutdown);
+    }
+
     pub fn open_tasks(&self) {
         let _ = self.tx.send(UiCommand::OpenTasks);
     }
@@ -393,7 +417,11 @@ impl UiCommandSender {
     }
 
     pub fn clear_question(&self) {
-        let _ = self.tx.send(UiCommand::ClearQuestion);
+        let _ = self.tx.send(UiCommand::ClearQuestion(None));
+    }
+
+    pub fn resolve_question(&self, question_id: u64) {
+        let _ = self.tx.send(UiCommand::ClearQuestion(Some(question_id)));
     }
 
     pub(crate) fn set_turn_result(&self, text: &crate::render::StyledLine, turn: u32) {
@@ -453,28 +481,20 @@ impl UiCommandSender {
         });
     }
 
-    pub fn steering_push(&self, input: &engine_events::TurnInput) {
-        self.pending_input(input.view(), engine_events::InputDelivery::Steer);
-    }
-
     pub fn pending_input_remove(&self, id: u64) {
         let _ = self.tx.send(UiCommand::InputRemove(id));
-    }
-
-    pub fn pending_inputs_clear(&self) {
-        let _ = self.tx.send(UiCommand::PendingInputsClear);
     }
 }
 
 /// Submit the currently selected DialPad option. Shared by Enter key
 /// and digit-key shortcut paths (DRY).
 fn submit_dialpad_selection(
-    _question: &QuestionPromptView,
+    question: &QuestionPromptView,
     selected_index: usize,
     input_tx: &SyncSender<InputEvent>,
 ) {
     let answer = (selected_index + 1).to_string();
-    let _ = input_tx.send(InputEvent::QuestionAnswer(answer));
+    let _ = input_tx.send(question.answer(answer));
 }
 
 // ---------------------------------------------------------------------------
@@ -664,14 +684,13 @@ fn enter_key_event_for_value(
 ) -> Option<InputEvent> {
     if let Some(question) = question {
         if question.options.is_empty() {
-            return (!value.trim().is_empty())
-                .then(|| InputEvent::QuestionAnswer(value.to_string()));
+            return (!value.trim().is_empty()).then(|| question.answer(value.to_string()));
         }
         if value.trim().is_empty() {
             let selected = selected_index.min(question.options.len().saturating_sub(1));
-            return Some(InputEvent::QuestionAnswer((selected + 1).to_string()));
+            return Some(question.answer((selected + 1).to_string()));
         }
-        return Some(InputEvent::QuestionAnswer(value.to_string()));
+        return Some(question.answer(value.to_string()));
     }
 
     if value.trim().is_empty() {
@@ -890,16 +909,6 @@ impl OutputSender {
         let _ = self.tx.send(OutputMsg::Line(text.to_string()));
     }
 
-    /// Commit a complete transcript echo through the existing output channel.
-    /// One payload avoids separately allocating/sending its separator rows.
-    #[inline]
-    pub(crate) fn print_block(&self, mut text: String) {
-        crate::render::layout_policy::LayoutPolicy::finish_block(&mut text);
-        if !text.is_empty() {
-            let _ = self.tx.send(OutputMsg::Raw(text));
-        }
-    }
-
     pub fn suspend(&self) -> io::Result<TerminalSuspension> {
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (resume_tx, resume_rx) = mpsc::sync_channel(1);
@@ -957,7 +966,10 @@ pub enum InputEvent {
         text: String,
         display: String,
     },
-    QuestionAnswer(String),
+    QuestionAnswer {
+        question_id: Option<u64>,
+        text: String,
+    },
     /// Inspect the frozen review without answering it.
     InspectDocument(String),
     BackgroundTask(engine_events::BackgroundTaskAction),
@@ -1299,10 +1311,9 @@ struct ReplContext {
     /// so a key press only filters what is already here.
     completions: Arc<Mutex<commands::CompletionContext>>,
     /// Empty-buffer `↑` hook: pops the newest **human** queued item out of the
-    /// coordinator's staging area and returns its text for the input slot,
-    /// skipping inbound A2A/peer items. `None` when no queue is wired (the
-    /// handler then walks prompt history as before). Backed by the shared
-    /// `Arc<Mutex<TurnInputCoordinator>>` the coordinator loop also holds.
+    /// engine's queue and returns its text for the input slot, skipping
+    /// machine input and non-text attachments. InputState is the sole queue
+    /// projection; the hook never owns another scheduling state.
     dequeue_hook: Option<UpArrowDequeueHook>,
 }
 
@@ -1352,7 +1363,8 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let mut input_slot = hooks.use_state(|| InputSlot::TextInput);
     let mut should_exit = hooks.use_state(|| false);
     let mut last_ctrlc = hooks.use_state(|| None::<Instant>);
-    let history = hooks.use_state(|| input_history.to_vec());
+    let mut history = hooks.use_state(|| input_history.to_vec());
+    let mut active_permission_mode = hooks.use_state(|| permission_mode);
     let mut history_cursor = hooks.use_state(|| None::<usize>);
     let saved_input = hooks.use_state(String::new);
     let mut tab_candidates = hooks.use_state(Vec::<String>::new);
@@ -1506,7 +1518,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                             has_submitted.set(true);
                                         }
                                         let _ = input_tx_for_events
-                                            .send(InputEvent::QuestionAnswer(answer));
+                                            .send(question.answer(answer));
                                         dialpad_input.set(String::new());
                                         paste_store.write().clear();
                                         next_paste_id.set(1);
@@ -1520,7 +1532,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                     input_slot.set(InputSlot::TextInput);
                                 }
                             }
-                            InputSlot::FuzzySelect(_) => {
+                            InputSlot::FuzzySelect(current) => {
                                 // Prefer the highlighted option. If nothing
                                 // matches the filter but the question allows
                                 // custom input, submit the raw filter text as a
@@ -1543,7 +1555,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                 };
                                 if let Some(answer) = answer {
                                     if !*has_submitted.read() { has_submitted.set(true); }
-                                    let _ = input_tx_for_events.send(InputEvent::QuestionAnswer(answer));
+                                    let _ = input_tx_for_events.send(current.question.answer(answer));
                                     input_value.set(String::new());
                                     input_slot.set(InputSlot::TextInput);
                                 }
@@ -1586,12 +1598,12 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     KeyCode::Left | KeyCode::BackTab if matches!(current_slot, InputSlot::DialPad(_) | InputSlot::FuzzySelect(_)) => {
                         let back = match &current_slot {
                             InputSlot::DialPad(q) | InputSlot::FuzzySelect(FuzzySelectState { question: q, .. }) => {
-                                q.back_value.clone()
+                                q.back_value.as_ref().map(|value| q.answer(value.clone()))
                             }
                             InputSlot::TextInput => None,
                         };
                         if let Some(val) = back {
-                            let _ = input_tx_for_events.send(InputEvent::QuestionAnswer(val));
+                            let _ = input_tx_for_events.send(val);
                             input_slot.set(InputSlot::TextInput);
                             input_value.set(String::new());
                         }
@@ -1621,7 +1633,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             if let InputSlot::FuzzySelect(ref fs) = *slot {
                                 if let Some(option) = fs.selected_option() {
                                     let _ = input_tx_for_events
-                                        .send(InputEvent::QuestionAnswer(option.value.clone()));
+                                        .send(fs.question.answer(option.value.clone()));
                                 }
                             }
                             drop(slot);
@@ -1890,6 +1902,17 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             if let Ok(rx) = ui_rx_for_future.lock() {
                 loop {
                     match rx.try_recv() {
+                        Ok(UiCommand::PromptAccepted(text)) => {
+                            input_history::append(&mut history.write(), &text);
+                        }
+                        Ok(UiCommand::PermissionMode(mode)) => {
+                            if active_permission_mode.read().as_str() != mode.as_str() {
+                                active_permission_mode.set(mode.as_str().to_owned());
+                            }
+                        }
+                        Ok(UiCommand::Shutdown) => {
+                            should_exit.set(true);
+                        }
                         Ok(UiCommand::OpenTasks) => {
                             tasks_for_future.lock().unwrap_or_else(std::sync::PoisonError::into_inner).open();
                             frame.set(frame.get().wrapping_add(1));
@@ -1939,7 +1962,12 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             input_slot.set(slot);
                             input_value.set(String::new());
                         }
-                        Ok(UiCommand::ClearQuestion) => {
+                        Ok(UiCommand::ClearQuestion(question_id)) => {
+                            let matches = match &*input_slot.read() {
+                                InputSlot::DialPad(q) | InputSlot::FuzzySelect(FuzzySelectState { question: q, .. }) => question_id.is_none() || q.question_id == question_id,
+                                InputSlot::TextInput => false,
+                            };
+                            if !matches { continue; }
                             let is_plain_input = matches!(*input_slot.read(), InputSlot::TextInput);
                             if !is_plain_input {
                                 input_slot.set(InputSlot::TextInput);
@@ -2041,10 +2069,6 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             if let Ok(mut pending) = pending_for_future.lock() {
                                 pending.retain(|item| !matches!(item, PendingItem::Input { id: value, .. } if *value == id));
                             }
-                            frame.set(frame.get().wrapping_add(1));
-                        }
-                        Ok(UiCommand::PendingInputsClear) => {
-                            if let Ok(mut pending) = pending_for_future.lock() { pending.retain(|item| matches!(item, PendingItem::Tool(_))); }
                             frame.set(frame.get().wrapping_add(1));
                         }
                         Err(TryRecvError::Empty) => break,
@@ -2221,7 +2245,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         InputSlot::FuzzySelect(fs) => (Some(fs.format_panel()), "\u{1f50d} "),
     };
 
-    let perm = permission_mode.clone();
+    let perm = active_permission_mode.read().clone();
     let sep = "\u{2500}".repeat(w);
     let pending_input = pending
         .lock()
@@ -2601,9 +2625,11 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                         paste_store.write().clear();
                                         next_paste_id.set(1);
                                         let trimmed = expanded.trim();
-                                        let mut history = input_history.history.write();
-                                        if !trimmed.is_empty() && history.last().is_none_or(|last| last != trimmed) {
-                                            history.push(trimmed.to_string());
+                                        // Commands belong to the terminal editor. Model
+                                        // input arrives from the engine after admission,
+                                        // in the same order for terminal and ACP callers.
+                                        if trimmed.starts_with('/') || trimmed.starts_with('!') {
+                                            input_history::append(&mut input_history.history.write(), trimmed);
                                         }
                                         if *code == KeyCode::Tab { InputEvent::Queue { text: expanded, display } }
                                         else { InputEvent::Submit { text: expanded, display } }
@@ -2900,6 +2926,7 @@ mod tests {
 
     fn question_with_options() -> QuestionPromptView {
         QuestionPromptView {
+            question_id: None,
             presentation: runtime::QuestionPresentation::Question,
             title: Some("Setup".to_string()),
             description: None,
@@ -2933,6 +2960,7 @@ mod tests {
     #[test]
     fn enter_in_question_mode_routes_answer_instead_of_prompt() {
         let question = QuestionPromptView {
+            question_id: None,
             presentation: runtime::QuestionPresentation::Question,
             title: None,
             description: None,
@@ -2949,7 +2977,10 @@ mod tests {
 
         assert_eq!(
             enter_key_event_for_value(Some(&question), 0, "answer"),
-            Some(InputEvent::QuestionAnswer("answer".to_string()))
+            Some(InputEvent::QuestionAnswer {
+                question_id: None,
+                text: "answer".to_string()
+            })
         );
     }
 
@@ -2970,7 +3001,10 @@ mod tests {
 
         assert_eq!(
             enter_key_event_for_value(Some(&question), 1, ""),
-            Some(InputEvent::QuestionAnswer("2".to_string()))
+            Some(InputEvent::QuestionAnswer {
+                question_id: None,
+                text: "2".to_string()
+            })
         );
     }
 

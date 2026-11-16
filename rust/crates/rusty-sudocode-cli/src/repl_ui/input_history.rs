@@ -6,6 +6,13 @@ use super::{PendingItem, UpArrowDequeueHook};
 use iocraft::prelude::{KeyCode, KeyEvent, KeyModifiers, State, TerminalEvent, TextInputEdit};
 use std::sync::{Arc, Mutex};
 
+pub(super) fn append(history: &mut Vec<String>, text: &str) {
+    let text = text.trim();
+    if !text.is_empty() && history.last().is_none_or(|last| last != text) {
+        history.push(text.to_owned());
+    }
+}
+
 pub(super) struct InputHistory {
     pub history: State<Vec<String>>,
     pub selected: State<Option<usize>>,
@@ -44,22 +51,27 @@ impl InputHistory {
                     return Some(at_end(value));
                 }
                 if current.is_empty() {
-                    // One Up recalls all human chips; inbound peer chips stay
-                    // queued. The coordinator remains the dequeue authority.
-                    if let Some(value) = self.dequeue.as_ref().and_then(|hook| hook()) {
-                        if let Ok(mut pending) = self.pending.lock() {
-                            pending.retain(|item| {
-                                !matches!(
-                                    item,
-                                    PendingItem::Input {
-                                        is_human: true,
-                                        delivery: engine_events::InputDelivery::Queue,
-                                        ..
-                                    }
-                                )
-                            });
+                    // A history-only key stays local. Consult the engine only
+                    // for a visible queued human input; release the projection
+                    // lock before waiting for its authoritative recall receipt.
+                    let queued = self.pending.lock().is_ok_and(|pending| {
+                        pending.iter().any(|item| {
+                            matches!(
+                                item,
+                                PendingItem::Input {
+                                    is_human: true,
+                                    delivery: engine_events::InputDelivery::Queue,
+                                    ..
+                                }
+                            )
+                        })
+                    });
+                    if queued {
+                        if let Some(value) = self.dequeue.as_ref().and_then(|hook| hook()) {
+                            // InputState removes exactly the recalled IDs. An
+                            // ACP image that cannot enter a text draft stays queued.
+                            return Some(at_end(value));
                         }
-                        return Some(at_end(value));
                     }
                 }
                 // Logical lines are delimited by a real newline, not wrapping.

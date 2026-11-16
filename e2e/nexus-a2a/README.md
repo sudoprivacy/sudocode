@@ -106,6 +106,47 @@ process, loads the saved ACP conversation, checks that the next model request
 includes the original assistant answer and reads the changed file. An empty
 test selection fails the harness.
 
+The same authenticated daemon also runs `pty_managed_native_live`: the real
+`scode managed` entry starts a CLI in an existing PTY, reads a fresh file into
+native scrollback, accepts an ACP prompt in that same session, then closes through ACP
+and retires its instance. On Unix it also checks the actual process tree has
+exactly one scode, owned by the terminal. The same authenticated daemon runs
+`pty_managed_native`, which exercises managed revocation,
+active cancellation, shared input, competing question/permission answers,
+late initialization while a terminal question or permission is pending,
+transcript switching and unchanged provider prefixes. These journeys use actual
+service admission and the shared framed controller; their fixture does not
+supply a private grant. A stopped external reader additionally exercises native
+draft editing, streamed output and resize until actual stream retention rejects
+its stale cursor, followed by authenticated cancellation and retirement. This
+does not establish a memory bound for every upstream queue. The harness requires
+all twelve interaction tests and three native lifecycle/retention tests to pass.
+The input subscription cases exercise ordinary terminal and ACP prompts before
+opt-in, then require changed projections and committed/finished events after
+opt-in while refusing duplicate snapshots with unchanged contents.
+They run in the authenticated Linux merge-queue
+job; the native workspace retains the ordinary resource-scope PTY.
+
+That job also requires `NEXUS_A2A_NATIVE_BENCHMARK_DIR`: the same release
+executable is measured first as direct/direct calibration, then direct/managed.
+Separate paired matrices cover a management-only connection and an initialized
+ACP frontend consuming the same session's output. Both modes run the core and
+sustained stress profiles plus browser interaction. The latter waits for the
+actual initialize/session-list handshake and explicit input subscription before
+timed phases and requires a receipt containing model-output and input-delivery
+notifications. The browser journey also requires an actual question and its
+dismissal after the terminal answers. The frontend retains
+counts, not an accumulating output history; its own process is an observer,
+outside application accounting.
+The shared terminal and browser observers retain their existing sampling,
+noise checks and budgets, including actual typing and mouse selection.
+Application resources include the CLI, descendants and the daemon's
+additional CPU/RSS; browser resources are recorded separately. These additional
+comparisons do not replace the fixed-baseline rendering gate. Reports and raw
+samples are retained even on failure; independent matrices continue after a
+failure, and any failed matrix makes the harness fail. Startup observations use a fresh fixture
+and an already-running daemon; they do not measure cold OS caches or daemon boot.
+
 The workflow uses the shared Rust test controller and runs from the existing
 CLI A2A CI harness (`run.sh`), including CLI-only changes. It uses the pinned
 cluster daemon and does not build the independent cohost package.

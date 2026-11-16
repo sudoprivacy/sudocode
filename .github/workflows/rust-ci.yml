@@ -258,11 +258,31 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y --no-install-recommends strace
           fi
+      - uses: actions/setup-node@v4
+        if: needs.one-nexus-vfs-pin.outputs.a2a_required == 'true'
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: e2e/terminal-resize/package-lock.json
+      - name: Prepare the shared terminal and browser observer
+        if: needs.one-nexus-vfs-pin.outputs.a2a_required == 'true'
+        run: |
+          npm ci --prefix e2e/terminal-resize
+          e2e/terminal-resize/node_modules/.bin/playwright install --with-deps chromium
       - name: A2A round-trip against the pinned daemon
         if: needs.one-nexus-vfs-pin.outputs.a2a_required == 'true'
         env:
           NEXUS_A2A_FAULT_OUTPUT: ${{ runner.temp }}/mailbox-faults
+          NEXUS_A2A_NATIVE_BENCHMARK_DIR: ${{ runner.temp }}/managed-native-performance
         run: e2e/nexus-a2a/run.sh
+      - name: Retain direct and managed CLI performance comparisons
+        if: always() && needs.one-nexus-vfs-pin.outputs.a2a_required == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: managed-native-performance
+          path: ${{ runner.temp }}/managed-native-performance
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Retain mailbox fault inventory and exact case results
         if: always() && needs.one-nexus-vfs-pin.outputs.a2a_required == 'true'
         uses: actions/upload-artifact@v4

@@ -76,18 +76,7 @@ impl HostedSessionFactory for Factory {
     }
 
     fn state_changed(&self, state: engine_core::EngineState) {
-        let reason = match state {
-            engine_core::EngineState::AwaitingInput(reason) => Some(match reason {
-                engine_core::engine_events::InputReason::Permission => "permission".into(),
-                engine_core::engine_events::InputReason::Question => "question".into(),
-            }),
-            _ => None,
-        };
-        let state = match state {
-            engine_core::EngineState::Idle => AgentState::Ready,
-            engine_core::EngineState::Running => AgentState::Busy,
-            engine_core::EngineState::AwaitingInput(_) => AgentState::AwaitingInput,
-        };
+        let (state, reason) = crate::managed_state::managed_state(state);
         (self.observer)(state, reason);
     }
 }
@@ -229,8 +218,8 @@ impl SpawnHandle for Handle {
         self.stopped.abort();
         self.registry.cancel_all();
     }
-    fn durable_session_id(&self) -> Option<&str> {
-        Some(&self.session_id)
+    fn durable_session_id(&self) -> Option<String> {
+        Some(self.session_id.clone())
     }
     fn session_endpoint(&self) -> Option<&SessionEndpoint> {
         Some(&self.endpoint)

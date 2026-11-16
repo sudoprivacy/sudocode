@@ -100,6 +100,9 @@ impl EngineAttachment {
             previous.close();
         }
         delegate.attach_completions(&self.completions)?;
+        if let Some(events) = self.delegate.lifecycle.get() {
+            delegate.attach_lifecycle(events.clone());
+        }
         *current = Some(delegate);
         self.completions.mark_live();
         Ok(())
@@ -128,6 +131,7 @@ impl EngineSession {
     pub fn deferred(completions: Arc<CompletionState>) -> (EngineHandle, EngineAttachment) {
         let delegate = Arc::new(DeferredDelegate {
             inner: Mutex::new(None),
+            lifecycle: std::sync::OnceLock::new(),
             abort: HookAbortSignal::default(),
         });
         let handle = Self::spawn_with_completions(delegate.clone(), completions.clone());
@@ -142,6 +146,7 @@ impl EngineSession {
 }
 
 struct DeferredDelegate {
+    lifecycle: std::sync::OnceLock<crate::LifecycleEvents>,
     inner: Mutex<Option<Arc<dyn EngineDelegate>>>,
     abort: HookAbortSignal,
 }
@@ -157,6 +162,21 @@ impl DeferredDelegate {
 }
 
 impl EngineDelegate for DeferredDelegate {
+    fn model_name(&self) -> Option<String> {
+        self.get().ok().and_then(|delegate| delegate.model_name())
+    }
+    fn display_snapshot(&self) -> Option<engine_events::SessionDisplay> {
+        self.get()
+            .ok()
+            .and_then(|delegate| delegate.display_snapshot())
+    }
+
+    fn attach_lifecycle(&self, events: crate::LifecycleEvents) {
+        assert!(
+            self.lifecycle.set(events).is_ok(),
+            "deferred engine already has a pump"
+        );
+    }
     fn requires_host_context(&self) -> bool {
         self.get()
             .is_ok_and(|delegate| delegate.requires_host_context())
@@ -176,6 +196,20 @@ impl EngineDelegate for DeferredDelegate {
             .map_err(RuntimeError::new)?
             .run_turn(blocks, observer, prompter)
     }
+    fn record_prompt_history(&self, prompts: Vec<String>) -> Result<(), String> {
+        self.get()?.record_prompt_history(prompts)
+    }
+
+    fn prepare_inputs(
+        &self,
+        inputs: Vec<engine_events::TurnInput>,
+        policy: engine_events::ImageInputPolicy,
+    ) -> Result<Vec<runtime::ContentBlock>, runtime::RuntimeError> {
+        self.get()
+            .map_err(RuntimeError::new)?
+            .prepare_inputs(inputs, policy)
+    }
+
     fn prepare_prompt(
         &self,
         blocks: Vec<ContentBlock>,

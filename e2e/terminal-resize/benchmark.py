@@ -29,6 +29,17 @@ def verify_digest(actual, expected, label):
         raise ValueError(f"{label} differs from the validated build")
 
 
+def control_observation(location, hosting):
+    if hosting != "managed-observed":
+        return None
+    paths = list(location.glob("*/control-observation.json"))
+    assert len(paths) == 1, "missing or ambiguous real ACP observer receipt"
+    value = json.loads(paths[0].read_text())
+    assert value["status"] == "passed", "ACP observer did not finish normally"
+    assert value["notifications"].get("session/update:agent_message_chunk", 0) > 0, "ACP observed no actual output"
+    return value
+
+
 def comparison_rounds(policy, case):
     """Keep paired sampling explicit, including the full short RSS sentinel."""
     overrides = policy.get("case_rounds", {})
@@ -206,7 +217,16 @@ def main():
     parser.add_argument("--policy", type=Path, default=Path(__file__).with_name("performance-policy.json"))
     parser.add_argument("--profile", choices=["core", "stress"], default="core")
     parser.add_argument("--preview", choices=["0", "1"], default="0")
+    parser.add_argument("--compare-hosting", action="store_true",
+                        help="additional same-binary direct/managed comparison; requires an isolated authenticated daemon")
+    parser.add_argument("--observe-control", action="store_true",
+                        help="initialize a real ACP frontend during the managed comparison")
     args = parser.parse_args()
+    if args.observe_control and not args.compare_hosting:
+        parser.error("--observe-control requires --compare-hosting")
+    managed_hosting = "managed-observed" if args.observe_control else "managed"
+    if "SCODE_MANAGED_MEASUREMENT" in os.environ:
+        parser.error("select --compare-hosting explicitly; inherited hosting overrides cannot alter a baseline run")
     policy = json.loads(args.policy.read_text())
     plan = {**policy_plan(policy, args.profile), "policy_sha256": digest(args.policy)}
     if args.describe_policy:
@@ -214,6 +234,12 @@ def main():
         return 0
     if not all([args.driver, args.base, args.candidate, args.output]):
         parser.error("measurement requires --driver, --base, --candidate and --output")
+    if args.compare_hosting:
+        if digest(args.base) != digest(args.candidate):
+            parser.error("hosting comparison requires the same executable on both sides")
+        for name in ["NEXUS_A2A_TEST_ENDPOINT", "NEXUS_A2A_TEST_CERT_DIR", "NEXUS_A2A_DAEMON_PID"]:
+            if not os.environ.get(name):
+                parser.error(f"hosting comparison requires {name}")
     cases, rounds_by_case = plan["cases"], plan["rounds"]
     print("Rendering paired rounds, with no extra unjudged workloads: " + json.dumps(rounds_by_case), flush=True)
     print("RENDERING_SAMPLING=" + json.dumps(plan["sampling"]) +
@@ -225,6 +251,7 @@ def main():
         parser.error("output directory is not empty; choose a fresh path to preserve earlier evidence")
     args.output.mkdir(parents=True, exist_ok=True)
     report = {"version": 1, "profile": args.profile, "preview": args.preview,
+              "comparison": f"direct/{managed_hosting}" if args.compare_hosting else "fixed-baseline/candidate",
               "policy_sha256": digest(args.policy), "policy": policy,
               "base_sha256": digest(args.base), "candidate_sha256": digest(args.candidate),
               "driver_sha256": digest(args.driver), "expected_driver_sha256": os.environ.get("SCODE_EXPECTED_DRIVER_SHA256"),
@@ -254,6 +281,8 @@ def main():
                    SUDOCODE_EXPERIMENT_PROSE_PREVIEW=args.preview, SCODE_RENDER_CASE=case,
                    SCODE_RENDER_POLICY=str(workload_policy.resolve()), SCODE_RENDER_REPORT=str(output.resolve()),
                    SCODE_TERMINAL_LOG_DIR=str(location.resolve()))
+        if args.compare_hosting:
+            env["SCODE_MANAGED_MEASUREMENT"] = managed_hosting if stage == "ab" and side == "candidate" else "direct"
         print(label, flush=True)
         with (location / "driver.log").open("w") as log:
             result = subprocess.run([str(args.driver.resolve()), "--ignored", "--exact",
@@ -264,6 +293,11 @@ def main():
         verify_digest(digest(workload_policy), workload_digest, "workload policy")
         value = json.loads(output.read_text())
         validate(value, case, policy)
+        if args.compare_hosting:
+            assert value["hosting"] == env["SCODE_MANAGED_MEASUREMENT"], "incorrect hosting path measured"
+            assert value["resource_scope"] == "tree", "launcher descendants were not measured"
+            assert all("nexusd" in row["peers"] for row in value["process_samples"]), "daemon accounting missing"
+            value["control_observation"] = control_observation(location, value["hosting"])
         assert value["preview"] == args.preview, "experiment state changed"
         if metadata is None:
             metadata = value["metadata"]

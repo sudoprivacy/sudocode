@@ -26,6 +26,7 @@ function createHost(config) {
     xterm: load('@xterm/headless/package.json').version, backend: config.backend };
   console.log(JSON.stringify(metadata));
   const child = launch(config, initial, load);
+  const launchedAt = child.launchedAt;
   const wire = [], presentations = new Set(), parsed = new Set();
   const state = { pending: 0, lastData: Date.now(), exited: false, exitCode: undefined,
     bytes: 0, frames: 0 };
@@ -100,7 +101,7 @@ function createHost(config) {
     fs.writeFileSync(path.join(config.logRoot, 'terminal.txt'), snapshot());
     terminal.dispose();
   }
-  return { child, terminal, state, metadata, sleep, snapshot, viewport, wait, resize, resizeFrame, close,
+  return { child, terminal, state, metadata, launchedAt, sleep, snapshot, viewport, wait, resize, resizeFrame, close,
     settle: (predicate, notBefore = 0) => wait(predicate, { notBefore, quietMs: 300, timeoutMs: 20000 }),
     frame: (predicate, notBefore = 0) => wait(predicate, { notBefore }),
     onPresentation: observer => subscribe(presentations, observer),
@@ -116,9 +117,24 @@ function launch(config, initial, load = name => require(name)) {
     ...config.env };
   for (const key of ['ELECTRON_RUN_AS_NODE', 'NO_COLOR', 'SCODE_GLOBAL_CONFIG_DIR', 'SCODE_PROJECT_CONFIG_DIR'])
     delete env[key];
+  const peersBeforeLaunch = require('./resources.cjs').peerSnapshot(config);
+  const launchedAt = performance.now();
   const child = load('node-pty').spawn(config.binary, config.args, { cwd: config.root, env,
     ...initial, useConpty: true, useConptyDll: config.backend === 'bundled' });
+  child.launchedAt = launchedAt;
+  child.peersBeforeLaunch = peersBeforeLaunch;
   return child;
 }
 
-module.exports = { createHost, launch };
+// This barrier is outside measured input/paint phases. An observed-host sample
+// must not silently measure the cheaper path before ACP has initialized.
+async function waitForControl(config) {
+  if (!config.controlReadyFile) return;
+  const deadline = performance.now() + 30000;
+  while (!fs.existsSync(config.controlReadyFile)) {
+    assert(performance.now() < deadline, 'native ACP observer did not initialize');
+    await sleep(10);
+  }
+}
+
+module.exports = { createHost, launch, waitForControl };

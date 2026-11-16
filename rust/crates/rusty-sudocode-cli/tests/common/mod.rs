@@ -1488,6 +1488,10 @@ fn unique_temp_dir(label: &str) -> PathBuf {
     ))
 }
 
+#[path = "../support/node_home.rs"]
+pub mod node_home;
 #[allow(dead_code)]
 pub mod render_measurement;
+#[path = "../../../runtime/tests/common/session_controller.rs"]
+pub mod session_controller;
 pub mod terminal_host;

@@ -14,6 +14,8 @@ mod cron_control;
 mod input_control;
 #[cfg(feature = "mailbox")]
 pub mod managed_agent;
+mod managed_state;
+pub mod native_control;
 mod session_driver;
 /// ACP-side session lifecycle + turn glue on top of the `engine_core` seam
 /// (build/load/fork a session, drive it through `EngineHandle`, and translate

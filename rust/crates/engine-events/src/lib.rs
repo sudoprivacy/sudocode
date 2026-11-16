@@ -124,7 +124,7 @@ pub struct PromptContext {
     pub expected_context: Option<ContextRef>,
     pub image_policy: ImageInputPolicy,
     /// Inputs acknowledged only after the initial prompt has been persisted.
-    pub input_views: Vec<InputView>,
+    pub inputs: Vec<TurnInput>,
 }
 
 /// Delivery control is independent of transport and never inferred from a key.
@@ -140,6 +140,8 @@ pub enum InputAction {
     Flush,
     FlushOrCancel,
     Recall,
+    /// Recall editable text without discarding an ACP image attachment.
+    RecallText,
     Snapshot,
     /// Fence automatic turns while a host performs an idle lifecycle operation.
     AcquireLifecycle {
@@ -162,7 +164,7 @@ pub struct PendingInput {
 }
 
 /// Authoritative projection. Clients render this instead of scheduling inputs.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InputState {
     pub revision: u64,
@@ -257,6 +259,29 @@ pub struct RuntimeStatus {
     pub background: runtime::background_tasks::BackgroundTaskSummary,
 }
 
+/// Context meter derived from the runtime's actual request budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ContextOccupancy {
+    pub tokens: u32,
+    pub window: u32,
+    pub estimated: bool,
+}
+
+/// Immutable session projection captured before the next turn can take its
+/// execution lock. Renderers never query live execution to paint a footer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionDisplay {
+    pub session_id: String,
+    pub model: String,
+    pub permission_mode: PermissionMode,
+    pub usage: runtime::UsageTracker,
+    pub context: ContextOccupancy,
+    pub estimated_tokens: usize,
+    pub account: Option<String>,
+    pub catalog: Option<runtime::model_discovery::ModelCatalog>,
+    pub known_models: Vec<String>,
+}
+
 /// End-of-turn aggregate — absorbs `runtime::TurnSummary` minus the message
 /// vectors (which are streamed incrementally as [`EngineEvent::TextDelta`],
 /// [`EngineEvent::ToolResult`], and [`EngineEvent::PromptCache`] and so need
@@ -297,10 +322,20 @@ pub enum EngineEvent {
         id: RequestId,
     },
     InputState(InputState),
+    /// New human input accepted once, in session admission order. Editors
+    /// project recall history from this event; peer and task inputs omit it.
+    PromptAccepted {
+        text: String,
+    },
     /// Persisted into this turn, rather than merely accepted by its input channel.
     InputCommitted(InputView),
     /// Not consumed: return ownership to the submitting surface.
     InputDeferred(Vec<runtime::turn_input::TurnInput>),
+    /// The engine retired this question/permission request after one answer or
+    /// cancellation. All surfaces dismiss this ID; late answers have no effect.
+    InteractionResolved {
+        id: RequestId,
+    },
     CommandResult {
         id: u64,
         result: Result<serde_json::Value, String>,
@@ -315,9 +350,19 @@ pub enum EngineEvent {
     /// first line of the prompt) for progress display.
     TurnStarted {
         label: String,
+        model: Option<String>,
+        /// Initial input identities, including every item in a queued batch.
+        inputs: Vec<u64>,
     },
+    /// Snapshot for an input-driven frontend, captured at the turn boundary.
+    SessionDisplay(Box<SessionDisplay>),
     /// Lifecycle transition. See [`EngineState`].
     State(EngineState),
+    /// The host selected a different durable transcript. The engine/control
+    /// handle remains the same; consumers update their identity projection.
+    SessionChanged {
+        session_id: String,
+    },
     /// Wire model id resolved from the API response's `message_start`
     /// (was `AssistantEvent::Model`, previously only reaching `TurnSummary`).
     ModelResolved {
@@ -427,6 +472,7 @@ pub enum EngineEvent {
     /// The prompt was rejected before a turn began; existing state is intact.
     PromptRejected {
         message: String,
+        inputs: Vec<u64>,
     },
     /// A model turn failed with its runtime classification preserved.
     TurnFailed {

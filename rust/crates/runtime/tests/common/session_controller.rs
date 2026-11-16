@@ -10,7 +10,39 @@ use std::sync::{
     mpsc, Arc, Mutex,
 };
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Find the one admitted native instance, after its actual engine is ready.
+#[allow(dead_code, reason = "used by the native CLI and measurement fixtures")]
+pub fn wait_native_session(client: &NexusVfsClient, agent: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let bytes = client
+            .call(
+                "managed_agent.list_sessions_v1",
+                json!({"agent_id":agent}).to_string().as_bytes(),
+                "",
+            )
+            .unwrap();
+        let result: Value = serde_json::from_slice(&bytes).unwrap();
+        let sessions = result["sessions"].as_array().unwrap();
+        assert!(
+            sessions.len() <= 1,
+            "one terminal must own one managed instance: {result}"
+        );
+        if let Some(session) = sessions
+            .first()
+            .filter(|session| session["state"] == "ready")
+        {
+            return session.clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "native host did not become ready: {result}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
 
 pub struct Controller {
     stopped: Arc<AtomicBool>,
@@ -24,9 +56,79 @@ pub struct Controller {
 }
 
 struct ControlRequest {
-    method: String,
-    params: Value,
+    message: Value,
     reply: Option<mpsc::SyncSender<Value>>,
+}
+
+impl ControlRequest {
+    fn new(method: &str, params: Value, reply: Option<mpsc::SyncSender<Value>>) -> Self {
+        let mut message = json!({"jsonrpc":"2.0","method":method});
+        message["params"] = params;
+        Self { message, reply }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Handshake {
+    Session,
+    Native,
+    NativeObserver,
+    #[allow(
+        dead_code,
+        reason = "native dual-input PTYs own their wire interactions"
+    )]
+    Manual,
+}
+
+/// Shared framed transport for automatic and manually driven ACP frontends.
+/// The first committed append anchors this new attachment's reader.
+pub struct ControllerTransport {
+    client: Arc<NexusVfsClient>,
+    endpoint: SessionEndpoint,
+    codec: SessionCodec,
+    token: String,
+    offset: Option<u64>,
+}
+
+impl ControllerTransport {
+    pub fn new(client: &Arc<NexusVfsClient>, started: &Value, auth: &str) -> Self {
+        let endpoint: SessionEndpoint =
+            serde_json::from_value(started["session_endpoint"].clone()).unwrap();
+        let codec = SessionCodec::new(endpoint.clone(), SessionSide::Controller).unwrap();
+        Self {
+            client: Arc::clone(client),
+            endpoint,
+            codec,
+            token: auth.to_string(),
+            offset: None,
+        }
+    }
+
+    pub fn send(&mut self, message: Value) -> Result<(), String> {
+        let bytes = self.codec.encode(SessionPayload::Rpc { message })?;
+        let offset = self
+            .client
+            .stream_write(&self.endpoint.transcript, bytes, &self.token)
+            .map_err(|error| error.to_string())?;
+        self.offset.get_or_insert(offset);
+        Ok(())
+    }
+
+    pub fn receive(&mut self) -> Result<Option<SessionPayload>, String> {
+        let Some(offset) = self.offset else {
+            thread::sleep(Duration::from_millis(20));
+            return Ok(None);
+        };
+        let result = self
+            .client
+            .stream_read_at(&self.endpoint.transcript, offset, true, 200, &self.token)
+            .map_err(|error| error.to_string())?;
+        self.offset = Some(result.next_offset);
+        if result.data.is_empty() {
+            return Ok(None);
+        }
+        self.codec.decode(&result.data)
+    }
 }
 
 fn open_session_request(cwd: &str, resume: Option<&str>) -> Value {
@@ -40,6 +142,27 @@ fn open_session_request(cwd: &str, resume: Option<&str>) -> Value {
     json!({"jsonrpc":"2.0","id":"test-open","method":method,"params":params})
 }
 
+fn opened_session_id(
+    message: &Value,
+    resume: Option<&str>,
+    native: bool,
+) -> Result<String, String> {
+    let id = if native {
+        let sessions = message["result"]["sessions"]
+            .as_array()
+            .ok_or("session/list returned no sessions")?;
+        if sessions.len() != 1 {
+            return Err("native host must expose exactly one session".into());
+        }
+        sessions[0]["sessionId"].as_str()
+    } else {
+        // ACP load returns no ID; the requested durable ID is authoritative.
+        resume.or_else(|| message["result"]["sessionId"].as_str())
+    };
+    id.map(str::to_owned)
+        .ok_or_else(|| "session open did not return a sessionId".into())
+}
+
 fn permission_reply(message: &Value) -> Result<Value, String> {
     let option = message["params"]["options"]
         .as_array()
@@ -49,6 +172,86 @@ fn permission_reply(message: &Value) -> Result<Value, String> {
         json!({"jsonrpc":"2.0","id":message["id"],"result":{"outcome":{
         "outcome":"selected","optionId":option["optionId"]}}}),
     )
+}
+
+struct AutomaticHandshake {
+    mode: Handshake,
+    cwd: String,
+    resume: Option<String>,
+    ready: Option<mpsc::SyncSender<String>>,
+}
+
+fn run_controller(
+    mut transport: ControllerTransport,
+    stop: &AtomicBool,
+    incoming: &mpsc::Receiver<ControlRequest>,
+    notifications: &mpsc::Sender<Value>,
+    mut handshake: AutomaticHandshake,
+) -> Result<(), String> {
+    if handshake.mode != Handshake::Manual {
+        transport.send(json!({"jsonrpc":"2.0","id":"test-init","method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}))?;
+    }
+    let mut pending = BTreeMap::new();
+    let mut next_request = 0u64;
+    while !stop.load(Ordering::Acquire) {
+        while let Ok(request) = incoming.try_recv() {
+            let mut message = request.message;
+            if let Some(reply) = request.reply {
+                let id = format!("fixture-request-{next_request}");
+                next_request += 1;
+                message["id"] = json!(id);
+                pending.insert(id, reply);
+            }
+            transport.send(message)?;
+        }
+        match transport.receive()? {
+            Some(SessionPayload::Rpc { message }) => {
+                if handshake.mode == Handshake::Manual {
+                    let _ = notifications.send(message);
+                    continue;
+                }
+                if let Some(reply) = message["id"].as_str().and_then(|id| pending.remove(id)) {
+                    let _ = reply.send(message);
+                    continue;
+                }
+                if message.get("error").is_some() {
+                    return Err(message.to_string());
+                }
+                if message["id"] == "test-init" {
+                    let open = if handshake.mode == Handshake::Session {
+                        open_session_request(&handshake.cwd, handshake.resume.as_deref())
+                    } else {
+                        json!({"jsonrpc":"2.0","id":"test-open","method":"session/list","params":{}})
+                    };
+                    transport.send(open)?;
+                } else if message["id"] == "test-open" {
+                    if let Some(tx) = handshake.ready.take() {
+                        let id = opened_session_id(
+                            &message,
+                            handshake.resume.as_deref(),
+                            handshake.mode != Handshake::Session,
+                        )?;
+                        let _ = tx.send(id);
+                    }
+                } else if handshake.mode == Handshake::NativeObserver
+                    && message.get("method").is_some()
+                {
+                    // The measured terminal owns all answers. Still expose
+                    // requests and dismissals to the observer's evidence.
+                    let _ = notifications.send(message);
+                } else if message["method"] == "session/request_permission" {
+                    transport.send(permission_reply(&message)?)?;
+                } else if message.get("method").is_some() && message.get("id").is_some() {
+                    return Err(format!("unexpected client request: {message}"));
+                } else if message.get("method").is_some() {
+                    let _ = notifications.send(message);
+                }
+            }
+            Some(SessionPayload::Closed { .. }) => break,
+            None => {}
+        }
+    }
+    Ok(())
 }
 
 impl Controller {
@@ -63,91 +266,76 @@ impl Controller {
         cwd: &str,
         resume: Option<&str>,
     ) -> Self {
-        let endpoint: SessionEndpoint =
-            serde_json::from_value(started["session_endpoint"].clone()).unwrap();
-        let mut codec = SessionCodec::new(endpoint.clone(), SessionSide::Controller).unwrap();
+        Self::attach_selected(client, started, auth, cwd, resume, Handshake::Session)
+    }
+
+    /// Observe the existing terminal engine without creating another session.
+    #[allow(
+        dead_code,
+        reason = "shared fixture also serves ACP-only test binaries"
+    )]
+    pub fn attach_native(client: &Arc<NexusVfsClient>, started: &Value, auth: &str) -> Self {
+        Self::attach_selected(client, started, auth, "", None, Handshake::Native)
+    }
+
+    /// Subscribe without answering or cancelling native user interactions.
+    #[allow(dead_code, reason = "used by native terminal measurement fixtures")]
+    pub fn observe_native(client: &Arc<NexusVfsClient>, started: &Value, auth: &str) -> Self {
+        Self::attach_selected(client, started, auth, "", None, Handshake::NativeObserver)
+    }
+
+    /// Manual clients receive every response/request and choose their own answers.
+    #[allow(
+        dead_code,
+        reason = "native dual-input PTYs drive the raw ACP protocol"
+    )]
+    pub fn attach_raw(client: &Arc<NexusVfsClient>, started: &Value, auth: &str) -> Self {
+        Self::attach_selected(client, started, auth, "", None, Handshake::Manual)
+    }
+
+    #[allow(
+        dead_code,
+        reason = "native dual-input PTYs drive the raw ACP protocol"
+    )]
+    pub fn send_raw(&self, message: Value) {
+        self.requests
+            .send(ControlRequest {
+                message,
+                reply: None,
+            })
+            .expect("raw controller request");
+    }
+
+    fn attach_selected(
+        client: &Arc<NexusVfsClient>,
+        started: &Value,
+        auth: &str,
+        cwd: &str,
+        resume: Option<&str>,
+        handshake: Handshake,
+    ) -> Self {
         let stopped = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&stopped);
-        let connection = Arc::clone(client);
-        let token = auth.to_string();
+        let transport = ControllerTransport::new(client, started, auth);
+        let manual = handshake == Handshake::Manual;
         let cwd = cwd.to_string();
         let resume = resume.map(str::to_owned);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (requests, incoming) = mpsc::channel::<ControlRequest>();
         let (notifications, received_notifications) = mpsc::channel();
-        let worker = thread::spawn(move || -> Result<(), String> {
-            let send = |codec: &mut SessionCodec, message| -> Result<(), String> {
-                let bytes = codec.encode(SessionPayload::Rpc { message })?;
-                connection
-                    .stream_write(&endpoint.transcript, bytes, &token)
-                    .map_err(|e| e.to_string())?;
-                Ok(())
-            };
-            send(
-                &mut codec,
-                json!({"jsonrpc":"2.0","id":"test-init","method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}),
-            )?;
-            let mut offset = 0;
-            let mut ready_tx = Some(ready_tx);
-            let mut pending = BTreeMap::new();
-            let mut next_request = 0u64;
-            while !stop.load(Ordering::Acquire) {
-                while let Ok(request) = incoming.try_recv() {
-                    let mut message =
-                        json!({"jsonrpc":"2.0","method":request.method,"params":request.params});
-                    if let Some(reply) = request.reply {
-                        let id = format!("fixture-request-{next_request}");
-                        next_request += 1;
-                        message["id"] = json!(id);
-                        pending.insert(id, reply);
-                    }
-                    send(&mut codec, message)?;
-                }
-                let result = connection
-                    .stream_read_at(&endpoint.transcript, offset, true, 200, &token)
-                    .map_err(|e| e.to_string())?;
-                let bytes = result.data;
-                offset = result.next_offset;
-                if bytes.is_empty() {
-                    continue;
-                }
-                match codec.decode(&bytes)? {
-                    Some(SessionPayload::Rpc { message }) => {
-                        if let Some(reply) =
-                            message["id"].as_str().and_then(|id| pending.remove(id))
-                        {
-                            let _ = reply.send(message);
-                            continue;
-                        }
-                        if message.get("error").is_some() {
-                            return Err(message.to_string());
-                        }
-                        if message["id"] == "test-init" {
-                            send(&mut codec, open_session_request(&cwd, resume.as_deref()))?;
-                        } else if message["id"] == "test-open" {
-                            if let Some(tx) = ready_tx.take() {
-                                // ACP load returns no ID; the requested durable ID is authoritative.
-                                let id = resume
-                                    .clone()
-                                    .or_else(|| {
-                                        message["result"]["sessionId"].as_str().map(str::to_owned)
-                                    })
-                                    .ok_or("session/new did not return a sessionId")?;
-                                let _ = tx.send(id);
-                            }
-                        } else if message["method"] == "session/request_permission" {
-                            send(&mut codec, permission_reply(&message)?)?;
-                        } else if message.get("method").is_some() && message.get("id").is_some() {
-                            return Err(format!("unexpected client request: {message}"));
-                        } else if message.get("method").is_some() {
-                            let _ = notifications.send(message);
-                        }
-                    }
-                    Some(SessionPayload::Closed { .. }) => break,
-                    None => {}
-                }
-            }
-            Ok(())
+        let worker = thread::spawn(move || {
+            run_controller(
+                transport,
+                &stop,
+                &incoming,
+                &notifications,
+                AutomaticHandshake {
+                    mode: handshake,
+                    cwd,
+                    resume,
+                    ready: Some(ready_tx),
+                },
+            )
         });
         let mut controller = Self {
             stopped,
@@ -159,10 +347,29 @@ impl Controller {
             session_id: String::new(),
             notifications: Mutex::new(received_notifications),
         };
-        controller.session_id = ready_rx
-            .recv_timeout(Duration::from_secs(30))
-            .expect("controller initialize/session-open handshake");
+        controller.session_id = if manual {
+            started["durable_session_id"]
+                .as_str()
+                .expect("native durable identity")
+                .to_string()
+        } else {
+            controller.wait_for_session(&ready_rx)
+        };
         controller
+    }
+
+    fn wait_for_session(&mut self, ready: &mpsc::Receiver<String>) -> String {
+        match ready.recv_timeout(Duration::from_secs(30)) {
+            Ok(id) => id,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                // The worker owns the readiness sender until it returns. Once
+                // disconnected, joining exposes the actual transport/codec
+                // error instead of discarding it during panic cleanup.
+                let outcome = self.worker.take().unwrap().join();
+                panic!("controller initialize/session-open handshake: worker exited: {outcome:?}");
+            }
+            Err(error) => panic!("controller initialize/session-open handshake: {error}"),
+        }
     }
 
     pub fn request(&self, method: &str, params: Value) -> Value {
@@ -174,22 +381,14 @@ impl Controller {
     pub fn request_async(&self, method: &str, params: Value) -> mpsc::Receiver<Value> {
         let (reply, response) = mpsc::sync_channel(1);
         self.requests
-            .send(ControlRequest {
-                method: method.into(),
-                params,
-                reply: Some(reply),
-            })
+            .send(ControlRequest::new(method, params, Some(reply)))
             .expect("controller request channel");
         response
     }
 
     pub fn notify(&self, method: &str, params: Value) {
         self.requests
-            .send(ControlRequest {
-                method: method.into(),
-                params,
-                reply: None,
-            })
+            .send(ControlRequest::new(method, params, None))
             .expect("controller notification channel");
     }
 
@@ -199,6 +398,11 @@ impl Controller {
 
     pub fn drain_notifications(&self) -> Vec<Value> {
         self.notifications.lock().unwrap().try_iter().collect()
+    }
+
+    #[allow(dead_code, reason = "used by the native ACP measurement observer")]
+    pub fn next_notification(&self, timeout: Duration) -> Result<Value, mpsc::RecvTimeoutError> {
+        self.notifications.lock().unwrap().recv_timeout(timeout)
     }
 
     pub fn wait_closed(mut self) {

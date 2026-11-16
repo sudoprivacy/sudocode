@@ -93,6 +93,47 @@ pub struct AcpCliSession {
     pub memory: runtime::memory::MemoryMode,
 }
 
+impl AcpCliSession {
+    /// Assemble the runtime after a host has selected its resources and transcript.
+    /// New-session persistence and resume policy remain with the caller; every
+    /// host retains exactly the resources used to build its runtime.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn assemble(
+        host: crate::HostContext,
+        handle: SessionHandle,
+        session: runtime::Session,
+        config: RuntimeConfig,
+        mcp_servers: std::collections::BTreeMap<String, runtime::ScopedMcpServerConfig>,
+        prompt_overrides: runtime::SystemPromptOverrides,
+        abort_signal: runtime::HookAbortSignal,
+        reasoning_effort: Option<String>,
+    ) -> Result<Self, String> {
+        let memory = config.memory;
+        let runtime = build_engine_runtime(
+            &host,
+            session,
+            &handle.id,
+            config,
+            &mcp_servers,
+            abort_signal.clone(),
+            reasoning_effort,
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(Self {
+            cwd: host.shell_root.clone(),
+            host,
+            handle,
+            runtime,
+            abort_signal,
+            started_at: Instant::now(),
+            session_mcp_servers: mcp_servers,
+            prompt_overrides,
+            memory,
+        })
+    }
+}
+
 /// The CLI's implementation of the seam's [`engine_core::EngineDelegate`] — one
 /// live session's runtime, driven the same way for every renderer (the REPL via
 /// `EngineSession`, ACP over stdio/ws). It owns one session's build →
@@ -176,6 +217,7 @@ pub struct SessionEngine {
     /// The final save made when the engine closed, reported by later saves
     /// instead of the closed writer's refusal.
     closing_save: std::sync::Mutex<Option<Result<(), String>>>,
+    lifecycle_events: std::sync::OnceLock<engine_core::LifecycleEvents>,
 }
 
 impl SessionEngine {
@@ -234,6 +276,7 @@ impl SessionEngine {
             allows_session_replacement,
             lifetime_guard: std::sync::Mutex::default(),
             closing_save: std::sync::Mutex::default(),
+            lifecycle_events: std::sync::OnceLock::new(),
         })
     }
 
@@ -263,29 +306,17 @@ impl SessionEngine {
         let permission_mode = config.permission_mode;
         let allowed_tools = config.allowed_tools.clone();
         let auth_mode = config.auth_mode;
-        let memory = config.memory;
-        let runtime = build_engine_runtime(
-            &host,
+        let session = AcpCliSession::assemble(
+            host,
+            handle,
             session,
-            &handle.id,
             config,
-            &mcp_servers,
-            abort_signal.clone(),
+            mcp_servers,
+            prompt_overrides,
+            abort_signal,
             None,
         )
         .map_err(|e| format!("build hosted session engine: {e}"))?;
-        let cwd = host.shell_root.clone();
-        let session = AcpCliSession {
-            cwd,
-            host,
-            handle,
-            runtime,
-            abort_signal,
-            started_at: Instant::now(),
-            session_mcp_servers: mcp_servers,
-            prompt_overrides,
-            memory,
-        };
         Self::from_session(
             session,
             allowed_tools,
@@ -334,10 +365,11 @@ impl SessionEngine {
         let abort_signal = runtime::HookAbortSignal::new();
         let host = crate::HostContext::for_cli_session(cwd.clone())
             .map_err(|e| format!("failed to build the session filesystem: {e}"))?;
-        let runtime = build_engine_runtime(
-            &host,
-            session_state.with_persistence_path(handle.path.clone()),
-            &handle.id,
+        let session_state = session_state.with_persistence_path(handle.path.clone());
+        let session = AcpCliSession::assemble(
+            host,
+            handle,
+            session_state,
             RuntimeConfig {
                 model: resolved_model.clone(),
                 system_prompt,
@@ -348,27 +380,17 @@ impl SessionEngine {
                 sudocode_config,
                 memory,
             },
-            mcp_servers,
-            abort_signal.clone(),
+            mcp_servers.clone(),
+            prompt_overrides,
+            abort_signal,
             reasoning_effort.clone(),
         )
         .map_err(|e| format!("failed to build runtime: {e}"))?;
-        runtime
+        session
+            .runtime
             .session()
-            .save_to_path(&handle.path)
+            .save_to_path(&session.handle.path)
             .map_err(|e| format!("failed to persist session: {e}"))?;
-
-        let session = AcpCliSession {
-            cwd,
-            host,
-            handle,
-            runtime,
-            abort_signal,
-            started_at: Instant::now(),
-            session_mcp_servers: mcp_servers.clone(),
-            prompt_overrides,
-            memory,
-        };
         Self::from_session(
             session,
             allowed_tools,
@@ -419,10 +441,10 @@ impl SessionEngine {
         // would rewrite a transcript the turn loop has not touched yet).
         let host = crate::HostContext::for_cli_session(cwd.clone())
             .map_err(|e| format!("failed to build the session filesystem: {e}"))?;
-        let runtime = build_engine_runtime(
-            &host,
+        let session = AcpCliSession::assemble(
+            host,
+            handle,
             session,
-            &handle.id,
             RuntimeConfig {
                 model: resolved_model,
                 system_prompt,
@@ -433,23 +455,13 @@ impl SessionEngine {
                 sudocode_config,
                 memory,
             },
-            mcp_servers,
-            abort_signal.clone(),
+            mcp_servers.clone(),
+            prompt_overrides,
+            abort_signal,
             reasoning_effort.clone(),
         )
         .map_err(|e| format!("failed to build runtime: {e}"))?;
 
-        let session = AcpCliSession {
-            cwd,
-            host,
-            handle,
-            runtime,
-            abort_signal,
-            started_at: Instant::now(),
-            session_mcp_servers: mcp_servers.clone(),
-            prompt_overrides,
-            memory,
-        };
         Self::from_session(
             session,
             allowed_tools,
@@ -576,7 +588,13 @@ impl SessionEngine {
             None => runtime,
         };
         session.runtime = runtime;
+        let changed = session.handle.id != handle.id;
         session.handle = handle;
+        if changed {
+            if let Some(events) = self.lifecycle_events.get() {
+                events.session_changed(session.handle.id.clone());
+            }
+        }
         Ok(())
     }
 
@@ -631,9 +649,14 @@ impl SessionEngine {
     /// thread with its own runtime and HTTP client.
     fn known_models(&self, current: &str) -> Vec<String> {
         let catalog = self.lock_session().runtime.api_client().model_catalog();
-        let _catalog_scope = catalog
-            .as_ref()
-            .map(runtime::model_discovery::ModelCatalog::enter);
+        Self::models_in_catalog(current, catalog.as_ref())
+    }
+
+    fn models_in_catalog(
+        current: &str,
+        catalog: Option<&runtime::model_discovery::ModelCatalog>,
+    ) -> Vec<String> {
+        let _catalog_scope = catalog.map(runtime::model_discovery::ModelCatalog::enter);
         let config = load_sudocode_config_for_current_dir();
         let config_keys: Vec<String> = config.models.keys().cloned().collect();
         let mut available = runtime::model_capabilities::merge_discovery_ids(&config_keys);
@@ -1090,6 +1113,20 @@ fn require_fit_without_compaction(
 }
 
 impl engine_core::EngineDelegate for SessionEngine {
+    fn model_name(&self) -> Option<String> {
+        Some(self.session_model())
+    }
+    fn display_snapshot(&self) -> Option<engine_core::engine_events::SessionDisplay> {
+        Some(SessionLifecycle::display_snapshot(self))
+    }
+
+    fn attach_lifecycle(&self, events: engine_core::LifecycleEvents) {
+        assert!(
+            self.lifecycle_events.set(events).is_ok(),
+            "session engine already has a pump"
+        );
+    }
+
     fn requires_host_context(&self) -> bool {
         self.host_context_required
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -1111,6 +1148,34 @@ impl engine_core::EngineDelegate for SessionEngine {
             return Err(runtime::RuntimeError::new(error));
         }
         Ok(())
+    }
+
+    fn record_prompt_history(&self, prompts: Vec<String>) -> Result<(), String> {
+        let mut session = self.lock_session();
+        for prompt in prompts {
+            session
+                .runtime
+                .session_mut()
+                .push_prompt_entry(prompt)
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn prepare_inputs(
+        &self,
+        inputs: Vec<engine_core::engine_events::TurnInput>,
+        image_policy: engine_core::engine_events::ImageInputPolicy,
+    ) -> Result<Vec<runtime::ContentBlock>, runtime::RuntimeError> {
+        let mut blocks = Vec::new();
+        {
+            let session = self.lock_session();
+            for input in inputs {
+                blocks
+                    .extend(input.prepare_blocks(session.runtime.session().fs_handle().as_ref())?);
+            }
+        }
+        self.prepare_prompt(blocks, image_policy)
     }
 
     fn prepare_prompt(
@@ -1516,6 +1581,7 @@ pub trait SessionLifecycle: Send + Sync + 'static {
     /// Snapshot of the runtime's cumulative/turn usage tracker (for
     /// `/status`, `/cost`, `/stats`, resume/model reports). Cloned, not
     /// borrowed, so it never pins the session lock.
+    fn display_snapshot(&self) -> engine_core::engine_events::SessionDisplay;
     fn usage_snapshot(&self) -> runtime::UsageTracker;
     /// Estimated token footprint of the current session (for `/status`).
     fn estimated_tokens(&self) -> usize;
@@ -1669,6 +1735,28 @@ impl SessionLifecycle for SessionEngine {
     fn with_session_mut(&self, f: &mut dyn FnMut(&mut runtime::Session)) {
         let mut session = self.lock_session();
         f(session.runtime.session_mut());
+    }
+
+    fn display_snapshot(&self) -> engine_core::engine_events::SessionDisplay {
+        let permission_mode = self.locked_permission_mode();
+        let session = self.lock_session();
+        let model = session.runtime.session().model.clone().unwrap_or_default();
+        engine_core::engine_events::SessionDisplay {
+            session_id: session.handle.id.clone(),
+            permission_mode,
+            account: billing_account_for_model(&model, self.auth_override())
+                .name()
+                .map(str::to_owned),
+            known_models: Self::models_in_catalog(
+                &model,
+                session.runtime.api_client().model_catalog().as_ref(),
+            ),
+            model,
+            usage: session.runtime.usage().clone(),
+            context: collect_context_occupancy(&session.runtime),
+            estimated_tokens: session.runtime.estimated_tokens(),
+            catalog: session.runtime.api_client().model_catalog(),
+        }
     }
 
     fn usage_snapshot(&self) -> runtime::UsageTracker {

@@ -2,7 +2,9 @@
 
 import ast
 import hashlib
+import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -103,7 +105,7 @@ def verify_host_lease(directory, source, command, environment):
     processes = []
     sources = {}
 
-    def start(label, nested=False, root=work, resume=None):
+    def start(label, claim=None, root=work, resume=None):
         # These exercise fresh executions, so each independent contender gets
         # its own immutable source head. Exact-head reuse is tested separately.
         if root == work:
@@ -113,7 +115,7 @@ def verify_host_lease(directory, source, command, environment):
             run("git", "commit", "-am", "Candidate " + label, cwd=root)
         sources[label] = root
         log = (fixture / f"{label}.out").open("w")
-        env = {**isolated, LEASE_ENV: "enclosing-acceptance"} if nested else isolated
+        env = {**isolated, LEASE_ENV: claim} if claim is not None else isolated
         args = [sys.executable, str(root / ".github/scripts/local_acceptance.py"), "check",
                 "--base", "main", "--policy-ref", "main", "--output", str(fixture / label)]
         if resume is not None:
@@ -169,15 +171,17 @@ def verify_host_lease(directory, source, command, environment):
         assert not (fixture / "Bad/native-workspace").exists()
         assert not waiting(failure), failure.log.read_text()
         assert events() == ["start:A"], events()
-        # A check started under the holder is already serialized by it.
-        (fixture / "release-C").touch()
-        finished(start("C", nested=True))
-        assert events() == ["start:A", "start:C", "end:C"], events()
+        # A sibling with an invented claim is not a nested child of the holder.
+        rejected_claim = start("C", claim="enclosing-acceptance")
+        assert rejected_claim.wait(timeout=15) != 0, rejected_claim.log.read_text()
+        assert "Invalid inherited host acceptance lease" in rejected_claim.log.read_text()
+        assert not (fixture / "C/envelope.json").exists()
+        assert events() == ["start:A"], events()
         (fixture / "release-A").touch()
         finished(holder)
         for process in queued:
             finished(process)
-        assert events() == ["start:A", "start:C", "end:C", "end:A", "start:B", "end:B",
+        assert events() == ["start:A", "end:A", "start:B", "end:B",
                             "start:X", "end:X", "start:Y", "end:Y"], events()
         assert "Acquired this host's local acceptance lease" in queued[0].log.read_text()
         timing = json.loads((fixture / "B/attempt.json").read_text())
@@ -238,7 +242,7 @@ def verify_host_lease(directory, source, command, environment):
         # The killed runner's profile step outlives it; let it exit before cleanup.
         (fixture / "release-G").touch()
         wait_until(lambda: "end:G" in events(), "the killed holder's orphaned step to exit")
-        print("PASS: one acceptance per host in arrival order, nested checks under the holder, "
+        print("PASS: one acceptance per host in arrival order, fabricated inheritance refusal, "
               "release on abrupt holder or waiter exit; metadata-only completion and mixed-plan preflight success/failure and verified full/partial resume scheduling")
     finally:
         # A negative control must release its own private waits as well.
@@ -253,8 +257,11 @@ def verify_host_lease(directory, source, command, environment):
                     process.wait(timeout=10)
     verify_external_index(fixture, sources["A"], isolated)
     verify_service_order(fixture, source, run, isolated)
+    verify_lint_preparation_order(fixture, run, isolated)
     verify_profile_handoff(fixture, source, run, isolated)
+    verify_profile_handoff(fixture, source, run, isolated, compile_only_examples=True)
     verify_static_before_queue(fixture, source, run, isolated)
+    verify_native_inventory_before_queue(fixture, source, run, isolated)
 
 
 def clone_private_policy(fixture, authority, run, directory):
@@ -270,14 +277,20 @@ def clone_private_policy(fixture, authority, run, directory):
     return repository
 
 
-def verify_profile_handoff(fixture, authority, run, environment):
-    """Let an existing waiter run between profiles and verify cumulative wait."""
-    directory = fixture / "profile-handoff"
+def verify_profile_handoff(fixture, authority, run, environment, compile_only_examples=False):
+    """Keep ordinary handoff; share only the adjacent compile-only example reservation."""
+    directory = fixture / ("workspace-example-reservation" if compile_only_examples else "profile-handoff")
     directory.mkdir()
     repository = clone_private_policy(fixture, authority, run, directory)
     policy = repository / "spec/local_acceptance.json"
     rules = json.loads(policy.read_text())
-    rules["checks"]["native-services"] = {"include": ["second.txt"]}
+    followup = "native-examples" if compile_only_examples else "native-services"
+    rules["checks"][followup] = {"include": ["second.txt"]}
+    if compile_only_examples:
+        rules["checks"]["native-resize"] = {"include": ["after.txt"]}
+        marker = repository / "rust/crates/fixture/tests/acceptance_groups/planning.rs"
+        marker.parent.mkdir(parents=True)
+        marker.write_text("// Private profile scheduling fixture; no Rust acceptance is inferred.\n", encoding="utf-8")
     policy.write_text(json.dumps(rules))
     (repository / "phase.py").write_text(
         'from pathlib import Path\nimport sys,time\n'
@@ -286,13 +299,14 @@ def verify_profile_handoff(fixture, authority, run, environment):
         'deadline=time.monotonic()+120\n'
         'while not Path(release).exists() and time.monotonic()<deadline: time.sleep(0.05)\n'
         'assert Path(release).exists(), "release never arrived"\n'
+        'assert Path(release).read_text() != "fail", "CONTROLLED_EXAMPLE_FAILURE"\n'
         'with Path(events).open("a") as stream: stream.write("end:"+label+"\\n")\n', encoding="utf-8")
     (repository / ".github/local-acceptance/checks.py").write_text(
         'import sys\n'
         'def run(name, root, output, base, execute):\n'
         '    if name == "preflight":\n'
         '        return [execute([sys.executable,"-c","print(\'metadata passed\')"],root,output/"000.log")]\n'
-        '    label=output.parent.name+("-two" if name=="native-services" else "")\n'
+        f'    label=output.parent.name+("-two" if name=={followup!r} else "-after" if name=="native-resize" else "")\n'
         '    return [execute([sys.executable,str(root/"phase.py"),str(root.parent/"events.log"),'
         'str(root.parent/("release-"+label)),label],root,output/"000.log")]\n', encoding="utf-8")
     run("git", "add", ".", cwd=repository)
@@ -313,12 +327,16 @@ def verify_profile_handoff(fixture, authority, run, environment):
             assert time.monotonic() < deadline, f"Timed out waiting for {description}: {events()}"
             time.sleep(0.05)
 
-    def start(label, second=False):
+    def start(label, second=False, after=False):
         work = directory / ("source-" + label)
         run("git", "worktree", "add", "--detach", work, "main", cwd=repository)
         (work / "input.txt").write_text(label)
         if second:
             (work / "second.txt").write_text("second required profile")
+            if compile_only_examples:
+                (work / "rust/changed.rs").write_text("// Select the existing example profile in committed Git.\n", encoding="utf-8")
+        if after:
+            (work / "after.txt").write_text("another fresh profile must still yield or stop after failure")
         run("git", "add", ".", cwd=work)
         run("git", "commit", "-m", "Candidate " + label, cwd=work)
         with (directory / (label + ".log")).open("wb") as stream:
@@ -342,27 +360,94 @@ def verify_profile_handoff(fixture, authority, run, environment):
         wait_until(lambda: "start:Long" in events(), "the first long profile")
         (directory / "release-Long").touch()
         wait_until(lambda: "start:Short" in events() or "start:Long-two" in events(), "the next actual profile")
-        assert "start:Short" in events() and "start:Long-two" not in events(), events()
-        wait_until(lambda: queued(long), "the next long profile to rejoin the FIFO")
-        (directory / "release-Short").touch()
-        wait_until(lambda: "start:Long-two" in events(), "the second long profile after the existing waiter")
-        (directory / "release-Long-two").touch()
+        if compile_only_examples:
+            assert "start:Long-two" in events() and "start:Short" not in events(), events()
+            pointer = json.loads((directory / "Long/checkpoint.json").read_text())
+            partial = json.loads((directory / "Long/checkpoints" / pointer["generation"] / "receipt.json").read_text())
+            assert set(partial["checks"]) == {"preflight", "native-workspace"}, partial
+            assert not (directory / "Long/envelope.json").exists()
+            (directory / "release-Long-two").touch()
+            wait_until(lambda: "start:Short" in events(), "the existing waiter after compile-only examples")
+            (directory / "release-Short").touch()
+        else:
+            assert "start:Short" in events() and "start:Long-two" not in events(), events()
+            wait_until(lambda: queued(long), "the next long profile to rejoin the FIFO")
+            (directory / "release-Short").touch()
+            wait_until(lambda: "start:Long-two" in events(), "the second long profile after the existing waiter")
+            (directory / "release-Long-two").touch()
         for process in processes:
             assert process.wait(timeout=120) == 0
-        assert events() == ["start:Holder", "end:Holder", "start:Long", "end:Long",
-                            "start:Short", "end:Short", "start:Long-two", "end:Long-two"], events()
+        if compile_only_examples:
+            assert events() == ["start:Holder", "end:Holder", "start:Long", "end:Long",
+                                "start:Long-two", "end:Long-two", "start:Short", "end:Short"], events()
+        else:
+            assert events() == ["start:Holder", "end:Holder", "start:Long", "end:Long",
+                                "start:Short", "end:Short", "start:Long-two", "end:Long-two"], events()
         receipt = json.loads((directory / "Long/receipt.json").read_text())
-        assert set(receipt["checks"]) == {"preflight", "native-workspace", "native-services"}, receipt
+        if compile_only_examples:
+            assert set(receipt["checks"]) == {"preflight", "native-workspace", "native-examples"}, receipt
+            assert all(len(rows) == 1 and rows[0]["exit_code"] == 0 for rows in receipt["checks"].values()), receipt
+        else:
+            assert set(receipt["checks"]) == {"preflight", "native-workspace", "native-services"}, receipt
         assert (directory / "Long/envelope.json").is_file()
         attempt = json.loads((directory / "Long/attempt.json").read_text())
         acquisitions = attempt["host_lease_acquisitions"]
-        assert [entry["profile"] for entry in acquisitions] == ["native-workspace", "native-services"], attempt
+        if compile_only_examples:
+            assert len(acquisitions) == 1 and acquisitions[0]["profiles"] == ["native-workspace", "native-examples"], attempt
+        else:
+            assert [entry["profile"] for entry in acquisitions] == ["native-workspace", "native-services"], attempt
         assert all(entry["wait_seconds"] > 0 for entry in acquisitions), attempt
         assert abs(attempt["host_lease_wait_seconds"] - sum(entry["wait_seconds"] for entry in acquisitions)) < 0.002, attempt
         assert not list((home / ".nexus/local-acceptance/queue").glob("*.ticket"))
-        print("PASS: existing contender completes between two exclusive required profiles; all signed profiles finish once and cumulative FIFO wait is retained")
+        if compile_only_examples:
+            def resume(label, original):
+                output = directory / label
+                source = directory / ("source-" + original)
+                result = subprocess.run([sys.executable, str(source / ".github/scripts/local_acceptance.py"),
+                    "check", "--base", "main", "--policy-ref", "main", "--output", str(output),
+                    "--resume-from", str(directory / original)], cwd=source, env=env, capture_output=True)
+                output.mkdir(exist_ok=True)
+                (output / "process.log").write_bytes(result.stdout + result.stderr)
+                assert result.returncode == 0, (result.stdout + result.stderr).decode(errors="replace")
+                return json.loads((output / "receipt.json").read_text()), json.loads((output / "attempt.json").read_text())
+
+            before_resume = events()
+            resumed, restored_attempt = resume("Long-restored", "Long")
+            assert events() == before_resume
+            assert resumed["checks"] == receipt["checks"], resumed
+            assert restored_attempt["host_lease_acquisitions"] == [], restored_attempt
+            (directory / "release-Broken").touch()
+            (directory / "release-Broken-two").write_text("fail")
+            broken = start("Broken", second=True, after=True)
+            assert broken.wait(timeout=120) != 0
+            assert "CONTROLLED_EXAMPLE_FAILURE" in (directory / "Broken.log").read_text()
+            assert "start:Broken-after" not in events(), events()
+            pointer = json.loads((directory / "Broken/checkpoint.json").read_text())
+            partial = json.loads((directory / "Broken/checkpoints" / pointer["generation"] / "receipt.json").read_text())
+            assert set(partial["checks"]) == {"preflight", "native-workspace"}, partial
+            assert not (directory / "Broken/envelope.json").exists()
+            (directory / "release-Broken-resumed-two").touch()
+            (directory / "release-Broken-resumed-after").touch()
+            continued, continued_attempt = resume("Broken-resumed", "Broken")
+            assert events().count("start:Broken") == 1 and "start:Broken-resumed" not in events(), events()
+            assert events()[-4:] == ["start:Broken-resumed-two", "end:Broken-resumed-two",
+                                    "start:Broken-resumed-after", "end:Broken-resumed-after"], events()
+            assert set(continued["checks"]) == {"preflight", "native-workspace", "native-examples", "native-resize"}, continued
+            assert [row["profile"] for row in continued_attempt["host_lease_acquisitions"]] == ["native-examples", "native-resize"], continued_attempt
+            assert all("profiles" not in row for row in continued_attempt["host_lease_acquisitions"]), continued_attempt
+            (directory / "result.json").write_text(json.dumps({
+                "status": "PASS", "original_two_profile_receipt": receipt,
+                "one_shared_acquisition": acquisitions, "full_resume_without_execution": restored_attempt,
+                "original_failed_example_partial": partial, "partial_resume": continued_attempt,
+                "events": events(), "scope": "Real Git, SSH and private FIFO/child processes; no product compilation or coverage credit.",
+            }, indent=2) + "\n", encoding="utf-8")
+            print("PASS: one original reservation covers adjacent workspace/examples, preserves distinct signed profiles and partial progress, then yields to the existing waiter; cumulative wait is counted once")
+            print("PASS: verified full resume takes no lease; a real example failure blocks later work and partial resume reruns only its unfinished profiles")
+        else:
+            print("PASS: existing contender completes between two exclusive required profiles; all signed profiles finish once and cumulative FIFO wait is retained")
     finally:
-        for label in ["Holder", "Long", "Short", "Long-two"]:
+        for label in ["Holder", "Long", "Short", "Long-two", "Broken", "Broken-two", "Broken-after",
+                      "Broken-resumed-two", "Broken-resumed-after"]:
             (directory / ("release-" + label)).touch()
         for process in processes:
             if process.poll() is None:
@@ -385,16 +470,16 @@ def verify_static_before_queue(fixture, authority, run, environment):
     env.update(HOME=str(home), USERPROFILE=str(home))
     processes = []
 
-    def start(label, policy):
+    def start(label, policy, selected_path="input.txt", settings=None):
         work = directory / ("source-" + label)
         run("git", "worktree", "add", "--detach", work, policy, cwd=repository)
-        (work / "input.txt").write_text(label)
+        (work / selected_path).write_text(label)
         run("git", "add", ".", cwd=work)
         run("git", "commit", "-m", "Candidate " + label, cwd=work)
         with (directory / (label + ".log")).open("wb") as stream:
             process = subprocess.Popen([sys.executable, str(work / ".github/scripts/local_acceptance.py"),
                 "check", "--base", policy, "--policy-ref", policy, "--output", str(directory / label)],
-                cwd=work, env=env, stdout=stream, stderr=subprocess.STDOUT)
+                cwd=work, env=env if settings is None else settings, stdout=stream, stderr=subprocess.STDOUT)
         processes.append(process)
         return process
 
@@ -418,6 +503,49 @@ def verify_static_before_queue(fixture, authority, run, environment):
         while not events.exists() or events.read_text().splitlines() != ["start:Holder"]:
             assert time.monotonic() < deadline, "Private holder never entered its profile"
             time.sleep(0.05)
+        if sys.platform == "win32":
+            # Only the subprocess PATH changes. The actual protected validator
+            # must refuse both profile shapes before touching the held queue.
+            (repository / ".github/local-acceptance/checks.py").write_text(contents, encoding="utf-8")
+            policy = repository / "spec/local_acceptance.json"
+            rules = json.loads(policy.read_text())
+            rules["checks"] = {
+                "preflight": {"include": ["*"]},
+                "guard-contract": {"include": ["guard.txt"]},
+                "native-workspace": {"include": ["workspace.txt"]},
+            }
+            policy.write_text(json.dumps(rules))
+            run("git", "add", ".", cwd=repository)
+            run("git", "commit", "-m", "Protected Windows prerequisite fixture", cwd=repository)
+            shell_policy = run("git", "rev-parse", "HEAD", cwd=repository)
+            git_directory = Path(shutil.which("git")).resolve().parent
+            windows = Path(os.environ["SystemRoot"])
+            path = os.pathsep.join(map(str, [git_directory, git_directory.parent / "usr/bin",
+                                            windows / "System32", windows / "System32/OpenSSH"]))
+            assert not shutil.which("pwsh.exe", path=path), path
+            no_pwsh = {**env, "PATH": path}
+            for label, selected_path in [("NoShellGuard", "guard.txt"), ("NoShellWorkspace", "workspace.txt")]:
+                child = start(label, shell_policy, selected_path, no_pwsh)
+                assert child.wait(timeout=30) == 1
+                log = (directory / (label + ".log")).read_text(encoding="utf-8")
+                assert "PowerShell 7 (pwsh.exe)" in log and "rerun the same acceptance command" in log, log
+                assert "Waiting for this host" not in log and "Acquired this host" not in log, log
+                assert "DOCKER_ENGINE_PROBE" not in log, log
+                attempt = json.loads((directory / label / "attempt.json").read_text())
+                assert attempt["outcome"] == "failure" and attempt["host_lease_wait_seconds"] == 0, attempt
+                assert attempt["host_lease_acquisitions"] == [], attempt
+                assert not (directory / label / "envelope.json").exists()
+                checkpoint = sorted((directory / label / "checkpoints").iterdir())[-1]
+                assert set(json.loads((checkpoint / "receipt.json").read_text())["checks"]) == {"preflight"}
+                assert not list((home / ".nexus/local-acceptance/queue").glob("*.ticket"))
+                assert holder.poll() is None and events.read_text().splitlines() == ["start:Holder"]
+            metadata = start("NoShellMetadata", shell_policy, "notes.txt", no_pwsh)
+            assert metadata.wait(timeout=30) == 0
+            receipt = json.loads((directory / "NoShellMetadata/receipt.json").read_text())
+            assert set(receipt["checks"]) == {"preflight"}
+            assert holder.poll() is None and events.read_text().splitlines() == ["start:Holder"]
+            print("PASS: missing real Windows shell refuses guard/workspace before the held FIFO; "
+                  "metadata-only source still completes without that prerequisite", flush=True)
         (repository / ".github/local-acceptance/checks.py").write_text(contents, encoding="utf-8")
         # This is the first input staged by native_guard_files. Its real pin
         # remains unchanged; a committed mismatch must fail before host admission.
@@ -445,12 +573,189 @@ def verify_static_before_queue(fixture, authority, run, environment):
         checkpoint = sorted((directory / "Bad/checkpoints").iterdir())[-1]
         assert set(json.loads((checkpoint / "receipt.json").read_text())["checks"]) == {"preflight"}
         assert not list((home / ".nexus/local-acceptance/queue").glob("*.ticket"))
+
         (directory / "release-Holder").touch()
         assert holder.wait(timeout=30) == 0
         print("PASS: actual protected pin mismatch fails before a held host queue, without Docker/native entry; signed preflight progress remains incomplete")
     finally:
         # Terminate only this private refused contender before releasing its
         # holder, including when the unchanged-helper counterexample times out.
+        for process in processes[1:]:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=10)
+        (directory / "release-Holder").touch()
+        for process in processes[:1]:
+            if process.poll() is None:
+                try:
+                    process.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    process.terminate()
+                    process.wait(timeout=10)
+
+
+def verify_native_inventory_before_queue(fixture, authority, run, environment):
+    """Reject correctly pinned malformed inventories before the real private queue."""
+    directory = fixture / "inventory-before-queue"
+    directory.mkdir()
+    repository = clone_private_policy(fixture, authority, run, directory)
+    holder_policy = run("git", "rev-parse", "HEAD", cwd=repository)
+    home = directory / "home"
+    home.mkdir()
+    env = {key: value for key, value in environment.items() if key != LEASE_ENV}
+    env.update(HOME=str(home), USERPROFILE=str(home))
+    processes = []
+    works = {}
+
+    def prepare_source(label, policy):
+        work = directory / ("source-" + label)
+        run("git", "worktree", "add", "--detach", work, policy, cwd=repository)
+        (work / "input.txt").write_text(label)
+        run("git", "add", ".", cwd=work)
+        run("git", "commit", "-m", "Candidate " + label, cwd=work)
+        works[label] = work
+
+    def start(label, policy):
+        work = works[label]
+        with (directory / (label + ".log")).open("wb") as stream:
+            process = subprocess.Popen([sys.executable, str(work / ".github/scripts/local_acceptance.py"),
+                "check", "--base", policy, "--policy-ref", policy, "--output", str(directory / label)],
+                cwd=work, env=env, stdout=stream, stderr=subprocess.STDOUT)
+        processes.append(process)
+        return process
+
+    source = Path(__file__).resolve().parents[2]
+    policy = repository / "spec/local_acceptance.json"
+    rules = json.loads(policy.read_text())
+    rules["checks"] = {"preflight": {"include": ["*"]}, "guard-contract": {"include": ["input.txt"]}}
+    policy.write_text(json.dumps(rules))
+
+    # Stage actual production files and recipes, including the deliberately
+    # malformed inventory's own correct pin. Only this fixture's executable
+    # profile is replaced; the production validator and host queue are real.
+    spec = importlib.util.spec_from_file_location("inventory_fixture_profiles",
+                                                 source / ".github/local-acceptance/checks.py")
+    profiles = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(profiles)
+    pins = profiles.native_guard_files()
+    for relative in pins:
+        destination = repository / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source / relative, destination)
+    inventory_source = (source / ".github/local-acceptance/native_guard.py").read_text(encoding="utf-8")
+    controlled = (source / ".github/local-acceptance/checks.py").read_text(encoding="utf-8").replace(
+        'def run(name, root, output, base, execute):\n',
+        'def run(name, root, output, base, execute):\n'
+        '    if name == "preflight":\n'
+        '        return [execute([sys.executable,"-c","print(\'metadata passed\')"],root,output/"000.log")]\n'
+        '    if name == "guard-contract":\n'
+        '        return [execute([sys.executable,"-c","print(\'PRIVATE_GUARD_EXECUTED\')"],'
+        'root,output/"000.log")]\n')
+    selection = {key: rules[key] for key in ["version", "repository", "checks"]}
+    digest = hashlib.sha256(json.dumps(selection, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    scope_node = next(node for node in ast.walk(ast.parse(controlled))
+                      if isinstance(node, ast.Compare) and isinstance(node.left, ast.Name)
+                      and node.left.id == "actual_scope")
+    controlled = controlled.replace(scope_node.comparators[0].value, digest)
+    # The real hook-environment control deliberately binds its parent's Git.
+    # Resolve fixture recipes in a real child with the same isolated Git
+    # environment as every other private repository command.
+    recipe_reader = '''import importlib.util,json,sys
+from pathlib import Path
+repository = Path(sys.argv[1])
+spec = importlib.util.spec_from_file_location("inventory_fixture_executor", repository / ".github/scripts/local_acceptance.py")
+executor = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(executor)
+executor.ROOT = repository
+print(json.dumps(executor.reachable_profile_commands_hashes("HEAD", ["native-release", "native-context"])))
+'''
+
+    def inventory_policy(label, inventory):
+        (repository / ".github/local-acceptance/native_guard.py").write_text(inventory, encoding="utf-8")
+        run("git", "add", ".", cwd=repository)
+        candidate = controlled
+        for relative, expected in pins.items():
+            actual = hashlib.sha256(subprocess.check_output(["git", "show", ":" + relative],
+                                                         cwd=repository, env=environment)).hexdigest()
+            candidate = candidate.replace('"' + relative + '": "' + expected + '"',
+                                          '"' + relative + '": "' + actual + '"')
+        path = repository / ".github/local-acceptance/checks.py"
+        path.write_text(candidate, encoding="utf-8")
+        run("git", "add", ".", cwd=repository)
+        run("git", "commit", "-m", "Private pinned inventory " + label, cwd=repository)
+        expected = next(node.value for node in ast.walk(ast.parse(candidate))
+                        if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name)
+                        and target.id == "expected" for target in node.targets)
+                        and isinstance(node.value, ast.Dict)
+                        and "native-release" in [getattr(key, "value", None) for key in node.value.keys])
+        recipes = json.loads(subprocess.check_output([sys.executable, "-c", recipe_reader, str(repository)],
+                                                      cwd=repository, env=environment))
+        for key, old in zip(expected.keys, expected.values):
+            candidate = candidate.replace(old.value, recipes[key.value])
+        path.write_text(candidate, encoding="utf-8")
+        run("git", "add", ".", cwd=repository)
+        run("git", "commit", "--allow-empty", "-m", "Bind private inventory recipes " + label, cwd=repository)
+        return run("git", "rev-parse", "HEAD", cwd=repository)
+
+    mutations = [
+        ("OldInventoryCount", inventory_source.replace("len(native) != 14", "len(native) != 13", 1),
+         "found 1 protocol and 14 native"),
+        ("DuplicateInventory", inventory_source.replace('SOURCE / "e2e/local-acceptance/native.py"',
+         'SOURCE / "e2e/local-acceptance/power_acceptance.py"', 1), "duplicate fixture scripts"),
+        ("MissingInventory", inventory_source.replace('SOURCE / "e2e/local-acceptance/native.py"',
+         'SOURCE / "e2e/local-acceptance/missing_inventory_fixture.py"', 1), "inventory fixture is missing"),
+    ]
+    policies = []
+    for label, inventory, diagnostic in mutations:
+        assert inventory != inventory_source
+        policy_ref = inventory_policy(label, inventory)
+        prepare_source(label, policy_ref)
+        policies.append((label, policy_ref, diagnostic))
+    valid_policy = inventory_policy("ValidInventory", inventory_source)
+    prepare_source("ValidInventory", valid_policy)
+    prepare_source("Holder", holder_policy)
+    try:
+        holder = start("Holder", holder_policy)
+        events = directory / "events.log"
+        deadline = time.monotonic() + 120
+        while not events.exists() or events.read_text().splitlines() != ["start:Holder"]:
+            assert holder.poll() is None, (directory / "Holder.log").read_text(encoding="utf-8")
+            assert time.monotonic() < deadline, "Private holder never entered its profile"
+            time.sleep(0.05)
+        for label, policy_ref, diagnostic in policies:
+            child = start(label, policy_ref)
+            assert child.wait(timeout=30) == 1
+            log = (directory / (label + ".log")).read_text(encoding="utf-8")
+            assert diagnostic in log, log
+            assert "Waiting for this host" not in log and "Acquired this host" not in log, log
+            assert "PRIVATE_GUARD_EXECUTED" not in log and "DOCKER_ENGINE_PROBE" not in log, log
+            attempt = json.loads((directory / label / "attempt.json").read_text())
+            assert attempt["outcome"] == "failure" and attempt["host_lease_wait_seconds"] == 0, attempt
+            assert attempt["host_lease_acquisitions"] == [], attempt
+            assert not (directory / label / "envelope.json").exists()
+            checkpoint = sorted((directory / label / "checkpoints").iterdir())[-1]
+            assert set(json.loads((checkpoint / "receipt.json").read_text())["checks"]) == {"preflight"}
+            assert not list((home / ".nexus/local-acceptance/queue").glob("*.ticket"))
+            assert holder.poll() is None and events.read_text().splitlines() == ["start:Holder"]
+        valid = start("ValidInventory", valid_policy)
+        deadline = time.monotonic() + 30
+        while "Waiting for this host" not in (directory / "ValidInventory.log").read_text(encoding="utf-8"):
+            assert valid.poll() is None, (directory / "ValidInventory.log").read_text(encoding="utf-8")
+            assert time.monotonic() < deadline, "Valid inventory never joined the held private queue"
+            time.sleep(0.05)
+        assert "GUARD_NATIVE_INVENTORY=" in (directory / "ValidInventory.log").read_text(encoding="utf-8")
+        assert not (directory / "ValidInventory/envelope.json").exists()
+        assert list((home / ".nexus/local-acceptance/queue").glob("*.ticket"))
+        assert holder.poll() is None and events.read_text().splitlines() == ["start:Holder"]
+        (directory / "release-Holder").touch()
+        assert holder.wait(timeout=30) == 0
+        assert valid.wait(timeout=30) == 0
+        valid_receipt = json.loads((directory / "ValidInventory/receipt.json").read_text())
+        assert set(valid_receipt["checks"]) == {"preflight", "guard-contract"}
+        assert "PRIVATE_GUARD_EXECUTED" in (directory / "ValidInventory/guard-contract/000.log").read_text()
+        print("PASS: correctly pinned count/duplicate/missing inventory faults refuse before the held FIFO; "
+              "valid inventory still waits and executes its required private profile", flush=True)
+    finally:
         for process in processes[1:]:
             if process.poll() is None:
                 process.terminate()
@@ -534,6 +839,91 @@ def verify_external_index(fixture, source, environment):
     invoke("explicit-index-io-failure-refused", "index-output", "--directory", retained,
            "--policy-ref", "main", settings=blocked_env, success=False)
     print("PASS: original external proof adoption, Unicode paths, wrong locators and corrupt log/signature refusal; index I/O failure retains verified progress")
+
+
+def verify_lint_preparation_order(fixture, run, environment):
+    """Drive the real signed CLI with child failures before and after preparation."""
+    source = fixture / "lint-order-source"
+    run("git", "worktree", "add", "--detach", source, "main")
+    profiles = source / ".github/local-acceptance/checks.py"
+    profiles.write_text('''import sys
+def emit(name, root, output, execute):
+    output.parent.mkdir(parents=True, exist_ok=True)
+    code = ("from pathlib import Path; import sys; "
+            "root = Path(sys.argv[1]); name = sys.argv[2]; "
+            "(root.parent / 'lint-order-events.log').open('a').write(name + chr(10)); "
+            "failed = (name == 'lint' and (root / 'input.txt').read_text().startswith('fail')) or "
+            "(name == 'guard-contract' and (root.parent / 'lint-order-refuse-guard').exists()); "
+            "print('CONTROLLED_FAILURE:' + name if failed else 'passed:' + name); "
+            "raise SystemExit(23 if failed else 0)")
+    return execute([sys.executable, '-c', code, str(root), name], root, output)
+def prepare_native_workspace_lint(root, output, base, execute):
+    return [emit('lint', root, output / 'native-workspace' / '000.log', execute)]
+def run(name, root, output, base, execute):
+    if name == 'native-workspace':
+        original = run.prepared_workspace
+        del run.prepared_workspace
+        return [*original, emit('tests', root, output / '001.log', execute)]
+    return [emit(name, root, output / '000.log', execute)]
+''', encoding="utf-8")
+    declared = ["preflight", "guard-contract", "native-workspace"]
+    policy_path = source / "spec/local_acceptance.json"
+    policy = json.loads(policy_path.read_text(encoding="utf-8"))
+    policy["checks"] = {name: {"include": ["input.txt"]} for name in declared}
+    policy_path.write_text(json.dumps(policy), encoding="utf-8")
+    run("git", "add", ".", cwd=source)
+    run("git", "commit", "-m", "Declare early lint fixture", cwd=source)
+    run("git", "branch", "lint-order-policy", cwd=source)
+    events = fixture / "lint-order-events.log"
+
+    def check(label, contents, *, success, resume=None):
+        if contents is not None:
+            (source / "input.txt").write_text(contents, encoding="utf-8")
+            run("git", "commit", "-am", label, cwd=source)
+        output = fixture / label
+        arguments = [sys.executable, str(source / ".github/scripts/local_acceptance.py"), "check",
+                     "--base", "lint-order-policy", "--policy-ref", "lint-order-policy", "--output", str(output)]
+        if resume is not None:
+            arguments += ["--resume-from", str(resume)]
+        process = subprocess.run(arguments, cwd=source, env=environment, capture_output=True)
+        output.mkdir(exist_ok=True)
+        (output / "process.log").write_bytes(process.stdout + process.stderr)
+        assert (process.returncode == 0) == success, (process.stdout + process.stderr).decode(errors="replace")
+        return output
+
+    refused = check("lint-order-refused", "fail lint\n", success=False)
+    assert events.read_text().splitlines() == ["preflight", "lint"]
+    assert "CONTROLLED_FAILURE:lint" in (refused / "process.log").read_text()
+    assert not (refused / "envelope.json").exists()
+    def completed(output):
+        pointer = json.loads((output / "checkpoint.json").read_text())
+        receipt = output / "checkpoints" / pointer["generation"] / "receipt.json"
+        return set(json.loads(receipt.read_text())["checks"])
+
+    assert completed(refused) == {"preflight"}
+    events.unlink()
+    guard = fixture / "lint-order-refuse-guard"
+    guard.touch()
+    incomplete = check("lint-order-incomplete", "pass lint\n", success=False)
+    assert events.read_text().splitlines() == ["preflight", "lint", "guard-contract"]
+    assert not (incomplete / "envelope.json").exists()
+    assert completed(incomplete) == {"preflight"}
+    guard.unlink()
+    events.unlink()
+    passed = check("lint-order-resumed", None, success=True, resume=incomplete)
+    assert events.read_text().splitlines() == ["lint", "guard-contract", "tests"]
+    receipt = json.loads((passed / "receipt.json").read_text())
+    assert receipt["plan"]["local_checks"] == declared, receipt["plan"]
+    assert set(receipt["checks"]) == set(declared)
+    assert len(receipt["checks"]["native-workspace"]) == 2
+    assert all(command["exit_code"] == 0 for commands in receipt["checks"].values() for command in commands)
+    assert len(json.loads((passed / "attempt.json").read_text())["host_lease_acquisitions"]) == 3
+    before = events.read_bytes()
+    restored = check("lint-order-restored", None, success=True, resume=passed)
+    assert events.read_bytes() == before, "Complete signed resume repeated early lint or workspace tests"
+    assert (restored / "envelope.json").is_file()
+    print("PASS: real signed CLI refuses lint before guard, signs no prepared workspace after guard failure, "
+          "rejoins the host FIFO, repeats unsigned preparation on retry and consumes passing commands exactly once")
 
 
 def verify_service_order(fixture, authority, run, environment):

@@ -6,6 +6,7 @@ reported as product PTY/browser/performance acceptance.
 """
 
 import argparse
+import atexit
 import base64
 import json
 import os
@@ -17,21 +18,36 @@ import tempfile
 
 
 SOURCE = Path(__file__).resolve().parents[2]
+FIXTURE_HOME = tempfile.TemporaryDirectory(prefix="scode-enforcement-home-")
+atexit.register(FIXTURE_HOME.cleanup)
 
 
 def fixture_environment():
     """Clear hook-exported repository selectors before touching temporary repos.
 
-    Fixture checks run tiny executable profiles. They never take this host's
-    real acceptance lease, so a manual run does not queue behind an acceptance
-    in progress. The host lease fixture clears this and uses a private home.
+    Tiny executable profiles use the fixture's private home and lease files.
+    Never fabricate or copy an enclosing host's acquisition claim.
     """
     names = subprocess.check_output(["git", "rev-parse", "--local-env-vars"],
                                     cwd=SOURCE, text=True).splitlines()
     environment = {key: value for key, value in os.environ.items() if key not in names
                    and not key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))}
     environment["PYTHONIOENCODING"] = "utf-8"
-    return {**environment, "NO_COLOR": "1", "SUDOCODE_ACCEPTANCE_HOST_LEASE": "fixture"}
+    environment.setdefault("CARGO_HOME", str(Path.home() / ".cargo"))
+    environment.setdefault("RUSTUP_HOME", str(Path.home() / ".rustup"))
+    # Keep prepared public tool archives when isolating HOME. Every consumer still
+    # verifies its pinned archive and executable. Copy bytes so corruption
+    # controls cannot modify the enclosing cache, Git state or lease files.
+    for tool in ("nextest", "sccache"):
+        cache = Path(".cache/sudocode-local-acceptance/tools") / tool
+        prepared = Path.home() / cache
+        if prepared.is_dir():
+            shutil.copytree(prepared, Path(FIXTURE_HOME.name) / cache)
+    environment.pop("SUDOCODE_ACCEPTANCE_HOST_LEASE", None)
+    # Callers also merge this mapping into os.environ; an empty value clears
+    # their inherited claim in both that path and an explicit subprocess env.
+    return {**environment, "SUDOCODE_ACCEPTANCE_HOST_LEASE": "", "NO_COLOR": "1", "HOME": FIXTURE_HOME.name,
+            "USERPROFILE": FIXTURE_HOME.name}
 
 
 FIXTURE_ENV = fixture_environment()
@@ -83,6 +99,7 @@ def scope_acceptance(directory):
         assert f"clippy_executor_required={str(clippy_executor).lower()}" in output.read_text()
         assert f"gzip_codec_required={str(gzip_codec).lower()}" in output.read_text()
         assert f"vfs_cache_required={str(vfs_cache).lower()}" in output.read_text()
+        return json.loads(result.stdout)
 
     def expect_native_targets(base, targets):
         selector = SOURCE / ".github/local-acceptance/checks.py"
@@ -104,7 +121,7 @@ def scope_acceptance(directory):
             SOURCE / ".github/scripts/local_acceptance.py", policy, diff_base, cwd=repository))
 
     cases = [("docs/note.md", False, False, False), (".github/workflows/rust-ci.yml", False, True, True),
-             (".github/scripts/ci_input_scope.py", False, True, True),
+             (".github/scripts/ci_input_scope.py", False, False, False),
              ("rust/crates/api/src/lib.rs", True, True, True), ("e2e/nexus-a2a/run.sh", False, True, False),
              ("spec/cache_metrics.json", True, True, True), ("rust/crates/runtime/src/prompt.md", True, True, True),
              ("spec/local_acceptance.json", False, False, False),
@@ -121,7 +138,8 @@ def scope_acceptance(directory):
              ("rust/crates/pty-harness/src/lib.rs", True, True, True),
              ("e2e/shared-services/check.py", False, True, False),
              (".github/local-acceptance/checks.py", False, True, False),
-             (".github/scripts/local_acceptance.py", False, False, False),
+             (".github/scripts/local_acceptance.py", False, True, False),
+             (".github/local-acceptance/parallel_guard.py", False, True, False),
              ("e2e/local-acceptance/benchmark_targets_acceptance.py", False, False, False),
              ("e2e/terminal-resize/benchmark.py", False, False, False),
              ("e2e/terminal-resize/performance-policy.json", False, False, False),
@@ -165,7 +183,7 @@ def scope_acceptance(directory):
         for event_name, event in [("push", {"before": base, "after": head}),
                                   ("pull_request", {"pull_request": {"base": {"sha": base}, "head": {"sha": head}}}),
                                   ("merge_group", {"merge_group": {"base_sha": base, "head_sha": head}})]:
-            expect_scope(event_name, event, live, daemon, clippy, path in {
+            result = expect_scope(event_name, event, live, daemon, clippy, path in {
                 ".github/workflows/rust-ci.yml", ".github/scripts/ci_input_scope.py", ".github/local-acceptance/checks.py",
                 ".github/scripts/local_acceptance.py", "e2e/local-acceptance/benchmark_targets_acceptance.py",
                 "e2e/terminal-resize/benchmark.py", "e2e/terminal-resize/performance-policy.json",
@@ -183,12 +201,66 @@ def scope_acceptance(directory):
                 a2a=daemon and path not in {
                 ".github/scripts/vfs_search_cache.py", ".github/actions/vfs-search-cache/action.yml",
                 ".github/workflows/ci-vfs-search-cache.yml"})
-    # The batch imports only the shared nextest helpers. Unrelated function
-    # bodies stay outside its scope; unknown helper globals remain required.
+            if path == ".github/scripts/ci_input_scope.py":
+                assert result["selector_only_product_checks_skipped"] is True, result
+                assert set(selected_checks(base)) == {"preflight", "guard-contract"}
+    # A selection-only edit cannot suppress a mixed workflow, product or
+    # daemon-harness change. Use the same real committed PR/push/queue events.
+    selector = repository / ".github/scripts/ci_input_scope.py"
+    for companion, live, clippy in [
+            (".github/workflows/rust-ci.yml", False, True),
+            ("rust/crates/runtime/src/selector_fixture.rs", True, True),
+            ("e2e/nexus-a2a/run.sh", False, False)]:
+        base = command("git", "rev-parse", "HEAD", cwd=repository)
+        selector.write_text(selector.read_text() + "selection edit\n")
+        file = repository / companion
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text((file.read_text() if file.exists() else "") + "mixed input\n")
+        command("git", "add", ".", cwd=repository)
+        command("git", "commit", "-m", "Selector and actual execution input", cwd=repository)
+        head = command("git", "rev-parse", "HEAD", cwd=repository)
+        for event_name, event in [("push", {"before": base, "after": head}),
+                ("pull_request", {"pull_request": {"base": {"sha": base}, "head": {"sha": head}}}),
+                ("merge_group", {"merge_group": {"base_sha": base, "head_sha": head}})]:
+            result = expect_scope(event_name, event, live, True, clippy,
+                benchmark=True, container=True, clippy_executor=True, gzip_codec=True, vfs_cache=True)
+            assert result["selector_only_product_checks_skipped"] is False, result
+    for source_path, target_path in [(".github/scripts/ci_input_scope.py",
+                                    "rust/crates/runtime/src/moved_selector.rs"),
+                                   ("rust/crates/runtime/src/moved_selector.rs",
+                                    ".github/scripts/ci_input_scope.py")]:
+        base = command("git", "rev-parse", "HEAD", cwd=repository)
+        command("git", "mv", source_path, target_path, cwd=repository)
+        command("git", "commit", "-m", "Move across selector and product boundary", cwd=repository)
+        head = command("git", "rev-parse", "HEAD", cwd=repository)
+        result = expect_scope("merge_group", {"merge_group": {"base_sha": base, "head_sha": head}},
+            True, True, True, benchmark=True, container=True, clippy_executor=True, gzip_codec=True, vfs_cache=True)
+        assert result["selector_only_product_checks_skipped"] is False, result
+        assert "native-workspace" in selected_checks(base)
+    print("PASS: selector-only edits retain the full contract; mixed inputs and both rename directions retain product checks")
+    # Bind the actual nextest/download call graph across committed Git trees.
+    # Unknown, rebound and reflective dependencies retain full A2A acceptance.
     checks = repository / ".github/local-acceptance/checks.py"
     small_module = ('def nextest_binary(output):\n    return output\n'
                     'def nextest_options(output):\n    return []\n'
                     'def unrelated():\n    return 1\n')
+    chain = (small_module.replace("return output", "return fetch(output)")
+             + 'def fetch(output):\n    return request(output)\n'
+             + 'def request(output):\n    return output\n')
+    builtin_shadow = (small_module.replace("return output", "return len(output)")
+                      + 'def len(output):\n    return 11\n')
+    nested = chain.replace('return request(output)',
+                           'def nested():\n        return request(output)\n    return nested()')
+    constructor_shadow = ('from pathlib import Path\n' + small_module
+                          + 'def factory(value):\n    return 11\n'
+                          + 'Path = factory\ndef unused(value=Path("fixture")):\n    pass\n')
+    decorator_shadow = ('from contextlib import contextmanager\n' + small_module
+                        + 'def factory(value):\n    return value\n'
+                        + 'contextmanager = factory\n@contextmanager\ndef unused():\n    pass\n')
+    actual_module = (SOURCE / ".github/local-acceptance/checks.py").read_text()
+    actual_unrelated = actual_module.replace('Windows native acceptance requires ',
+                                             'Windows native shell preparation requires ')
+    assert actual_unrelated != actual_module
     checks.write_text(small_module)
     command("git", "add", ".", cwd=repository)
     command("git", "commit", "-m", "baseline nextest execution dependencies", cwd=repository)
@@ -196,8 +268,29 @@ def scope_acceptance(directory):
         ("unrelated body", small_module, small_module.replace("return 1", "return 2"), False),
         ("executor option", small_module, small_module.replace("return []", "return [1]"), True),
         ("module assignment", small_module, small_module + "extra = 1\n", True),
-        ("unknown helper global", small_module.replace("return output", "return unrelated()"),
+        ("transitive helper body", small_module.replace("return output", "return unrelated()"),
          small_module.replace("return output", "return unrelated()").replace("return 1", "return 2"), True),
+        ("unrelated with transitive helpers", chain, chain.replace("return 1", "return 2"), False),
+        ("transitive request body", chain, chain.replace("return output", "return str(output)"), True),
+        ("nested request body", nested, nested.replace("return output", "return str(output)"), True),
+        ("builtin function shadow", builtin_shadow, builtin_shadow.replace("return 11", "return 12"), True),
+        ("unchanged builtin shadow", builtin_shadow, builtin_shadow.replace("return 1\n", "return 2\n"), False),
+        ("module function rebound", chain + 'fetch = request\n',
+         (chain + 'fetch = request\n').replace("return 1", "return 2"), True),
+        ("unknown data dependency", chain.replace("return request(output)", "return configuration"),
+         chain.replace("return request(output)", "return configuration").replace("return 1", "return 2"), True),
+        ("reflective dependency", chain.replace("return request(output)", "return globals()['request'](output)"),
+         chain.replace("return request(output)", "return globals()['request'](output)").replace("return 1", "return 2"), True),
+        ("builtin attribute reflection", 'import builtins\n' + chain.replace("return request(output)", "return builtins.globals()['request'](output)"),
+         ('import builtins\n' + chain.replace("return request(output)", "return builtins.globals()['request'](output)")).replace("return 1", "return 2"), True),
+        ("unknown helper default", chain.replace("def fetch(output):", "def fetch(output=unrelated()):"),
+         chain.replace("def fetch(output):", "def fetch(output=unrelated()):").replace("return 1", "return 2"), True),
+        ("shadowed default constructor", constructor_shadow, constructor_shadow.replace("return 11", "return 12"), True),
+        ("shadowed import-time decorator", decorator_shadow, decorator_shadow.replace("return value", "return (value,)"), True),
+        ("actual unrelated Windows helper", actual_module, actual_unrelated, False),
+        ("actual API authorization helper", actual_module, actual_module.replace('Bearer {token}', 'Fixture {token}'), True),
+        ("actual asset identity helper", actual_module,
+         actual_module.replace("release['tag_name'] != tag", "release['tag_name'] == tag"), True),
     ]:
         checks.write_text(before)
         command("git", "add", ".", cwd=repository)
@@ -207,8 +300,17 @@ def scope_acceptance(directory):
         command("git", "add", ".", cwd=repository)
         command("git", "commit", "-m", label, cwd=repository)
         head = command("git", "rev-parse", "HEAD", cwd=repository)
-        expect_scope("merge_group", {"merge_group": {"base_sha": base, "head_sha": head}}, False, required, False,
-                     benchmark=True, container=True, gzip_codec=True, cohost=False, a2a=required)
+        print(f"NEXTEST_DEPENDENCY_SCOPE: {label}; daemon/A2A={required}; base={base}; head={head}", flush=True)
+        result = expect_scope("merge_group", {"merge_group": {"base_sha": base, "head_sha": head}}, False, required, False,
+                              benchmark=True, container=True, gzip_codec=True, cohost=False, a2a=required)
+        details = result["nextest_dependency_scope"]
+        if label in {"module function rebound", "unknown data dependency", "reflective dependency",
+                     "builtin attribute reflection", "unknown helper default",
+                     "shadowed default constructor", "shadowed import-time decorator"}:
+            assert details["decision"] == "unknown" and details["reason"] and details["full_a2a_required"], details
+        else:
+            assert details["decision"] == ("changed" if required else "unchanged"), details
+            assert {"nextest_binary", "nextest_options"} <= set(details["bound_functions"]), details
     # Mixed edits and moves must retain A2A: only a cache-only diff omits it.
     base = command("git", "rev-parse", "HEAD", cwd=repository)
     (repository / ".github/scripts/vfs_search_cache.py").write_text("changed cache helper\n")
@@ -291,7 +393,7 @@ def performance_scope_acceptance(directory):
     policy = command("git", "rev-parse", "HEAD", cwd=repository)
     helper = repository / ".github/scripts/local_acceptance.py"
 
-    def expect(base, expected, *, native=True, guard=None, resize=None, release=None):
+    def expect(base, expected, *, native=True, guard=None, resize=None, release=None, context=None):
         text = command(sys.executable, helper, "plan", "--base", base, "--policy-ref", policy,
                        "--host", "windows", "--architecture", "AMD64", cwd=repository)
         plan = json.loads(next(line.split("=", 1)[1] for line in text.splitlines()
@@ -311,7 +413,10 @@ def performance_scope_acceptance(directory):
         if release is not None:
             assert ("native-release" in names) == release, text
             assert "RELEASE_ACCEPTANCE_SCOPE=" in text, text
-        assert {job["os"] for job in plan["ci"]} == ({"ubuntu-latest", "macos-latest"} if native else set()), text
+        if context is not None:
+            assert ("native-context" in names) == context, text
+        native_checks = {name for name in names if name.startswith("native-")}
+        assert {job["os"] for job in plan["ci"]} == ({"ubuntu-latest", "macos-latest"} if native_checks else set()), text
         for job in plan["ci"]:
             assert set(job["checks"]) == {name for name in names if name.startswith("native-")}, text
 
@@ -323,6 +428,7 @@ def performance_scope_acceptance(directory):
     cases += [(path, both) for path in ["rust/crates/rusty-sudocode-cli/src/render.rs",
         "rust/crates/rusty-sudocode-cli/src/repl_ui/layout.rs",
         "rust/crates/pty-harness/src/lib.rs", "rust/crates/rusty-sudocode-cli/tests/common/mod.rs",
+        "rust/crates/scode-test-support/src/lib.rs",
         "e2e/terminal-resize/host.cjs"]]
     cases += [("rust/crates/engine-core/src/lib.rs", ["rendering"])]
     cases += [(path, []) for path in ["rust/Cargo.lock", "rust/.cargo/config.toml", "rust/crates/api/Cargo.toml",
@@ -331,23 +437,32 @@ def performance_scope_acceptance(directory):
               ("rust/crates/rusty-sudocode-cli/tests/pty_hyperlinks.rs", ["browser"]),
               ("rust/crates/rusty-sudocode-cli/tests/pty_prompt_viewport.rs", ["browser"]),
               ("rust/crates/scode-benchmark-drivers/Cargo.toml", both),
+              ("rust/crates/scode-test-support/Cargo.toml", both),
               ("rust/crates/scode-benchmark-drivers/future.rs", both)]
     cases += [("e2e/terminal-resize/benchmark.py", both),
               ("e2e/terminal-resize/performance-policy.json", ["rendering"]),
               ("e2e/terminal-resize/gui-benchmark.py", []),
               ("e2e/terminal-resize/gui-smoke.py", ["browser"]),
               ("e2e/terminal-resize/gui-policy.json", ["browser"])]
-    release_inputs = {"rust/Cargo.lock", "rust/.cargo/config.toml", "rust/crates/api/Cargo.toml",
+    context_inputs = {"rust/Cargo.lock", "rust/.cargo/config.toml", "rust/crates/api/Cargo.toml",
         "rust/crates/api/build.rs", "rust/vendor/fixture/src/lib.rs", "rust/crates/scode-benchmark-drivers/Cargo.toml",
+        "rust/crates/scode-test-support/Cargo.toml",
         "rust/crates/rusty-sudocode-cli/src/main.rs", "rust/crates/rusty-sudocode-cli/src/startup.rs",
         "rust/crates/rusty-sudocode-cli/src/cli/config_ui.rs", "rust/crates/runtime/src/config.rs",
         "rust/crates/runtime/src/config/fixture.rs", "rust/crates/rusty-sudocode-cli/tests/pty_model_stream_close.rs",
         "e2e/startup/run.py"}
+    release_inputs = {"rust/crates/scode-benchmark-drivers/Cargo.toml", "e2e/startup/run.py",
+                      "rust/crates/rusty-sudocode-cli/tests/pty_model_stream_close.rs",
+                      ".github/scripts/release_artifact_acceptance.py", ".github/workflows/release.yml",
+                      ".github/actions/release-artifact/action.yml"}
+    context_inputs.add(".github/scripts/release_artifact_acceptance.py")
     cases += [(path, both) for path in ["rust/crates/rusty-sudocode-cli/src/main.rs",
         "rust/crates/rusty-sudocode-cli/src/startup.rs", "rust/crates/rusty-sudocode-cli/src/cli/config_ui.rs"]]
     cases += [(path, []) for path in ["rust/crates/runtime/src/config.rs",
         "rust/crates/runtime/src/config/fixture.rs", "rust/crates/rusty-sudocode-cli/tests/pty_model_stream_close.rs",
         "e2e/startup/run.py"]]
+    cases += [(path, []) for path in [".github/scripts/release_artifact_acceptance.py",
+        ".github/workflows/release.yml", ".github/actions/release-artifact/action.yml"]]
     for index, (path, expected) in enumerate(cases):
         base = command("git", "rev-parse", "HEAD", cwd=repository)
         file = repository / path
@@ -356,8 +471,8 @@ def performance_scope_acceptance(directory):
         command("git", "add", ".", cwd=repository)
         command("git", "commit", "-m", f"Performance input {index}", cwd=repository)
         measured_only = path in measurement_inputs
-        expect(base, expected, native=not measured_only, resize=False if measured_only else None,
-               release=path in release_inputs)
+        expect(base, expected, native=not measured_only and not path.startswith(".github/"),
+               resize=False if measured_only else None, release=path in release_inputs, context=path in context_inputs)
     # A known measurement input cannot hide a changed SUT, shared terminal host,
     # or an unknown external input. The actual committed diff owns the scope.
     for companion in ["rust/crates/rusty-sudocode-cli/src/render.rs",
@@ -391,7 +506,7 @@ def performance_scope_acceptance(directory):
     command("git", "rm", measurement_inputs[-1], cwd=repository)
     command("git", "commit", "-m", "Delete a statistical policy", cwd=repository)
     expect(base, ["browser"], native=False, resize=False)
-    # Both sides of a rename and mixed input sets must retain release scope.
+    # Both rename paths and mixed inputs retain the source compiler-context gate.
     for left, right in [("rust/crates/rusty-sudocode-cli/src/startup.rs",
                          "rust/crates/runtime/src/moved_startup.rs"),
                         ("rust/crates/runtime/src/moved_startup.rs",
@@ -399,18 +514,18 @@ def performance_scope_acceptance(directory):
         base = command("git", "rev-parse", "HEAD", cwd=repository)
         command("git", "mv", left, right, cwd=repository)
         command("git", "commit", "-m", "Move startup implementation across release scope", cwd=repository)
-        expect(base, both, release=True)
+        expect(base, both, release=False, context=True)
     base = command("git", "rev-parse", "HEAD", cwd=repository)
     for path in ["rust/crates/rusty-sudocode-cli/src/render.rs", "rust/crates/runtime/src/config.rs"]:
         destination = repository / path
         destination.write_text((destination.read_text() if destination.exists() else "") + "mixed startup change\n")
     command("git", "add", ".", cwd=repository)
     command("git", "commit", "-m", "Mixed renderer and startup inputs", cwd=repository)
-    expect(base, both, release=True)
+    expect(base, both, release=False, context=True)
     base = command("git", "rev-parse", "HEAD", cwd=repository)
     command("git", "rm", "rust/crates/rusty-sudocode-cli/src/startup.rs", cwd=repository)
     command("git", "commit", "-m", "Delete startup implementation", cwd=repository)
-    expect(base, both, release=True)
+    expect(base, both, release=False, context=True)
     print("PASS: public Git planner scopes heavy performance, retains native hosts and sees renames/deletions")
     # This actual-Git fixture is required by CI preflight. Editing it alone
     # must not select product Cargo/PTY builds on all three native hosts.
@@ -673,6 +788,8 @@ def enforcement_acceptance(*, profile_compat_only=False, publication_only=False)
         verify_carryover(directory, SOURCE, FIXTURE_ENV)
         from host_lease_acceptance import verify_host_lease
         verify_host_lease(directory, SOURCE, command, FIXTURE_ENV)
+        from inherited_lease_acceptance import verify_inherited_lease
+        verify_inherited_lease(directory / "inherited-lease", SOURCE, FIXTURE_ENV)
 
         # A protected scheduling-only change must preserve a real completed
         # command's evidence. This is a local bare fixture, not a production
@@ -789,6 +906,10 @@ def enforcement_acceptance(*, profile_compat_only=False, publication_only=False)
         print("PASS: actual hook/push, failed process, signed notes, fresh head, tamper, preserved notes and dirty inputs")
         # Reject Git/signature/authorization errors before any Cargo fixture.
         # Passing runs retain every native build, cache and policy guard below.
+        print(command(sys.executable, str(Path(__file__).with_name("contract_reads_acceptance.py")),
+                      "--output", directory / "contract-reads", cwd=SOURCE))
+        print(command(sys.executable, str(Path(__file__).with_name("parallel_acceptance.py")),
+                      "--output", directory / "parallel-acceptance", cwd=SOURCE))
         print(command(sys.executable, str(Path(__file__).with_name("dependency_scope_acceptance.py")),
                       "--output", directory / "dependency-scope", cwd=SOURCE))
         print(command(sys.executable, str(Path(__file__).with_name("vfs_search_cache_acceptance.py")),

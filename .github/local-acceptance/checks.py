@@ -21,6 +21,38 @@ import urllib.request
 import zipfile
 
 
+def github_api_request(url, accept):
+    """Keep credentials on the original GitHub API request, never redirects."""
+    if not url.startswith('https://api.github.com/repos/'):
+        raise RuntimeError('Release credentials may only address the GitHub API')
+    request = urllib.request.Request(url, headers={'Accept': accept})
+    token = os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN')
+    if token:
+        request.add_unredirected_header('Authorization', f'Bearer {token}')
+    return request
+
+
+def github_asset_download(repository, tag, filename, destination):
+    """Fetch one named release asset through GitHub's public metadata/binary API."""
+    endpoint = f'https://api.github.com/repos/{repository}'
+    request = github_api_request(f'{endpoint}/releases/tags/{tag}', 'application/vnd.github+json')
+    with urllib.request.urlopen(request, timeout=30) as response:
+        release = json.load(response)
+    assets = [asset for asset in release['assets'] if asset['name'] == filename]
+    if release['tag_name'] != tag or len(assets) != 1:
+        raise RuntimeError(f'Expected exactly one pinned GitHub release asset: {repository}/{tag}/{filename}')
+    asset_id = assets[0]['id']
+    if not isinstance(asset_id, int) or asset_id <= 0:
+        raise RuntimeError('The pinned GitHub release returned an invalid asset identity')
+    download = f'{endpoint}/releases/assets/{asset_id}'
+    print('GITHUB_ASSET_DOWNLOAD=' + json.dumps({
+        'repository': repository, 'tag': tag, 'filename': filename, 'api': download,
+    }), flush=True)
+    request = github_api_request(download, 'application/octet-stream')
+    with urllib.request.urlopen(request, timeout=30) as response:
+        destination.write_bytes(response.read())
+
+
 def nextest_binary(output):
     """Use a pinned, checksum-verified tool without replacing a user's installation."""
     version = '0.9.150'
@@ -53,7 +85,7 @@ def nextest_binary(output):
         with tempfile.NamedTemporaryFile(dir=cache, suffix='.download', delete=False) as temporary:
             temporary_path = Path(temporary.name)
         try:
-            urllib.request.urlretrieve(source, temporary_path)
+            github_asset_download('nextest-rs/nextest', f'cargo-nextest-{version}', filename, temporary_path)
             if hashlib.sha256(temporary_path.read_bytes()).hexdigest() != hashes[triplet]:
                 raise RuntimeError(f'nextest archive checksum mismatch: {source}')
             os.replace(temporary_path, archive)
@@ -89,15 +121,46 @@ def nextest_binary(output):
     return executable
 
 
+def cohost_protoc():
+    """Prepare the original platform-pinned compiler without changing global PATH."""
+    if platform.system() not in {"Windows", "Darwin"}:
+        return None
+    architecture = "aarch_64" if platform.machine().lower() == "arm64" else "x86_64"
+    archive_name = "win64" if os.name == "nt" else f"osx-{architecture}"
+    folder = Path.home() / ".cache/sudocode-protoc-3.20.2" / archive_name
+    executable = folder / "bin" / ("protoc.exe" if os.name == "nt" else "protoc")
+    if not executable.exists():
+        folder.mkdir(parents=True, exist_ok=True)
+        archive = folder / "protoc.zip"
+        github_asset_download('protocolbuffers/protobuf', 'v3.20.2',
+                              f'protoc-3.20.2-{archive_name}.zip', archive)
+        with zipfile.ZipFile(archive) as stream:
+            stream.extractall(folder)
+        executable.chmod(0o755)
+    tool_env = {key: value for key, value in os.environ.items()
+                if key not in {'GH_TOKEN', 'GITHUB_TOKEN'}}
+    version = subprocess.check_output([str(executable), "--version"], text=True, env=tool_env).strip()
+    if version != "libprotoc 3.20.2":
+        raise RuntimeError(f"Cohost protoc version differs from the pinned 3.20.2: {version}")
+    return executable
+
+
 def nextest_options(output):
     """Keep retry/filter/fail-fast behavior independent of ambient user settings."""
     configuration = output / 'nextest.toml'
-    configuration.write_text('[profile.default]\nretries = 0\nfail-fast = { max-fail = 1, terminate = "wait" }\n')
+    termination = 'immediate' if os.name == 'nt' else 'wait'
+    configuration.write_text('[profile.default]\nretries = 0\n'
+                             f'fail-fast = {{ max-fail = 1, terminate = "{termination}" }}\n')
     workers = int(os.environ.get('SCODE_ACCEPTANCE_TEST_THREADS', '4'))
     if not 1 <= workers <= 4:
         raise RuntimeError('SCODE_ACCEPTANCE_TEST_THREADS must be between 1 and 4')
+    print('NATIVE_FAILURE_STOP: ' + ('Windows immediately terminates running test jobs; '
+          if termination == 'immediate' else
+          'Unix stops new tests and waits for independent process groups to clean up; ')
+          + 'original failure output and exit status are retained. Successful runs retain '
+          'their complete selection, worker count, retries and deadlines.', flush=True)
     return ['--config-file', str(configuration), '--profile', 'default', '--ignore-default-filter',
-            '--test-threads', str(workers), '--retries', '0', '--max-fail', '1:wait', '--no-tests', 'fail']
+            '--test-threads', str(workers), '--retries', '0', '--max-fail', '1:' + termination, '--no-tests', 'fail']
 
 
 def docker_engine_probe_command(timeout):
@@ -391,11 +454,77 @@ def stable_performance_power(output):
     return monitor_window()
 
 
-def prepare_windows_terminal(root, output, execute):
-    """Retain the actual installer command/log for the selected resize receipt."""
+NATIVE_RUST_PTY_CHECKS = {"native-workspace", "native-resize", "native-release", "native-services"}
+
+
+def compiler_cache_profiles():
+    return NATIVE_RUST_PTY_CHECKS | {"native-context", "native-cohost", "native-examples"}
+
+
+def prepare_compiler_cache(output):
+    """Bind the separate cache implementation before loading or executing it."""
+    contents = Path(__file__).with_name("compiler_cache.py").read_bytes().replace(b"\r\n", b"\n")
+    if hashlib.sha256(contents).hexdigest() != "70798375283ff9cf21ad7cca72badb9daaeefba80e60d400ea5dd24932a87b6c":
+        raise RuntimeError(f"Compiler-cache input {Path(__file__).with_name('compiler_cache.py')} changed: "
+                           f"SHA256 {hashlib.sha256(contents).hexdigest()}. Update the reviewed source pin in "
+                           "prepare_compiler_cache, then rerun the original supported contract-update command. "
+                           "No native build has started.")
+    # A fresh path prevents timestamp-based Python bytecode reuse across trees.
+    with tempfile.TemporaryDirectory(prefix="scode-compiler-cache-") as private:
+        path = Path(private) / "compiler_cache.py"
+        path.write_bytes(contents)
+        spec = importlib.util.spec_from_file_location("verified_compiler_cache", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    tool = module.prepare(github_asset_download)
     output.mkdir(parents=True, exist_ok=True)
+    (output / "compiler-cache-source.json").write_text(json.dumps(tool, indent=2) + "\n", encoding="utf-8")
+    return module, tool
+
+
+def native_target_directory(root):
+    return Path(os.environ.get("CARGO_TARGET_DIR", root / "rust/target")).resolve()
+
+
+def windows_terminal_command(root):
+    """Share the exact installer invocation with preparation and its receipt."""
     terminal = Path.home() / ".cache/sudocode-terminal-host"
-    return execute([sys.executable, "e2e/terminal-resize/setup_windows.py", str(terminal)], root, output / "000.log")
+    return [sys.executable, "e2e/terminal-resize/setup_windows.py", str(terminal),
+            "--native-target", str(native_target_directory(root))]
+
+
+def prepare_windows_terminal(root, output, execute):
+    """Retain one verified provider for ordinary Rust PTYs and visual journeys."""
+    output.mkdir(parents=True, exist_ok=True)
+    return execute(windows_terminal_command(root), root, output / "000.log")
+
+
+def verify_native_terminal(log, target):
+    """Refuse successful legacy installers that did not provision the drivers."""
+    records = [json.loads(line.removeprefix("NATIVE_CONPTY_HOST="))
+               for line in log.read_text(encoding="utf-8").splitlines()
+               if line.startswith("NATIVE_CONPTY_HOST=")]
+    if len(records) != 1:
+        raise RuntimeError("Native terminal preparation did not report exactly one verified provider. "
+                           "Include the current terminal installer in this source before qualifying it.")
+    identity = records[0]
+    directory = target.resolve() / "debug/deps"
+    if (Path(identity["driver_directory"]).resolve() != directory
+            or identity["architecture"] not in {"x64", "arm64"}
+            or not re.fullmatch(r"[0-9a-f]{40}", identity["distribution_commit"])
+            or not re.fullmatch(r"[0-9a-f]{64}", identity["archive_sha256"])
+            or (os.name == "nt" and identity["dynamic_load_checked"] is not True)):
+        raise RuntimeError("Native terminal preparation did not verify this target/provider ABI")
+    files = identity["files"]
+    if len(files) != 2 or {Path(item["path"]).name for item in files} != {"conpty.dll", "OpenConsole.exe"}:
+        raise RuntimeError("Native terminal preparation must report both native sidecars")
+    for item in files:
+        path = Path(item["path"])
+        if (path.resolve() != directory / path.name
+                or not re.fullmatch(r"[0-9a-f]{64}", item["sha256"])
+                or hashlib.sha256(path.read_bytes()).hexdigest() != item["sha256"]):
+            raise RuntimeError(f"Native terminal sidecar differs from the prepared provider: {path}")
+    return identity
 
 
 def terminal_installer_scope(root, base):
@@ -410,33 +539,356 @@ def terminal_installer_scope(root, base):
     return {"resolved": True, "fault_injection_required": bool(controls), "changed_control_inputs": controls}
 
 
+def windows_native_shells():
+    """Share the existing shell requirements before admission and at execution."""
+    if os.name != "nt":
+        return []
+    system_root = os.environ.get("SystemRoot")
+    legacy = Path(system_root) / "System32/WindowsPowerShell/v1.0/powershell.exe" if system_root else None
+    pwsh = shutil.which("pwsh.exe")
+    shells = [legacy, Path(pwsh) if pwsh else None]
+    missing = [name for name, path in zip(["Windows PowerShell", "PowerShell 7 (pwsh.exe)"], shells)
+               if path is None or not path.is_file()]
+    if missing:
+        raise RuntimeError("Windows native acceptance requires " + ", ".join(missing) + ". "
+                           "Add the existing PowerShell 7 directory to this process's PATH, or install it with "
+                           "`winget install --id Microsoft.PowerShell --exact --source winget`, "
+                           "then rerun the same acceptance command. Full acceptance remains required.")
+    return shells
+
+
 def validate_before_host_lease(names, root, output):
     """Reject invalid guard inputs early; execution still stages its own copy."""
+    if set(names) & {"guard-contract", "native-workspace"}:
+        shells = windows_native_shells()
+        if shells:
+            print("NATIVE_HOST_PREREQUISITES=" + json.dumps({
+                "windows_shells": list(map(str, shells)),
+                "stage": "before host queue; execution rechecks these paths",
+                "full_acceptance_required": True,
+            }), flush=True)
     if "guard-contract" not in names:
         return
     print("GUARD_STATIC_PREFLIGHT: validate protected pins, selection and release recipe before "
           "joining the host queue; no Docker/native field has started. Full guard remains required.", flush=True)
-    stage_profile_executor(root, execution_policy_ref(), "guard-contract",
-                           output / "guard-contract" / "prequeue-static-policy")
+    executor = stage_profile_executor(root, execution_policy_ref(), "guard-contract",
+                                      output / "guard-contract" / "prequeue-static-policy")
+    spec = importlib.util.spec_from_file_location("prequeue_native_inventory", executor)
+    guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    # These paths only construct argv. Tool preparation and actual execution
+    # remain inside the lease; this snapshot grants no completed-check credit.
+    pending = argparse.Namespace(executable=Path("not-prepared-nextest"),
+                                 source_receipt=Path("not-prepared-source.json"), options="{}")
+    fixtures, protocol, native = guard.fixture_inventory(root, output / "guard-contract" / "native", pending)
+    print("GUARD_NATIVE_INVENTORY=" + json.dumps({
+        "protocol": len(protocol), "native": len(native), "total": len(fixtures),
+        "stage": "before host queue; execution rebuilds and rechecks the same inventory",
+        "full_acceptance_required": True,
+    }), flush=True)
     print("GUARD_STATIC_PREFLIGHT: passed; execution will restage and revalidate the protected Git inputs.",
           flush=True)
 
 
+def git_for_windows_bash(path=None):
+    """Git for Windows' own Bash, located from the git on PATH and never WSL's.
+
+    A git hook runs with Git's mingw64/libexec/git-core first on PATH, three
+    levels below the bin/bash.exe of the same installation, so look in every
+    ancestor of the resolved git rather than its parent and grandparent only.
+    """
+    git = shutil.which("git", path=path)
+    if not git:
+        return None
+    for directory in Path(git).resolve().parents:
+        for candidate in (directory / "bash.exe", directory / "bin" / "bash.exe"):
+            if candidate.is_file():
+                return str(candidate)
+    return None
+
+
+def native_services_tool(root, output, execute):
+    """Resolve the existing service client before compilation, retaining its bytes."""
+    bash = git_for_windows_bash() if os.name == "nt" else shutil.which("bash")
+    if not bash:
+        raise RuntimeError("Git Bash is required for shared-service credential acceptance")
+    probe = '''import hashlib,json,subprocess,sys
+from pathlib import Path
+binary = Path(sys.argv[1]).resolve(strict=True)
+version = subprocess.check_output([str(binary), "--version"], stderr=subprocess.STDOUT,
+                                  text=True, timeout=5).strip()
+print(json.dumps({"executable": str(binary), "version": version,
+                  "sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}))
+'''
+    # Git for Windows can check shell helpers out as CRLF. Its Bash provides
+    # igncr; keep the original helper's location and normal Unix invocation.
+    arguments = [bash, *(["-o", "igncr"] if os.name == "nt" else []), "-ec",
+                 'source e2e/nexus-a2a/lib.sh; GRPCURL="$(grpcurl_bin)"; '
+                 '"$1" -c "$2" "$(native_path "$GRPCURL")"', "scode-services-tool",
+                 sys.executable.replace("\\", "/"), probe]
+    log = output / "000.log"
+    result = execute(arguments, root, log)
+    tool = json.loads(log.read_text(encoding="utf-8"))
+    return {"root": str(root.resolve()), "command": result, "tool": tool, "log": str(log)}
+
+
 def prepare_native_checks(names, root, output, execute):
-    """Install selected Windows terminal inputs before long native compilation."""
+    """Resolve selected native tools before long native compilation."""
     prepared = {}
-    if os.name == "nt" and "native-resize" in names:
+    if any(name in compiler_cache_profiles() for name in names):
+        run.prepared_compiler_cache = prepare_compiler_cache(output / "compiler-cache-tool")
+    if "native-services" in names:
+        print("NATIVE_SERVICE_TOOL_PREFLIGHT: resolving the existing grpcurl client and running "
+              "--version before compilation. A download or executable failure stops here; "
+              "both original service journeys remain required.", flush=True)
+        run.prepared_services_tool = native_services_tool(root, output / "native-service-tool", execute)
+    selected = [name for name in names if name in NATIVE_RUST_PTY_CHECKS]
+    if os.name == "nt" and selected:
         print("NATIVE_PREPARATION: installing the selected checksum-pinned Windows terminal host "
               "before compilation; original installer checks and terminal tests remain required.", flush=True)
-        prepared["native-resize"] = [prepare_windows_terminal(root, output / "native-resize", execute)]
+        first = selected[0]
+        directory = output / first
+        prepared[first] = [prepare_windows_terminal(root, directory, execute)]
+        verify_native_terminal(directory / "000.log", native_target_directory(root))
     return prepared
 
 
+def native_workspace_lint_arguments(root, base, scope):
+    """Keep prepared and direct workspace lint on one argument recipe."""
+    if scope["tests"] is not None:
+        arguments = ["--locked", *native_cli_test_package_args(root, base),
+                     "--features", "engine-acp/mailbox"]
+        for test in scope["tests"]:
+            arguments += ["--test", test]
+        return ["clippy", *arguments, "--", "-D", "warnings"]
+    targets = scope["targets"]
+    lint_targets = [*targets, "--examples", "--benches"] if targets else ["--all-targets"]
+    return ["clippy", "--workspace", *lint_targets, "--locked", "--features", "engine-acp/mailbox",
+            "--", "-D", "warnings"]
+
+
+def native_workspace_format(root, cargo, command):
+    """Keep cargo fmt --all's roots, path dependencies and editions in bounded argv."""
+    pending = [root / "rust/Cargo.toml"]
+    visited = set()
+    targets = {}
+    while pending:
+        manifest = pending.pop().resolve()
+        if manifest in visited:
+            continue
+        metadata_log = cargo("metadata", "--no-deps", "--format-version=1",
+                             "--manifest-path", str(manifest))
+        packages = json.loads(metadata_log.read_text(encoding="utf-8"))["packages"]
+        visited.update(Path(package["manifest_path"]).resolve() for package in packages)
+        for package in packages:
+            for target in package["targets"]:
+                path = str(Path(target["src_path"]).resolve())
+                edition = target["edition"]
+                if path in targets and targets[path] != edition:
+                    raise RuntimeError(f"Conflicting Rust editions for formatting target: {path}")
+                targets[path] = edition
+            for dependency in package["dependencies"]:
+                if dependency.get("path"):
+                    local = Path(dependency["path"]) / "Cargo.toml"
+                    if local.is_file() and local.resolve() not in visited:
+                        pending.append(local)
+    if not targets:
+        raise RuntimeError("No Cargo formatting targets found; formatting remains required")
+    formatter = os.environ.get("RUSTFMT") or shutil.which("rustfmt")
+    if not formatter:
+        raise RuntimeError("Native acceptance requires the active toolchain's rustfmt")
+
+    def command_units(arguments):
+        # CreateProcessW counts UTF-16 units including quoting and the final NUL.
+        return len(subprocess.list2cmdline(arguments).encode("utf-16-le")) // 2 + 1
+
+    batches = []
+    for edition in sorted(set(targets.values())):
+        prefix = [formatter, "--edition", edition, "--check"]
+        batch = prefix.copy()
+        for path in sorted(path for path, selected in targets.items() if selected == edition):
+            if command_units([*prefix, path]) > 24_000:
+                raise RuntimeError(f"Formatting target exceeds the native command budget: {path}")
+            if command_units([*batch, path]) > 24_000:
+                batches.append(batch)
+                batch = prefix.copy()
+            batch.append(path)
+        batches.append(batch)
+    print("NATIVE_FORMAT_SCOPE=" + json.dumps({
+        "cargo_target_roots": len(targets), "manifests": len(visited), "batches": len(batches),
+        "max_command_utf16_units": max(map(command_units, batches)),
+        "scope": "All Cargo targets and recursive local path dependencies; normal module/config discovery.",
+    }), flush=True)
+    for arguments in batches:
+        command(*arguments, cwd=root / "rust")
+
+
+def native_workspace_lint(root, output, base, cargo, command):
+    """Run the original lint prefix; a pass alone never completes workspace acceptance."""
+    windows_native_shells()
+    native_workspace_format(root, cargo, command)
+    tests = changed_cli_test_targets(root, base)
+    scope = {"tests": tests, "targets": None}
+    (output / "test-scope.json").write_text(json.dumps({
+        "mode": "changed-cli-targets" if tests is not None else "full-workspace", "targets": tests,
+    }, indent=2))
+    if tests is not None:
+        print("Linting selected CLI targets with warnings denied before compiling/running their tests.", flush=True)
+    else:
+        command(sys.executable, "scripts/generate_cache_metrics.py", "--check")
+        command(sys.executable, "scripts/check_cache_usage_fixtures.py")
+        metadata_log = cargo("metadata", "--no-deps", "--locked", "--format-version=1")
+        targets, selection = grouped_workspace_test_targets(root, json.loads(metadata_log.read_text(encoding="utf-8")))
+        scope["targets"] = targets
+        selection["library_and_binary_unit_harnesses_selected"] = not bool(targets)
+        (output / "test-scope.json").write_text(json.dumps(selection, indent=2))
+        print("Native workspace target selection: " + json.dumps(selection), flush=True)
+        print("Workspace lint with warnings denied uses the validated test groups plus library/bin "
+              "targets, examples and benches before long builds and PTY execution. "
+              "The integrated queue additionally checks all features; QUEUE_CLIPPY_SCOPE reports its target inventory.", flush=True)
+        if targets:
+            print("NATIVE_TEST_LAYER: every selected integration/PTY target remains required; legacy library/bin "
+                  "unit harnesses are not executed. Queue all-feature lint and workspace doctests remain.", flush=True)
+        else:
+            print("NATIVE_TEST_LAYER: older source without committed groups retains Cargo's default full suite, "
+                  "including legacy units and original disabled/feature-gated target exclusions.", flush=True)
+    cargo(*native_workspace_lint_arguments(root, base, scope))
+    return scope
+
+
+def workspace_preparation_identity(root, output, base):
+    """Bind in-process preparation to the same clean source, output and executor."""
+    try:
+        refs = run.execution_refs
+    except AttributeError:
+        refs = None
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root).decode().strip()
+    dirty = subprocess.check_output(["git", "status", "--porcelain"], cwd=root)
+    if dirty:
+        raise RuntimeError("Workspace lint preparation requires the same clean source; unfinished tests remain required")
+    return {"root": str(root.resolve()), "output": str(output.resolve()), "base": base,
+            "head": head, "execution_refs": refs, "target": str(native_target_directory(root))}
+
+
+def prepare_native_workspace_lint(root, output, base, execute):
+    """Prepare only real lint commands before the contract matrix, under the host lease."""
+    directory = output / "native-workspace"
+    run.workspace_lint_request = workspace_preparation_identity(root, directory, base)
+    print("NATIVE_LINT_PREPARATION: execute the selected workspace lint before guard-contract. "
+          "The later workspace profile consumes these original logs once; native tests and the full guard remain required.", flush=True)
+    try:
+        return run("native-workspace", root, directory, base, execute)
+    except RuntimeError as error:
+        raise RuntimeError("Early native workspace lint failed before guard-contract started. "
+                           f"Workspace acceptance remains incomplete; retain these logs and repair the reported error: {error}") from error
+    finally:
+        del run.workspace_lint_request
+
+
+def consume_workspace_lint(preparation, root, output, base, existing):
+    """Refuse stale/tampered preparation; it is not a completed signed profile."""
+    if preparation["identity"] != workspace_preparation_identity(root, output, base):
+        raise RuntimeError("Workspace lint preparation belongs to another source, output, target or executor; "
+                           "run the supported check with fresh output and preserve the original evidence")
+    commands, scope = preparation["commands"], preparation["scope"]
+    if commands[:len(existing)] != existing or scope["tests"] != changed_cli_test_targets(root, base):
+        raise RuntimeError("Workspace lint preparation differs from this provider or selected test scope")
+    for index, entry in enumerate(commands):
+        log = output / f"{index:03d}.log"
+        receipt = log.with_suffix(".command.json")
+        if (entry["exit_code"] != 0 or json.loads(receipt.read_text()) != entry
+                or hashlib.sha256(log.read_bytes()).hexdigest() != entry["log_sha256"]):
+            raise RuntimeError(f"Workspace lint preparation evidence changed: {log}; unfinished tests remain required")
+    lint = commands[-1]["command"]
+    if Path(lint[0]).stem.lower() != "cargo" or lint[1:] != native_workspace_lint_arguments(root, base, scope):
+        raise RuntimeError("Prepared workspace lint did not use the current selected arguments with warnings denied")
+    print("NATIVE_LINT_PREPARATION: verified and consumed the original lint commands; "
+          "running all remaining workspace commands now.", flush=True)
+    return scope, commands
+
+
+def native_compiler_context(root, binary, output, command):
+    """Use the same connected context journey for source and release artifacts."""
+    if compiler_context_driver_present(root):
+        command(sys.executable, "e2e/compiler-context/run.py", "--engine", str(binary),
+                "--directory", str(output / "compiler-context"))
+    else:
+        print("This historical source predates the host-context compiler driver; "
+              "its existing native checks remain required.", flush=True)
+
+
+def native_release_journeys(root, binary, output, base, cargo, command, env):
+    """Judge the actual optimized artifact without compiling another CLI for its driver."""
+    import tomllib
+
+    env["SCODE_TEST_BIN"] = str(binary)
+    manifest = root / "rust/crates/scode-benchmark-drivers/Cargo.toml"
+    targets = tomllib.loads(manifest.read_text(encoding="utf-8")).get("test", []) if manifest.is_file() else []
+    declared = [target for target in targets if target.get("name") == "release_stream_capture"]
+    if declared:
+        if (len(declared) != 1 or declared[0].get("test") is not False
+                or declared[0].get("path") != "../rusty-sudocode-cli/tests/pty_model_stream_close.rs"
+                or declared[0].get("required-features")):
+            raise RuntimeError("Release driver must use the original stream/capture workflow without feature exclusions")
+        arguments = ["-p", "scode-benchmark-drivers", "--test", "release_stream_capture"]
+        print("RELEASE_TEST_DRIVER: standalone original stream/capture workflow; "
+              "SCODE_TEST_BIN launches the copied optimized artifact. No unused debug CLI build.", flush=True)
+    else:
+        arguments = [*native_cli_test_package_args(root, base), "--features", "engine-acp/mailbox",
+                     "--test", "pty_model_stream_close"]
+        print("RELEASE_TEST_DRIVER: legacy source retains its original native CLI test target.", flush=True)
+    cargo("test", "--locked", *arguments, "raw_stream_capture_keeps_streaming_and_resume_responsive",
+          "--", "--exact", "--nocapture")
+    with stable_performance_power(output):
+        command(sys.executable, "e2e/startup/run.py", "--bin", str(binary), "--budget-ms", "100",
+                "--report", str(output / "startup.json"))
+    native_compiler_context(root, binary, output, command)
+
+
+def native_compiler_run(name, root, output, base, execute):
+    """Keep one finite server around the original profile, including failures."""
+    selected = execute
+
+    def command(argv, cwd, log, env=None):
+        return selected(argv, cwd, log, env)
+
+    # Re-enter the original dispatcher with a scoped callback. Keeping this
+    # branch inside the native cases preserves unrelated profile fingerprints.
+    command.compiler_cache_scope = True
+    try:
+        request = run.workspace_lint_request
+    except AttributeError:
+        request = None
+    try:
+        prepared = run.prepared_compiler_cache
+    except AttributeError:
+        prepared = None
+    if request is not None or prepared is None:
+        return run(name, root, output, base, command)
+    module, tool = prepare_compiler_cache(output / "compiler-cache")
+    if tool is None:
+        return run(name, root, output, base, command)
+    print("COMPILER_CACHE: pinned local objects, 2 GiB maximum; unchanged Cargo output layout and original "
+          "source/features/environment keys. Explicit user wrappers/configuration remain authoritative; "
+          "busy storage adds no wait. This is not a source-freshness attestation.", flush=True)
+    with module.session(tool, output / "compiler-cache", execute) as active:
+        selected = active.execute
+        return run(name, root, output, base, command)
+
+
 def run(name, root, output, base, execute):
+    if name in {"native-workspace", "native-resize", "native-release", "native-services",
+                "native-context", "native-cohost", "native-examples"}:
+        try:
+            cached = execute.compiler_cache_scope
+        except AttributeError:
+            cached = False
+        if not cached:
+            return native_compiler_run(name, root, output, base, execute)
     output.mkdir(parents=True, exist_ok=True)
     results = []
     rust = root / "rust"
-    target = Path(os.environ.get("CARGO_TARGET_DIR", rust / "target")).resolve()
+    target = native_target_directory(root)
     suffix = ".exe" if os.name == "nt" else ""
     env = {"SCODE_TEST_BACKEND": "mock", "CARGO_TARGET_DIR": str(target)}
 
@@ -451,6 +903,23 @@ def run(name, root, output, base, execute):
         return command(str(nextest_binary(output)), "nextest", "run",
                        *nextest_options(output), *args, cwd=rust)
 
+    if name in {"native-workspace", "native-resize", "native-services"}:
+        print("NATIVE_TOOL_PREFLIGHT: verify the checksum-pinned nextest archive and executable "
+              "before compilation; all original tests remain required.", flush=True)
+        nextest_binary(output)
+
+    if os.name == "nt" and name in NATIVE_RUST_PTY_CHECKS:
+        try:
+            prepared = run.prepared_native.get(name)
+        except AttributeError:
+            prepared = None
+        if prepared:
+            # These are this invocation's actual early preparation commands.
+            if len(prepared) != 1 or prepared[0]["command"] != windows_terminal_command(root):
+                raise RuntimeError("Native terminal preparation differs from this profile's target/provider")
+            verify_native_terminal(output / "000.log", target)
+            results.extend(prepared)
+
     if name == "preflight":
         command(sys.executable, ".github/scripts/check_doc_source_of_truth.py")
         entry = stage_preflight_executor(root, execution_policy_ref(), output / "history-policy")
@@ -458,7 +927,8 @@ def run(name, root, output, base, execute):
         command(sys.executable, str(entry), base, "HEAD")
     elif name == "guard-contract":
         print("Local contract validation: full private Docker matrix, with Git/signature checks before Cargo; "
-              "then author-host native recovery, nextest, release, grouping and example guards. "
+              "independent author-host native recovery, nextest, release, grouping and example guards overlap "
+              "after the original Docker/tool preflight. Both full results are required. "
               "No product build or benchmark lease.", flush=True)
         if not shutil.which("docker"):
             raise RuntimeError("Contract validation requires local Docker. Install/start Docker Desktop, "
@@ -474,12 +944,7 @@ def run(name, root, output, base, execute):
                                f"guard log above. Native smoke and matrix have not started: {error}") from error
         policy_ref = execution_policy_ref()
         entry = stage_profile_executor(root, policy_ref, name, output / "native-guard-policy")
-        contract_container(root, output, command)
-        command(sys.executable, str(entry), "--repository", str(root),
-                "--output", str(output / "native-guard"),
-                "--executable", str(nextest_binary(output)),
-                "--source-receipt", str(output / "nextest-source.json"),
-                "--options", json.dumps(nextest_options(output)))
+        parallel_contract_guards(root, output, entry, command, results)
     elif name == "native-sdk":
         sdk = root / "sdk/typescript"
         command("node", "--version", cwd=sdk)
@@ -487,44 +952,32 @@ def run(name, root, output, base, execute):
         command("npm", "test", cwd=sdk)
         command("npm", "run", "pack:runtime", cwd=sdk)
     elif name == "native-workspace":
-        if os.name == "nt" and not shutil.which("pwsh.exe"):
-            raise RuntimeError("Windows native acceptance requires PowerShell 7 (pwsh.exe) on PATH. "
-                               "Add your existing PowerShell 7 directory to PATH, or install it with "
-                               "`winget install --id Microsoft.PowerShell --exact --source winget`, "
-                               "then rerun the same acceptance command. No workspace compilation started.")
-        cargo("fmt", "--all", "--check")
-        tests = changed_cli_test_targets(root, base)
-        (output / "test-scope.json").write_text(json.dumps({
-            "mode": "changed-cli-targets" if tests is not None else "full-workspace",
-            "targets": tests,
-        }, indent=2))
+        try:
+            request = run.workspace_lint_request
+        except AttributeError:
+            request = None
+        try:
+            preparation = run.prepared_workspace
+        except AttributeError:
+            preparation = None
+        if preparation is not None and request is None:
+            scope, original = consume_workspace_lint(preparation, root, output, base, results)
+            results[:] = original
+            del run.prepared_workspace
+        else:
+            scope = native_workspace_lint(root, output, base, cargo, command)
+        if request is not None:
+            if request != workspace_preparation_identity(root, output, base):
+                raise RuntimeError("Workspace lint source changed during preparation")
+            return {"identity": request, "commands": results, "scope": scope}
+        tests = scope["tests"]
         if tests is not None:
             arguments = ["--locked", *native_cli_test_package_args(root, base), "--features", "engine-acp/mailbox"]
             for test in tests:
                 arguments += ["--test", test]
-            print("Linting selected CLI targets with warnings denied before compiling/running their tests.", flush=True)
-            cargo("clippy", *arguments, "--", "-D", "warnings")
             native_tests(*arguments)
         else:
-            command(sys.executable, "scripts/generate_cache_metrics.py", "--check")
-            command(sys.executable, "scripts/check_cache_usage_fixtures.py")
-            metadata_log = cargo("metadata", "--no-deps", "--locked", "--format-version=1")
-            targets, selection = grouped_workspace_test_targets(root, json.loads(metadata_log.read_text(encoding="utf-8")))
-            selection["library_and_binary_unit_harnesses_selected"] = not bool(targets)
-            (output / "test-scope.json").write_text(json.dumps(selection, indent=2))
-            print("Native workspace target selection: " + json.dumps(selection), flush=True)
-            print("Workspace lint with warnings denied uses the validated test groups plus library/bin "
-                  "targets, examples and benches before long builds and PTY execution. "
-                  "The integrated queue additionally checks all features; QUEUE_CLIPPY_SCOPE reports its target inventory.", flush=True)
-            if targets:
-                print("NATIVE_TEST_LAYER: every selected integration/PTY target remains required; legacy library/bin "
-                      "unit harnesses are not executed. Queue all-feature lint and workspace doctests remain.", flush=True)
-            else:
-                print("NATIVE_TEST_LAYER: older source without committed groups retains Cargo's default full suite, "
-                      "including legacy units and original disabled/feature-gated target exclusions.", flush=True)
-            lint_targets = [*targets, "--examples", "--benches"] if targets else ["--all-targets"]
-            cargo("clippy", "--workspace", *lint_targets, "--locked", "--features", "engine-acp/mailbox",
-                  "--", "-D", "warnings")
+            targets = scope["targets"]
             command(sys.executable, "e2e/build-metadata/run.py",
                     extra={"BUILD_METADATA_EVIDENCE": str(output / "build-metadata")})
             cargo("test", "--locked", "--manifest-path", "vendor/codex-mermaid/Cargo.toml", "--target-dir", str(target))
@@ -546,15 +999,10 @@ def run(name, root, output, base, execute):
         print("WINDOWS_TERMINAL_INSTALLER_SCOPE=" + json.dumps(installer_scope), flush=True)
         if os.name == "nt":
             terminal = Path.home() / ".cache/sudocode-terminal-host"
-            try:
-                prepared = run.prepared_native.get(name)
-            except AttributeError:
-                prepared = None
-            if prepared:
-                # These are actual commands from this invocation, not a cached
-                # successful profile. Append them to the normal signed receipt.
-                results.extend(prepared)
-            else:
+            # The author/CI dispatcher prepares every selected Rust PTY
+            # profile. Direct resize guard fixtures retain their existing
+            # controlled installer boundary and command inventory.
+            if not prepared:
                 results.append(prepare_windows_terminal(root, output, execute))
             if installer_scope["fault_injection_required"]:
                 command(sys.executable, "e2e/terminal-resize/check_windows_setup.py", str(terminal / "host.zip"))
@@ -578,23 +1026,33 @@ def run(name, root, output, base, execute):
         cargo("build", "--release", "--locked", "-p", "rusty-sudocode-cli", "--bin", "scode")
         binary = output / ("scode" + suffix)
         shutil.copy2(target / "release" / ("scode" + suffix), binary)
-        env["SCODE_TEST_BIN"] = str(binary)
-        # Reuse the native workspace's test graph. Only the driver is debug;
-        # SCODE_TEST_BIN still launches the copied normal release executable.
-        print("Release acceptance: the native test driver launches the copied release scode; "
-              "reusing workspace test artifacts instead of rebuilding release dev-dependencies.", flush=True)
-        cargo("test", "--locked", *native_cli_test_package_args(root, base), "--features", "engine-acp/mailbox", "--test", "pty_model_stream_close",
-              "raw_stream_capture_keeps_streaming_and_resume_responsive", "--", "--exact", "--nocapture")
-        with stable_performance_power(output):
-            command(sys.executable, "e2e/startup/run.py", "--bin", str(binary), "--budget-ms", "100",
-                    "--report", str(output / "startup.json"))
-        if compiler_context_driver_present(root):
-            command(sys.executable, "e2e/compiler-context/run.py", "--engine", str(binary),
-                    "--directory", str(output / "compiler-context"))
-        else:
-            print("This historical source predates the host-context compiler driver; "
-                  "its existing native release checks remain required.", flush=True)
+        native_release_journeys(root, binary, output, base, cargo, command, env)
+    elif name == "native-context":
+        print("NATIVE_CONTEXT_SCOPE: connected compiler-context acceptance uses the current workspace "
+              "dev/mailbox binary. Optimized stream/resume,100ms startup and compiler context are "
+              "mandatory on every newly built release artifact before packaging/publication. "
+              "Ordinary source acceptance can miss optimization-specific regressions until release.", flush=True)
+        cargo("test", "--no-run", "--locked", *native_cli_test_package_args(root, base),
+              "--features", "engine-acp/mailbox", "--test", "pty_model_stream_close")
+        native_compiler_context(root, target / "debug" / ("scode" + suffix), output, command)
     elif name == "native-services":
+        try:
+            preparation = run.prepared_services_tool
+        except AttributeError:
+            preparation = None
+        if preparation is None:
+            preparation = native_services_tool(root, output / "service-tool", execute)
+        if preparation["root"] != str(root.resolve()):
+            raise RuntimeError("Prepared service client belongs to a different source directory")
+        tool = preparation["tool"]
+        grpcurl = Path(tool["executable"])
+        if hashlib.sha256(grpcurl.read_bytes()).hexdigest() != tool["sha256"]:
+            raise RuntimeError("Prepared grpcurl bytes changed; repeat native tool preparation")
+        results.append(preparation["command"])
+        # The receipt lists the probe with this profile's commands, and resume
+        # verifies a profile's logs inside its own directory. Keep the probe's
+        # original bytes there, at its result index.
+        (output / f"{len(results) - 1:03d}.log").write_bytes(Path(preparation["log"]).read_bytes())
         # Cargo's test graph unifies dev-dependency features. A normal build
         # after workspace tests recompiles the CLI and its shared dependencies.
         # Keep Cargo's freshness check, without executing the driver twice.
@@ -606,28 +1064,13 @@ def run(name, root, output, base, execute):
         binary = target / "debug" / ("scode" + suffix)
         command(sys.executable, "e2e/shared-services/run.py", "--scode", str(binary),
                 "--artifacts", str(output / "services"))
-        # The existing harness resolves the pinned native grpcurl for each OS.
-        bash = shutil.which("bash")
-        if not bash:
-            raise RuntimeError("Git Bash is required for shared-service credential acceptance")
-        command(bash, "-c", 'source e2e/nexus-a2a/lib.sh; GRPCURL="$(grpcurl_bin)"; '
-                '"$3" e2e/shared-services/existing_box.py --scode "$1" --grpcurl "$(native_path "$GRPCURL")" --artifacts "$2"',
-                "scode-services", str(binary), str(output / "existing-box"), sys.executable.replace("\\", "/"))
+        command(sys.executable, "e2e/shared-services/existing_box.py", "--scode", str(binary),
+                "--grpcurl", str(grpcurl), "--artifacts", str(output / "existing-box"))
     elif name == "native-cohost":
         # raft-proto rejects protoc >=4. Pin the same tool on macOS/Windows as
         # the release workflow, and leave the developer's global PATH intact.
-        if platform.system() in {"Windows", "Darwin"}:
-            architecture = "aarch_64" if platform.machine().lower() == "arm64" else "x86_64"
-            archive_name = "win64" if os.name == "nt" else f"osx-{architecture}"
-            folder = Path.home() / ".cache/sudocode-protoc-3.20.2" / archive_name
-            executable = folder / "bin" / ("protoc" + suffix)
-            if not executable.exists():
-                folder.mkdir(parents=True, exist_ok=True)
-                archive = folder / "protoc.zip"
-                urllib.request.urlretrieve(f"https://github.com/protocolbuffers/protobuf/releases/download/v3.20.2/protoc-3.20.2-{archive_name}.zip", archive)
-                with zipfile.ZipFile(archive) as stream:
-                    stream.extractall(folder)
-                executable.chmod(0o755)
+        executable = cohost_protoc()
+        if executable is not None:
             env["PROTOC"] = str(executable)
         print("Native cohost acceptance uses the workspace dev graph with daemon, model and egress features. "
               "Optimized builds and platform size budgets run on nexusd-cohost release tags.", flush=True)
@@ -680,36 +1123,59 @@ def native_guard_files():
     """Bind external tool bytes through the existing executable fingerprint format."""
     return {
         **preflight_guard_files(),
+        "e2e/local-acceptance/nextest_failure_stop.py": "f93bab9b27af2513fb7a3d0e02e52c321494c047b67d525432d61f0bcbf20c3d",
+        "e2e/local-acceptance/compiler-objects.Cargo.toml": "03837bb466ab1efb3445df6c8f320676e5e88230d3b00bbdc62b3e150269da02",
+        "e2e/local-acceptance/compiler-objects.Cargo.lock": "c88ac7c8fa05c6a2779bc8a9d3399b903807914ef87bc3172ec3d1e9a39c0755",
+        "e2e/local-acceptance/compiler_objects_acceptance.py": "932e5540d1504ce9e0f4cbc56ec09087b3628d0c2dfe6dc06c3d5db019047b73",
+        ".github/local-acceptance/compiler_cache.py": "70798375283ff9cf21ad7cca72badb9daaeefba80e60d400ea5dd24932a87b6c",
+        "e2e/nexus-a2a/lib.sh": "93afc06508571b4a4b70615ec3f639e59b486d5c94f696b11f728d90f0d34662",
+        "e2e/local-acceptance/github_asset_credentials.py": "c448a1ddaa1b38890092251ab8a2e6a47b654fae89a12f0fefca174b41f58a4d",
+        ".github/local-acceptance/prepare_tools.py": "de97e4ded288d9b5f6eb5df668663f9628dcf58f5ab15046ac1146ac2b6ae2fb",
+        ".github/actions/release-artifact/action.yml": "7e7739f00a01541af7f51be3cf403639e8a3d7cc58a19c766577beb904e6eefa",
+        ".github/actions/release-artifact/msvc.ps1": "d2f1f373582b2dfaced39e5661dce1beb15e0a7086f552cb2ed4762196a4d447",
+        ".github/scripts/release_artifact_acceptance.py": "aab9028c35ebed14bcddc18cadb7385e328395617ff478ed4ccd53f810ac01e0",
+        ".github/workflows/release.yml": "15e49f5e939a0da2799a136db79ca3690dfc531ed5f8beb5027d7fd577a8e300",
+        "e2e/local-acceptance/release_artifact_acceptance.py": "2566e98db948594841380607640cceed6d350639e624e012af838848fe1f2cf3",
+        "rust/crates/rusty-sudocode-cli/build.rs": "6220e21b120f2b38e91f707b902f5e46a455aceb2263e092bbeb16bb4eeb6baa",
+        ".github/scripts/ci_input_scope.py": "ff9ef6f537d9360e35d34d4631b9b814548608caa79a56f35eee6aef2882d062",
+        ".github/workflows/rust-ci.yml": "ae1265f67729d74e9cbd3091b1776c0046d23cccf7bf6efef17311781ddcf468",
+        "e2e/terminal-resize/setup_windows.py": "f10420a57c46d3c673c8120316a5a5dc4cc1a234cbbac94c96831fb85ee4bf4e",
         ".github/actions/vfs-search-cache/action.yml": "b1ea2bc54f370d257aac898ce38a139d9e4f84b68c12455f0398e6f665184e39",
         ".github/local-acceptance/cache_layout.py": "a05dddec002f81abe0b3e928bf9ff6bf435bb693fb977ec9982e19acb3cca5a2",
-        ".github/local-acceptance/cross_platform.py": "27d365bbf47f0bea0095f8f0a308e80849eebd62ce8f4d1cee990966f4ab6268",
-        ".github/local-acceptance/gate.py": "f89e0f15ca412956b2a32e86644acf351e6784a437d42a3faefb35b3886bd96a",
-        ".github/local-acceptance/native_guard.py": "7675fb05cd14fc9253ab0259741ded184cb3400c746150fcc6372c2f262c489e",
-        ".github/local-acceptance/nextest_guard.py": "d75834fbb3632c9d75ef6fba5355c63dded13e5c259c234b8ba5ada725fbbb84",
-        ".github/local-acceptance/publish.py": "1677269fafaf755cc5df3da7ced837fc7050a62d5c8bd610c3af36bfc8f3ab28",
-        ".github/scripts/local_acceptance.py": "ed99a507cb25b20784a22a6c10dfc321763bf2b2934d0d30c57c4bb44d26869a",
-        ".github/scripts/vfs_search_cache.py": "7bc2ca0b1dcae653e534f810842824d176f4ad9bc1c5eaec0f60b4b5dbda94b6",
-        ".github/workflows/ci-dependency-cache.yml": "9e7626539640a935a38100ce187a6fcb073780e57e37821550e5d713e0312cb4",
-        ".github/workflows/local-acceptance-publish.yml": "d838cd0c36f42a9485102e31384ea5101f980b5f64a3d4229b74d97f34ff0a1a",
-        ".github/workflows/local-acceptance.yml": "2053834f3090092c2096f9903b05ddcdd97422d369ce1e89c60fb55f95b67f01",
-        "e2e/local-acceptance/carryover_acceptance.py": "3249cb47c0dc416c915f3080d27e42184d58566a80ab58433ee03e066ed1aab9",
-        "e2e/local-acceptance/cohost_acceptance.py": "6c673492ed988566fd7e8ff7686ea5d5c6e199fe374fae258a3bfd21315d6d81",
-        "e2e/local-acceptance/dependency_scope_acceptance.py": "a5942d3505a031ec0f816d2f009c642a6c4c661015fbc87d54c161c97c478ea7",
+        ".github/local-acceptance/cross_platform.py": "0293d33054ba9a251e151a626a4c5dff18b7380201ad1da01ba8dfd1056deb4e",
+        ".github/local-acceptance/gate.py": "d7630a0956482fd93ab45c8b27e8371241f98c5ec64b15f339d39080a87fe412",
+        ".github/local-acceptance/native_guard.py": "18b1af6f7b49753d41f9b9551168d1d55d530d5843cb426e33f0d8ebd4d8a726",
+        "e2e/local-acceptance/parallel_guards_acceptance.py": "82d58151cae51702e0602852233c730acf6dfa87adcddd8f8fb2da47085afbb6",
+        ".github/local-acceptance/parallel_guard.py": "c13f6bcd37333d6f09fe7076530764b5aa668e2ef95bc26fb26fd5adab32c1b2",
+        ".github/local-acceptance/nextest_guard.py": "27a0b28c7e09a465f068d1e816fc5cbb5c9f8c9f915dd9065053cf64bdc72c61",
+        ".github/local-acceptance/publish.py": "c35807caae9dd5ec1aea1f7af15d6201a9e1df99e50b5d9a771a774e6e3e925d",
+        ".github/scripts/local_acceptance.py": "188605d39e922b7c14da9d2c747e8323563e336c86ff44439898802fea69553e",
+        ".github/scripts/vfs_search_cache.py": "410727c5e215727b688e536dc932e86f65ecb661924c88a2cb23705ccd2fcd0a",
+        ".github/workflows/ci-dependency-cache.yml": "2f10d4348f5935d91cdd3d1f0159b8782def1c0a5f3e6d21222688ff8b28b92e",
+        ".github/workflows/local-acceptance-publish.yml": "f787bb8ed1c1e2da68d25d3e2e2c3a9c7d83639c474b4f5388f02c31c1983194",
+        ".github/workflows/local-acceptance.yml": "778fd837986163865db373e5f483ca5a19867a697d1e24faa044e9f1ebff57d5",
+        "e2e/local-acceptance/carryover_acceptance.py": "2845304e382b512b7ab775f50e27a80d765c41eadb240aa7260ed2dfccdb1767",
+        "e2e/local-acceptance/cohost_acceptance.py": "39cd3a272fdcc7aab3d1434911238924edd208fd247db80ae7cb90e6abb80dc0",
+        "e2e/local-acceptance/contract_reads_acceptance.py": "c40da37df440cbad3db58907c488673578b4fe9caab31b4919d2eff30eaf8a37",
+        "e2e/local-acceptance/dependency_scope_acceptance.py": "e4fe8a3242980ff73b8a321affa83dffb7257c36a75b0f3359b9381815c81dde",
         "e2e/local-acceptance/docker_health_acceptance.py": "2d03be855f74aeeabe04db9fd2aceccaf2b68936eb6e7d5c2e212e100397e99a",
         "e2e/local-acceptance/examples_acceptance.py": "0c681b8cde0f60c773cfb0eee82f6b0262dd3f7f79d437591cca0daaaae7f581",
-        "e2e/local-acceptance/grouped_targets_acceptance.py": "a060ae86954e8ad5ff4507551b3adc83346f335fff9421c31ddf0f38f1ed801d",
-        "e2e/local-acceptance/host_lease_acceptance.py": "8b5914b541f2cdcc1eb1fe9671a4642c42b5e80bf61cc10bceb935468ea2628e",
+        "e2e/local-acceptance/grouped_targets_acceptance.py": "e6cce07c074efcc1a62293fbfc13aa0581f41114e751a7103f7186046c0de320",
+        "e2e/local-acceptance/host_lease_acceptance.py": "6b5f2f0cc9c8653f33ea4d2f43b403ac8e77aaffdb84bccc42782713c6940656",
+        "e2e/local-acceptance/inherited_lease_acceptance.py": "cd984f8945d635f0ca7d70f6e0435f84bfb919ab466dc5fc24ca70d98e2d8857",
         "e2e/local-acceptance/native.py": "cbc0c624b225a7ccd35139f677b337081f8c770747945b2133a32d036fcad552",
-        "e2e/local-acceptance/native_cache_acceptance.py": "f4ef0c2f720313b51e97f292d6625560771c5c01963415ccea4642778bbfa59b",
-        "e2e/local-acceptance/native_lint_acceptance.py": "57144d094da8b4fbf3b4d03e495fcfad8758af94b373353d3ea64267a9eb6835",
-        "e2e/local-acceptance/policy_guard_acceptance.py": "fadb194ff6645e79a398528c756766e5cb203672a5fd490058d1eeb1ffaf098b",
+        "e2e/local-acceptance/native_cache_acceptance.py": "378a8fde4d2d3f9f3c04a690aa7bfa226300a67a6584f9f11860f63905a8958f",
+        "e2e/local-acceptance/native_lint_acceptance.py": "4df1f1dd8855d260bba9305cffe34bb9e48652fef03d673bcfd2388d4c4c10e0",
+        "e2e/local-acceptance/parallel_acceptance.py": "5cb522ab539da4437b075555d711c26a572017dbad5ea8f255e4014dbb5a07a5",
+        "e2e/local-acceptance/policy_guard_acceptance.py": "8402735937f6ecc5309db283de3dcf11d61e388bd3d20ff04b501445e9e2665d",
         "e2e/local-acceptance/power_acceptance.py": "47344bcd5a9d4910d091355629f19f3f8263ec40aa806740fba26354b7d1b945",
-        "e2e/local-acceptance/profile_compat_acceptance.py": "6be8ada26b111c586a7acd7a028c0ae14a89c2b4bfe7b65cba4ff566c2955542",
-        "e2e/local-acceptance/publication_acceptance.py": "209ca63435e8e42d2c15d90f0f3c4f93fa17f0e74ca615e7b0eecf9746f05120",
-        "e2e/local-acceptance/release_acceptance.py": "b1f286302ae76c961855efacae4fd4772771e55afb93980eb4e2c8fca511dc78",
+        "e2e/local-acceptance/profile_compat_acceptance.py": "c85423b23353ac6359e42fe648b2148c6dc68299462b1b92576cf2b7575c36be",
+        "e2e/local-acceptance/publication_acceptance.py": "e45db30c079925d8e193d4aea2fe28f10773e6c54922ede15f405b1c9fb97aae",
+        "e2e/local-acceptance/release_acceptance.py": "761d53538601b59832c17ad1b71d9691ddb4c83baf1ca8c09128df0bea78d309",
+        "e2e/local-acceptance/resource_scheduling_acceptance.py": "cc1ff8e34a12ebcac284330497a26c4ea5af336cd208e1ab2a8531e83180eeb0",
         "e2e/local-acceptance/resume_acceptance.py": "e5f80815740f65075ffd74894b5f5eadfd51e804576c38bbef64730004ffedd5",
-        "e2e/local-acceptance/run.py": "2e5eb115d6c3cbe8135ffd5fe94ccf31e18a8d74b3c4919845f8012ade433790",
-        "e2e/local-acceptance/vfs_search_cache_acceptance.py": "fcfa9fc3aaebfa3d5cbb23dedab803f26671f13e58d3d51e1db994640bff6786",
+        "e2e/local-acceptance/run.py": "453b4bca68e242e4635490e97e45dbb0124195b78c43c2e0a71ac5f4fa24cd66",
+        "e2e/local-acceptance/vfs_search_cache_acceptance.py": "2b6dbee011188630ea87e07bdc9e988934cefbd9f85df5aa8d588bf08091b444",
         "e2e/startup/reference.rs": "327e5a6fadd9dc707d8bbbd6268ecaa8f27df4945029a6cb51c41b9fc8162578",
         "e2e/startup/run.py": "4fb4ac6b52331b8278459c18f54355bf8f8209d1ea0e87bca01a54c0ba3f77e4",
     }
@@ -752,7 +1218,7 @@ def stage_profile_executor(root, policy_ref, name, policy_root):
     selection = {key: policy[key] for key in ["version", "repository", "checks"]}
     data = json.dumps(selection, sort_keys=True, separators=(",", ":")).encode()
     actual_scope = hashlib.sha256(data).hexdigest()
-    if actual_scope != "6353d4b13ab2a119e502dc0748a8b01479860223027b17bcb44cc82ea3619f54":
+    if actual_scope != "0c1cb7ce5f5b521161c767176fdbfb2074c52e71bcdc03d53094e8a49c9ec1cf":
         raise RuntimeError(f"Native grouping scope policy changed: SHA256 {actual_scope}. "
                            "Update the selection digest in .github/local-acceptance/checks.py stage_profile_executor, "
                            "then rerun contract-update through the installed hook. No grouping guard has started.")
@@ -765,9 +1231,12 @@ def stage_profile_executor(root, policy_ref, name, policy_root):
     helper = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(helper)
     helper.ROOT = root
-    expected = "7bf79728e2ec8d1115fb357ead698f0b24ab9bbb8bda6c3972fce89d188bafbf"
-    if helper.reachable_profile_commands_hashes(policy_ref, ["native-release"])["native-release"] != expected:
-        raise RuntimeError("Native release guard recipe changed; update its protected execution pin")
+    expected = {'native-release': '91a0c3502c2006d5de4fa18df1cac4f8fc1e502ea4505b1972d7edc1543fc8a9', 'native-context': '0f16d4130ec57729a848a57728a02b4162d8bb40c69989bb81b1ce4f24a40520'}
+    observed = helper.reachable_profile_commands_hashes(policy_ref, list(expected))
+    for name, digest in expected.items():
+        if observed[name] != digest:
+            label = "Native release" if name == "native-release" else "Native compiler-context"
+            raise RuntimeError(f"{label} guard recipe changed; update its protected execution pin")
     (policy_root / ".github/local-acceptance/checks.py").write_bytes(subprocess.check_output(
         ["git", "show", f"{policy_ref}:.github/local-acceptance/checks.py"], cwd=root))
     return policy_root / ".github/local-acceptance/native_guard.py"
@@ -781,15 +1250,25 @@ def container_image_tag(repository, digest):
 
 
 def guard_tool_source(root, policy_ref):
+    """Preserve the existing nextest image seed and its public interface."""
+    return guard_tool_variant_source(root, policy_ref, False)
+
+
+def guard_tool_variant_source(root, policy_ref, compiler):
     """Provision the frozen tool function without duplicating its URL/checksums."""
     import ast
 
     source = subprocess.check_output(
         ["git", "show", f"{policy_ref}:.github/local-acceptance/checks.py", "--"], cwd=root).decode("utf-8")
-    functions = [node for node in ast.parse(source).body
-                 if isinstance(node, ast.FunctionDef) and node.name == "nextest_binary"]
-    if len(functions) != 1:
-        raise RuntimeError("Protected nextest_binary must have exactly one top-level definition before building the guard image")
+    definitions = [node for node in ast.parse(source).body if isinstance(node, ast.FunctionDef)]
+    required = {"github_asset_download", "prepare_compiler_cache" if compiler else "nextest_binary"}
+    downloaders = [node for node in definitions if node.name == "github_asset_download"]
+    if any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+           and node.func.id == "github_api_request" for definition in downloaders for node in ast.walk(definition)):
+        required.add("github_api_request")
+    functions = [node for node in definitions if node.name in required]
+    if sorted(node.name for node in functions) != sorted(required):
+        raise RuntimeError("Each protected GitHub request/downloader and selected tool preparer must have one definition before building the guard image")
     prefix = ("import hashlib, io, json, os, platform, socket, subprocess, sys, tarfile, tempfile, urllib.request, zipfile\n"
               "from pathlib import Path\n\n")
     main = '''
@@ -828,7 +1307,44 @@ if __name__ == "__main__":
         **receipt, "actual_cli": version, "corrupt_cache_refused": refused,
     }), flush=True)
 '''
-    return (prefix + ast.get_source_segment(source, functions[0]) + main).encode("utf-8")
+    if compiler:
+        prefix += "import importlib.util\n"
+        main = '''
+
+if __name__ == "__main__":
+    socket.setdefaulttimeout(30)
+    output = Path("/opt/compiler-provision")
+    module, tool = prepare_compiler_cache(output)
+    if tool is None:
+        raise RuntimeError("The guard image requires its pinned compiler-cache tool")
+    version = subprocess.check_output([tool["executable"], "--version"], text=True).strip()
+    assert version == "sccache " + module.VERSION, version
+    refused = []
+    if "--verify-cache" in sys.argv:
+        for label, filename, message in [
+            ("archive", tool["archive"], "Pinned compiler-cache archive checksum mismatch"),
+            ("executable", tool["executable"], "Cached compiler-cache executable differs"),
+        ]:
+            path = Path(filename)
+            original = path.read_bytes()
+            path.write_bytes(original + b"controlled guard compiler cache corruption")
+            try:
+                try:
+                    module.prepare(github_asset_download)
+                except RuntimeError as error:
+                    assert message in str(error), str(error)
+                    refused.append(label)
+                else:
+                    raise AssertionError("Modified guard compiler cache was accepted: " + label)
+            finally:
+                path.write_bytes(original)
+        assert module.prepare(github_asset_download) == tool
+        assert subprocess.check_output([tool["executable"], "--version"], text=True).strip() == version
+    print("GUARD_COMPILER_PROVISION=" + json.dumps({
+        **tool, "actual_cli": version, "corrupt_cache_refused": refused,
+    }), flush=True)
+'''
+    return (prefix + '\n\n'.join(ast.get_source_segment(source, node) for node in functions) + main).encode("utf-8")
 
 
 def guard_image_context(root, policy_ref, context):
@@ -838,8 +1354,8 @@ def guard_image_context(root, policy_ref, context):
     # Keep image bindings inside the existing executable fingerprint format.
     # A changed image/entrypoint must update its pin before any Docker work.
     pins = {
-        "Dockerfile.guard": "31205fa178d40cf2ffcd1df0650f0f848db544436f119d57a87ee52a03774704",
-        "guard.py": "aa5b4f97745372efeef46c6502980fd31427617ef0b7f7418b907f213839a308",
+        "Dockerfile.guard": "23c74b5e91932c62b4ac4b04732b1e63c0015edb7c8669d81a384ce68881b994",
+        "guard.py": "e53a8247775bae41059513f4a964bd639146cca0468c92531bd0b40699ceb3f4",
     }
     for name, destination in [("Dockerfile.guard", "Dockerfile"), ("guard.py", "guard.py")]:
         contents = subprocess.check_output(["git", "show", f"{policy_ref}:.github/local-acceptance/{name}", "--"], cwd=root)
@@ -850,9 +1366,23 @@ def guard_image_context(root, policy_ref, context):
                                "contract-update command; no image build started.")
         (context / destination).write_bytes(contents)
         inputs_hash.update(name.encode() + b"\0" + contents + b"\0")
-    seed = guard_tool_source(root, policy_ref)
-    (context / "nextest_seed.py").write_bytes(seed)
-    inputs_hash.update(b"nextest_seed.py\0" + seed + b"\0")
+    for relative, destination in [
+        ("e2e/local-acceptance/compiler-objects.Cargo.toml", "compiler-objects/Cargo.toml"),
+        ("e2e/local-acceptance/compiler-objects.Cargo.lock", "compiler-objects/Cargo.lock"),
+        (".github/local-acceptance/compiler_cache.py", "compiler_cache.py"),
+    ]:
+        contents = subprocess.check_output(["git", "show", f"{policy_ref}:{relative}"], cwd=root)
+        if hashlib.sha256(contents).hexdigest() != native_guard_files()[relative]:
+            raise RuntimeError(f"Guard compiler dependency input {relative} differs from its protected pin; "
+                               "update the source pin and rerun the supported contract-update before building the image")
+        path = context / destination
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(contents)
+        inputs_hash.update(relative.encode() + b"\0" + contents + b"\0")
+    for filename, compiler in [("nextest_seed.py", False), ("compiler_seed.py", True)]:
+        seed = guard_tool_variant_source(root, policy_ref, compiler)
+        (context / filename).write_bytes(seed)
+        inputs_hash.update(filename.encode() + b"\0" + seed + b"\0")
     return inputs_hash.hexdigest()
 
 
@@ -860,10 +1390,16 @@ def verify_guard_image(image, command):
     """Recheck the image's verified tool offline before the decision matrix."""
     command("docker", "run", "--rm", "--init", "--network", "none", "--entrypoint", "python3",
             image, "/opt/nextest_seed.py")
+    command("docker", "run", "--rm", "--init", "--network", "none", "--entrypoint", "python3",
+            image, "/opt/compiler_seed.py")
+    print("GUARD_COMPILER_DEPENDENCIES: verify the protected manifest/lock dependencies offline "
+          "before either guard matrix; original compiler and PTY controls remain required.", flush=True)
+    command("docker", "run", "--rm", "--init", "--network", "none", "--entrypoint", "cargo",
+            image, "fetch", "--offline", "--locked", "--manifest-path", "/opt/compiler-objects/Cargo.toml")
 
 
-def contract_container(root, output, command):
-    """Keep the full decision matrix local without serial Windows Git startup costs."""
+def prepare_contract_container(root, output, command):
+    """Finish the original image, tool and source checks before either guard starts."""
     try:
         policy_ref, candidate_ref = run.execution_refs
     except AttributeError:
@@ -897,8 +1433,63 @@ def contract_container(root, output, command):
         "candidate": candidate, "policy": protected, "image_id": image, "image_tag": image_tag,
         "context_sha256": context_sha256}, indent=2))
     # This suite uses private temporary Git/Cargo fixtures, not benchmark state.
-    command("docker", "run", "--rm", "--init", "--cpus", "2", "--memory", "2g", "--pids-limit", "256",
+    return ("docker", "run", "--rm", "--init", "--cpus", "2", "--memory", "2g", "--pids-limit", "256",
             "--mount", f"type=bind,source={inputs},target=/inputs,readonly", image)
+
+
+def contract_container(root, output, command):
+    """Retain the original complete serial Docker entry for existing callers."""
+    command(*prepare_contract_container(root, output, command))
+
+
+def parallel_contract_guards(root, output, entry, command, results):
+    """Keep original command evidence while supervising both independent guards."""
+    import uuid
+
+    docker_args = prepare_contract_container(root, output, command)
+    native_args = [sys.executable, str(entry), "--repository", str(root),
+                   "--output", str(output / "native-guard"),
+                   "--executable", str(nextest_binary(output)),
+                   "--source-receipt", str(output / "nextest-source.json"),
+                   "--options", json.dumps(nextest_options(output))]
+    runner_path = entry.parent / "parallel_guard.py"
+    spec = importlib.util.spec_from_file_location("protected_parallel_guard", runner_path)
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+    owner = uuid.uuid4().hex
+    cidfile = output / "guard-container-id.txt"
+    configuration = output / "parallel-guards.json"
+    image = json.loads((output / "guard-provenance.json").read_text())["image_id"]
+    docker = shutil.which("docker") or "docker"
+    assert docker_args[:2] == ("docker", "run")
+    command(sys.executable, str(entry.parents[2] / "e2e/local-acceptance/parallel_guards_acceptance.py"),
+            "--output", str(output / "parallel-guard-controls"), "--image", image)
+    index = len(results) + 1  # The coordinator command owns the preceding log.
+    data = {"version": 1, "root": str(root), "container": {
+        "docker": docker, "cidfile": str(cidfile), "image": image, "owner": owner,
+    }, "branches": [
+        {"name": "docker", "command": [docker, "run", "--cidfile", str(cidfile),
+            "--label", f"{runner.LABEL}={owner}", *docker_args[2:]],
+         "log": str(output / f"{index:03d}.log")},
+        {"name": "native", "command": native_args,
+         "log": str(output / f"{index + 1:03d}.log")},
+    ]}
+    try:
+        configuration.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        command(sys.executable, str(runner_path), "--configuration", str(configuration))
+        for branch in data["branches"]:
+            log = Path(branch["log"])
+            result = json.loads(log.with_suffix(".command.json").read_text())
+            expected = [shutil.which(branch["command"][0]) or branch["command"][0], *branch["command"][1:]]
+            if (result["command"] != expected or result["exit_code"] != 0
+                    or hashlib.sha256(log.read_bytes()).hexdigest() != result["log_sha256"]):
+                raise RuntimeError(f"Original parallel guard command evidence differs: {log}")
+            results.append(result)
+    finally:
+        # Also runs after the outer executor interrupts/kills the coordinator.
+        # A cleanup error still refuses completed acceptance.
+        cleanup = runner.cleanup_container(data)
+        (output / "parallel-guards-cleanup.json").write_text(json.dumps(cleanup, indent=2) + "\n")
 
 
 def snapshot(root, ref, destination):

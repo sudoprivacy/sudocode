@@ -1,10 +1,10 @@
 # Native Codex attachment through the shared ACP bridge
 
-This is the candidate implementation contract. Rollout ownership and final
-acceptance remain in the [integration handoff, draft #1101](https://github.com/sudoprivacy/sudocode/pull/1101).
-In particular, this candidate's loaded-runtime lifetime must be reconciled with
-that handoff's frontend-retirement requirement before installation. It does not
-claim that retained inventory proves frontend presence.
+This is the shared implementation contract. The
+[source investigation and remaining handoff](codex-network-autojoin.md#reviewed-implementation-and-remaining-handoff)
+distinguishes implemented components from composed-artifact and deployment
+acceptance. Ownership below follows loaded native roots; retained inventory does
+not establish frontend presence. This contract does not qualify an installation.
 
 The intended user workflow is one machine setup followed by ordinary new or
 resumed Codex sessions in any trusted workspace. No model prompt is needed to
@@ -32,12 +32,13 @@ Inventory is read through the existing native proxy. A qualifying thread has
 Subagents, guardian reviews and feature workers are excluded. `source=cli` is
 not a root discriminator: actual CLI roots can report `source=vscode`.
 
-The configured native endpoint must already be discoverable through the native
-proxy. The private fixture explicitly starts its own server; that does not
-prove normal embedded CLI startup is discoverable. Qualification of the native
-daemon-management entry and actual production launch modes remains a rollout
-gate. The config initializer only prepares a global MCP command, not a complete
-installer or a native daemon migration.
+The selected native endpoint must be discoverable through the shared native
+proxy. An explicitly started private server does not qualify other launch modes.
+The config initializer prepares commands without installing them; the separate
+prepared-machine installer performs native preparation and registration readback.
+The [SDK instructions](../../sdk/typescript/README.md#one-installation-command-for-a-prepared-machine)
+own those steps and the cold-start/installation fixture variants. Qualify the
+actual native package, launch mode and composed artifact before a live migration.
 
 Tools select the binding using native host `_meta.threadId`, never a sender or
 thread argument supplied to the tool. Each invocation refreshes native inventory
@@ -194,13 +195,44 @@ The original native project's `agentName` is never overwritten. No native
 project directory is added to the ACP session by default. Any delegated
 project access needs a separate explicit owner policy.
 
-Missing/invalid SDK policy is `not_submitted` before reservation. After the
-multi-stage operation is reserved, **every** failure is Unknown, including a
-nested operator refusal, session creation failure, crash or lost public reply.
-Only a completed public receipt may replay the original profile; an incomplete
-operation requires explicit recovery using its original actor/op and saved
-session, never a new name, operation or automatic second session. The bridge
-does not auto-retry `recovery_required` bindings.
+Missing/invalid SDK policy is `not_submitted` before reservation. A nested
+operator refusal is `not_submitted` too: the operator attests that it submitted
+nothing, so the reservation is released and the same actor/operation runs
+again once the node is reachable. A Node issuance that may have been sent
+without a receipt (a crash or a lost reply) is Unknown and needs explicit
+recovery of its original actor/op; it is never resubmitted.
+
+Every stage after the reservation replays its durable record, so running the
+same operation again resumes it: the Node operator replays a completed issuance
+from its receipt, the workspace settings and profile are published once, and
+the one persisted ACP SID is loaded again, never replaced by a second session.
+A failure after issuance (the session cannot list agents yet, the scode child
+fails) is therefore `resumable`: the binding stays pending and the same
+operation runs again. The bridge does not auto-retry `recovery_required`
+bindings.
+
+An operation is its claim and its workspace and, while it is in flight, the
+Node operator command (`nexusArgv`) that may issue for it. The scode launch
+policy in the operator record is not part of it. A completed operation replays
+its result under any operator record, since nothing further is issued for it.
+
+An actor's `profile.json` is its launch configuration: a ready binding reads it
+at every connection and checks its ACP SID and workspace. Its launch fields
+(`scodeArgv`, `env`, `startupTimeoutMs`, `closeTimeoutMs`) follow the operator
+record, and its workspace, logs and ACP SID stay the operation's own. One
+operator-side writer publishes it, at completion, at every completed replay and
+on `--refresh-codex-profiles --config OPERATOR`, which republishes every
+completed actor's profile and reports one JSON row per actor (`published`,
+`unchanged`, `replaced`, `in_flight` or `refused`). A refresh writes profiles
+only and issues nothing; a ready binding uses the new policy from its next
+connection, and an operation in flight picks it up when it resumes. A profile
+whose SID, workspace or logs differ from the operation's records is refused for
+operator recovery.
+
+An operation in flight under another Node operator command is
+refused for operator recovery, because that command may have submitted it. A
+reservation that records `grantSha256` instead (the hash of the whole operator
+record) replays when completed and keeps that hash check while in flight.
 
 `test/operatorEnrollmentIntegration.ts` covers actual subprocesses with protocol
 fixtures. `NEXUS_OPERATOR_BIN` plus its SHA/source in the common native fixture
@@ -237,10 +269,10 @@ durability on Windows or power-loss acceptance.
 
 | State | Meaning | Next action |
 |---|---|---|
-| pending | No issuance submitted, including a typed offline refusal | Retry the same actor/op after a bounded delay |
+| pending | No completed enrollment: nothing issued (including a typed offline refusal), or an issued operation that resumes | Run the same actor/op again after a bounded delay |
 | provisioning | Original operation saved; adapter may be in flight | No second operation |
 | ready | Exact existing profile selected | Load its ACP session; never create a replacement |
-| recovery_required | Issuance outcome or response is uncertain | Operator resolves the original actor/op; no automatic retry or remint |
+| recovery_required | A Node issuance may have been sent without a receipt, or an owner stopped mid-provisioning | Operator resolves the original actor/op; no automatic retry or remint |
 
 A restarted owner turns an interrupted provisioning record into
 `recovery_required`. A failed ready profile keeps its actor/profile and reports
@@ -271,6 +303,33 @@ naturally before the global owner loads its profile. The normal authenticated
 `agent_list` audit then verifies actor/SID/Node namespace before sends become
 available. Merely installing the global entry does not retire a private
 launch-time override or old receiver.
+
+## Programmatic mailbox reception
+
+The SDK's explicit `CodexAutojoinConfig.mailbox` path negotiates scode
+`peerInput` v3. scode retains unread frames and accepts only model ACK tokens;
+the SDK forwards its bounded presentation unchanged through `scode_inbox`.
+The elected owner journals each wake slot before one ordinary native
+`thread/queue/add` request. Complete queue/history observations, the unresolved
+delay and the three-slot limit bound resubmission. It never starts an interrupted
+queue. On unload or owner exit, it drains an ACK already in flight before
+closing its ACP child. Legacy v2 inboxes remain immutable, with cutover outcomes
+in a separate hash-only ledger after the old owner has exited.
+
+Production admission must bind both encoded queue-submission and MCP-result
+limits to the actual native executable and effective loaded-thread settings,
+and recheck that evidence on every call. A fixture callback returning true is
+not admission. This path has no runtime JSON or installer enable switch; the
+existing installer still requires its durable queue capability. In an isolated
+Codex 0.169.0 process, `config/read` reported the disk's 4096-token limit while a
+loaded root retained a temporary 64-token limit and truncated a tool result.
+That API and the thread-specific MCP catalog do not establish the effective
+limit. A production qualification provider remains outstanding.
+
+The [native mailbox fixture](../../sdk/typescript/README.md#native-mailbox-presentation-fixture)
+records actual PTY, native and scode evidence using a deterministic loopback
+model endpoint. These measurements do not establish Node enrollment, installed
+receiver ownership, semantic reading, or bilateral idle delivery.
 
 ## Validation and activation
 

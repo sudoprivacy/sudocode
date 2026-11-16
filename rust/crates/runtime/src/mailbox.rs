@@ -232,6 +232,146 @@ pub(crate) enum MailboxBackend {
     Resolving(Arc<BackendResolver>),
 }
 
+/// The whole time an append-error check may take, its waits included.
+const RECONCILE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3);
+/// The longest single wait for a late commit within that deadline.
+const RECONCILE_WAIT_MS: u64 = 1_000;
+/// How much of the conversation an append-error check may read.
+const RECONCILE_MAX_BYTES: usize = 8 << 20;
+
+/// The envelopes in one `tail_read` chunk: a single frame, or JSONL lines.
+fn envelopes_in(data: &[u8]) -> Vec<MailboxEnvelope> {
+    MailboxEnvelope::from_bytes(data).map_or_else(
+        || crate::agent_mailbox::parse_envelope_lines(data),
+        |envelope| vec![envelope],
+    )
+}
+
+/// One persisted mailbox record. Its delivery identity is reader provenance,
+/// never a field accepted from a sender's envelope.
+#[derive(Clone, Debug)]
+pub struct MailboxRecord {
+    envelope: MailboxEnvelope,
+    delivery_id: String,
+}
+
+impl MailboxRecord {
+    #[must_use]
+    pub fn envelope(&self) -> &MailboxEnvelope {
+        &self.envelope
+    }
+
+    #[must_use]
+    pub fn delivery_id(&self) -> &str {
+        &self.delivery_id
+    }
+
+    fn new(
+        envelope: MailboxEnvelope,
+        path: &str,
+        framed: bool,
+        position: u64,
+        within: u64,
+    ) -> Self {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        if envelope.send_id.as_deref().is_none_or(str::is_empty) {
+            // Legacy records can be byte-identical independent sends. Bind
+            // their actual committed stream position or JSONL byte position,
+            // not a batch index, timestamp, process ID or newly minted UUID.
+            hash.update(b"scode-mailbox-record-v1\0");
+            hash.update((path.len() as u64).to_be_bytes());
+            hash.update(path.as_bytes());
+            hash.update([u8::from(framed)]);
+            hash.update(position.to_be_bytes());
+            hash.update(within.to_be_bytes());
+        }
+        // Preserve the existing ID for modern logical sends, including the
+        // complete content binding. No wire format or sender identity changes.
+        hash.update(serde_json::to_vec(&envelope).expect("mailbox envelope serializes"));
+        Self {
+            envelope,
+            delivery_id: format!("{:x}", hash.finalize()),
+        }
+    }
+}
+
+/// One committed unit of a conversation transcript: a stream append, or one
+/// JSONL line of a byte log. A reader register always sits on a frame
+/// boundary, so frames are what a consumer acknowledges.
+#[derive(Clone, Debug)]
+pub struct MailboxFrame {
+    start: u64,
+    end: u64,
+    records: Vec<MailboxRecord>,
+}
+
+impl MailboxFrame {
+    /// Transcript position the frame starts at.
+    #[must_use]
+    pub fn start(&self) -> u64 {
+        self.start
+    }
+
+    /// Transcript position just past the frame: the register value that
+    /// acknowledges it.
+    #[must_use]
+    pub fn end(&self) -> u64 {
+        self.end
+    }
+
+    /// The frame's delivery records, in transcript order. One stream frame can
+    /// hold several.
+    #[must_use]
+    pub fn records(&self) -> &[MailboxRecord] {
+        &self.records
+    }
+}
+
+/// The unread delivery frames of one conversation, read from its register.
+#[derive(Clone, Debug)]
+pub struct UnreadFrames {
+    start: u64,
+    frames: Vec<MailboxFrame>,
+}
+
+impl UnreadFrames {
+    /// The register value the read started from: a commit's `start`.
+    #[must_use]
+    pub fn start(&self) -> u64 {
+        self.start
+    }
+
+    /// The frames holding at least one delivery, in transcript order.
+    #[must_use]
+    pub fn frames(&self) -> &[MailboxFrame] {
+        &self.frames
+    }
+}
+
+/// What [`Mailbox::commit_through`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitOutcome {
+    /// The register moved from `start` to `end`.
+    Committed,
+    /// The register was already at or past `end`; it stays where it is.
+    Already,
+    /// The register stays where it is, for this reason.
+    Refused(CommitRefusalReason),
+}
+
+/// Why [`Mailbox::commit_through`] left the register alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitRefusalReason {
+    /// Another instance holds this conversation's reader, or this claim was
+    /// lost before the write.
+    LeaseLost,
+    /// The register is neither at `start` nor past `end`.
+    PositionMoved,
+}
+
+type RecordSink = dyn Fn(&MailboxRecord) -> bool + Send + Sync;
+
 impl MailboxBackend {
     #[inline]
     pub(crate) fn resolve(&self) -> Result<Arc<dyn FsBackend>, String> {
@@ -574,6 +714,71 @@ impl Mailbox {
         }))
     }
 
+    /// The delivery frames after this agent's register in the conversation with
+    /// `peer`, read without claiming the reader or moving anything.
+    ///
+    /// Offering is separate from committing: a consumer presents these frames
+    /// and later commits the run it was given back with
+    /// [`Self::commit_through`], which claims the reader only for that write.
+    /// Session-control records are left out, as for every peer consumer; a
+    /// frame left with no delivery record is not offered, and a commit to a
+    /// later frame's end passes over it.
+    ///
+    /// # Errors
+    /// Returns an error when the register or the transcript cannot be read.
+    pub fn unread_frames(&self, peer: &str) -> Result<UnreadFrames, String> {
+        let start = self
+            .conversation_reader(peer)
+            .load()?
+            .map_or(0, |register| register.read_offset);
+        let (frames, _next) = self.poll_tail_frames(&self.transcript_path(peer), start, 0)?;
+        let frames = frames
+            .into_iter()
+            .filter_map(|mut frame| {
+                frame
+                    .records
+                    .retain(|record| record.envelope.kind != a2a::session::SESSION_KIND);
+                (!frame.records.is_empty()).then_some(frame)
+            })
+            .collect();
+        Ok(UnreadFrames { start, frames })
+    }
+
+    /// Move this agent's register in the conversation with `peer` from `start`
+    /// to `end`, if it is still at `start`.
+    ///
+    /// The reader is claimed for this write alone and released afterwards.
+    /// A register already at or past `end` is left as it is: the range was
+    /// committed before, so the call succeeds without moving it backwards. A
+    /// register anywhere else, or a reader held by another instance, refuses.
+    ///
+    /// # Errors
+    /// Returns an error when the reader cannot be claimed or the register
+    /// write fails while the claim still holds.
+    pub fn commit_through(
+        &self,
+        peer: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<CommitOutcome, String> {
+        let Some(mut reader) = self.conversation_reader(peer).acquire()? else {
+            return Ok(CommitOutcome::Refused(CommitRefusalReason::LeaseLost));
+        };
+        if reader.offset >= end {
+            return Ok(CommitOutcome::Already);
+        }
+        if reader.offset != start {
+            return Ok(CommitOutcome::Refused(CommitRefusalReason::PositionMoved));
+        }
+        match reader.commit(end) {
+            Ok(()) => Ok(CommitOutcome::Committed),
+            Err(refusal) if refusal.loss.is_some() || !reader.is_valid() => {
+                Ok(CommitOutcome::Refused(CommitRefusalReason::LeaseLost))
+            }
+            Err(refusal) => Err(format!("commit {peer} {start}..{end}: {refusal}")),
+        }
+    }
+
     /// Gather pending deliveries across conversations, retaining their receipts.
     pub fn read_pending(&self) -> Result<PendingMessages, String> {
         let mut batches = Vec::new();
@@ -706,6 +911,11 @@ impl Mailbox {
         if envelope.timestamp == 0 {
             envelope.timestamp = crate::agent_mailbox::now_secs();
         }
+        // This logical send's identity (see `MailboxEnvelope::send_id`),
+        // guarded like the timestamp so a retransmission keeps it.
+        if envelope.send_id.is_none() {
+            envelope.send_id = Some(uuid::Uuid::new_v4().to_string());
+        }
         let path = self.transcript_path(&envelope.to);
 
         // Provision on BOTH branches. It used to happen only on the framed one,
@@ -715,11 +925,20 @@ impl Mailbox {
         self.ensure_provisioned(&envelope.to)?;
 
         if self.backend_frames(&path)? {
-            return self
-                .backend
-                .resolve()?
-                .append(&path, &envelope.to_bytes())
-                .map_err(|e| format!("mailbox send to {path}: {e}"));
+            let backend = self.backend.resolve()?;
+            let bytes = envelope.to_bytes();
+            return match backend.append(&path, &bytes) {
+                Ok(()) => Ok(()),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::InvalidInput
+                    ) =>
+                {
+                    Err(format!("mailbox send to {path}: {error}"))
+                }
+                Err(error) => self.reconcile_append(backend.as_ref(), &path, &envelope, &error),
+            };
         }
 
         // Non-framed transcript: a message is one JSONL line at the
@@ -737,6 +956,79 @@ impl Mailbox {
         // writing one log) as if it were a special case, and with conventions
         // collapsed there is exactly one shape to write.
         crate::agent_mailbox::append_envelope_via(self.backend.resolve()?.as_ref(), &path, envelope)
+    }
+
+    /// Settle an append that returned an error but may have committed.
+    ///
+    /// A replicated append that times out can still commit after the error,
+    /// and a sender told "failed" resends, so its peer gets the message
+    /// twice. Only this send's identity proves that it landed: two sends of
+    /// the same words in the same second are byte-identical, so matching bytes
+    /// would report a send that wrote nothing as delivered. The check reads
+    /// the conversation from this agent's read position under one deadline
+    /// and one byte budget. Not finding the message proves nothing (the commit
+    /// may still land), so every way the check can end without finding it
+    /// says the outcome is unconfirmed, never that nothing was sent.
+    fn reconcile_append(
+        &self,
+        backend: &dyn FsBackend,
+        path: &str,
+        sent: &MailboxEnvelope,
+        error: &std::io::Error,
+    ) -> Result<(), String> {
+        // `send` set it; an unset one matches nothing and ends unconfirmed.
+        let send_id = sent.send_id.as_deref().unwrap_or_default();
+        let unconfirmed = |why: &str| {
+            Err(format!(
+                "delivery unconfirmed: append to {path} failed ({error}); {why}, but a timed-out \
+                 append can still commit, so check the conversation before resending"
+            ))
+        };
+        let deadline = std::time::Instant::now() + RECONCILE_DEADLINE;
+        let mut cursor = self.read_position(&sent.to).ok().flatten().unwrap_or(0);
+        let mut scanned = 0usize;
+        let mut wait_ms = 0;
+        loop {
+            let (data, next, eof) = match backend.tail_read(path, cursor, wait_ms) {
+                Ok(read) => read,
+                Err(read_error) => {
+                    return Err(format!(
+                        "delivery unknown: append to {path} failed ({error}) and the \
+                         conversation could not be read to check ({read_error})"
+                    ));
+                }
+            };
+            scanned += data.len();
+            if envelopes_in(&data)
+                .iter()
+                .any(|env| env.send_id.as_deref() == Some(send_id) && env.from == sent.from)
+            {
+                tracing::warn!(%path, %error, "mailbox append reported an error after committing; delivered");
+                return Ok(());
+            }
+            let advanced = next > cursor;
+            if advanced {
+                cursor = next;
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return unconfirmed("the message was not in the conversation when checked");
+            }
+            if scanned >= RECONCILE_MAX_BYTES {
+                return unconfirmed(
+                    "the check stopped at its size limit before finding the message",
+                );
+            }
+            // Drain what is there without waiting; once caught up, wait for a
+            // late commit until the deadline.
+            wait_ms = if eof || !advanced {
+                u64::try_from(left.as_millis())
+                    .unwrap_or(u64::MAX)
+                    .min(RECONCILE_WAIT_MS)
+            } else {
+                0
+            };
+        }
     }
 
     /// Read new messages from own inbox starting at `cursor`.
@@ -773,11 +1065,25 @@ impl Mailbox {
         cursor: u64,
         block_ms: u64,
     ) -> Result<(Vec<MailboxEnvelope>, u64), String> {
+        let (records, next) = self.poll_conversation_records(peer, cursor, block_ms)?;
+        Ok((
+            records.into_iter().map(|record| record.envelope).collect(),
+            next,
+        ))
+    }
+
+    /// Poll with durable record identity, before committing the reader cursor.
+    pub fn poll_conversation_records(
+        &self,
+        peer: &str,
+        cursor: u64,
+        block_ms: u64,
+    ) -> Result<(Vec<MailboxRecord>, u64), String> {
         let path = self.transcript_path(peer);
-        let (mut messages, next) = self.poll_tail(&path, cursor, block_ms)?;
+        let (mut messages, next) = self.poll_tail_records(&path, cursor, block_ms)?;
         // Session control has its own generation-aware codec and consumer.
         // All peer consumers skip those frames while advancing past them.
-        messages.retain(|message| message.kind != a2a::session::SESSION_KIND);
+        messages.retain(|record| record.envelope.kind != a2a::session::SESSION_KIND);
         Ok((messages, next))
     }
 
@@ -797,9 +1103,42 @@ impl Mailbox {
     fn poll_tail(
         &self,
         path: &str,
-        mut cursor: u64,
+        cursor: u64,
         block_ms: u64,
     ) -> Result<(Vec<MailboxEnvelope>, u64), String> {
+        let (records, next) = self.poll_tail_records(path, cursor, block_ms)?;
+        Ok((
+            records.into_iter().map(|record| record.envelope).collect(),
+            next,
+        ))
+    }
+
+    fn poll_tail_records(
+        &self,
+        path: &str,
+        cursor: u64,
+        block_ms: u64,
+    ) -> Result<(Vec<MailboxRecord>, u64), String> {
+        let (frames, next) = self.poll_tail_frames(path, cursor, block_ms)?;
+        Ok((
+            frames.into_iter().flat_map(|frame| frame.records).collect(),
+            next,
+        ))
+    }
+
+    /// Read the frames after `cursor`, each with the delivery records it holds.
+    ///
+    /// A stream read returns one committed frame and its end cursor; a byte log
+    /// returns everything after `cursor`, and each of its JSONL lines is a
+    /// frame. Frames holding no delivery (our own writes, senderless or empty
+    /// frames) are left out, and the returned cursor is past them all, so a
+    /// commit to a later frame's end passes over them.
+    fn poll_tail_frames(
+        &self,
+        path: &str,
+        mut cursor: u64,
+        block_ms: u64,
+    ) -> Result<(Vec<MailboxFrame>, u64), String> {
         let mut out = Vec::new();
         let backend = self.backend.resolve()?;
         let mut first = true;
@@ -812,17 +1151,63 @@ impl Mailbox {
             if eof {
                 break;
             }
-            let envelopes = MailboxEnvelope::from_bytes(&data).map_or_else(
-                || crate::agent_mailbox::parse_envelope_lines(&data),
-                |envelope| vec![envelope],
-            );
-            for env in envelopes {
-                if !env.from.is_empty() && !env.body.is_empty() && self.is_delivery(&env) {
-                    out.push(env);
-                }
-            }
             if next <= cursor {
-                break;
+                return Err(format!(
+                    "mailbox poll {path}@{cursor}: record position did not advance"
+                ));
+            }
+            let framed = backend
+                .is_append_stream(path)
+                .map_err(|e| format!("mailbox record framing {path}: {e}"))?;
+            if !framed && next.checked_sub(cursor) != Some(data.len() as u64) {
+                return Err(format!(
+                    "mailbox poll {path}@{cursor}: ambiguous byte record positions"
+                ));
+            }
+            let delivery = |env: &MailboxEnvelope| {
+                !env.from.is_empty() && !env.body.is_empty() && self.is_delivery(env)
+            };
+            if framed {
+                // One committed append: a single envelope, or JSONL lines that
+                // share the frame's end as their position.
+                let mut records = Vec::new();
+                if let Some(env) = MailboxEnvelope::from_bytes(&data) {
+                    if delivery(&env) {
+                        records.push(MailboxRecord::new(env, path, true, next, 0));
+                    }
+                } else {
+                    let mut within = 0;
+                    for line in data.split_inclusive(|byte| *byte == b'\n') {
+                        if let Some(env) = MailboxEnvelope::from_bytes(line) {
+                            if delivery(&env) {
+                                records.push(MailboxRecord::new(env, path, true, next, within));
+                            }
+                        }
+                        within += line.len() as u64;
+                    }
+                }
+                if !records.is_empty() {
+                    out.push(MailboxFrame {
+                        start: cursor,
+                        end: next,
+                        records,
+                    });
+                }
+            } else {
+                // File reads may regroup JSONL records on replay; each line
+                // keeps its absolute byte position across groupings.
+                let mut start = cursor;
+                for line in data.split_inclusive(|byte| *byte == b'\n') {
+                    let end = start + line.len() as u64;
+                    if let Some(env) = MailboxEnvelope::from_bytes(line).filter(delivery) {
+                        out.push(MailboxFrame {
+                            start,
+                            end,
+                            records: vec![MailboxRecord::new(env, path, false, start, 0)],
+                        });
+                    }
+                    start = end;
+                }
             }
             cursor = next;
         }
@@ -936,6 +1321,7 @@ impl Mailbox {
         let mb = Arc::clone(self);
         Arc::new(move |to: &str, body: &str| {
             let env = MailboxEnvelope {
+                send_id: None,
                 delivery: crate::turn_input::InputDelivery::Steer,
                 from: mb.self_id.clone(),
                 to: to.to_string(),
@@ -1612,7 +1998,7 @@ pub fn receiver_health(agent: &str, binding_failed: bool) -> ReceiverHealth {
     ReceiverHealth {
         level,
         outage_secs: elapsed.map(|elapsed| elapsed.as_secs()),
-        failing: outage.map(|outage| outage.scopes).unwrap_or_default(),
+        failing: outage.map_or_default(|outage| outage.scopes),
     }
 }
 
@@ -1852,7 +2238,44 @@ pub fn spawn_inbox_poller_with_notices(
     notices: telemetry::RetryNotices,
     sink: impl Fn(&MailboxEnvelope) -> bool + Send + Sync + 'static,
 ) -> std::thread::JoinHandle<()> {
-    let sink: Arc<dyn Fn(&MailboxEnvelope) -> bool + Send + Sync> = Arc::new(sink);
+    spawn_inbox_record_poller_with_notices(
+        mailbox,
+        block_ms,
+        label,
+        abort,
+        notices,
+        move |record| sink(record.envelope()),
+    )
+}
+
+/// The same receiver with persisted record identity for durable consumers.
+pub fn spawn_inbox_record_poller(
+    mailbox: Arc<Mailbox>,
+    block_ms: u64,
+    label: &'static str,
+    abort: crate::HookAbortSignal,
+    sink: impl Fn(&MailboxRecord) -> bool + Send + Sync + 'static,
+) -> std::thread::JoinHandle<()> {
+    spawn_inbox_record_poller_with_notices(
+        mailbox,
+        block_ms,
+        label,
+        abort,
+        telemetry::RetryNotices::LogOnly,
+        sink,
+    )
+}
+
+/// Record-aware receiver with host-owned retry presentation.
+pub fn spawn_inbox_record_poller_with_notices(
+    mailbox: Arc<Mailbox>,
+    block_ms: u64,
+    label: &'static str,
+    abort: crate::HookAbortSignal,
+    notices: telemetry::RetryNotices,
+    sink: impl Fn(&MailboxRecord) -> bool + Send + Sync + 'static,
+) -> std::thread::JoinHandle<()> {
+    let sink: Arc<RecordSink> = Arc::new(sink);
     std::thread::Builder::new()
         .name(format!("{label}-inbox"))
         .spawn(move || {
@@ -1920,7 +2343,7 @@ fn receive_while_seated(
     block_ms: u64,
     diagnostics: &Arc<telemetry::RetryDiagnostics>,
     abort: &crate::HookAbortSignal,
-    sink: &Arc<dyn Fn(&MailboxEnvelope) -> bool + Send + Sync>,
+    sink: &Arc<RecordSink>,
 ) {
     let tails_stop = crate::HookAbortSignal::new();
     let mut tailing: std::collections::HashMap<String, std::thread::JoinHandle<()>> =
@@ -2202,7 +2625,7 @@ fn spawn_conversation_tail(
     block_ms: u64,
     diagnostics: Arc<telemetry::RetryDiagnostics>,
     abort: crate::HookAbortSignal,
-    sink: Arc<dyn Fn(&MailboxEnvelope) -> bool + Send + Sync>,
+    sink: Arc<RecordSink>,
 ) -> std::thread::JoinHandle<()> {
     let tail = ConversationTail {
         mailbox,
@@ -2224,7 +2647,7 @@ struct ConversationTail {
     block_ms: u64,
     diagnostics: Arc<telemetry::RetryDiagnostics>,
     abort: crate::HookAbortSignal,
-    sink: Arc<dyn Fn(&MailboxEnvelope) -> bool + Send + Sync>,
+    sink: Arc<RecordSink>,
 }
 
 impl ConversationTail {
@@ -2269,23 +2692,24 @@ impl ConversationTail {
         let mut retry_delay_ms = DELIVERY_RETRY_INITIAL_MS;
         let mut stall_repeats = 0_u32;
         while !abort.is_aborted() && reader.is_valid() {
-            let (msgs, next) = match mailbox.poll_conversation(peer, reader.offset, block_ms) {
-                Ok(batch) => batch,
-                Err(e) => {
-                    DeliveryEvent::new(
-                        peer,
-                        reader.cursor.holder(),
-                        Some(reader.offset),
-                        None,
-                        DeliveryStall::PollFailed,
-                        None,
-                        0,
-                    )
-                    .observe(mailbox, diagnostics, scope, Some(&e));
-                    sleep_unless_aborted(abort, block_ms.max(1));
-                    continue;
-                }
-            };
+            let (msgs, next) =
+                match mailbox.poll_conversation_records(peer, reader.offset, block_ms) {
+                    Ok(batch) => batch,
+                    Err(e) => {
+                        DeliveryEvent::new(
+                            peer,
+                            reader.cursor.holder(),
+                            Some(reader.offset),
+                            None,
+                            DeliveryStall::PollFailed,
+                            None,
+                            0,
+                        )
+                        .observe(mailbox, diagnostics, scope, Some(&e));
+                        sleep_unless_aborted(abort, block_ms.max(1));
+                        continue;
+                    }
+                };
             let mut lease_lost = false;
             if msgs.iter().all(|m| {
                 // Record which step failed as it happens. Asking
@@ -2477,6 +2901,7 @@ mod tests {
 
     fn note(from: &str, to: &str, body: &str) -> MailboxEnvelope {
         MailboxEnvelope {
+            send_id: None,
             delivery: crate::turn_input::InputDelivery::Steer,
             from: from.to_string(),
             to: to.to_string(),
@@ -2612,12 +3037,148 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws);
     }
 
+    /// Each JSONL line of a byte log is a frame. A commit moves the register
+    /// over exactly the offered run, a repeated commit is a no-op success, and
+    /// a commit from a stale start is refused without moving anything.
+    #[test]
+    fn byte_log_frames_commit_from_the_register_only() {
+        let ws = temp_workspace("frames-commit");
+        let peer = local_mailbox(&ws, "peer");
+        let me = local_mailbox(&ws, "me");
+        peer.send(note("peer", "me", "first")).unwrap();
+        peer.send(note("peer", "me", "second")).unwrap();
+
+        let unread = me.unread_frames("peer").unwrap();
+        assert_eq!(unread.start(), 0);
+        let frames = unread.frames();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].start(), 0);
+        assert_eq!(frames[0].end(), frames[1].start());
+        assert_eq!(frames[0].records()[0].envelope().body, "first");
+        assert_eq!(frames[1].records()[0].envelope().body, "second");
+        assert_eq!(
+            me.read_position("peer").unwrap(),
+            None,
+            "offering moves nothing"
+        );
+
+        let first_end = frames[0].end();
+        assert_eq!(
+            me.commit_through("peer", 0, first_end).unwrap(),
+            CommitOutcome::Committed
+        );
+        assert_eq!(me.read_position("peer").unwrap(), Some(first_end));
+        assert_eq!(
+            me.commit_through("peer", 0, first_end).unwrap(),
+            CommitOutcome::Already
+        );
+        assert_eq!(
+            me.commit_through("peer", 0, frames[1].end()).unwrap(),
+            CommitOutcome::Refused(CommitRefusalReason::PositionMoved),
+            "a run that starts before the register no longer applies"
+        );
+        assert_eq!(me.read_position("peer").unwrap(), Some(first_end));
+
+        let resumed = me.unread_frames("peer").unwrap();
+        assert_eq!(resumed.start(), first_end);
+        assert_eq!(resumed.frames().len(), 1);
+        assert_eq!(resumed.frames()[0].records()[0].envelope().body, "second");
+        assert_eq!(
+            resumed.frames()[0].records()[0].delivery_id(),
+            frames[1].records()[0].delivery_id(),
+            "a re-offered record keeps its delivery identity"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// Our own writes and session-control frames are not offered, yet a commit
+    /// to a later frame's end moves the register past them.
+    #[test]
+    fn skipped_frames_are_committed_past() {
+        let ws = temp_workspace("frames-skipped");
+        let peer = local_mailbox(&ws, "peer");
+        let me = local_mailbox(&ws, "me");
+        me.send(note("me", "peer", "my own write")).unwrap();
+        let mut control = note("peer", "me", "control");
+        control.kind = a2a::session::SESSION_KIND.to_string();
+        peer.send(control).unwrap();
+        peer.send(note("peer", "me", "for me")).unwrap();
+
+        let unread = me.unread_frames("peer").unwrap();
+        assert_eq!(unread.start(), 0);
+        assert_eq!(unread.frames().len(), 1);
+        let frame = &unread.frames()[0];
+        assert_eq!(frame.records()[0].envelope().body, "for me");
+        assert!(frame.start() > 0, "two skipped frames precede it");
+        assert_eq!(
+            me.commit_through("peer", unread.start(), frame.end())
+                .unwrap(),
+            CommitOutcome::Committed
+        );
+        assert!(me.unread_frames("peer").unwrap().frames().is_empty());
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// While another instance holds the conversation's reader, a commit is
+    /// refused and the register stays where it was.
+    #[test]
+    fn a_commit_is_refused_while_another_reader_holds_the_seat() {
+        let ws = temp_workspace("frames-lease");
+        let peer = local_mailbox(&ws, "peer");
+        let me = local_mailbox(&ws, "me");
+        peer.send(note("peer", "me", "held")).unwrap();
+        let end = me.unread_frames("peer").unwrap().frames()[0].end();
+
+        let held = me.read_unread("peer").unwrap().expect("first claim");
+        assert_eq!(
+            me.commit_through("peer", 0, end).unwrap(),
+            CommitOutcome::Refused(CommitRefusalReason::LeaseLost)
+        );
+        assert_eq!(
+            me.read_position("peer").unwrap().unwrap_or(0),
+            0,
+            "the refused commit moved nothing"
+        );
+        drop(held);
+        assert_eq!(
+            me.commit_through("peer", 0, end).unwrap(),
+            CommitOutcome::Committed,
+            "the seat is free again once the other claim is released"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// A new mailbox over the same storage starts from the committed register.
+    #[test]
+    fn a_restarted_mailbox_offers_from_the_committed_register() {
+        let ws = temp_workspace("frames-restart");
+        let peer = local_mailbox(&ws, "peer");
+        peer.send(note("peer", "me", "done")).unwrap();
+        peer.send(note("peer", "me", "pending")).unwrap();
+        let end = {
+            let me = local_mailbox(&ws, "me");
+            let end = me.unread_frames("peer").unwrap().frames()[0].end();
+            assert_eq!(
+                me.commit_through("peer", 0, end).unwrap(),
+                CommitOutcome::Committed
+            );
+            end
+        };
+        let restarted = local_mailbox(&ws, "me");
+        let unread = restarted.unread_frames("peer").unwrap();
+        assert_eq!(unread.start(), end);
+        assert_eq!(unread.frames().len(), 1);
+        assert_eq!(unread.frames()[0].records()[0].envelope().body, "pending");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
     #[test]
     fn send_and_poll_local_jsonl() {
         let ws = temp_workspace("send-poll");
         let mb = local_mailbox(&ws, "team-lead");
 
         mb.send(MailboxEnvelope {
+            send_id: None,
             delivery: crate::turn_input::InputDelivery::Steer,
             from: "team-lead".to_string(),
             to: "worker".to_string(),
@@ -2647,6 +3208,7 @@ mod tests {
         // Both land in the SAME transcript — that is the point of a shared
         // conversation. Each side tells its own appends apart by `from`.
         mb.send(MailboxEnvelope {
+            send_id: None,
             delivery: crate::turn_input::InputDelivery::Steer,
             from: "agent-a".to_string(),
             to: "agent-b".to_string(),
@@ -2659,6 +3221,7 @@ mod tests {
         })
         .unwrap();
         mb.send(MailboxEnvelope {
+            send_id: None,
             delivery: crate::turn_input::InputDelivery::Steer,
             from: "agent-b".to_string(),
             to: "agent-b".to_string(),
@@ -2718,6 +3281,7 @@ mod tests {
 
         for i in 0..3 {
             mb.send(MailboxEnvelope {
+                send_id: None,
                 delivery: crate::turn_input::InputDelivery::Steer,
                 from: format!("agent-{i}"),
                 to: "worker".to_string(),
@@ -2743,6 +3307,7 @@ mod tests {
         let mb = local_mailbox(&ws, "coordinator");
 
         mb.send(MailboxEnvelope {
+            send_id: None,
             delivery: crate::turn_input::InputDelivery::Steer,
             from: "coordinator".to_string(),
             to: "alpha".to_string(),
@@ -2755,6 +3320,7 @@ mod tests {
         })
         .unwrap();
         mb.send(MailboxEnvelope {
+            send_id: None,
             delivery: crate::turn_input::InputDelivery::Steer,
             from: "coordinator".to_string(),
             to: "beta".to_string(),
@@ -2786,6 +3352,7 @@ mod tests {
         let ws = temp_workspace("list-recip-shape");
         let mb = local_mailbox(&ws, "coordinator");
         mb.send(MailboxEnvelope {
+            send_id: None,
             delivery: crate::turn_input::InputDelivery::Steer,
             from: "coordinator".to_string(),
             to: "alpha".to_string(),
@@ -2970,6 +3537,7 @@ mod tests {
         // Write a message from a sub-agent to team-lead.
         let mb = local_mailbox(&ws, "sub-agent-1");
         mb.send(MailboxEnvelope {
+            send_id: None,
             delivery: crate::turn_input::InputDelivery::Steer,
             from: "sub-agent-1".to_string(),
             to: "team-lead".to_string(),

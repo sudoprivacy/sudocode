@@ -12,6 +12,49 @@ Linux ARM64 (including DGX Spark), Linux x64, macOS and Windows use the same
 JavaScript payload. CI runs actual stdio/package workflows on these platforms;
 a new machine still needs its own scode, credential and transport acceptance.
 
+## Receiver lifetime attached to an existing Windows frontend
+
+For a fixed-session receiver which must retire with one original frontend,
+capture its identity with `node dist/server.cjs --capture-receiver-owner PID`.
+This read-only command returns `platform`, `pid`, decimal-string
+`createdFiletime100ns` and `exe`. Place that object in `receiverOwner` in the
+same private runtime config as `acpSessionId` and `codexCallback.threadId`.
+Run the ordinary `--config` entry. There is no second launcher, identity
+sidecar, repeated PID probe or application-maintained heartbeat.
+
+The shared adapter verifies the exact identity and holds the original Windows
+process handle. A timeout during initial qualification reports liveness UNKNOWN;
+once ready, only the kernel exit event proves that the original owner exited.
+Monitor failure is separately recorded and closes the receiver without claiming
+owner exit. It never adopts a replacement PID. A named pipe keyed by the original
+process identity and existing ACP session prevents duplicate receivers even when
+the config is copied or renamed. Unconfirmed child cleanup retains ownership;
+the lock is released after the owned receiver and monitor close successfully.
+The monitor requests synchronization and limited query access, never termination
+rights. Receiver EOF closes only its own helper. Windows PowerShell and .NET are
+used from the OS installation, with no Python/psutil or native Node addon needed.
+The helper imports the Utility module from that PowerShell installation and
+qualifies its compiler and JSON commands, including under MCP's reduced environment.
+If PowerShell exits before its synchronous compiler-bootstrap completion
+marker, descendant cleanup remains UNKNOWN and the receiver lock is retained.
+If initial qualification also failed, the cleanup error retains that original
+error as its `cause` and includes it in MCP status and stderr. A later monitor
+exit or repeated shutdown does not replace the first qualification failure.
+The common CLI signal adapter waits for receiver cleanup before exiting.
+Rejected cleanup keeps the original MCP endpoint available for status and
+retains exclusivity; another graceful signal does not reinterpret failure as
+success. Forced OS termination is outside this guarantee. The global inventory
+owner uses this same shutdown adapter and releases its endpoint only after
+startup and all owned connections finish cleanup.
+
+MCP initialization remains independent of owner qualification and ACP startup;
+tools refuse as `not_submitted` until ready. Once bound, the existing shared
+same-SID connection recovery handles transport failure. Process lifetime,
+durable inbox delivery, native acceptance and model completion remain distinct.
+Approval settings remain the responsibility of the original foreground launcher;
+this observer does not set or authorize them. This option is Windows-only. The
+global autojoin owner still follows native-root inventory, not one frontend PID.
+
 ## Existing-thread native queue ingress
 
 For an explicitly known legacy thread without a reachable native socket,
@@ -22,34 +65,69 @@ contract](../../docs/design/codex-native-queue-callback.md) specifies the explic
 native home, bounded unloaded producer, Unknown/no-replay behavior and actual
 native/ConPTY acceptance. Socket callbacks remain the default.
 
-## Claude Code channel attachment
+## Claude Code attachment
 
-Claude Code joins the agent network through the fixed-session bridge with
-`claudeChannel` in its config. The bridge declares the Claude Code
-[`claude/channel`](https://code.claude.com/docs/en/channels-reference) capability
-and asks scode for [client-owned peer input](../../docs/acp.md#client-owned-peer-input-clientcapabilities_metasudocodepeerinput):
-each peer message arrives in the Claude Code session as
-`<channel source="…" from="…" verified="…">` holding the same
-`<mailbox-message>` block a scode model reads, and the scode session's own model
-never answers it. Claude replies with `scode_send`; `scode_agent_list`,
-`scode_prompt` and `scode_status` are unchanged.
+`--claude --config FILE` is a user-scope MCP entry that needs no launch flag.
+Claude Code starts one MCP server per session and names it in
+`CLAUDE_CODE_SESSION_ID`, which `--continue`/`--resume` keep, so an interactive
+session is the native root exactly as a user root thread is for `--codex`.
+Interactive means a `CLAUDE_CODE_ENTRYPOINT` of `cli`, `claude-vscode` or
+`claude-desktop`; print-mode, SDK, CI and hosted sessions run the entry without
+tools or an Agent, and their hooks print nothing. The session's first start enrolls a
+`claude-<32 hex>` Agent through the same operator adapter, later starts reuse
+the original Agent and ACP session, an enrollment that failed after issuance
+resumes the same operation, and an uncertain issuance is never replayed. The entry serves at once and attaches in the background with bounded
+backoff, so a session that starts while its Node is unreachable joins when the
+Node returns; until then its tools refuse as `not_submitted` with the reason.
 
 ```json
-{ "version": 1, "scodeArgv": ["/abs/scode", "acp"], "workspace": "/abs/workspace",
-  "acpSessionId": "EXISTING_NODE_SESSION", "auditLog": "/abs/private/audit.jsonl",
-  "claudeChannel": { "peerPolicy": "node-namespace" } }
+{ "version": 1, "mode": "claude-autojoin", "stateDirectory": "/abs/private/claude",
+  "auditLog": "/abs/private/claude/audit.jsonl", "peerPolicy": "node-namespace",
+  "enrollmentArgv": ["/abs/node", "/abs/server.cjs", "--enroll-codex", "--config", "/abs/private/operator.json"] }
 ```
 
-`node-namespace` accepts any sender the Node stamped, after `agent_list` proves
-the session's Node identity. `allowlist` with `peers` accepts only those names.
-`verified` comes from scode's per-message provenance (`true` when the session's
-mailbox authenticates writers); for a scode that does not report it, the bridge
-marks events verified only after its own Node identity check. Register the bridge as an
-MCP server (for example `claude mcp add nexus_scode -- node /abs/server.cjs
---config /abs/private/claude.json`) and start Claude Code with
-`claude --dangerously-load-development-channels server:nexus_scode` while
-channels are in research preview. A scode without client-owned peer input is
-refused at startup instead of answering peers alongside Claude.
+The bridge owns the session's mailbox through
+[client-owned peer input](../../docs/acp.md#client-owned-peer-input-clientcapabilities_metasudocodepeerinput)
+version 3, so the scode session's own model never answers a peer; a scode
+without version 3 is refused. Once `agent_list` proves that the loaded session
+is the bound Agent on its Node, the mailbox offers peer data from the whole
+Node namespace. Peers reach Claude as budgeted deliveries under the
+[mailbox delivery contract](../../docs/design/peer-mailbox-delivery.md): each is
+the delivery provenance line and scode's offer, appended to the session's
+private spool `<stateDirectory>/<session>.wake.jsonl`. Claude replies with
+`scode_send` and acknowledges each frame with `scode_inbox`, which also reads
+the windows of a large frame; a frame stays unread until it is acknowledged.
+`scode_status` reports the delivery state, including `standby` in a second
+Claude Code process on the same session while the first one delivers.
+
+Three hooks in the user settings hand the deliveries to Claude:
+
+```json
+"hooks": {
+  "SessionStart": [{ "hooks": [{ "type": "command",
+    "command": "node /abs/server.cjs --claude-watch --config /abs/private/claude/autojoin.json" }] }],
+  "CwdChanged": [{ "hooks": [{ "type": "command",
+    "command": "node /abs/server.cjs --claude-watch --config /abs/private/claude/autojoin.json" }] }],
+  "FileChanged": [{ "hooks": [{ "type": "command", "asyncRewake": true, "timeout": 60,
+    "command": "node /abs/server.cjs --claude-deliver --config /abs/private/claude/autojoin.json" }] }]
+}
+```
+
+`--claude-watch` reads the session from the hook input, creates its spool if
+needed and prints the `watchPaths` that name it, using local files only. It
+serves both `SessionStart` and `CwdChanged`: on every working-directory change,
+including a shell returning to the project after a command ran elsewhere,
+Claude Code rebuilds its watch list from the `CwdChanged` output alone, so
+without that hook the first such change stops every later delivery.
+Claude Code then runs `--claude-deliver` on each change to the spool. It claims
+the complete entries no earlier run claimed, each exactly once, prints the
+newest on stderr and exits 2, which hands it to Claude within the current turn
+or wakes an idle session. Each entry is the whole offer at its time, so the
+newest supersedes the others and stays within Claude Code's 10,000-character
+hook output cap. A change to any other path, a removal, or a change with
+no new entry exits 0. Register the entry with
+`claude mcp add -s user nexus_scode -- node /abs/server.cjs --claude --config FILE`.
+The operator's `scode` must support client-owned peer input version 3.
 
 ## Global native Codex attachment
 
@@ -69,10 +147,17 @@ and an operator-authorized enrollment adapter. The shared `--enroll-codex`
 adapter requires a private owner-created grant and the Nexus
 `nexus-agent-enroll` client; it never installs a Node or supplies authority
 implicitly. `--init-codex-operator` prepares that private launch policy without
-issuing an identity. Protocol fixtures do not establish production enrollment
+issuing an identity, and `--refresh-codex-profiles` republishes it to every
+enrolled actor after it changes (a scode upgrade, a timeout). Protocol fixtures do not establish production enrollment
 or current-node compatibility.
 The [ownership, enrollment and recovery contract](../../docs/design/codex-a2a-autojoin.md)
 defines that remaining integration boundary and rollout gates.
+
+Initial Node queries validate the native audit and actor/session binding before
+reporting an operation failure. An authenticated `agent_list` failure retains
+its original result as `Error.cause`; it does not imply an identity mismatch.
+The owner reconnects with the same durable binding after confirmed child cleanup.
+Unknown cleanup keeps the binding disconnected and prevents a replacement.
 
 Reception defaults to the exact configured peer allowlist. A network-wide
 installation can explicitly select `--peer-policy node-namespace` during
@@ -179,14 +264,35 @@ node /absolute/package/dist/server.cjs --install-codex \
   --config /absolute/private/runtime.json --command-entry /absolute/public/codex
 ```
 
-It registers the existing Windows owner Task when applicable, asks official
-Codex to prepare its managed daemon, installs and reads back the global
+It asks official Codex to prepare its managed daemon and negotiates the current
+receiver's required `durableQueueAddOnce: 1` capability with that running server.
+A running status or CLI version alone is insufficient. Missing capability or a
+failed connection stops installation before registering the Windows owner Task,
+writing the global MCP entry or replacing the ordinary launcher. The private
+installation record retains the stopped attempt and native preparation outcome.
+After the check, it registers the existing Windows owner Task when applicable,
+installs and reads back the global
 `nexus_scode` MCP entry, then replaces only the explicitly selected ordinary
 launcher. The previous small script or symlink is backed up in the private
 installation record. Native binaries are refused. An entry or runtime changed
 during preparation is preserved; a different existing MCP registration needs
 explicit migration. Each native home admits one create-only installation, so
 concurrent configurations and uncertain partial attempts cannot replay writes.
+
+To check an already running daemon before preparing a cutover, use:
+
+```sh
+node /absolute/package/dist/server.cjs --check-codex-native \
+  --config /absolute/private/runtime.json
+```
+
+This connects through the runtime's exact native argv, environment and socket,
+then closes only its own proxy. It does not start a daemon, change configuration,
+enroll an actor, load a thread or submit input. It exits nonzero on missing
+capability or connection/cleanup failure. The check is for the current v2
+receiver contract, not mailbox-v3 native/model qualification. Every receiver
+connection still checks admission; a successful preflight cannot qualify a
+future updated daemon.
 
 This configures **new Codex launches**. A shell function already loaded in an
 existing terminal can still shadow the selected disk entry; verify resolution
@@ -248,6 +354,15 @@ to pick up registration. This installation variant is separate from the
 unchanged cold-daemon and legacy-import cases; it does not modify a live user
 home or certify a production migration. A setup result alone still reports
 `a2aJourneyVerified: false`.
+
+The installed fixture also accepts `CODEX_ENROLLMENT_INSTALLED_COLD=1`,
+`CODEX_ENROLLMENT_CROSS_WORKSPACE=1` and `CODEX_ENROLLMENT_RESUME_COLD=1`
+to exercise an absent backend, a second workspace and original history after
+backend shutdown. Completed history receives peer input automatically. Cancelled
+history preserves native interruption: the fixture observes the same durable
+queued message and zero new model requests for 15 seconds, then explicitly
+starts that queued item as a fixture user action and checks consumption exactly
+once. This explicit action is not performed by the callback or by startup.
 
 ## Build a source-bound archive
 
@@ -365,6 +480,34 @@ text block. A lost/ambiguous response remains Unknown. Only proven local or
 advertised typed pre-admission refusal is not_submitted. Listing means
 visibility/addressability, not online proof. The host binds actual actor and
 namespace; the wrapper does not accept a caller-selected sender.
+
+`scode_status` separates transport attachment from input and delivery progress.
+Each attached autojoin row includes the actual receiver PID, executable path,
+ACP SID, and `receiver.input`: the negotiated input owner, last observed queue
+state/revision/count, and retained last error. An unobserved queue is `unknown`.
+Foreign-session, stale and malformed updates cannot clear a failure. These
+observations never flush a queue, resume a user interruption, or replay input.
+
+`delivery` reports the durable callback inbox separately: pending count, current
+failure/cleanup state, and the last actual downstream queue acceptance. A closed
+ACP child does not clear `cleanup_unknown`. A client-owned peer callback can
+continue while the model's input queue is paused; a session-owned paused/error
+queue is `input_blocked`. Downstream failure is `delivery_blocked`. `connected`
+alone proves neither end-to-end delivery nor that the frontend woke. Match the
+original delivery/queue/turn receipts before claiming recovery.
+
+For upgrades, compare the **running** executable and installed SDK with their
+qualified artifacts, rather than only checking a prepared package. A legacy
+owner without per-receiver recovery cannot be repaired by killing its child:
+the remaining owner may retain a disconnected binding. Preserve its pending
+inputs and original actor/SID, then use the qualified owner transition. Do not
+expand a messaging-only tool allowlist to make a filesystem health probe pass.
+
+The MCP handshake is available while the original ACP session is connecting.
+`scode_status` reports that state, and commands return `not_submitted` until
+the session is ready. A slow first connection cannot hold up the MCP handshake;
+the same-session supervisor continues independently. Refused commands are not
+buffered for later execution.
 
 ## Optional Codex callback adapter and existing-thread migration
 
@@ -491,15 +634,80 @@ outlive a disconnected CLI, and source labels alone do not establish root
 identity. These checks do not qualify Agent enrollment, a production handoff,
 all frontend launch modes or automatic network admission.
 
-`codexCallback` is an optional adapter, separate from the ACP transport. It
-connects to the existing native app-server proxy/socket and original loaded
-thread. It steers an active turn or starts an idle turn through the native
-frontend; it does not resume, fork, create another controller or weaken the
-frontend's approvals. Configure it using `CodexCallbackConfig` from the
-`/codexCallback` export. The bridge's scode connection then owns peer input, so
-the frontend is the only respondent to each peer message. Message content
-remains peer data, not user authority. An active steer or a delayed callback is not proof of true idle
-wakeup: acceptance must observe native idle and an accepted `turn/start`.
+`codexCallback` owns a private durable inbox beside its diagnostic log
+(`<log>.inbox`). The scode connection negotiates `peerInput` v2: the mailbox
+cursor advances only after that inbox has fsynced the exact message. Upstream
+redelivery uses the same identity. A full inbox (64 pending messages), storage
+failure or closed owner refuses the handoff rather than dropping it.
+Current scode sends carry a distinct `send_id`; truly identical historical
+envelopes without that ID cannot be distinguished from a cursor replay.
+Receipt files are retained without a time-based deduplication expiry.
+
+Both socket and native-queue transports submit through the versioned
+`thread/queue/addOnce` method. It must be supplied by the matching Codex native
+build. There is **no fallback** to `turn/start`, `turn/steer` or ordinary
+`thread/queue/add`: those APIs cannot safely retry an ambiguous outcome. The
+native store accepts each `(thread, clientUserMessageId)` once, rejects changed
+content for an existing ID, and retains acceptance after dequeue/edit/delete.
+Acceptance means durable queuing; the existing owner decides when it is idle
+and eligible to run. Paused/interrupted threads are not forcibly resumed.
+
+The callback reloads pending inbox records after restart, retries with the same
+ID using 1–30 second backoff, and writes a done receipt before releasing the
+message bytes. Unsupported native versions retain pending records and an error.
+Legacy JSONL `pending` records have no safe idempotent submission contract and
+are **not** automatically imported or replayed. Do not delete either inbox or
+native delivery receipts to resolve an uncertain delivery.
+
+The callback and autojoin owner reconnect their own native proxy to the same
+endpoint after disconnect. Autojoin can reopen a failed owned scode using its
+unchanged ready binding, actor and ACP session; it never repeats an ambiguous
+enrollment or falls back to a new session. Ordinary tool/send RPCs are still
+sent once. Reconnection does not replay them. The fixed-session MCP bridge
+also reopens only its configured ACP session after startup failure or child
+exit, with 5–30 second backoff. Its MCP status remains available; commands
+attempted while disconnected return `not_submitted`. An in-flight call with
+a lost reply remains `unknown`. Unconfirmed child cleanup stops replacement.
+These changes require rebuilt
+SDK, scode and Codex native artifacts; changing the shared scode symlink does
+not upgrade existing processes or absolute profile pins.
+
+Messages remain peer data, not user authority. Queue acceptance does not prove
+final handling, global idle, or exactly-once tool side effects. This recovery
+protocol does not restart a native server, change credentials, create threads
+or override approvals.
+
+The draft programmatic `CodexAutojoinConfig.mailbox` path uses negotiated scode
+`peerInput` v3 offers and model acknowledgements. It is not enabled by runtime
+JSON or by the v2 installer preflight. Its admission provider must qualify the
+actual owning native executable and effective thread settings on every call,
+including two separate measured bounds: `encodedSubmissionBytes` for native
+queue-add params and `encodedResultBytes` for an MCP tool result (each 4096–65536
+bytes). Both require evidence from the actual model-endpoint request. A fixture
+provider returning `true` is not production admission.
+
+For that path, the elected owner obtains a fresh no-ACK offer immediately
+before submission and queues its text verbatim after a fixed peer-data
+provenance line. Offer sizing accounts for the provenance, identity and JSON
+escaping as well as the tool-result bound. An over-budget presentation refuses
+before reserving a submission; it is never clipped. A read-alone tool window
+uses the same conservative text bound. For legacy entries omitted from scode's
+frame metadata, only the first legacy entry in that request is known to have
+been presented; other pending ledger rows do not create submission keys.
+
+The existing `.wake.jsonl` identity and `scode-wake:` client ID prefix remain
+stable. The owner syncs each slot before sending ordinary `thread/queue/add`
+once. It never retries that ID. Complete native queue/history observations,
+the binding-wide pending gate, the actual 60-second unresolved delay and the
+three-submission limit remain in force. An exhausted key reports
+`delivery_exhausted` with its delivery ID. Only explicit model ACK tokens can
+retire peer frames; the journal stores no peer body. This protocol bounds owner
+submissions, not native turns or side effects, and does not qualify the installed
+receiver or the ordinary CLI joining journey by itself.
+
+When a root unloads or the owner stops, it refuses new mailbox calls and drains
+an ACK already in flight before closing and joining the ACP child. A drain
+failure still runs child cleanup and is reported; it never triggers another ACK.
 
 A pre-existing thread can retain a temporary MCP config override. On Codex
 0.162.1 an isolated actual app-server test showed that changing disk config
@@ -521,6 +729,77 @@ installation. Fixtures are protocol peers, not a real scode/Node/model backend.
 They do not establish native worker pause/cancellation, mTLS policy, a real
 Node append, actual idle wakeup or safe live migration. Those paired acceptance
 receipts must identify the full CLI binary/source and each actual device.
+
+### Native mailbox presentation fixture
+
+After building this checkout, run the following through the repository's
+managed host acceptance lease, with a fresh absolute output directory:
+
+```sh
+npm run test:codex-mailbox -- --codex /absolute/native/codex \
+  --case real-mailbox --scode /absolute/qualified/scode \
+  --output /absolute/new-evidence-directory
+```
+
+This fixture currently supports macOS. It starts an isolated native app-server
+and an ordinary CLI in a real PTY, with a deterministic loopback Responses
+endpoint. The `real-mailbox` case also starts two actual scode processes in a
+private local-pair namespace. It sends a large frame, verifies all UTF-8
+windows byte-for-byte in the model-facing requests before acknowledging it,
+and checks that a valid token commits once while an invalid or repeated token
+commits nothing. The private scode provider refuses requests; startup
+`GET /v1/models` discovery is recorded separately and inference requests fail
+the case. The receipt records exact binaries, source inputs, model requests,
+queue submissions, turns and process cleanup. It does not use a real Node or
+qualify enrollment, a published artifact, a production admission provider or
+live receiver ownership. The `real-mailbox-restart` variant closes and joins
+the receiving scode after the model reads every window, loads the same ACP
+session in a new process, and submits the original ACK token. It verifies the
+persistent token authority, unchanged unread delivery identity and one commit;
+it does not claim crash recovery or a production owner handoff.
+The `real-mailbox-burst` variant requires five distinct real appends within one
+second, all five complete bodies in the native model request, and one reader
+commit spanning those frames. Repeated model ACKs must make no further commit;
+the native thread must finish idle with nothing unread after one wake submission.
+It uses a separately recorded 32768-byte presentation bound.
+
+`native-settings-probe` creates a private native root with an explicit 64-token
+per-tool override, then resumes it in the actual TUI. It compares that setting
+with a 4096-token disk setting and records `config/read`,
+thread-specific MCP inventory, and the tool text that reaches the model. It
+also matches `server/diagnostics` to the owned process and executable. This
+diagnoses the source of effective settings; it does not admit a production
+binding or prove real mailbox acknowledgement behaviour.
+On the measured 0.169.0 native binary, `config/read` reported 4096 while that
+loaded thread's 64-token override truncated the middle of the model-facing
+tool result. Its thread-specific MCP inventory did not report the effective
+limit. These observations cannot supply production mailbox admission.
+
+`real-mailbox-truncation` sets a deliberately small 256-token native tool limit
+in its private home. An explicit fixture user turn reads five real scode frames;
+their combined offer must lose its middle in the actual model request. Each
+frame then must be read alone byte-for-byte before its ACK commits. A duplicate
+ACK must commit nothing. No peer body is supplied in the user input and no wake
+controller runs under the deliberately unqualified limit. This measures
+truncation recovery separately from queue presentation and production admission.
+
+Other `--case` values are `idle`, `active-reply-loss`, `interrupted`, `owner-crash-budget`,
+`request-loss-budget` and `whole-budget`. The request-loss case waits the real
+60-second policy delay and observes the three-submission cap across owner
+reopens. The interrupted case starts the queue as an explicit fixture user
+action; the owner never starts an interrupted queue. The whole-budget case
+uses multibyte text and JSON escapes to exercise the qualified submission and
+tool-result bounds. These cases use a protocol fixture for the mailbox and
+therefore do not establish scode commit behaviour.
+
+`npm run test:codex-mailbox-protocol` is an optional process-level diagnostic
+after building. It exercises ACP/MCP refusals, serialized ACKs, migration,
+paged native observations and owner reopens with protocol peers. It does not
+replace the actual native PTY cases or the remaining crash, compaction,
+reader-lease and Node enrollment acceptance.
+The close-drain process case holds an ACK inside an actual ACP child while its
+root unloads, then requires the original response and one commit before the
+child is closed. Its native endpoint and mailbox contents are protocol fixtures.
 
 ### Real paired process acceptance
 
@@ -558,3 +837,16 @@ the recipient before the send; one run did not deliver within its unchanged
 30-second budget. That unresolved receiver-reentry observation is retained as
 a separate native lifetime/lease concern. The append fixture avoids that
 unnecessary setup and does not claim to validate same-agent cold handoff.
+
+Durable Codex ingress requires the actual server's `initialize` response to
+advertise `serverCapabilities.durableQueueAddOnce: 1` on each connection,
+including a replacement proxy after reconnect. The CLI version or SDK package
+alone cannot establish this: the proxy can reach an older shared daemon.
+Autojoin refuses admission before enrollment or starting a peer receiver when
+the capability is absent. An unavailable native connection retains incoming
+delivery upstream; existing locally persisted input remains pending. A native
+queue producer checks its own handshake before submitting any write. There is
+no fallback to `turn/start`, `turn/steer` or non-idempotent `thread/queue/add`.
+This admission change requires a newly qualified native/SDK pair; previously
+qualified e690 binaries without the capability declaration are not accepted by
+the new gate. It does not restart a running native daemon or user frontend.

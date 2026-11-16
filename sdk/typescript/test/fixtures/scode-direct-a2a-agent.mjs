@@ -1,5 +1,6 @@
 import * as acp from '@agentclientprotocol/sdk';
-import { appendFileSync, readFileSync, existsSync } from 'node:fs';
+import { appendFileSync, readFileSync, existsSync, statSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
 import * as path from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { createHash, randomUUID } from 'node:crypto';
@@ -11,9 +12,11 @@ const actor = scenario === 'operator'
   ? JSON.parse(readFileSync(path.join(process.cwd(),'.nexus/sudocode/settings.json'),'utf8')).agentName
   : process.env.SCODE_DIRECT_FIXTURE_ACTOR ?? 'bound-fixture-actor';
 const journal = process.env.HYDRA_DIRECT_FIXTURE_JOURNAL;
-const log = entry => appendFileSync(journal, JSON.stringify({ pid: process.pid, ...entry })+'\n');
+const log = entry => appendFileSync(journal, JSON.stringify({ pid: process.pid, executable: process.execPath, ...entry })+'\n');
 let sessionId;
-let peerOwned = false;
+let peerOwned = 0;
+let returnedInitialListFailure = false;
+let mailboxRetired = false, mailboxOffered = false;
 const frame = (hash, value) => {
   const bytes = Buffer.from(value), length = Buffer.alloc(8);
   length.writeBigUInt64BE(BigInt(bytes.length)); hash.update(length).update(bytes);
@@ -32,25 +35,33 @@ const inputDigest = (tool, params) => {
   }
   return hash.digest('hex');
 };
-const result = (value, tool, input) => {
-  const content = JSON.stringify(value);
-  const hash = createHash('sha256').update('sudocode.direct-a2a.result.v1\0').update(Buffer.from([0])); frame(hash, content);
-  return { content, isError: scenario === 'flipped-is-error', _meta: { sudocode: { directA2a: { audit: {
+const result = (value, tool, input, operationError = false) => {
+  const content = operationError ? value : JSON.stringify(value);
+  const hash = createHash('sha256').update('sudocode.direct-a2a.result.v1\0').update(Buffer.from([operationError ? 1 : 0])); frame(hash, content);
+  return { content, isError: operationError || scenario === 'flipped-is-error', _meta: { sudocode: { directA2a: { audit: {
     version: 1, commandId: `external-a2a-${randomUUID()}`, sessionId: scenario === 'bad-audit' ? 'wrong' : sessionId,
     actor, namespaceRoot: '', tool,
     requestedInputSha256: inputDigest(tool, input), effectiveInputSha256: inputDigest(tool, input), resultSha256: hash.digest('hex'),
   } } } } };
 };
 const app = acp.agent({ name: 'hydra-direct-fixture', version: '1' })
-  .onRequest(acp.methods.agent.initialize, ctx => {
+  .onRequest(acp.methods.agent.initialize, async ctx => {
+    if (['delayed-initialize', 'closing-initialize'].includes(scenario)) {
+      log({ method: 'initialize-pending' });
+      while (!existsSync(`${journal}.initialize`)) await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    if (scenario === 'cold-recovery' && !existsSync(`${journal}.online`)) {
+      log({ method: 'initialize-offline' });
+      process.exit(18);
+    }
     // Like scode, every advertising fixture echoes peer input a client declares.
-    peerOwned = scenario !== 'legacy'
-      && ctx.params.clientCapabilities?._meta?.sudocode?.peerInput?.version >= 1;
+    peerOwned = scenario === 'legacy' ? 0
+      : Math.min(scenario === 'mailbox' ? 3 : 2, ctx.params.clientCapabilities?._meta?.sudocode?.peerInput?.version ?? 0);
     log({ method: 'initialize', peerOwned });
     return { protocolVersion: 1, agentCapabilities: { loadSession: true },
       ...(scenario === 'legacy' ? {} : { _meta: { sudocode: { directA2a: {
         version: 1, hostAudit: 1, ...(scenario === 'unadvertised-refusal' ? {} : { errorOutcomes: 1 }),
-      }, ...(peerOwned ? { peerInput: { version: 1 } } : {}) } } }),
+      }, ...(peerOwned ? { peerInput: { version: peerOwned } } : {}) } } }),
     };
   })
   .onRequest(acp.methods.agent.session.new, () => {
@@ -58,7 +69,7 @@ const app = acp.agent({ name: 'hydra-direct-fixture', version: '1' })
   })
   .onRequest('_fixture/peer', value=>value, async ctx=>{
     const target=ctx.params.wrongSession?'another-session':sessionId, from=ctx.params.from;
-    if(peerOwned)await ctx.client.notify('_sudocode/session/peer_message',{sessionId:target,
+    if(peerOwned)await ctx.client.request('_sudocode/session/peer_message',{sessionId:target, deliveryId:'a'.repeat(64),
       text:`<mailbox-message from="${from}">\n${ctx.params.text}\n</mailbox-message>`,body:ctx.params.text,
       sudocode:{a2a:{from,kind:'message'}}});
     else await ctx.client.notify(acp.methods.client.session.update,{sessionId:target,
@@ -66,15 +77,55 @@ const app = acp.agent({ name: 'hydra-direct-fixture', version: '1' })
       _meta:{sudocode:{a2a:{from,kind:'message'}}}});
     return {};
   })
+  .onRequest('_fixture/input-state', value=>value, async ctx=>{
+    await ctx.client.notify('_sudocode/session/input_update',{sessionId,update:ctx.params.update});
+    return {};
+  })
+  .onRequest('_sudocode/session/peer_offer', value=>value, async ctx=>{
+    if (scenario !== 'mailbox' || peerOwned !== 3 || ctx.params.sessionId !== sessionId) {
+      throw acp.RequestError.methodNotFound('_sudocode/session/peer_offer');
+    }
+    log({ method: 'peer_offer', params: ctx.params });
+    if (ctx.params.ack?.length && process.env.SCODE_MAILBOX_ACK_BARRIER) {
+      log({ method: 'ack-waiting' });
+      const deadline = performance.now() + 5000;
+      while (!existsSync(process.env.SCODE_MAILBOX_ACK_BARRIER)) {
+        if (performance.now() >= deadline) throw new Error('Private ACK barrier timed out');
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+    }
+    const commits = [];
+    if (ctx.params.ack?.includes('fixture-ack')) {
+      commits.push({ conversation: 'conversation', from: 0, to: 100, status: mailboxRetired ? 'already' : 'committed' });
+      mailboxRetired = true;
+    }
+    for (const entry of ctx.params.legacy ?? []) if (ctx.params.ack?.includes(`legacy-ack:${entry.eventId}`)) {
+      commits.push({ legacyEventId: entry.eventId, status: 'committed' });
+    }
+    // Emulate scode's bounded ordering: only the first legacy entry fits.
+    // Legacy presentation is deliberately absent from response.frames.
+    const firstLegacy = ctx.params.legacy?.find(entry => !ctx.params.ack?.includes(`legacy-ack:${entry.eventId}`));
+    const response = { text: firstLegacy ? firstLegacy.message.text + `\n⟦ack legacy-ack:${firstLegacy.eventId}⟧`
+      : mailboxRetired ? 'No unread mailbox frames' : 'Peer body 🧪\n⟦ack fixture-ack⟧', commits,
+      frames: mailboxRetired || firstLegacy ? [] : [{ frameId:'conversation:0-100',conversation:'conversation',deliveryIds:['delivery-one'],
+        bytes:100,window:null,complete:true,redelivery:mailboxOffered }], unread:mailboxRetired ? 0 : 1 };
+    log({ method: 'peer_offer_result', response });
+    mailboxOffered = true; return response;
+  })
   .onRequest(acp.methods.agent.session.load, ctx => {
     sessionId = ctx.params.sessionId; log({ method: 'session/load', sessionId });
-    // A client that owns peer input hears peers even before its own startup completes.
-    if (peerOwned && scenario.startsWith('channel')) setTimeout(() => { for (const from of ['fixture-peer', 'stranger']) {
-      void ctx.client.notify('_sudocode/session/peer_message', { sessionId,
-        text: `<mailbox-message from="${from}" summary="greeting">\nhello from ${from}\n</mailbox-message>`,
-        body: `hello from ${from}`, sudocode: { a2a: { from, kind: 'message', summary: 'greeting',
-          verified: scenario === 'channel-node-namespace' } } }).catch(() => {});
-    } }, 50);
+    // Opt-in: report the unread count after loading and on each append to this
+    // file, as scode does when a peer frame arrives.
+    const unreadTrigger = process.env.SCODE_DIRECT_FIXTURE_UNREAD;
+    if (scenario === 'mailbox' && peerOwned === 3 && unreadTrigger) {
+      let seen;
+      setInterval(() => {
+        const size = existsSync(unreadTrigger) ? statSync(unreadTrigger).size : 0;
+        if (size === seen) return;
+        seen = size;
+        void ctx.client.notify('_sudocode/session/peer_unread', { sessionId, unread: mailboxRetired ? 0 : 1 }).catch(() => {});
+      }, 20).unref();
+    }
     return {};
   })
   .onRequest(acp.methods.agent.session.prompt, async ctx => {
@@ -105,8 +156,32 @@ const app = acp.agent({ name: 'hydra-direct-fixture', version: '1' })
     log({ method: '_sudocode/a2a/agent_list', input: ctx.params });
     const gate=process.env.SCODE_DIRECT_FIXTURE_LIST_GATE;
     while(gate&&!existsSync(gate))await new Promise(resolve=>setTimeout(resolve,10));
+    const failure = process.env.SCODE_DIRECT_FIXTURE_INITIAL_LIST_FAILURE;
+    if (scenario.startsWith('initial-list-unavailable') && failure && !existsSync(failure)) {
+      writeFileSync(failure, JSON.stringify({pid:process.pid,sessionId}), {flag:'wx'});
+      returnedInitialListFailure = true;
+      return result('list recipients at /agents: status: Unavailable, message: "tcp connect error", details: [], metadata: MetadataMap { headers: {} }', 'agent_list', ctx.params, true);
+    }
+    // While this file exists the Node refuses the session's credential, as one
+    // whose validity window has not opened yet on this host.
+    const refused=process.env.SCODE_DIRECT_FIXTURE_LIST_REFUSED;
+    if(refused&&existsSync(refused)){
+      return result('list recipients at /agents: status: Unknown, message: "transport error"', 'agent_list', ctx.params, true);
+    }
     return result({ agents: [{ name: 'fixture-peer', send_to: 'fixture-peer' }] }, 'agent_list', ctx.params);
   })
-  .onRequest(acp.methods.agent.session.close, () => ({}));
+  .onRequest(acp.methods.agent.session.close, () => {
+    if (scenario.startsWith('initial-list-unavailable')) log({method:'session/close',sessionId});
+    if (scenario === 'initial-list-unavailable-cleanup-unknown' && returnedInitialListFailure) {
+      // POSIX-only test: this real bounded descendant holds the original stderr
+      // pipe past the close deadline even after its direct parent exits.
+      const drained = process.env.SCODE_DIRECT_FIXTURE_INITIAL_LIST_FAILURE+'.drained';
+      const holder = spawn(process.execPath, ['-e',
+        'setTimeout(()=>require("node:fs").writeFileSync(process.argv[1],"drained"),4000)', drained],
+        {stdio:['ignore','ignore',process.stderr]});
+      holder.unref();
+    }
+    return {};
+  });
 const connection = app.connect(acp.ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin)));
 await connection.closed;

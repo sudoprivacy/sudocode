@@ -26,6 +26,8 @@ on:
       - LAST_CCB_REF_VERSION
       - docs/**
       - rust/**
+      - rust-toolchain.toml
+      - .github/actions/rust-toolchain/**
       # The a2a-live job RUNS these; without them a harness change ships untested.
       - e2e/**
       - install.sh
@@ -109,7 +111,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-toolchain
         with:
           components: clippy
       - uses: ./.github/actions/setup-protoc
@@ -141,11 +143,20 @@ jobs:
     with:
       failed-job: Real daemon acceptance
 
+  stop-after-cohost-failure:
+    if: always() && github.event_name == 'merge_group' && needs.cohost-live.result == 'failure'
+    needs: cohost-live
+    permissions:
+      actions: write
+    uses: ./.github/workflows/ci-cancel-failed-run.yml
+    with:
+      failed-job: Co-host daemon acceptance
+
   integrated-acceptance:
     # A required job must fail when a dependency fails or is unexpectedly
     # skipped; GitHub treats a skipped required job as successful.
     if: always() && github.event_name == 'merge_group'
-    needs: [one-nexus-vfs-pin, a2a-live, clippy-workspace]
+    needs: [one-nexus-vfs-pin, a2a-live, cohost-live, clippy-workspace]
     name: nexus-A2A live (real daemon)
     runs-on: ubuntu-latest
     defaults:
@@ -160,6 +171,7 @@ jobs:
           COHOST_REQUIRED: ${{ needs.one-nexus-vfs-pin.outputs.cohost_required }}
           CLIPPY_REQUIRED: ${{ needs.one-nexus-vfs-pin.outputs.clippy_required }}
           A2A_RESULT: ${{ needs.a2a-live.result }}
+          COHOST_RESULT: ${{ needs.cohost-live.result }}
           CLIPPY_RESULT: ${{ needs.clippy-workspace.result }}
         run: |
           set -eu
@@ -190,13 +202,14 @@ jobs:
               exit 1
             fi
           }
-          require_result daemon "$DAEMON_REQUIRED" "$A2A_RESULT"
+          require_result CLI-A2A "$A2A_REQUIRED" "$A2A_RESULT"
+          require_result cohost "$COHOST_REQUIRED" "$COHOST_RESULT"
           require_result clippy "$CLIPPY_REQUIRED" "$CLIPPY_RESULT"
 
   a2a-live:
     # The real daemon and cross-node journeys gate the integrated queue commit
     # once, rather than repeating on the PR and on push/main too.
-    if: github.event_name == 'merge_group' && needs.one-nexus-vfs-pin.outputs.daemon_required == 'true'
+    if: github.event_name == 'merge_group' && needs.one-nexus-vfs-pin.outputs.a2a_required == 'true'
     needs: one-nexus-vfs-pin
     name: nexus-A2A journeys (real daemon)
     runs-on: ubuntu-latest
@@ -228,13 +241,18 @@ jobs:
           if [ "$COHOST_REQUIRED" = false ]; then
             echo "CLI source does not build the independent co-host/search fixture; those unchanged components are skipped."
           fi
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust -> target
           shared-key: ci-dependencies
           env-vars: ImageOS
           save-if: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install the shared CLI and mailbox process supervisor
+        run: python3 -m pip install psutil==7.2.2
       # The one thing unit tests structurally cannot reach: an envelope moving
       # through a real gRPC server and a real DT_STREAM, and a blocking tail
       # woken by a real write. `ensure_inbox` shipped broken for exactly that
@@ -327,6 +345,37 @@ jobs:
         if: needs.one-nexus-vfs-pin.outputs.a2a_required == 'true'
         run: e2e/nexus-a2a/run-auth-on.sh
 
+
+  cohost-live:
+    # Independent fresh-node journeys overlap CLI A2A; every original cohost,
+    # restart, search and feature assertion remains required when selected.
+    if: github.event_name == 'merge_group' && needs.one-nexus-vfs-pin.outputs.cohost_required == 'true'
+    needs: one-nexus-vfs-pin
+    name: nexus co-host journeys (real daemon)
+    runs-on: ubuntu-latest
+    env:
+      SCODE_TEST_BACKEND: mock
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@v4
+      - name: Explain selected co-host acceptance
+        env:
+          COHOST_REQUIRED: ${{ needs.one-nexus-vfs-pin.outputs.cohost_required }}
+        run: |
+          set -eu
+          test "$COHOST_REQUIRED" = true
+          echo 'DAEMON_ACCEPTANCE_SCOPE: cohost/search runs independently of CLI A2A; both selected jobs must pass.'
+      - uses: ./.github/actions/rust-toolchain
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+          shared-key: ci-dependencies
+          env-vars: ImageOS
+          save-if: false
       # Everything above is an agent that TALKS TO a daemon. This one runs
       # INSIDE one: `nexusd-cohost` is built from this checkout, so the agent
       # under test is the code in this diff — which is the whole reason the crate
@@ -342,6 +391,23 @@ jobs:
         env:
           NEXUS_A2A_COHOST_CARGO_CONFIG: ${{ github.workspace }}/.github/ci/cohost-plugin-crypto.toml
         run: e2e/nexus-a2a/run-cohost.sh
+
+      # The same managed agent hosted OUT of the daemon: the public
+      # nexusd-cluster and an owner credential, with every session effect over
+      # that one authenticated connection. This is the co-host's replacement.
+      # run.sh already requires this exact journey when CLI A2A is selected.
+      # Preserve it here for independently selected co-host changes.
+      - name: Managed scode against the public nexusd-cluster
+        if: needs.one-nexus-vfs-pin.outputs.cohost_required == 'true'
+        env:
+          A2A_REQUIRED: ${{ needs.one-nexus-vfs-pin.outputs.a2a_required }}
+        run: |
+          set -eu
+          case "$A2A_REQUIRED" in
+            true) echo 'Managed scode is required by CLI A2A run.sh; the integrated gate requires that job to pass.' ;;
+            false) e2e/nexus-a2a/run-managed-subprocess.sh ;;
+            *) echo '::error::Missing CLI A2A input decision; no managed daemon started'; exit 1 ;;
+          esac
 
       - name: Conditional owner content survives a co-host process restart
         if: needs.one-nexus-vfs-pin.outputs.cohost_required == 'true'
@@ -420,7 +486,7 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-toolchain
         with:
           components: rustfmt
       - uses: actions/setup-node@v4
@@ -541,7 +607,7 @@ jobs:
           echo "::notice::Native acceptance retains per-host lint. Queue Clippy checks all features on three platforms. Ordinary/shared inputs retain all-targets; isolated CLI test edits select changed originals and their groups. Missing history or dirty inputs retain full lint. Feature-only errors may first appear there. Main reuses completed queue preflight."
 
       - name: Install focused executor observer dependencies
-        if: github.event_name == 'pull_request' && (steps.scope.outputs.benchmark_required == 'true' || steps.scope.outputs.container_required == 'true' || steps.scope.outputs.clippy_executor_required == 'true' || steps.scope.outputs.gzip_codec_required == 'true')
+        if: github.event_name == 'pull_request' && (steps.scope.outputs.benchmark_required == 'true' || steps.scope.outputs.container_required == 'true' || steps.scope.outputs.clippy_executor_required == 'true' || steps.scope.outputs.gzip_codec_required == 'true' || steps.scope.outputs.release_artifact_required == 'true')
         run: python3 -m pip install psutil
       - name: Exercise acceptance executors with real Cargo, Git and Docker
         # Only changed executor/fixture inputs, once on the PR. Queue/main
@@ -554,6 +620,9 @@ jobs:
           if [[ '${{ steps.scope.outputs.container_required }}' == 'true' ]]; then
             python3 e2e/local-acceptance/container_inputs_acceptance.py --output "$RUNNER_TEMP/container-inputs"
           fi
+      - name: Exercise native artifact gates and publication refusal paths
+        if: github.event_name == 'pull_request' && steps.scope.outputs.release_artifact_required == 'true'
+        run: python3 e2e/local-acceptance/release_artifact_acceptance.py --output "$RUNNER_TEMP/release-artifact-gates"
       - name: Verify lint stops on the first error and covers a clean workspace
         id: clippy_executor
         if: github.event_name == 'pull_request' && steps.scope.outputs.clippy_executor_required == 'true'
@@ -628,7 +697,7 @@ jobs:
           python-version: '3.12'
       - name: Install shared native process monitor
         run: python -m pip install psutil==7.2.2
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust -> target
@@ -747,7 +816,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust -> target
@@ -896,7 +965,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-toolchain
         with:
           components: clippy, rustfmt
       - uses: actions/setup-node@v4

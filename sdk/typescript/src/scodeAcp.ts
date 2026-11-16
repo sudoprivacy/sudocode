@@ -5,6 +5,7 @@ import { Readable, Writable } from 'node:stream';
 import { ReadableStream, TransformStream, WritableStream } from 'node:stream/web';
 import * as acp from '@agentclientprotocol/sdk';
 import { timeout } from './timeout';
+import { observeScodeInput, type ScodeReceiveHealth } from './scodeReceiveHealth';
 
 export type {
   ContentBlock, InitializeResponse, PromptResponse, RequestPermissionRequest,
@@ -35,11 +36,27 @@ export interface ScodeQuestionResponse {
 /** A peer message delivered to a client that owns peer input. */
 export interface ScodePeerMessage {
   sessionId: string;
+  /** Stable mailbox delivery identity, retained on every upstream retry. */
+  deliveryId?: string;
   /** The `<mailbox-message>` wrapper a session model would have read. */
   text: string;
   body: string;
   /** `verified` is scode's fact: the reading mailbox authenticated the sender. */
-  sudocode: { a2a: { from: string; kind?: string; summary?: string; verified?: boolean } };
+  sudocode: { a2a: { from: string; kind?: string; summary?: string; verified?: boolean; sendId?: string | null } };
+}
+
+export interface ScodePeerUnread {
+  sessionId: string;
+  unread: number;
+}
+
+function parsePeerUnread(value: unknown): ScodePeerUnread {
+  const event = value as Partial<ScodePeerUnread> | null;
+  if (!event || typeof event.sessionId !== 'string' || !event.sessionId
+      || !Number.isSafeInteger(event.unread) || event.unread! < 0) {
+    throw new Error('Invalid _sudocode/session/peer_unread notification');
+  }
+  return event as ScodePeerUnread;
 }
 
 function parsePeerMessage(value: unknown): ScodePeerMessage {
@@ -99,13 +116,21 @@ export interface ScodeAcpConfig {
   /** This client is the agent its peers address: their messages arrive here
    * and never start a turn of the scode session. Requires a scode that echoes
    * `peerInput`; an older one would answer every peer itself, so it is refused. */
-  onPeerMessage?: (message: ScodePeerMessage) => void;
+  onPeerMessage?: (message: ScodePeerMessage) => void | Promise<void>;
+  /** v2 requires durable acceptance before resolving onPeerMessage. */
+  peerInputVersion?: 2 | 3;
+  /** Opt in to mailbox offers. v3 reports only unread counts; the client must
+   * obtain text and forward model acknowledgements with peer_offer. */
+  onPeerUnread?: (event: ScodePeerUnread) => void | Promise<void>;
 }
 
 export interface ScodeConnection {
   readonly pid: number;
   readonly sessionId: string;
   readonly closed: boolean;
+  /** A connection alone does not prove its input queue is making progress. */
+  readonly receiveHealth: ScodeReceiveHealth;
+  readonly executable: string;
   readonly initialized: acp.InitializeResponse;
   readonly exited: Promise<{ code: number | null; signal: ChildProcess['signalCode'] }>;
   request<T = unknown>(method: string, params?: unknown): Promise<T>;
@@ -113,6 +138,9 @@ export interface ScodeConnection {
   /** Explicitly close this connection's owned CLI, not another agent or the Nexus node. */
   close(): Promise<void>;
 }
+
+/** Never start a replacement while the previous owned child may still exist. */
+export class ScodeCleanupUnknownError extends Error {}
 
 function duration(value: number | undefined, fallback: number): number {
   if (value === undefined) {
@@ -180,6 +208,15 @@ export async function connectScode(
       || (config.onQuestion !== undefined && typeof config.onQuestion !== 'function')) {
     throw new Error('ACP input handlers must be functions');
   }
+  if ((config.onPeerMessage !== undefined && typeof config.onPeerMessage !== 'function')
+      || (config.onPeerUnread !== undefined && typeof config.onPeerUnread !== 'function')
+      || (config.peerInputVersion !== undefined && ![2, 3].includes(config.peerInputVersion))
+      || (config.onPeerUnread && (config.onPeerMessage || config.peerInputVersion !== 3))
+      || (config.peerInputVersion === 3 && !config.onPeerUnread)
+      || (config.peerInputVersion !== undefined && !config.onPeerMessage && !config.onPeerUnread)) {
+    throw new Error('peerInput v3 requires onPeerUnread without onPeerMessage; v2 requires onPeerMessage');
+  }
+  const peerOwned = !!(config.onPeerMessage || config.onPeerUnread);
   const startupMs = duration(config.startupTimeoutMs, 30000);
   const closeMs = duration(config.closeTimeoutMs, 3000);
   const closePhaseMs = Math.max(1, Math.floor(closeMs / 3));
@@ -196,6 +233,8 @@ export async function connectScode(
   const child = spawn(config.scodeArgv[0], config.scodeArgv.slice(1), {
     cwd: config.workspace, env, stdio: ['pipe','pipe','pipe'], windowsHide: true, shell: false,
   });
+  let sessionId = config.acpSessionId ?? '';
+  let receiveHealth: ScodeReceiveHealth = {inputOwner:peerOwned?'client':'session',state:'unknown'};
   const closing = new AbortController();
   let stopped = false;
   let closePromise: Promise<void> | undefined;
@@ -233,6 +272,7 @@ export async function connectScode(
     } catch (error) { report(error); }
   });
   const trace = (direction: 'incoming' | 'outgoing', message: unknown) => {
+    if (direction === 'incoming') receiveHealth = observeScodeInput(receiveHealth,sessionId,message);
     try {
       config.onProtocol?.(direction, message);
       if (config.protocolLog) {
@@ -253,7 +293,6 @@ export async function connectScode(
       abort(error) { return writer.abort(error); },
     }),
   };
-  let sessionId = config.acpSessionId ?? '';
   const app = acp.client({ name: 'scode-acp-client' })
     .onRequest(acp.methods.client.session.requestPermission, async ctx => {
       if (!config.onPermission) {
@@ -274,8 +313,21 @@ export async function connectScode(
       try { onNotification(ctx.params); } catch (error) { report(error); }
     });
   if (config.onPeerMessage) {
-    app.onNotification('_sudocode/session/peer_message', parsePeerMessage, ctx => {
-      try { config.onPeerMessage!(ctx.params); } catch (error) { report(error); }
+    app.onRequest('_sudocode/session/peer_message', parsePeerMessage, async ctx => {
+      if ((config.peerInputVersion ?? 2) !== 2 || !/^[a-f0-9]{64}$/.test(ctx.params.deliveryId ?? '')) {
+        throw new Error('A durable peer delivery identity is required');
+      }
+      if (!sessionId || ctx.params.sessionId !== sessionId) throw new Error('Peer delivery is not for the loaded ACP session');
+      await abortable(async () => { await config.onPeerMessage!(ctx.params); }, [ctx.signal, closing.signal]);
+      return { accepted: true, sessionId: ctx.params.sessionId, deliveryId: ctx.params.deliveryId };
+    });
+  }
+  if (config.onPeerUnread) {
+    app.onNotification('_sudocode/session/peer_unread', parsePeerUnread, async ctx => {
+      try {
+        if (!sessionId || ctx.params.sessionId !== sessionId) throw new Error('Unread notification is not for the loaded ACP session');
+        await config.onPeerUnread!(ctx.params);
+      } catch (error) { report(error); }
     });
   }
   if (config.onQuestion) {
@@ -331,10 +383,11 @@ export async function connectScode(
     const initialized = await timeout(request<acp.InitializeResponse>(acp.methods.agent.initialize, {
       protocolVersion: 1,
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false,
-        ...(config.onPeerMessage ? { _meta: { sudocode: { peerInput: { version: 1 } } } } : {}) },
+        ...(peerOwned ? { _meta: { sudocode: { peerInput: { version: config.peerInputVersion ?? 2 } } } } : {}) },
     }), startupMs, 'ACP initialize');
     const peerInput = (initialized._meta?.sudocode as { peerInput?: { version?: number } } | undefined)?.peerInput;
-    if (config.onPeerMessage && !(typeof peerInput?.version === 'number' && peerInput.version >= 1)) {
+    if (peerOwned && !(typeof peerInput?.version === 'number'
+        && (config.peerInputVersion === 3 ? peerInput.version === 3 : peerInput.version >= (config.peerInputVersion ?? 2)))) {
       throw new Error('This scode does not support client-owned peer input; refusing a connection whose peers would be answered twice');
     }
     if (config.acpSessionId) {
@@ -354,6 +407,9 @@ export async function connectScode(
     return {
       pid: child.pid, sessionId, initialized, exited,
       get closed() { return stopped || !!closePromise; },
+      get receiveHealth() { return {...receiveHealth,...(stopped||closePromise?{state:'closed' as const}:{}),
+        ...(receiveHealth.lastError?{lastError:{...receiveHealth.lastError}}:{})}; },
+      executable: config.scodeArgv[0],
       request,
       notify(method, params) {
         if (stopped || closePromise) {
@@ -364,7 +420,9 @@ export async function connectScode(
       close,
     };
   } catch (error) {
-    await close().catch(report);
+    try { await close(); } catch (cleanupError) {
+      throw new ScodeCleanupUnknownError(`ACP startup failed: ${String(error)}; owned child cleanup unconfirmed: ${String(cleanupError)}`);
+    }
     throw error;
   }
 }

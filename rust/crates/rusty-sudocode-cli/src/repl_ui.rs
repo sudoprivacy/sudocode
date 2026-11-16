@@ -121,7 +121,7 @@ pub struct QuestionPromptView {
     /// Used for config picker and other lists that benefit from search.
     pub force_fuzzy_select: bool,
     /// When set, Left arrow (or Shift+Tab) submits this value as the answer
-    /// (← Back). Right arrow always submits the current selection (same as Enter).
+    /// (← Back).
     pub back_value: Option<String>,
     /// An earlier answer to restore when the user comes back to this
     /// question: the option the cursor starts on, or typed text to refill.
@@ -190,13 +190,22 @@ impl FuzzySelectState {
         let filtered: Vec<usize> = (0..question.options.len()).collect();
         let cursor = question.initial_cursor();
         let scroll = cursor.saturating_sub(FUZZY_WINDOW_SIZE / 2);
-        Self {
+        let filter = question
+            .initial_text()
+            .filter(|_| question.allow_custom_input)
+            .unwrap_or_default()
+            .to_string();
+        let mut state = Self {
             question,
-            filter: String::new(),
+            filter,
             filtered,
             cursor,
             scroll,
+        };
+        if !state.filter.is_empty() {
+            state.apply_filter();
         }
+        state
     }
 
     fn apply_filter(&mut self) {
@@ -230,7 +239,7 @@ impl FuzzySelectState {
     }
 
     fn selected_value(&self) -> Option<String> {
-        self.filtered.get(self.cursor).map(|&i| (i + 1).to_string())
+        self.selected_option().map(|option| option.value.clone())
     }
 
     fn selected_option(&self) -> Option<&QuestionOptionView> {
@@ -336,8 +345,11 @@ pub enum UiCommand {
         name: String,
         input: String,
     },
-    ShowQuestion(QuestionPromptView),
-    ClearQuestion(Option<u64>),
+    ShowQuestion(QuestionPromptView, QuestionOwner),
+    ClearQuestion {
+        owner: Option<QuestionOwner>,
+        question_id: Option<u64>,
+    },
     SetTurnResult {
         text: Arc<StyledText>,
         turn: u32,
@@ -382,6 +394,16 @@ pub struct UiCommandSender {
     tx: SyncSender<UiCommand>,
 }
 
+/// Who opened the question on screen. A question the turn asks always takes
+/// the slot over one the REPL opened (a slash-command picker), and the REPL is
+/// told with [`InputEvent::QuestionSuperseded`], so an answer always reaches
+/// the owner of what was on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuestionOwner {
+    Turn,
+    Repl,
+}
+
 impl UiCommandSender {
     pub fn permission_mode(&self, mode: engine_events::PermissionMode) {
         let _ = self.tx.send(UiCommand::PermissionMode(mode));
@@ -413,15 +435,38 @@ impl UiCommandSender {
         });
     }
     pub fn show_question(&self, question: QuestionPromptView) {
-        let _ = self.tx.send(UiCommand::ShowQuestion(question));
+        let _ = self
+            .tx
+            .send(UiCommand::ShowQuestion(question, QuestionOwner::Repl));
+    }
+
+    /// Show a question the running turn asks.
+    pub fn show_turn_question(&self, question: QuestionPromptView) {
+        let _ = self
+            .tx
+            .send(UiCommand::ShowQuestion(question, QuestionOwner::Turn));
     }
 
     pub fn clear_question(&self) {
-        let _ = self.tx.send(UiCommand::ClearQuestion(None));
+        let _ = self.tx.send(UiCommand::ClearQuestion {
+            owner: None,
+            question_id: None,
+        });
     }
 
     pub fn resolve_question(&self, question_id: u64) {
-        let _ = self.tx.send(UiCommand::ClearQuestion(Some(question_id)));
+        let _ = self.tx.send(UiCommand::ClearQuestion {
+            owner: Some(QuestionOwner::Turn),
+            question_id: Some(question_id),
+        });
+    }
+
+    /// Clear the turn's question, leaving a REPL picker on screen.
+    pub fn clear_turn_question(&self) {
+        let _ = self.tx.send(UiCommand::ClearQuestion {
+            owner: Some(QuestionOwner::Turn),
+            question_id: None,
+        });
     }
 
     pub(crate) fn set_turn_result(&self, text: &crate::render::StyledLine, turn: u32) {
@@ -493,8 +538,9 @@ fn submit_dialpad_selection(
     selected_index: usize,
     input_tx: &SyncSender<InputEvent>,
 ) {
-    let answer = (selected_index + 1).to_string();
-    let _ = input_tx.send(question.answer(answer));
+    if let Some(option) = question.options.get(selected_index) {
+        let _ = input_tx.send(question.answer(option.value.clone()));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -605,23 +651,21 @@ fn insert_image_placeholder(
     }
 }
 
-/// Core expansion engine shared by plain and display variants.
+/// Replace paste placeholders with the text they stand for.
 ///
 /// Scans left to right and copies each placeholder's replacement into a fresh
 /// output buffer. Inserted text is never re-scanned, so a stored paste whose
 /// own text happens to contain a `[Pasted text #N]` string can never cause an
 /// infinite loop (it is emitted verbatim, not re-expanded).
 ///
-/// When `wrap` is `Some((before, after))`, each pasted region is wrapped with
-/// the given ANSI sequences for visual distinction in terminal output.
-#[inline]
-fn expand_paste_inner(
+/// Returns the expanded text and the byte ranges each paste occupies in it.
+fn expand_paste_placeholders(
     input: &str,
     store: &std::collections::HashMap<u32, String>,
-    wrap: Option<(&str, &str)>,
-) -> String {
+) -> (String, Vec<std::ops::Range<usize>>) {
+    let mut pasted = Vec::new();
     if store.is_empty() || next_paste_placeholder(input).is_none() {
-        return input.to_string();
+        return (input.to_string(), pasted);
     }
     let mut result = String::with_capacity(input.len());
     let mut rest = input;
@@ -642,13 +686,8 @@ fn expand_paste_inner(
         });
 
         if let Some((consumed_after_prefix, real_text)) = matched {
-            if let Some((before, after)) = wrap {
-                result.push_str(before);
-                result.push_str(real_text);
-                result.push_str(after);
-            } else {
-                result.push_str(real_text);
-            }
+            pasted.push(result.len()..result.len() + real_text.len());
+            result.push_str(real_text);
             rest = &after_prefix[consumed_after_prefix..];
         } else {
             result.push_str(placeholder_prefix);
@@ -656,43 +695,11 @@ fn expand_paste_inner(
         }
     }
     result.push_str(rest);
-    result
+    pasted.retain(|range| !range.is_empty());
+    (result, pasted)
 }
 
-/// Replace all paste placeholders with their real text (plain).
-fn expand_paste_placeholders(
-    input: &str,
-    store: &std::collections::HashMap<u32, String>,
-) -> String {
-    expand_paste_inner(input, store, None)
-}
-
-/// Replace placeholders with the real text, wrapping each pasted region in DIM
-/// so it's visually distinguishable from typed text in scrollback.
-fn expand_paste_for_display(input: &str, store: &std::collections::HashMap<u32, String>) -> String {
-    expand_paste_inner(
-        input,
-        store,
-        Some((crate::render::DIM, crate::render::RESET)),
-    )
-}
-
-fn enter_key_event_for_value(
-    question: Option<&QuestionPromptView>,
-    selected_index: usize,
-    value: &str,
-) -> Option<InputEvent> {
-    if let Some(question) = question {
-        if question.options.is_empty() {
-            return (!value.trim().is_empty()).then(|| question.answer(value.to_string()));
-        }
-        if value.trim().is_empty() {
-            let selected = selected_index.min(question.options.len().saturating_sub(1));
-            return Some(question.answer((selected + 1).to_string()));
-        }
-        return Some(question.answer(value.to_string()));
-    }
-
+fn enter_key_event_for_value(value: &str) -> Option<InputEvent> {
     if value.trim().is_empty() {
         return None;
     }
@@ -712,6 +719,7 @@ fn enter_key_event_for_value(
         Some(InputEvent::Submit {
             text: text.clone(),
             display: text,
+            pasted: Vec::new(),
         })
     }
 }
@@ -813,7 +821,7 @@ fn format_question_panel(
 /// include their own newlines from the markdown renderer).
 enum OutputMsg {
     /// User echo formatted identically for live output and session replay.
-    UserPrompt(String),
+    UserPrompt(runtime::turn_input::InputEcho),
     /// One event's stable history and replacement live prose, in order.
     AssistantUpdate {
         committed: String,
@@ -892,8 +900,8 @@ pub struct OutputSender {
 }
 
 impl OutputSender {
-    pub(crate) fn user_prompt(&self, display: &str) {
-        let _ = self.tx.send(OutputMsg::UserPrompt(display.to_string()));
+    pub(crate) fn user_prompt(&self, input: runtime::turn_input::InputEcho) {
+        let _ = self.tx.send(OutputMsg::UserPrompt(input));
     }
     pub(crate) fn tool_progress(&self, text: Option<String>) {
         let _ = self.tx.send(OutputMsg::ToolProgress(text));
@@ -961,15 +969,22 @@ pub enum InputEvent {
     Submit {
         text: String,
         display: String,
+        /// Byte ranges of `display` that were pasted.
+        pasted: Vec<std::ops::Range<usize>>,
     },
     Queue {
         text: String,
         display: String,
+        pasted: Vec<std::ops::Range<usize>>,
     },
     QuestionAnswer {
         question_id: Option<u64>,
         text: String,
     },
+    /// A question the turn asks took the slot from a REPL picker, or arrived
+    /// first and turned one away: the picker is no longer on screen. Sent in
+    /// screen order with answers, so an answer before it was for the picker.
+    QuestionSuperseded,
     /// Inspect the frozen review without answering it.
     InspectDocument(String),
     BackgroundTask(engine_events::BackgroundTaskAction),
@@ -985,7 +1000,7 @@ pub enum InputEvent {
     Exit,
 }
 
-/// Share the active input controls between the footer and scrollback notices.
+/// The footer's keys while a turn runs.
 #[must_use]
 #[inline]
 pub(crate) const fn running_input_controls(has_pending_input: bool) -> &'static str {
@@ -1067,8 +1082,23 @@ pub enum PendingItem {
     },
 }
 
+/// Half of a running card's frame pulse, so one breath takes about a second:
+/// slow enough to read as breathing rather than blinking.
+const PULSE_HALF_PERIOD_MS: u128 = 480;
+
+/// Whether running cards' frames are at the quiet point of their pulse now.
+/// Wall-clock based, so event-driven redraws never speed it up. The 80 ms
+/// Running tick samples it, and the canvas diff writes only the frame cells
+/// that changed colour.
+fn is_pulse_low_now() -> bool {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .is_ok_and(|now| now.as_millis() / PULSE_HALF_PERIOD_MS % 2 == 1)
+}
+
 /// Render the pending overlay: in-flight tool cards and queued messages in one
-/// ordered list, joined into one multi-line string.
+/// ordered list, joined into one multi-line string. `is_pulse_low` is the
+/// running cards' frame pulse phase.
 ///
 /// Queued messages take priority in the height budget — they are the thing the
 /// user is waiting to see (a queued input, an inbound A2A), and each is one
@@ -1080,7 +1110,12 @@ pub enum PendingItem {
 /// engine commits finished tool cards; the coordinator echoes flushed messages).
 /// The layout owner budgets the resulting projection alongside all other slots.
 /// `max_lines` bounds full tool cards, not the terminal height.
-fn render_pending_overlay(items: &[PendingItem], max_lines: usize, term_width: usize) -> String {
+fn render_pending_overlay(
+    items: &[PendingItem],
+    max_lines: usize,
+    term_width: usize,
+    is_pulse_low: bool,
+) -> String {
     use crate::render::{DIM, RESET};
 
     if items.is_empty() {
@@ -1106,6 +1141,7 @@ fn render_pending_overlay(items: &[PendingItem], max_lines: usize, term_width: u
                     &card.content,
                     card.status,
                     term_width,
+                    is_pulse_low,
                 )
                 .lines()
                 .map(str::to_string)
@@ -1155,132 +1191,6 @@ fn render_pending_overlay(items: &[PendingItem], max_lines: usize, term_width: u
     lines.join("\n")
 }
 
-// ── TodoSlot — todo summary and items ─────────────────────────────────
-
-/// Render the todo panel matching CC's `TodoWrite` layout:
-///
-/// ```text
-/// 5 todos (2 done, 1 in progress, 2 open)
-///   ✓ Update docs
-///   ■ Writing unit tests
-///   □ Fix login bug
-///   … +2 pending, 1 completed
-/// ```
-///
-/// - Header: count summary with done/in_progress/open breakdown
-/// - Each visible todo: icon + label (completed = strikethrough+dim, in_progress = bold activeForm)
-/// - Full projection bounds item count; shared layout owns terminal height.
-/// - Priority order: in_progress > pending > completed; hidden summary
-fn render_todo_panel(todos: &[runtime::Todo], max_display: usize) -> String {
-    use crate::render::{ansi_fg, theme, BOLD, DIM, RESET};
-
-    if todos.is_empty() {
-        return String::new();
-    }
-
-    let t = theme();
-    let success = t.fg_seq(TextRole::Success);
-    let info = ansi_fg(t.color(crate::render::TextRole::Info));
-
-    let completed_count = todos
-        .iter()
-        .filter(|t| t.status == runtime::TodoStatus::Completed)
-        .count();
-    let in_progress_count = todos
-        .iter()
-        .filter(|t| t.status == runtime::TodoStatus::InProgress)
-        .count();
-    let open_count = todos
-        .iter()
-        .filter(|t| t.status == runtime::TodoStatus::Pending)
-        .count();
-
-    // Header summary line
-    let mut header = crate::render::StyledLine::muted();
-    header.push_count(todos.len());
-    header.push(" todos (");
-    header.push_count(completed_count);
-    header.push(" done");
-    if in_progress_count > 0 {
-        header.push(", ");
-        header.push_count(in_progress_count);
-        header.push(" in progress");
-    }
-    header.push(", ");
-    header.push_count(open_count);
-    header.push(" open)");
-
-    let mut lines = Vec::with_capacity(todos.len() + 2);
-    lines.push(header.to_string());
-
-    // Summary and full view derive their counts/styles from the same source.
-    if max_display == 0 {
-        return lines.join("\n");
-    }
-
-    // Sort by priority: in_progress first, then pending, then completed.
-    let mut sorted: Vec<&runtime::Todo> = todos.iter().collect();
-    sorted.sort_by_key(|t| match t.status {
-        runtime::TodoStatus::InProgress => 0,
-        runtime::TodoStatus::Pending => 1,
-        runtime::TodoStatus::Completed => 2,
-    });
-
-    let display_count = sorted.len().min(max_display);
-    let visible = &sorted[..display_count];
-    let hidden = &sorted[display_count..];
-
-    for todo in visible {
-        // While in progress, show the present-continuous `activeForm`; otherwise
-        // the imperative `content`.
-        let label = if todo.status == runtime::TodoStatus::InProgress {
-            todo.active_form.as_str()
-        } else {
-            todo.content.as_str()
-        };
-        let (icon, label_fmt) = match todo.status {
-            runtime::TodoStatus::Completed => (
-                format!("{success}\u{2713}{RESET}"),
-                format!("{DIM}\x1b[9m{label}\x1b[29m{RESET}"),
-            ),
-            runtime::TodoStatus::InProgress => (
-                format!("{info}\u{25a0}{RESET}"),
-                format!("{BOLD}{label}{RESET}"),
-            ),
-            runtime::TodoStatus::Pending => ("\u{25a1}".to_string(), label.to_string()),
-        };
-        lines.push(format!("  {icon} {label_fmt}"));
-    }
-
-    if !hidden.is_empty() {
-        let mut parts = Vec::new();
-        let hi = hidden
-            .iter()
-            .filter(|t| t.status == runtime::TodoStatus::InProgress)
-            .count();
-        let hp = hidden
-            .iter()
-            .filter(|t| t.status == runtime::TodoStatus::Pending)
-            .count();
-        let hc = hidden
-            .iter()
-            .filter(|t| t.status == runtime::TodoStatus::Completed)
-            .count();
-        if hi > 0 {
-            parts.push(format!("{hi} in progress"));
-        }
-        if hp > 0 {
-            parts.push(format!("{hp} pending"));
-        }
-        if hc > 0 {
-            parts.push(format!("{hc} completed"));
-        }
-        lines.push(format!("{DIM}  \u{2026} +{}{RESET}", parts.join(", ")));
-    }
-
-    lines.join("\n")
-}
-
 /// Context passed to `ReplApp` via `ContextProvider`.
 struct ReplContext {
     tasks: Arc<Mutex<TaskBrowser>>,
@@ -1310,6 +1220,9 @@ struct ReplContext {
     /// ids, the working directory). The coordinator refreshes it between turns,
     /// so a key press only filters what is already here.
     completions: Arc<Mutex<commands::CompletionContext>>,
+    /// The status line a resumed session opens with. Part of the first frame,
+    /// not a later command, so the editor never accepts input without it.
+    initial_turn_result: Option<(u32, Arc<StyledText>)>,
     /// Empty-buffer `↑` hook: pops the newest **human** queued item out of the
     /// engine's queue and returns its text for the input slot, skipping
     /// machine input and non-text attachments. InputState is the sole queue
@@ -1334,6 +1247,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let permission_mode = ctx.permission_mode.clone();
     let stderr_redir = Arc::clone(&ctx.stderr_redir);
     let todo_items = Arc::clone(&ctx.todo_items);
+    let initial_turn_result = ctx.initial_turn_result.clone();
     let todo_items_for_future = Arc::clone(&ctx.todo_items);
     let pending = Arc::clone(&ctx.pending);
     let pending_for_future = Arc::clone(&ctx.pending);
@@ -1358,9 +1272,10 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let mut background_animation = hooks.use_ref_default::<bool>();
     let mut foreground_state = hooks.use_state(|| EngineState::Idle);
     let mut tool_progress = hooks.use_state(|| None::<String>);
-    let mut turn_result = hooks.use_state(|| None::<(u32, Arc<StyledText>)>);
+    let mut turn_result = hooks.use_state(move || initial_turn_result);
     let mut has_submitted = hooks.use_state(|| false);
     let mut input_slot = hooks.use_state(|| InputSlot::TextInput);
+    let mut question_owner = hooks.use_state(|| QuestionOwner::Repl);
     let mut should_exit = hooks.use_state(|| false);
     let mut last_ctrlc = hooks.use_state(|| None::<Instant>);
     let mut history = hooks.use_state(|| input_history.to_vec());
@@ -1512,7 +1427,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                     let raw = dialpad_input.read().clone();
                                     let store_snap = paste_store.read().clone();
                                     let answer =
-                                        expand_paste_placeholders(&raw, &store_snap).trim().to_string();
+                                        expand_paste_placeholders(&raw, &store_snap).0.trim().to_string();
                                     if !answer.is_empty() {
                                         if !*has_submitted.read() {
                                             has_submitted.set(true);
@@ -1833,6 +1748,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let output_rx_for_future = Arc::clone(&output_rx);
     let ui_rx_for_future = Arc::clone(&ui_rx);
     let stderr_redir_for_future = Arc::clone(&stderr_redir);
+    let input_tx_for_future = input_tx.clone();
 
     // 80ms tick loop: drain output/control channels, update spinner text.
     hooks.use_future(async move {
@@ -1863,8 +1779,8 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             if let Ok(rx) = output_rx_for_future.lock() {
                 loop {
                     let (text, terminated) = match rx.try_recv() {
-                        Ok(OutputMsg::UserPrompt(display)) => {
-                            let mut text = crate::cli::format::format_input_echo(&display, crate::render::query_terminal_width()).0;
+                        Ok(OutputMsg::UserPrompt(input)) => {
+                            let mut text = crate::cli::received::echo(&input, crate::render::query_terminal_width(), &crate::render::TerminalRenderer::new());
                             crate::render::layout_policy::LayoutPolicy::finish_block(&mut text);
                             (text, false)
                         }
@@ -1930,7 +1846,18 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             footer_hint
                                 .set(Some((message, Instant::now() + Duration::from_secs(3))));
                         }
-                        Ok(UiCommand::ShowQuestion(question)) => {
+                        Ok(UiCommand::ShowQuestion(question, owner)) => {
+                            // A turn's question always wins the slot over a REPL
+                            // picker; the REPL is told its picker is gone.
+                            let is_question_shown =
+                                !matches!(*input_slot.read(), InputSlot::TextInput);
+                            if is_question_shown && owner != question_owner.get() {
+                                let _ = input_tx_for_future.send(InputEvent::QuestionSuperseded);
+                                if owner == QuestionOwner::Repl {
+                                    continue;
+                                }
+                            }
+                            question_owner.set(owner);
                             // A request's immutable description belongs to
                             // history. Only its first field presents it; the
                             // live slot owns the current field's controls.
@@ -1955,21 +1882,26 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             {
                                 InputSlot::FuzzySelect(FuzzySelectState::new(question))
                             } else {
-                                dialpad_cursor.set(question.initial_cursor());
+                                let cursor = if question.allow_custom_input && question.initial_text().is_some() {
+                                    question.options.len()
+                                } else {
+                                    question.initial_cursor()
+                                };
+                                dialpad_cursor.set(cursor);
                                 dialpad_input.set(question.initial_text().unwrap_or_default().to_string());
                                 InputSlot::DialPad(question)
                             };
                             input_slot.set(slot);
                             input_value.set(String::new());
                         }
-                        Ok(UiCommand::ClearQuestion(question_id)) => {
+                        Ok(UiCommand::ClearQuestion { owner, question_id }) => {
                             let matches = match &*input_slot.read() {
                                 InputSlot::DialPad(q) | InputSlot::FuzzySelect(FuzzySelectState { question: q, .. }) => question_id.is_none() || q.question_id == question_id,
                                 InputSlot::TextInput => false,
                             };
                             if !matches { continue; }
                             let is_plain_input = matches!(*input_slot.read(), InputSlot::TextInput);
-                            if !is_plain_input {
+                            if !is_plain_input && owner.is_none_or(|owner| owner == question_owner.get()) {
                                 input_slot.set(InputSlot::TextInput);
                                 input_value.set(String::new());
                             }
@@ -1990,7 +1922,13 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             footer_tips.write().status(source, tip);
                             frame.set(frame.get().wrapping_add(1));
                         }
-                        Ok(UiCommand::BeginTurn) => footer_tips.write().begin_turn(),
+                        Ok(UiCommand::BeginTurn) => {
+                            footer_tips.write().begin_turn();
+                            tasks_for_future
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .turn_began();
+                        }
                         Ok(UiCommand::SetTurnResult { text, turn }) => {
                             turn_result.set(Some((turn, text)));
                             // A fire or another process may have changed the jobs.
@@ -2301,10 +2239,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let todos = if task_panel.is_some() {
         Vec::new()
     } else {
-        todo_items
-            .lock()
-            .map(|items| items.clone())
-            .unwrap_or_default()
+        todo_items.lock().map_or_default(|items| items.clone())
     };
     // PendingSlot projects tools and queued messages in arrival order. It
     // never commits history: completed cards and flushed messages have their
@@ -2312,10 +2247,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let pending_items = if task_panel.is_some() {
         Vec::new()
     } else {
-        pending
-            .lock()
-            .map(|items| items.clone())
-            .unwrap_or_default()
+        pending.lock().map_or_default(|items| items.clone())
     };
     let queued = pending_items
         .iter()
@@ -2348,19 +2280,17 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         StatusSlot::Empty => Arc::default(),
     };
     let heading = ansi_with_style(
-        question
-            .map(|q| {
-                let title = q.title.as_ref().map(|title| format!("[{title}]"));
-                if q.description.is_some() {
-                    format!(
-                        "{} · Ctrl+O view full text",
-                        title.as_deref().unwrap_or("Review document")
-                    )
-                } else {
-                    title.unwrap_or_default()
-                }
-            })
-            .unwrap_or_default(),
+        question.map_or_default(|q| {
+            let title = q.title.as_ref().map(|title| format!("[{title}]"));
+            if q.description.is_some() {
+                format!(
+                    "{} · Ctrl+O view full text",
+                    title.as_deref().unwrap_or("Review document")
+                )
+            } else {
+                title.unwrap_or_default()
+            }
+        }),
         question_style,
     );
     let mut controls = if let Some(panel) = task_panel.clone() {
@@ -2405,7 +2335,12 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         [
             Slot {
                 minimum_full_rows: 0,
-                full: ansi(render_pending_overlay(&pending_items, 10, w)),
+                full: ansi(render_pending_overlay(
+                    &pending_items,
+                    10,
+                    w,
+                    activity_state == EngineState::Running && is_pulse_low_now(),
+                )),
                 summary: ansi(pending_summary),
             },
             Slot {
@@ -2421,8 +2356,8 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             },
             Slot {
                 minimum_full_rows: 0,
-                full: ansi(render_todo_panel(&todos, 10)),
-                summary: ansi(render_todo_panel(&todos, 0)),
+                full: ansi(crate::cli::format::todo::panel(&todos, 10, w)),
+                summary: ansi(crate::cli::format::todo::panel(&todos, 0, w)),
             },
             Slot {
                 minimum_full_rows: 0,
@@ -2516,6 +2451,9 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let shaded_prompts =
         runtime::experiments::is_enabled(runtime::experiments::Experiment::PromptViewport);
     let prompt_style = shaded_prompts.then(|| crate::render::theme().prompt_style());
+    // The shade replaces the separator lines only where it is drawn. Without
+    // color (NO_COLOR, or a palette too small for a shade) the experiment
+    // has no surface, and the lines are the editor's only boundary.
     let input_background = prompt_style
         .and_then(|style| style.background_color)
         .and_then(ansi_text::ui_color);
@@ -2544,7 +2482,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             #(row_text("todo", layout.todo.content, layout.todo.rows))
             #((layout.separators > 0).then(|| element! {
                 View(height: row_height(layout.separators), flex_shrink: 0.0, background_color: input_background) {
-                    #((!shaded_prompts).then(|| element! { Text(content: sep.clone(), color: chrome_border, wrap: TextWrap::NoWrap) }))
+                    #(input_background.is_none().then(|| element! { Text(content: sep.clone(), color: chrome_border, wrap: TextWrap::NoWrap) }))
                 }
             }))
             #((!reviewable && layout.input_rows > 0).then(|| element! {
@@ -2614,14 +2552,14 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             if (*code == KeyCode::Enter && !modifiers.contains(KeyModifiers::SHIFT))
                                 || (*code == KeyCode::Tab && !modifiers.contains(KeyModifiers::CONTROL)
                                     && !current.starts_with('/')) => {
-                            if let Some(event) = enter_key_event_for_value(None, 0, current) {
+                            if let Some(event) = enter_key_event_for_value(current) {
                                 if !*has_submitted.read() { has_submitted.set(true); }
                                 let event = match event {
                                     InputEvent::Exit => { should_exit.set(true); InputEvent::Exit }
                                     InputEvent::Submit { text, .. } => {
                                         let store = paste_store.read().clone();
-                                        let expanded = expand_paste_placeholders(&text, &store);
-                                        let display = expand_paste_for_display(&text, &store);
+                                        let (expanded, pasted) = expand_paste_placeholders(&text, &store);
+                                        let display = expanded.clone();
                                         paste_store.write().clear();
                                         next_paste_id.set(1);
                                         let trimmed = expanded.trim();
@@ -2631,8 +2569,8 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                         if trimmed.starts_with('/') || trimmed.starts_with('!') {
                                             input_history::append(&mut input_history.history.write(), trimmed);
                                         }
-                                        if *code == KeyCode::Tab { InputEvent::Queue { text: expanded, display } }
-                                        else { InputEvent::Submit { text: expanded, display } }
+                                        if *code == KeyCode::Tab { InputEvent::Queue { text: expanded, display, pasted } }
+                                        else { InputEvent::Submit { text: expanded, display, pasted } }
                                     }
                                     _ => unreachable!("plain input cannot answer a panel"),
                                 };
@@ -2725,7 +2663,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             // Separator
             #((layout.separators > 0).then(|| element! {
                 View(height: row_height(layout.separators), flex_shrink: 0.0, background_color: input_background) {
-                    #((!shaded_prompts).then(|| element! { Text(content: sep, color: chrome_border, wrap: TextWrap::NoWrap) }))
+                    #(input_background.is_none().then(|| element! { Text(content: sep, color: chrome_border, wrap: TextWrap::NoWrap) }))
                 }
             }))
             // FooterSlot
@@ -2755,6 +2693,7 @@ pub fn spawn_repl_ui(
     input_history: Vec<String>,
     dequeue_hook: Option<UpArrowDequeueHook>,
     completions: Arc<Mutex<commands::CompletionContext>>,
+    turn_result: Option<(&crate::render::StyledLine, u32)>,
 ) -> ReplHandle {
     let (output_tx, output_rx) = mpsc::sync_channel::<OutputMsg>(512);
     let (ui_tx, ui_rx) = mpsc::sync_channel::<UiCommand>(16);
@@ -2782,6 +2721,7 @@ pub fn spawn_repl_ui(
         pending: Arc::new(Mutex::new(Vec::new())),
         input_history: Arc::new(input_history),
         completions,
+        initial_turn_result: turn_result.map(|(text, turn)| (turn, Arc::new(text.structured()))),
         dequeue_hook,
     };
 
@@ -2853,7 +2793,7 @@ mod tests {
 
     #[test]
     fn pending_overlay_empty_when_nothing_pending() {
-        assert_eq!(render_pending_overlay(&[], 40, 80), "");
+        assert_eq!(render_pending_overlay(&[], 40, 80, false), "");
     }
 
     #[test]
@@ -2862,6 +2802,7 @@ mod tests {
             &[PendingItem::Tool(tool_card("1", "bash"))],
             0,
             80,
+            false,
         ));
         assert!(plain.contains("+1 more tools"), "{plain}");
     }
@@ -2872,8 +2813,8 @@ mod tests {
             PendingItem::Tool(tool_card("1", "bash")),
             PendingItem::Tool(tool_card("2", "read_file")),
         ];
-        let plain = strip_ansi(&render_pending_overlay(&items, 40, 80));
-        // Each running call is a Running L-frame card (╭─ header … ╰─).
+        let plain = strip_ansi(&render_pending_overlay(&items, 40, 80, false));
+        // Each in-flight call is an open L-frame card (╭─ header … ╎).
         assert_eq!(plain.matches("╭─").count(), 2, "{plain}");
         // Headers show the canonical tool label (`Bash`, `Read`) — the SAME
         // label the completed scrollback card resolves, so a tool never
@@ -2896,7 +2837,7 @@ mod tests {
             },
             PendingItem::Tool(tool_card("2", "read_file")),
         ];
-        let plain = strip_ansi(&render_pending_overlay(&items, 40, 80));
+        let plain = strip_ansi(&render_pending_overlay(&items, 40, 80, false));
         let bash_at = plain.find("Bash").expect("bash card");
         let msg_at = plain.find("Message from mac-ai").expect("queued message");
         let read_at = plain.find("Read").expect("read card");
@@ -2910,12 +2851,12 @@ mod tests {
     #[test]
     fn pending_overlay_collapses_overflow_beyond_height_budget() {
         // The full projection has a ten-line card budget. Each card is 3 lines
-        // (╭─ / │ / ╰─ — bash with a "{}" input has a $ body line), so ~3 cards
+        // (╭─ / │ / ╎ — bash with a "{}" input has a $ body line), so ~3 cards
         // fit and the rest collapse into a "+N more pending" line.
         let items: Vec<PendingItem> = (0..8)
             .map(|i| PendingItem::Tool(tool_card(&i.to_string(), "bash")))
             .collect();
-        let plain = strip_ansi(&render_pending_overlay(&items, 10, 80));
+        let plain = strip_ansi(&render_pending_overlay(&items, 10, 80, false));
         assert!(
             plain.contains("more tools"),
             "expected overflow summary: {plain}"
@@ -2958,52 +2899,13 @@ mod tests {
     }
 
     #[test]
-    fn enter_in_question_mode_routes_answer_instead_of_prompt() {
-        let question = QuestionPromptView {
-            question_id: None,
-            presentation: runtime::QuestionPresentation::Question,
-            title: None,
-            description: None,
-            index: 0,
-            total: 1,
-            prompt: "Paste content".to_string(),
-            options: vec![],
-            allow_custom_input: true,
-            custom_input_hint: None,
-            force_fuzzy_select: false,
-            back_value: None,
-            initial_value: None,
-        };
-
-        assert_eq!(
-            enter_key_event_for_value(Some(&question), 0, "answer"),
-            Some(InputEvent::QuestionAnswer {
-                question_id: None,
-                text: "answer".to_string()
-            })
-        );
-    }
-
-    #[test]
     fn enter_in_normal_mode_routes_submit() {
         assert_eq!(
-            enter_key_event_for_value(None, 0, "hello"),
+            enter_key_event_for_value("hello"),
             Some(InputEvent::Submit {
                 text: "hello".to_string(),
                 display: "hello".to_string(),
-            })
-        );
-    }
-
-    #[test]
-    fn enter_in_option_question_confirms_selected_option() {
-        let question = question_with_options();
-
-        assert_eq!(
-            enter_key_event_for_value(Some(&question), 1, ""),
-            Some(InputEvent::QuestionAnswer {
-                question_id: None,
-                text: "2".to_string()
+                pasted: Vec::new(),
             })
         );
     }
@@ -3070,36 +2972,32 @@ mod tests {
 
     #[test]
     fn exit_command_routes_as_exit_event() {
-        assert_eq!(
-            enter_key_event_for_value(None, 0, "/exit"),
-            Some(InputEvent::Exit)
-        );
-        assert_eq!(
-            enter_key_event_for_value(None, 0, "/quit"),
-            Some(InputEvent::Exit)
-        );
+        assert_eq!(enter_key_event_for_value("/exit"), Some(InputEvent::Exit));
+        assert_eq!(enter_key_event_for_value("/quit"), Some(InputEvent::Exit));
     }
 
     #[test]
     fn empty_input_returns_none() {
-        assert_eq!(enter_key_event_for_value(None, 0, ""), None);
-        assert_eq!(enter_key_event_for_value(None, 0, "   "), None);
+        assert_eq!(enter_key_event_for_value(""), None);
+        assert_eq!(enter_key_event_for_value("   "), None);
     }
 
     #[test]
     fn slash_commands_route_as_submit() {
         assert_eq!(
-            enter_key_event_for_value(None, 0, "/status"),
+            enter_key_event_for_value("/status"),
             Some(InputEvent::Submit {
                 text: "/status".to_string(),
                 display: "/status".to_string(),
+                pasted: Vec::new(),
             })
         );
         assert_eq!(
-            enter_key_event_for_value(None, 0, "/cost"),
+            enter_key_event_for_value("/cost"),
             Some(InputEvent::Submit {
                 text: "/cost".to_string(),
                 display: "/cost".to_string(),
+                pasted: Vec::new(),
             })
         );
     }
@@ -3166,7 +3064,7 @@ mod tests {
             assert_eq!(out, expected);
             assert_eq!(id, next_id);
             assert_eq!(store.is_empty(), next_id == 1);
-            assert_eq!(expand_paste_placeholders(&out, &store), pasted);
+            assert_eq!(expand_paste_placeholders(&out, &store).0, pasted);
         }
     }
 
@@ -3181,7 +3079,7 @@ mod tests {
         assert_eq!(id, 2, "id consumed");
         // Round-trips back to the real text at submit time.
         assert_eq!(
-            expand_paste_placeholders(&out, &store),
+            expand_paste_placeholders(&out, &store).0,
             format!("start {pasted}")
         );
     }
@@ -3191,7 +3089,7 @@ mod tests {
         let mut store = std::collections::HashMap::new();
         store.insert(1u32, "line one\nline two".to_string());
         let input = "before [Pasted text #1 +1 lines] after";
-        let expanded = expand_paste_placeholders(input, &store);
+        let expanded = expand_paste_placeholders(input, &store).0;
         assert_eq!(expanded, "before line one\nline two after");
     }
 
@@ -3199,7 +3097,7 @@ mod tests {
     fn expand_paste_placeholders_noop_when_no_store() {
         let store = std::collections::HashMap::new();
         let input = "no placeholders here";
-        assert_eq!(expand_paste_placeholders(input, &store), input);
+        assert_eq!(expand_paste_placeholders(input, &store).0, input);
     }
 
     #[test]
@@ -3207,29 +3105,6 @@ mod tests {
         let mut store = std::collections::HashMap::new();
         store.insert(3u32, "hello".to_string());
         let input = "[Pasted text #3]";
-        assert_eq!(expand_paste_placeholders(input, &store), "hello");
-    }
-
-    #[test]
-    fn expand_paste_for_display_wraps_pasted_regions_in_dim() {
-        let mut store = std::collections::HashMap::new();
-        store.insert(1u32, "pasted stuff".to_string());
-        let input = "typed [Pasted text #1] more";
-        let display = expand_paste_for_display(input, &store);
-        assert_eq!(
-            display,
-            format!(
-                "typed {}pasted stuff{} more",
-                crate::render::DIM,
-                crate::render::RESET
-            ),
-        );
-    }
-
-    #[test]
-    fn expand_paste_for_display_noop_without_placeholders() {
-        let store = std::collections::HashMap::new();
-        let input = "plain text";
-        assert_eq!(expand_paste_for_display(input, &store), input);
+        assert_eq!(expand_paste_placeholders(input, &store).0, "hello");
     }
 }

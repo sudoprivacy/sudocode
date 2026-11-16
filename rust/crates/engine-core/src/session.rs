@@ -192,6 +192,23 @@ pub trait EngineDelegate: Send + Sync + 'static {
         None
     }
 
+    /// Read metadata without retaining task output or persistence ownership.
+    fn runtime_status_background(&self) -> Option<runtime::runtime_status::BackgroundTaskSummary> {
+        Some(self.background_tasks().map_or_else(
+            runtime::runtime_status::BackgroundTaskSummary::default,
+            |tasks| tasks.summary(),
+        ))
+    }
+
+    /// Bind this engine's facts to its host. Network admission must stay off
+    /// the engine startup path; dropping the guard retires only this binding.
+    fn observe_runtime_status(
+        &self,
+        _read: runtime::runtime_status::RuntimeStatusReader,
+    ) -> Option<Box<dyn Send>> {
+        None
+    }
+
     /// Fence every main and child tool before cancellation. The host waits for
     /// the turn and actual workers before acknowledging human ownership.
     fn begin_tool_pause(&self) -> Result<u64, String> {
@@ -482,6 +499,8 @@ async fn drive(
     evt_tx: EventSink,
 ) {
     let subagents = SubagentRelay::new(evt_tx.clone());
+    let _runtime_observation =
+        delegate.observe_runtime_status(evt_tx.runtime_status_reader(Arc::downgrade(&delegate)));
 
     // A cancelled prompt can reply after the next turn starts. Never reuse
     // its id for a new question or permission request in this engine session.
@@ -753,6 +772,7 @@ struct TurnInput {
     management: Option<(String, engine_events::ManagementContext)>,
     image_policy: engine_events::ImageInputPolicy,
     inputs: Vec<engine_events::TurnInput>,
+    shown: Vec<engine_events::InputEcho>,
 }
 
 impl TurnInput {
@@ -769,13 +789,17 @@ impl TurnInput {
     }
 
     fn from_command(command: EngineCommand) -> (Self, Option<engine_events::PromptContext>) {
-        let (blocks, context, management) = match command {
-            EngineCommand::Prompt { blocks, context } => (blocks, context, None),
+        let (blocks, context, management, shown) = match command {
+            EngineCommand::Prompt {
+                blocks,
+                context,
+                shown,
+            } => (blocks, context, None, shown),
             EngineCommand::Management {
                 line,
                 context,
                 build,
-            } => (Vec::new(), context, Some((line, build))),
+            } => (Vec::new(), context, Some((line, build)), Vec::new()),
             _ => unreachable!(),
         };
         let image_policy = context
@@ -791,6 +815,7 @@ impl TurnInput {
                 inputs: context
                     .as_ref()
                     .map_or_else(Vec::new, |context| context.inputs.clone()),
+                shown,
             },
             context,
         )
@@ -842,6 +867,7 @@ fn spawn_turn_worker(
             .iter()
             .map(engine_events::TurnInput::view)
             .collect();
+        observer.shown = std::mem::take(&mut input.shown);
         let mut prompter = PrompterAdapter {
             tx: turn_tx,
             table: turn_table,
@@ -884,6 +910,7 @@ async fn run_one_turn(
     let abort = delegate.abort_signal();
     abort.reset();
     let inbox = delegate.turn_input_inbox();
+    evt_tx.inputs.attach_inbox(inbox.clone());
     if let Some(inbox) = &inbox {
         inbox.begin();
     }
@@ -1181,6 +1208,8 @@ struct ObserverAdapter {
     subagents: Option<SubagentRelay>,
     tasks: runtime::background_tasks::BackgroundTasks,
     initial_inputs: Vec<engine_events::InputView>,
+    /// Drawn by the host already: saved with the prompt, never announced.
+    shown: Vec<engine_events::InputEcho>,
 }
 
 impl ObserverAdapter {
@@ -1190,6 +1219,7 @@ impl ObserverAdapter {
             tx,
             subagents: None,
             initial_inputs: Vec::new(),
+            shown: Vec::new(),
         }
     }
 
@@ -1226,6 +1256,17 @@ impl SubagentRelay {
 }
 
 impl RuntimeObserver for ObserverAdapter {
+    fn prompt_echoes(&self) -> Vec<runtime::turn_input::InputEcho> {
+        self.shown
+            .iter()
+            .cloned()
+            .chain(
+                self.initial_inputs
+                    .iter()
+                    .map(engine_events::InputView::echo),
+            )
+            .collect()
+    }
     fn on_prompt_committed(&mut self) {
         for input in std::mem::take(&mut self.initial_inputs) {
             let _ = self.tx.send(EngineEvent::InputCommitted(input));

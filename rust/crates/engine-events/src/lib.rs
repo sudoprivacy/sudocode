@@ -37,7 +37,7 @@
 pub use runtime::background_tasks::{
     BackgroundTask, BackgroundTaskEvent, BackgroundTaskKind, BackgroundTaskStatus,
 };
-pub use runtime::turn_input::{InputDelivery, InputSource, InputView, TurnInput};
+pub use runtime::turn_input::{InputDelivery, InputEcho, InputSource, InputView, TurnInput};
 pub use runtime::{
     // Prompt-cache + auto-compaction telemetry (AssistantEvent::PromptCache,
     // TurnSummary::auto_compaction).
@@ -226,38 +226,12 @@ pub enum CompletionReceipt {
     Retry,
 }
 
-/// The request which owns the foreground input surface.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum InputReason {
-    Permission,
-    Question,
-}
-
-/// Foreground operation state, independent of renderer and storage backend.
-/// Background tasks retain their own session-owned registry and lifecycle.
-///
-/// The engine enters [`Self::AwaitingInput`] when it emits a permission or
-/// question request, and returns to [`Self::Running`] when that prompt releases
-/// input. Independent tools can continue while the prompt owns input.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "state", content = "waiting_for", rename_all = "snake_case")]
-pub enum EngineState {
-    /// No foreground operation in flight; background tasks may still run.
-    Idle,
-    /// A turn, management operation or direct tool call is executing.
-    Running,
-    /// A prompt owns input. Other tools and provider streaming may continue.
-    AwaitingInput(InputReason),
-}
-
-/// A selected engine instance's current facts, independent of its host or PID.
-/// This observation neither proves global presence nor grants tool control.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct RuntimeStatus {
-    pub foreground: EngineState,
-    pub background: runtime::background_tasks::BackgroundTaskSummary,
-}
+// Keep the existing engine seam names while sharing one protocol definition
+// with local and remote runtime hosts. Neither host defines a second state enum.
+pub use runtime::runtime_status::{
+    ForegroundState as EngineState, InputReason, RuntimeAvailability, RuntimeObservation,
+    RuntimePresence, RuntimeStatus,
+};
 
 /// Context meter derived from the runtime's actual request budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -541,6 +515,10 @@ pub enum EngineCommand {
     Prompt {
         blocks: Vec<ContentBlock>,
         context: Option<PromptContext>,
+        /// How the host already drew this prompt. Saved with it so a restored
+        /// session draws it the same way; unlike `context.input_views`, it is
+        /// not announced again.
+        shown: Vec<InputEcho>,
     },
     /// Cancel the in-flight turn (was `abort_signal.abort()`).
     Cancel,

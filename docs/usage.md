@@ -42,6 +42,14 @@ from the immutable sibling `vX.Y.Z` directory. A versioned mirror directory pins
 its own version. The publisher verifies the complete mirror before promoting the
 pointer; the client verifies the downloaded archive's SHA-256 before installation.
 
+## Terminal startup information
+
+The startup information frame fits the terminal's current column width. Long
+paths, endpoints and other values wrap without truncation. ANSI styles and
+Unicode graphemes use the same terminal-cell layout as conversation scrollback.
+Narrow terminals show a compact wordmark instead of wrapping the large logo;
+when there is no room for a frame and its padding, information appears unboxed.
+
 ## Persistent peer descriptions
 
 Enable `experimental.peerDescriptions` in settings to let model-backed
@@ -72,6 +80,15 @@ provide conditional writes.
 age. Missing or unreadable metadata never removes an otherwise reachable peer.
 The timestamp records the last description refresh and does not assert that a
 peer is running. Descriptions persist until replaced or explicitly removed.
+
+Runtime discovery is separate from these stored descriptions. `agent_list`
+adds one `runtime` row per observed instance, including foreground
+state, a permission/question waiting reason and independent background task
+counts. Several instances can share an Agent name or session ID. Unsupported,
+stale or unreachable observations remain unknown; an empty list is conclusive
+only within its reported discovery coverage. `active_only` retains positively
+online instances and running subagent tasks. See the shared
+[runtime observation contract](acp.md#runtime-status-extension-v1) for host scope and freshness.
 
 Stored descriptions are not injected into ordinary system prompts or compacted
 continuations. Description instructions and a bounded hint of the latest
@@ -457,6 +474,13 @@ finish. Recognized Bash forms include read-only `git branch`, `fd`, `diff`,
 selected `gh` queries, literal globs, and file input redirects; unknown or
 mutating flags remain serial.
 
+`AskUserQuestion` accepts a nonempty `questions[]`, with `id` and `prompt` on
+each question. Answers outside the suggested options are allowed by default;
+`allowCustomInput: false` requests a closed choice. Questions without options
+and text questions always accept typed answers. The terminal shows a `[+]` row
+for short lists. Searchable lists use Enter to select a match, or submit the
+filter text when no option matches and custom input is allowed.
+
 `AskUserQuestion` can wait alongside independent reads. Questions and permission
 requests share one input queue, so only one prompt owns the editor at a time;
 other results continue to render while it waits. When one call asks several
@@ -465,6 +489,10 @@ selected, so an answer can be changed before the last one is given. MCP tools
 can overlap when they declare `readOnlyHint` and use stdio or Streamable HTTP;
 other MCP transports and resource/prompt wrappers remain serial. A visible
 tool card may still be queued: the amber border marks actual execution.
+Until its result arrives, a card stays open with a dashed `╎` tail; the
+completed card closes with `╰─`. While a call runs, its border breathes between
+amber and a fainter shade about once a second; with 16 colors or `NO_COLOR`
+it stays steady.
 Completed results appear immediately, even while another call is still running.
 Captured stdout/stderr belongs to that Bash invocation; a concurrently spawned
 sibling cannot keep its output pipes open after the command exits.
@@ -654,6 +682,10 @@ ACP clients get the same behaviour: a `session/prompt` whose text starts
 with `!` runs in the session's workspace and streams the output back as
 agent text.
 
+Foreground PowerShell tools drain stdout and stderr while the command runs,
+so large context or query replies do not block on full operating-system pipes.
+Their existing timeout and process-tree cancellation still apply.
+
 For the canonical, live command list:
 
 ```bash
@@ -753,10 +785,14 @@ it compresses background counts or yields their space for important tips,
 and truncates text on Unicode display-column boundaries. Theme colors apply
 to individual spans and no-color terminals retain their default foreground.
 
-With `experimental.cacheTtlAdvisor` enabled, a changed TTL recommendation is
-shown after a committed compact and on resume. It reads the same frozen
-decision as `scode cache stats`, uses no extra model call, and states that
-the recommendation has not been applied. The advisor remains off by default.
+The footer also carries prompt-cache TTL advice. An unpinned session follows
+it automatically, and the tip says what it is about to do or has just done. A
+session pinned by `cache_ttl_1h` gets a recommendation when the other TTL is
+cheaper. ↓ from an empty prompt reaches the footer (→ past the background-task
+label, if there is one) and Enter opens the TTL panel. A new session starts
+from the TTL your sessions last learned from evidence, or 5m before any has;
+`/cache ttl` shows which. The advice reads the same frozen decision as
+`scode cache stats` and uses no extra model call.
 
 ## Background tasks in the REPL
 

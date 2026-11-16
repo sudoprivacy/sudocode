@@ -187,6 +187,11 @@ pub struct CompactionOutcome {
 }
 
 pub struct SessionEngine {
+    /// Observation metadata stays readable while a turn owns the model mutex.
+    /// The session handle remains its writer, through `rebuild_locked` below.
+    runtime_identity: std::sync::Arc<std::sync::RwLock<runtime::runtime_status::RuntimeIdentity>>,
+    runtime_observation:
+        Option<std::sync::Arc<dyn runtime::runtime_status::RuntimeObservationHost>>,
     host_context_required: std::sync::atomic::AtomicBool,
     background_tasks: runtime::background_tasks::BackgroundTasks,
     /// A cancellation endpoint that stays accessible while compaction holds
@@ -261,7 +266,13 @@ impl SessionEngine {
         host_prompt_sections: Vec<String>,
         allows_session_replacement: bool,
     ) -> Result<Self, String> {
+        let runtime_identity = runtime::runtime_status::RuntimeIdentity {
+            session_id: Some(session.handle.id.clone()),
+            os_pid: Some(std::process::id()),
+        };
         Ok(Self {
+            runtime_observation: session.host.runtime_observation.clone(),
+            runtime_identity: std::sync::Arc::new(std::sync::RwLock::new(runtime_identity)),
             host_context_required: std::sync::atomic::AtomicBool::new(false),
             background_tasks: runtime::background_tasks::BackgroundTasks::default(),
             turn_inputs: runtime::turn_input::TurnInputInbox::default(),
@@ -590,6 +601,10 @@ impl SessionEngine {
         session.runtime = runtime;
         let changed = session.handle.id != handle.id;
         session.handle = handle;
+        self.runtime_identity
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .session_id = Some(session.handle.id.clone());
         if changed {
             if let Some(events) = self.lifecycle_events.get() {
                 events.session_changed(session.handle.id.clone());
@@ -1072,6 +1087,7 @@ impl SessionEngine {
                 usage: None,
                 model: None,
                 duration_ms: None,
+                inputs: Vec::new(),
             };
             session
                 .runtime
@@ -1127,6 +1143,28 @@ impl engine_core::EngineDelegate for SessionEngine {
         );
     }
 
+    fn observe_runtime_status(
+        &self,
+        read: runtime::runtime_status::RuntimeStatusReader,
+    ) -> Option<Box<dyn Send>> {
+        let host = self.runtime_observation.as_ref()?;
+        let identity = std::sync::Arc::downgrade(&self.runtime_identity);
+        host.bind(std::sync::Arc::new(move || {
+            let identity = identity.upgrade()?;
+            let before = identity.try_read().ok()?.clone();
+            let status = read()?;
+            // A reset can change SID while a turn owns the model mutex. Refuse
+            // a torn snapshot without waiting for that turn or retaining it.
+            if before != *identity.try_read().ok()? {
+                return None;
+            }
+            Some(runtime::runtime_status::RuntimeFacts {
+                identity: before,
+                status,
+            })
+        }))
+    }
+
     fn requires_host_context(&self) -> bool {
         self.host_context_required
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -1137,17 +1175,37 @@ impl engine_core::EngineDelegate for SessionEngine {
             return Err(runtime::RuntimeError::new("host context must be non-empty"));
         }
         let mut session = self.lock_session();
-        if session.prompt_overrides.append_system_prompt.as_ref() == Some(&text) {
+        Self::ensure_fresh_session_source(&mut session)?;
+        // Host-context v1 supersedes the initial append supplied on new/load.
+        // Clear that legacy seed before model work, then keep this system
+        // prefix fixed. Ordinary sessions without a provider never enter here.
+        if let Some(previous) = session.prompt_overrides.append_system_prompt.take() {
+            let mut snapshot = session.runtime.session().clone();
+            // With no explicit override, the builder normally reuses its
+            // persisted prompt. This deliberate removal must also invalidate
+            // that assembled seed; subsequent context updates reuse it again.
+            snapshot.clear_prompt_snapshot();
+            let handle = session.handle.clone();
+            if let Err(error) = self.rebuild_locked(&mut session, snapshot, handle) {
+                session.prompt_overrides.append_system_prompt = Some(previous);
+                return Err(runtime::RuntimeError::new(error));
+            }
+        }
+        let current = session
+            .runtime
+            .session()
+            .messages()
+            .iter()
+            .rev()
+            .find_map(runtime::ConversationMessage::host_context_text);
+        if current == Some(text.as_str()) {
             return Ok(());
         }
-        let previous = session.prompt_overrides.append_system_prompt.replace(text);
-        let snapshot = session.runtime.session().clone();
-        let handle = session.handle.clone();
-        if let Err(error) = self.rebuild_locked(&mut session, snapshot, handle) {
-            session.prompt_overrides.append_system_prompt = previous;
-            return Err(runtime::RuntimeError::new(error));
-        }
-        Ok(())
+        session
+            .runtime
+            .session_mut()
+            .push_message(runtime::ConversationMessage::host_context_snapshot(&text))
+            .map_err(|error| runtime::RuntimeError::new(error.to_string()))
     }
 
     fn record_prompt_history(&self, prompts: Vec<String>) -> Result<(), String> {
@@ -1526,8 +1584,7 @@ pub fn configured_proxy_accounts(config: &engine_core::SudoCodeConfig) -> Vec<St
     config
         .auth_modes
         .get("proxy")
-        .map(|accounts| accounts.keys().cloned().collect())
-        .unwrap_or_default()
+        .map_or_default(|accounts| accounts.keys().cloned().collect())
 }
 
 /// Who a request for `model` from the current directory would be billed to.

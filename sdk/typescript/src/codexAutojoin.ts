@@ -1,11 +1,15 @@
-import { randomUUID } from 'node:crypto';
 import * as path from 'node:path';
-import { connectCodex, CodexRequestError, type CodexConnection, type CodexConnectionConfig } from './codexConnection';
+import { connectRecoveringCodex, CodexRequestError, type CodexConnection, type CodexConnectionConfig } from './codexConnection';
 import { createCodexCallback, createCodexNodeCallback, type CodexCallback } from './codexCallback';
-import { connectScode, type ScodeConnection, type ScodePeerMessage } from './scodeAcp';
+import { connectScode, ScodeCleanupUnknownError, type ScodeConnection, type ScodePeerMessage } from './scodeAcp';
 import { listScodeAgents, requireScodeNodeIdentity, ScodeA2aError } from './scodeA2a';
-import { assertWorkspace, bindProfile, boundProfile, canonicalWorkspace, identifier, readBindings,
-  readProfile, writeBinding, type CodexBinding as Binding, type CodexAgentClaim, type CodexWorkspaceBinding } from './codexBindings';
+import type { ScodeReceiveHealth } from './scodeReceiveHealth';
+import type { CodexDeliveryStatus } from './codexInbox';
+import { openCodexMailboxOwner, type CodexMailboxAdmission } from './codexMailboxOwner';
+import type { ScodeMailbox } from './scodeMailbox';
+import type { CodexMailboxWakeStatus } from './codexMailboxWake';
+import { assertWorkspace, boundProfile, claimBinding, identifier, provisionBinding, readBindings,
+  settleInterruptedBindings, writeBinding, type CodexBinding as Binding, type CodexAgentClaim, type CodexWorkspaceBinding } from './codexBindings';
 export type { CodexAgentClaim, CodexWorkspaceBinding } from './codexBindings';
 
 /** The operator's existing enrollment path owns authorization and credentials.
@@ -19,8 +23,17 @@ export interface CodexAgentProfile {
 }
 
 /** Only the authorized adapter can attest that no issuance was submitted. */
+/** An enrollment that returned no profile. `not_submitted`: nothing was issued.
+ * `resumable`: the credential was issued and the operator resumes the same
+ * operation from its durable records. `unknown`: an issuance may have been sent
+ * without a receipt; only operator recovery resolves it. */
 export class CodexEnrollmentError extends Error {
-  constructor(readonly outcome: 'not_submitted' | 'unknown', detail: string) {super(detail);}
+  constructor(readonly outcome: 'not_submitted' | 'resumable' | 'unknown', detail: string) {super(detail);}
+}
+
+/** The same operation may run again: nothing was issued, or the operator resumes it. */
+export function retryableEnrollment(error: unknown): boolean {
+  return error instanceof CodexEnrollmentError && error.outcome !== 'unknown';
 }
 
 export interface CodexRootInventory {
@@ -38,6 +51,9 @@ export interface CodexAutojoinConfig {
   peers: string[];
   /** Explicitly admit peer data from the verified Node namespace; default is the fixed allowlist. */
   peerPolicy?: 'allowlist' | 'node-namespace';
+  /** Explicit v3 composition. Requires an operator's actual-server admission
+   * provider; JSON runtime configuration does not enable this draft path. */
+  mailbox?: CodexMailboxAdmission;
   resolveAgent: (claim: Readonly<CodexAgentClaim>) => Promise<CodexAgentProfile>;
   pollIntervalMs?: number;
   onError?: (error: unknown) => void;
@@ -59,6 +75,7 @@ interface Owner {
   binding: Binding;
   connection?: ScodeConnection;
   callback?: CodexCallback;
+  mailbox?: Awaited<ReturnType<typeof openCodexMailboxOwner>>;
   error?: string;
   retryAt?: number;
   verified?: boolean;
@@ -68,7 +85,10 @@ export interface CodexAutojoin {
   readonly canRetire: boolean;
   /** Host-supplied MCP metadata selects an already loaded root, never arguments. */
   connectionFor(threadId: unknown): ScodeConnection;
-  status(): Array<{threadId: string; actor: string; state: string; error?: string}>;
+  mailboxFor(threadId: unknown): ScodeMailbox | undefined;
+  status(): Array<{threadId: string; actor: string; state: string; error?: string;
+    receiver?: {pid:number; executable:string; sessionId:string; input:ScodeReceiveHealth}; delivery?:CodexDeliveryStatus;
+    mailbox?:CodexMailboxWakeStatus}>;
   refresh(): Promise<void>;
   close(): Promise<void>;
 }
@@ -90,6 +110,11 @@ export async function connectCodexAutojoin(config: CodexAutojoinConfig): Promise
   if (!path.isAbsolute(config.stateDirectory) || !Array.isArray(config.peers)
       || config.peers.some(peer => typeof peer !== 'string' || !peer)
       || (config.peerPolicy!==undefined && !['allowlist','node-namespace'].includes(config.peerPolicy))
+      || (config.mailbox && (typeof config.mailbox.qualified !== 'function'
+        || !Number.isSafeInteger(config.mailbox.encodedResultBytes) || config.mailbox.encodedResultBytes < 4096
+        || config.mailbox.encodedResultBytes > 65536
+        || !Number.isSafeInteger(config.mailbox.encodedSubmissionBytes) || config.mailbox.encodedSubmissionBytes < 4096
+        || config.mailbox.encodedSubmissionBytes > 65536 || config.peerPolicy !== 'node-namespace'))
       || typeof config.resolveAgent !== 'function'
       || (config.pollIntervalMs !== undefined && (!Number.isFinite(config.pollIntervalMs) || config.pollIntervalMs < 100))) {
     throw new Error('Invalid Codex autojoin configuration');
@@ -98,84 +123,87 @@ export async function connectCodexAutojoin(config: CodexAutojoinConfig): Promise
   const owners = new Map<string, Owner>();
   let closed = false;
   let chain = Promise.resolve();
+  let refreshing: Promise<void> | undefined;
   let native: CodexConnection;
   let inventoryError: string | undefined;
   const report = (error: unknown) => { try { config.onError?.(error); } catch { /* Observer only. */ } };
   const save = (binding: Binding, create = false) => writeBinding(config.stateDirectory, binding, create);
-  for (const binding of bindings.values()) {
-    if (binding.state === 'provisioning') {
-      binding.state = 'recovery_required';
-      save(binding);
-    }
-  }
+  await settleInterruptedBindings(config.stateDirectory, bindings);
   const stopOwner = async (owner: Owner) => {
-    await owner.callback?.close();
-    await owner.connection?.close();
+    // An ACK already sent to scode must settle before its transport closes.
+    // Join the child even when a delivery owner reports a drain failure.
+    const results = await Promise.allSettled([owner.callback?.close(), owner.mailbox?.close()]);
+    results.push(...await Promise.allSettled([owner.connection?.close()]));
+    const failed = results.find(result => result.status === 'rejected');
+    if (failed?.status === 'rejected') throw failed.reason;
   };
   const open = async (thread: Thread) => {
-    let binding = bindings.get(thread.id);
-    if (!binding) {
-      binding = { version: 2, origin: 'enrollment', actor: `codex-${randomUUID().replaceAll('-', '')}`,
-        operationId: randomUUID(), threadId: thread.id, workspace: thread.cwd,
-        canonicalWorkspace: canonicalWorkspace(thread.cwd), state: 'pending' };
-      // Persist the original operation BEFORE asking any enrollment authority.
-      save(binding, true);
-      bindings.set(thread.id, binding);
-    }
+    const binding = await claimBinding(config.stateDirectory, bindings, { id: thread.id, cwd: thread.cwd, frontend: 'codex' });
     const owner: Owner = { binding };
     owners.set(thread.id, owner);
+    const pending: Array<{ message: ScodePeerMessage; resolve(): void; reject(error: unknown): void }> = [];
     try {
-      assertWorkspace(binding,thread.cwd);
-      if (binding.state === 'recovery_required') throw new Error('Prior enrollment outcome is unknown; operator recovery of the original actor/operation is required');
-      if (binding.state === 'pending') {
-        binding.state = 'provisioning';
-        save(binding);
-        try {
-          const profile = await config.resolveAgent(Object.freeze({ version: 1, actor: binding.actor,
-            operationId: binding.operationId, threadId: binding.threadId, workspace: binding.workspace }));
-          if (profile.actor !== binding.actor || !path.isAbsolute(profile.configFile)) throw new Error('Enrollment returned another actor or a nonabsolute profile');
-          binding.configFile = profile.configFile;
-          bindProfile(binding, readProfile(profile.configFile), profile.workspaceBinding);
-          binding.state = 'ready';
-          save(binding);
-        } catch (error) {
-          binding.state = error instanceof CodexEnrollmentError && error.outcome === 'not_submitted' ? 'pending' : 'recovery_required';
-          if(binding.state==='pending')owner.retryAt=performance.now()+2000;
-          save(binding);
-          throw error;
-        }
+      if (config.mailbox && !await config.mailbox.qualified(native, thread.id)) {
+        throw new Error('native_unqualified: actual owning server and queue/tool presentation settings require qualification');
       }
+      try {
+        await provisionBinding(config.stateDirectory, binding, thread.cwd, claim => {
+          if (closed) throw new CodexEnrollmentError('not_submitted', 'Owner closed before enrollment submission');
+          return config.resolveAgent(claim);
+        }, retryableEnrollment);
+      } catch (error) {
+        if (binding.state === 'pending') owner.retryAt = performance.now() + 2000;
+        throw error;
+      }
+      if (closed) return;
       const profile = boundProfile(binding);
       let callback: CodexCallback | undefined;
-      const pending: ScodePeerMessage[] = [];
-      let overflow = false;
+
       // Codex is the agent its peers address: the owned scode hands each peer
       // message over instead of answering it with its own model.
-      const connection = await connectScode({ ...profile, onPeerMessage: message => {
-        if(callback)callback.receive(message);
-        else if(pending.length<64)pending.push(message);else overflow=true;
-      } });
+      const connection = await connectScode({ ...profile, ...(config.mailbox ? {
+        peerInputVersion: 3 as const, onPeerUnread: () => { void owner.mailbox?.evaluate(); },
+      } : { onPeerMessage: (message: ScodePeerMessage) => {
+        if (!native.connected) throw new Error('Native durable ingress unavailable; retain delivery upstream');
+        if(callback) { callback.receive(message); return; }
+        if(pending.length>=64) throw new Error('ACP identity verification pending; retain delivery upstream');
+        return new Promise<void>((resolve,reject) => pending.push({message,resolve,reject}));
+      } }) });
       owner.connection = connection;
       // Native audit proves which Agent was actually loaded. A copied profile
       // cannot quietly attach every root to the same credential/receiver.
       const result = await listScodeAgents(connection);
       requireScodeNodeIdentity(connection,result,binding.actor);
-      if(overflow)throw new Error('ACP input overflowed while verifying the original Node identity');
       const callbackConfig={threadId:thread.id,peers:config.peers,
         log:path.join(config.stateDirectory,`${thread.id}.callback.jsonl`)};
-      callback = config.peerPolicy==='node-namespace'
-        ? createCodexNodeCallback(native.request,callbackConfig,connection,result)
-        : createCodexCallback(native.request,callbackConfig,connection.sessionId);
-      owner.callback = callback;
-      for(const message of pending)callback.receive(message);
+      if (config.mailbox) {
+        owner.mailbox = await openCodexMailboxOwner({ actor: binding.actor, threadId: thread.id,
+          connection, native, callbackLog: callbackConfig.log, admission: config.mailbox });
+      } else {
+        callback = config.peerPolicy==='node-namespace'
+          ? createCodexNodeCallback(native.request,callbackConfig,connection,result)
+          : createCodexCallback(native.request,callbackConfig,connection.sessionId);
+        owner.callback = callback;
+      }
+      for(const item of pending.splice(0)) {
+        try { callback!.receive(item.message); item.resolve(); } catch(error) { item.reject(error); }
+      }
       owner.verified = true;
+      if (owner.mailbox) void owner.mailbox.evaluate();
       void connection.exited.then(exit => {
-        owner.error ??= `Owned scode exited ${exit.code}/${exit.signal}; no automatic task or send replay`;
+        if (closed || owners.get(thread.id) !== owner) return;
+        owner.error ??= `Owned scode exited ${exit.code}/${exit.signal}; recovering the same session`;
+        owner.retryAt = performance.now() + 5000;
       });
       if (closed) await stopOwner(owner);
     } catch (error) {
       owner.error = String(error);
-      await stopOwner(owner).catch(report);
+      for(const item of pending.splice(0)) item.reject(error);
+      let cleanupKnown = !(error instanceof ScodeCleanupUnknownError);
+      try { await stopOwner(owner); } catch (cleanupError) { cleanupKnown = false; report(cleanupError); }
+      if (cleanupKnown && (binding.state === 'ready' || owner.error.includes('native_unqualified:'))) {
+        owner.retryAt = performance.now() + 5000;
+      }
       report(error);
     }
   };
@@ -193,6 +221,7 @@ export async function connectCodexAutojoin(config: CodexAutojoinConfig): Promise
     return loaded;
   };
   const refresh = () => {
+    if (refreshing) return refreshing;
     chain = chain.then(async () => {
       if (closed) return;
       const loaded = await loadedIds();
@@ -224,7 +253,7 @@ export async function connectCodexAutojoin(config: CodexAutojoinConfig): Promise
       const qualified = new Set(observed.filter(thread=>thread.qualified).map(thread=>thread.threadId));
       for (const [id, owner] of owners) {
         if (!loaded.has(id) || (owner.retryAt!==undefined && performance.now()>=owner.retryAt)) {
-          owners.delete(id); await stopOwner(owner);
+          await stopOwner(owner); owners.delete(id);
         }
       }
       for (const [id,thread] of threads) {
@@ -232,13 +261,20 @@ export async function connectCodexAutojoin(config: CodexAutojoinConfig): Promise
         const owner = owners.get(id);
         if (owner?.error) continue;
         if (!qualified.has(id)) {
-          if (owner) {owners.delete(id);await stopOwner(owner);}
+          if (owner) {await stopOwner(owner);owners.delete(id);}
         } else if (owner) {
           try {
+            if (config.mailbox && !await config.mailbox.qualified(native, id)) {
+              throw new Error('native_unqualified: actual owning server or tool settings changed');
+            }
             assertWorkspace(owner.binding,thread.cwd);
             if (owner.binding.state === 'ready') boundProfile(owner.binding);
           }
-          catch (error) {owner.error=String(error);await stopOwner(owner);report(error);}
+          catch (error) {
+            owner.error=String(error);await stopOwner(owner);
+            if (owner.error.includes('native_unqualified:')) owner.retryAt = performance.now() + 5000;
+            report(error);
+          }
         } else await open(thread);
       }
       inventoryError = undefined;
@@ -247,9 +283,11 @@ export async function connectCodexAutojoin(config: CodexAutojoinConfig): Promise
       try {void Promise.resolve(config.onInventory?.({loaded:[...loaded],roots:observed})).catch(report);}
       catch (error) {report(error);}
     }).catch(error=>{inventoryError=String(error);report(error);});
-    return chain;
+    refreshing = chain.finally(() => { refreshing = undefined; });
+    return refreshing;
   };
-  native = await connectCodex(config.native, notification => {
+  native = await connectRecoveringCodex({...config.native, requireDurableQueue:!config.mailbox}, notification => {
+    for (const owner of owners.values()) owner.mailbox?.notify(notification);
     if (['thread/started', 'thread/closed'].includes(notification.method)) void refresh();
   });
   const timer = setInterval(() => { void refresh(); }, config.pollIntervalMs ?? 1000);
@@ -262,30 +300,46 @@ export async function connectCodexAutojoin(config: CodexAutojoinConfig): Promise
     await chain;
     try {
       const results = await Promise.allSettled([...owners.values()].map(stopOwner));
-      await native.close();
+      results.push(...await Promise.allSettled([native.close()]));
       const error = results.find(result => result.status === 'rejected');
       if(error?.status==='rejected')throw error.reason;
     } finally {
       try {config.onClosed?.();} catch(error) {report(error);}
     }
   })();
-  void native.exited.then(()=>close()).catch(report);
+
+  const connectionFor = (threadId: unknown): ScodeConnection => {
+    if (!identifier(threadId)) throw new ScodeA2aError('Native MCP threadId metadata is required; no sender argument or cwd inference', 'not_submitted');
+    if(inventoryError)throw new ScodeA2aError(`Native root inventory unavailable: ${inventoryError}`,'not_submitted');
+    const owner = owners.get(threadId);
+    if (closed || !owner?.verified || !owner.connection || owner.connection.closed || owner.error) {
+      throw new ScodeA2aError(owner?.error ?? 'No authenticated Agent is attached to this loaded root', 'not_submitted');
+    }
+    return owner.connection;
+  };
   return {
     get canRetire() {return closed || (!inventoryError && owners.size === 0);},
     refresh,
-    connectionFor(threadId) {
-      if (!identifier(threadId)) throw new ScodeA2aError('Native MCP threadId metadata is required; no sender argument or cwd inference', 'not_submitted');
-      if(inventoryError)throw new ScodeA2aError(`Native root inventory unavailable: ${inventoryError}`,'not_submitted');
-      const owner = owners.get(threadId);
-      if (closed || !owner?.verified || !owner.connection || owner.connection.closed || owner.error) {
-        throw new ScodeA2aError(owner?.error ?? 'No authenticated Agent is attached to this loaded root', 'not_submitted');
-      }
-      return owner.connection;
+    connectionFor,
+    mailboxFor(threadId) {
+      connectionFor(threadId);
+      return owners.get(threadId as string)?.mailbox?.mailbox;
     },
-    status: () => [...owners.values()].map(owner => ({threadId:owner.binding.threadId,actor:owner.binding.actor,
-      state:owner.error ? owner.binding.state === 'pending' ? 'waiting_for_identity'
-        : owner.binding.state === 'recovery_required' ? 'recovery_required' : 'disconnected'
-        : owner.verified ? 'connected' : 'connecting',error:owner.error})),
+    status: () => [...owners.values()].map(owner => {
+      const input=owner.connection?.receiveHealth, delivery=owner.callback?.status(), mailbox=owner.mailbox?.status();
+      return {threadId:owner.binding.threadId,actor:owner.binding.actor,
+        state:owner.error?.includes('native_unqualified:') || mailbox?.state==='native_unqualified' ? 'native_unqualified'
+          : owner.error ? owner.binding.state === 'pending' ? 'waiting_for_identity'
+          : owner.binding.state === 'recovery_required' ? 'recovery_required' : 'disconnected'
+          : delivery?.state==='cleanup_unknown' ? 'cleanup_unknown' : owner.connection?.closed ? 'disconnected'
+          : delivery?.state==='blocked' || mailbox?.state==='blocked' ? 'delivery_blocked'
+          : mailbox?.state==='delivery_exhausted' ? 'delivery_exhausted'
+          : !native.connected || inventoryError ? 'native_unavailable'
+          : input?.inputOwner==='session' && ['paused','error'].includes(input.state) ? 'input_blocked'
+          : owner.verified ? 'connected' : 'connecting',error:owner.error,
+        ...(owner.connection&&input?{receiver:{pid:owner.connection.pid,executable:owner.connection.executable,
+          sessionId:owner.connection.sessionId,input}}:{}),...(delivery?{delivery}:{}),...(mailbox?{mailbox}:{})};
+    }),
     close,
   };
 }

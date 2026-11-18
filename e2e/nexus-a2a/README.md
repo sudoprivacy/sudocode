@@ -141,7 +141,7 @@ supply a private grant. A stopped external reader additionally exercises native
 draft editing, streamed output and resize until actual stream retention rejects
 its stale cursor, followed by authenticated cancellation and retirement. This
 does not establish a memory bound for every upstream queue. The harness requires
-all twelve interaction tests and three native lifecycle/retention tests to pass.
+every selected interaction and native lifecycle/retention test to pass.
 The input subscription cases exercise ordinary terminal and ACP prompts before
 opt-in, then require changed projections and committed/finished events after
 opt-in while refusing duplicate snapshots with unchanged contents.

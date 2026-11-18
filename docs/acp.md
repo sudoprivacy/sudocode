@@ -134,12 +134,14 @@ Keep process and conversation identities separate:
 - The managed response's `session_id` is the handle for
   `managed_agent.get_session_v1` and `managed_agent.cancel_v1`.
   `os_pid`, when supplied, identifies the actual child process.
-- ACP `sessionId` identifies the engine conversation. Cancel a turn with the
+- ACP `sessionId` addresses the engine session for control. In a native managed
+  host this address stays stable across clear/resume/fork; use the current
+  `durableSessionId` from status to identify the persisted conversation. Cancel a turn with the
   `session/cancel` notification; this leaves the process available for further
   requests. Ending the managed session closes its control transport and retires
   the management handle. A daemon-owned subprocess is killed and reaped; a
-  terminal-owned host performs cooperative cleanup. Retain the ACP conversation
-  ID separately for recovery.
+  terminal-owned host performs cooperative cleanup. Retain the current durable
+  conversation ID separately for recovery in a later host.
 - Independent scode recovery supplies the saved conversation ID in
   `start_session_v1.resume_session_id`, then sends ACP `session/load` with that
   exact ID and its available session store. The service binds the transcript

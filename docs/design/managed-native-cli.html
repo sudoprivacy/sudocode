@@ -11,12 +11,13 @@ table{border-collapse:collapse;width:100%;margin:20px 0}th,td{padding:10px;borde
 .diagram{display:block;width:100%;height:auto;margin:24px 0}pre{overflow:auto;padding:16px;background:#f6f8fa}
 </style>
 <h1>Managed native CLI: startup and ownership</h1>
-<p class="status"><strong>Implementation in progress, 2026-11-17; not qualified.</strong>
+<p class="status"><strong>Implementation in progress, 2026-11-18; not qualified.</strong>
 The native CLI now obtains managed admission and runs in the same shell-created
 process, with no resident launcher. Functional journeys exercise both native
-and ACP input through one engine. Active ACP measurements still exceed the
-cancellation and CPU budgets, so this implementation is not ready to merge or
-install. ACP-only hosting remains available.</p>
+and ACP input through one engine. Short-gap replay and long-gap conversation
+recovery share the existing session state. Full performance qualification, a
+published unified dependency and final acceptance remain required before merge
+and installation. ACP-only hosting remains available.</p>
 
 <h2>Separate placement, resources and presentation</h2>
 <table>
@@ -28,13 +29,13 @@ install. ACP-only hosting remains available.</p>
 </table>
 
 <h2>Development source and shared boundaries</h2>
-<p>The current scode checkout is based on
-<code>dedac6656a3cb89230c533c310d4321cc6082d63</code>, with additional local
-adaptations. Nexus draft <a href="https://github.com/nexi-lab/nexus-vfs/pull/512">#512</a>
-is at <code>bc25434b441ec266a265c1c8d79270d4a98fff40</code>.
-These are development sources, not a merged product. Scode's published
-dependency pin is <code>v0.8.29-rc.8</code>; local validation uses a private
-unified Nexus patch. A published unified dependency is still required.</p>
+<p>Nexus host transport is tracked in
+<a href="https://github.com/nexi-lab/nexus-vfs/pull/512">PR #512</a>; scode
+consumes it through the workspace
+<a href="../../rust/Cargo.toml">unified dependency declarations</a>.
+Development validation binds source revisions, working-tree content and exact
+executables in its receipts. A private path patch is not a publishable
+dependency; the final source and lockfile must use one published Nexus tag.</p>
 <ul>
 <li><code>SessionEngine::build</code>, <code>open_persisted</code> and
 <code>for_host</code> share engine state initialization. Their remaining runtime
@@ -288,19 +289,19 @@ production requires a published unified tag.</p>
 <h2>Current implementation status</h2>
 <table>
 <tr><th>Layer</th><th>Implemented locally</th><th>Validation and remaining work</th></tr>
-<tr><td>Nexus host transport</td><td>Generic one-use local host offer and registered grant. Child bootstrap, terminal supervisor and synthetic OS exit receipts removed. Daemon-owned children retain real kill/wait.</td><td>All 30 CI checks pass on the Nexus revision above. The PR remains draft pending companion qualification.</td></tr>
-<tr><td>scode entry and interaction</td><td>Normal startup and rendering in one process. One engine queue serves terminal and ACP, with request-ID answer arbitration, queued model changes and truthful joined teardown.</td><td>All 19 current real-daemon cases pass: one peer-control regression, one subprocess recovery, one remote-host workflow, three native lifecycle/retention cases and thirteen dual-input PTYs. Earlier source also passed live-provider journeys; full current live and canonical acceptance remain required.</td></tr>
+<tr><td>Nexus host transport</td><td>Generic one-use local host offer and registered grant. Child bootstrap, terminal supervisor and synthetic OS exit receipts removed. Daemon-owned children retain real kill/wait.</td><td>The df151c759 revision passed all 30 CI checks. Later merge-conflict resolutions require their own checks; companion performance qualification and publication remain pending.</td></tr>
+<tr><td>scode entry and interaction</td><td>Normal startup and rendering in one process. One engine queue serves terminal and ACP, with request-ID answer arbitration, queued model changes and truthful joined teardown.</td><td>The integrated real-daemon run passed 20 cases: peer control, subprocess recovery, remote-host resources, private child bootstrap, three native lifecycle/retention cases and thirteen dual-input PTYs. Separate live-provider child workflows passed. Subsequent UI changes passed 40 actual native PTYs; canonical acceptance remains required.</td></tr>
 <tr><td>Peer receiver</td><td>Filtered ACP records stay within the original peer polling deadline. Real peer mail returns immediately; durable acknowledgement and lease semantics are unchanged.</td><td>Real authenticated daemon regression fails on the old implementation and passes with the correction. The same case is part of the managed-subprocess CI harness.</td></tr>
-<tr><td>Measurement fixtures</td><td>Direct and managed cases receive distinct, valid native/controller identities. The ACP observer drains through actual reader EOF after terminal exit.</td><td>Same-binary controls demonstrate both fixture corrections. Real browser link, drag, input, resize and idle assertions pass in the focused probe.</td></tr>
-<tr><td>Performance and release</td><td>Paired passive/active ACP matrices and fixed-baseline budgets retained. Daemon CPU remains included.</td><td>Current focused release probe still fails active cancellation and CPU parity. Full matrices, published dependency, signed acceptance, scode CI, merge and installation remain outstanding.</td></tr>
+<tr><td>Measurement fixtures</td><td>Direct and managed cases receive distinct, valid native/controller identities. The ACP observer drains through actual reader EOF after terminal exit.</td><td>Same-binary controls demonstrate the observer corrections. Cross-process prompt, session-ID and JSON payloads are published atomically so file existence cannot expose partial content. Real browser link, drag, input, resize and idle assertions pass in focused probes.</td></tr>
+<tr><td>Performance and release</td><td>Paired passive/active ACP matrices and fixed-baseline budgets retained. Daemon CPU remains included.</td><td>The first integrated matrix passed passive core (36 samples) and browser (12 samples), but same-direct-binary calibration failed in two other groups. An existing 80 ms UI control polling delay was traced and replaced by bounded event-driven control wakeups; streaming/animation keep their cadence. Full matrices on that correction, the fixed baseline, published dependency, signed acceptance, scode CI, merge and installation remain outstanding.</td></tr>
 </table>
 <p>Input notifications follow the connection's explicit extension opt-in.
 Internal prompt completion follows every engine projection; only unchanged
 wire snapshots are omitted through the existing watch state. The native
 renderer consumes the engine projection without reacquiring a turn-held lock.</p>
 
-<h2>Current release diagnostic, not performance qualification</h2>
-<p>The latest probe uses the same release executable for direct and managed
+<h2>Retained earlier release diagnostic, not current qualification</h2>
+<p>This pre-live-transport probe uses the same release executable for direct and managed
 samples, separately minted identities, and an isolated CI release daemon.
 These are individual diagnostic samples, not medians from the required paired
 matrices. CPU includes the CLI and daemon increment. Native idle output was
@@ -312,9 +313,10 @@ zero in every sample; the original browser workload also passed.</p>
 <tr><td>Heavy</td><td>Direct</td><td>162.9 ms</td><td>380 ms</td><td>34.1 MiB</td></tr>
 <tr><td>Heavy</td><td>Managed, ACP observing</td><td>225.3 ms</td><td>690 ms</td><td>34.8 MiB</td></tr>
 </table>
-<p>Both managed cancellation samples exceed the existing 200 ms absolute
-limit. The CPU difference also requires correction before a full parity claim.
-The fixed rendering baseline remains a separate required comparison.</p>
+<p>Both historical managed cancellation samples exceeded the existing 200 ms
+absolute limit. They motivated the transport investigation below and are
+retained rather than replaced by later passing samples. The current candidate
+still needs full paired qualification and the separate fixed rendering baseline.</p>
 
 <h2>ACP transport investigation</h2>
 <pre>Terminal ↔ native renderer ↔ engine-core
@@ -330,8 +332,8 @@ The fixed rendering baseline remains a separate required comparison.</p>
 <code>SessionMailbox</code> path durably appends each ACP message to the
 participants' ordinary conversation log. Actual sampled stacks show these
 writes reaching Raft and the peer receiver persisting cursors for the same
-log. Keeping filtered records within the existing polling deadline reduces
-that work, but the latest release measurements still fail parity.</p>
+log. Keeping filtered records within the existing polling deadline reduced
+that work but did not establish parity for that earlier transport.</p>
 <p>A separate causal experiment used the same frozen executable and original
 short/heavy workloads, with a real authenticated daemon and explicit ACP
 observation. Only the isolated conversation's storage changed: WAL versus an
@@ -351,9 +353,9 @@ kernel and Raft write semantics remain unchanged. Existing callers that omit
 protocol selection retain <code>acp-mailbox/1</code>.</p>
 <p>Three real subprocess cases cover short replay, duplicate-input refusal,
 retention loss, private controller authorization and final delivery after host
-retirement. Strict scode compilation and 17 native input/command PTYs passed.
-These are development checks, not actual-daemon or performance qualification
-of the candidate. No new release or migration is approved by these results.</p>
+retirement. Subsequent authenticated-daemon journeys exercise the same transport
+with native CLI and independent ACP hosts. Functional checks do not establish
+performance parity or approve a migration on their own.</p>
 <table>
 <tr><th>Accepted recovery behavior</th><th>Contract</th><th>Implementation state</th></tr>
 <tr><td>Short disconnect</td><td>Read after the last delivery sequence; no prompt resubmission.</td><td>Bounded transport replay implemented; real subprocess verification passed.</td></tr>

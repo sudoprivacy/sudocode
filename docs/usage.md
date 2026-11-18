@@ -183,7 +183,9 @@ scode managed --controller my-controller -- --resume
 The controller comes from the configured local node's credential directory and
 must differ from the workspace's agent name. Arguments after `--` are ordinary
 scode options. This entry requires a local loopback node and a terminal on all
-three standard streams. It does not create a terminal or offer detach/replay.
+three standard streams. It does not create a terminal or offer terminal detach/history replay. ACP
+clients can recover bounded live output or a separate persisted conversation
+snapshot through the shared recovery handler described in [ACP](acp.md).
 
 The same scode process completes admission and runs in your existing terminal.
 Your shell retains OS process ownership; no resident launcher is created.

@@ -43,6 +43,17 @@ fn wait_file(path: &Path) {
     }
 }
 
+fn publish_fixture(path: impl AsRef<Path>, content: impl AsRef<[u8]>) {
+    use std::io::Write;
+
+    // Consumers wait for the final name. Creating it before writing would
+    // publish an empty or partial prompt, session ID or response.
+    let path = path.as_ref();
+    let mut pending = tempfile::NamedTempFile::new_in(path.parent().unwrap()).unwrap();
+    pending.write_all(content.as_ref()).unwrap();
+    pending.persist(path).unwrap();
+}
+
 fn fixture_name() -> String {
     module_path!().split_once("::").map_or_else(
         || "native_host_fixture".into(),
@@ -301,7 +312,7 @@ fn input_queue_journey(next_model: Option<&str>) {
     let nonce = format!("SHARED_WORKSPACE_{}", std::process::id());
     std::fs::write(env.workspace_root().join("fixture.txt"), &nonce).unwrap();
     let remote = env.prompt("ACP_QUEUED read fixture.txt", "read_file_roundtrip");
-    std::fs::write(env.workspace_root().join("native-remote-prompt"), &remote).unwrap();
+    publish_fixture(env.workspace_root().join("native-remote-prompt"), &remote);
     common::expect_screen(
         &terminal,
         |_| env.workspace_root().join("native-remote-pending").is_file(),
@@ -424,7 +435,7 @@ async fn input_client(cwd: &Path, sid: &str, writer: &ControlWriter, lines: &mut
         let result = message(lines).await;
         if result["id"] == 40 {
             assert!(result.get("result").is_some(), "{result}");
-            std::fs::write(cwd.join("native-remote-result"), result.to_string()).unwrap();
+            publish_fixture(cwd.join("native-remote-result"), result.to_string());
             break;
         }
         assert!(
@@ -473,12 +484,11 @@ fn subscription_journey(subscribed: bool) {
             json!({"delay_ms":1}),
         );
         let marker = common::turn_status_marker(&terminal);
-        std::fs::write(
+        publish_fixture(
             env.workspace_root()
                 .join(format!("subscription-prompt-{phase}")),
             &prompt,
-        )
-        .unwrap();
+        );
         if phase != 1 {
             terminal.send(&format!("{prompt}\r")).unwrap();
         }
@@ -629,14 +639,10 @@ async fn subscription_client(
                 break;
             }
         }
-        let report = cwd.join(format!("subscription-observed-{phase}.json"));
-        let temporary = report.with_extension("tmp");
-        std::fs::write(
-            &temporary,
+        publish_fixture(
+            cwd.join(format!("subscription-observed-{phase}.json")),
             serde_json::to_vec(&json!({"chunks":chunks,"updates":updates})).unwrap(),
-        )
-        .unwrap();
-        std::fs::rename(temporary, report).unwrap();
+        );
         if phase == 1 {
             subscribe_input_client(sid, writer, lines).await;
         }
@@ -1405,11 +1411,10 @@ async fn observe_transcript_switches(
         );
         revision = recovery["result"]["history"]["revision"].clone();
         assert!(revision.is_string());
-        std::fs::write(
+        publish_fixture(
             cwd.join(format!("native-identity-{index}.json")),
             serde_json::to_vec(&snapshot["result"]).unwrap(),
-        )
-        .unwrap();
+        );
     }
 }
 
@@ -1560,5 +1565,5 @@ async fn native_control_handshake(
     )
     .await;
     assert!(snapshot.get("result").is_some(), "{snapshot}");
-    std::fs::write(cwd.join("native-control-ready"), sid).unwrap();
+    publish_fixture(cwd.join("native-control-ready"), sid);
 }

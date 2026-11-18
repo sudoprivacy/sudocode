@@ -626,7 +626,7 @@ turn, instead of 60. All 24 paired processes and 30 turns per process remain:
 600 observations per phase per process, or 43,200 overall instead of 129,600.
 Single-turn core scenarios retain 60 keys per phase and 40 resizes per turn.
 Repeated turns retain one narrow/wide resize pair: 60 resizes per process,
-1,440 overall instead of 28,800. Cancel (20 per process), paste, resource
+1,440 overall instead of 28,800. Cancel (20 per phase per process), paste, resource
 measurements, budgets and the relative evaluator remain unchanged. This reduces
 repeated typing and resize pressure; intermittent latency spikes and small
 resize-dependent memory leaks may be missed. Equivalent sensitivity is not claimed.
@@ -650,6 +650,19 @@ native persistence, response gzip, compaction and cache checks retain their
 storage paths. A real Docker regression executes a native process from the
 temporary directory and verifies the mount type, capacity, frozen sources and
 durable evidence location.
+
+Cancellation measures two explicit phases, with 20 observations each: before
+the provider sends a response, and after a unique paragraph is visible while
+the response remains open. Each is judged independently against the existing
+200 ms ceiling and 20%/20 ms comparison and calibration budget. This replaces a
+server-only start marker whose race with client consumption mixed different
+usage-persistence paths. It does not time every intermediate SSE byte boundary;
+native interruption and usage-accounting checks retain their functional scope.
+The evaluator verifies both raw arrays and P95 summaries. Actual native driver
+controls refuse a regression in either phase, missing observations, substituted
+summaries and an omitted phase. These controls add no product coverage; real
+release comparisons still qualify the change. All other samples and limits stay
+unchanged.
 
 The `browser` profile is a functional smoke. CLI sources, the PTY harness, shared
 PTY helpers, the browser drivers and the browser terminal harness select it. Local

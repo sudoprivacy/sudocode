@@ -11,6 +11,14 @@ import statistics
 import subprocess
 import sys
 
+CANCEL_PHASES = ("wait", "stream")
+
+
+def metric_budget(policy, metric):
+    """Both cancellation phases use the one existing cancellation budget."""
+    key = "cancel_ms" if metric in {f"cancel_{phase}_ms" for phase in CANCEL_PHASES} else metric
+    return policy["metrics"][key]
+
 
 def quantile(values, fraction):
     return sorted(values)[max(0, math.ceil(len(values) * fraction) - 1)]
@@ -59,7 +67,8 @@ def expected_metrics(spec):
     phases = ["stream", "history"]
     if spec["kind"] not in ["background", "foreground"]:
         phases.append("wait")
-        metrics.update(["first_visible_ms", "cancel_ms"])
+        metrics.add("first_visible_ms")
+        metrics.update(f"cancel_{phase}_ms" for phase in CANCEL_PHASES)
     metrics.update(f"input_{phase}_{percentile}_ms" for phase in phases
                    for percentile in ["p50", "p95"])
     return metrics
@@ -101,7 +110,7 @@ def case_observations(policy, case):
     return {"turns": spec["turns"],
             "input": {phase: sampling["input"] * spec["turns"] for phase in phases},
             "actions": {"resize": sampling["resize"] * spec["turns"], "paste": spec["turns"],
-                        "cancel": 0 if tool else sampling["cancel"]}}
+                        **{f"cancel_{phase}": 0 if tool else sampling["cancel"] for phase in CANCEL_PHASES}}}
 
 
 def observation_counts(sample):
@@ -121,16 +130,17 @@ def policy_plan(policy, profile):
     assert policy["version"] == 1
     assert policy["sampling"]["input"] == 60 and policy["sampling"]["resize"] >= 40
     assert policy["sampling"]["resize"] % 2 == 0 and policy["sampling"]["cancel"] >= 20
+    assert policy["cancel_phases"] == list(CANCEL_PHASES), "both cancellation phases are required"
     cases = policy["profiles"][profile]
     assert cases and len(cases) == len(set(cases)), "empty/duplicate matrix"
     rounds = {case: comparison_rounds(policy, case) for case in cases}
     sampling = {case: case_sampling(policy, case) for case in cases}
     metrics = {case: sorted(judged_metrics(policy["cases"][case])) for case in cases}
-    assert all(set(names) <= policy["metrics"].keys() for names in metrics.values())
+    assert all(metric_budget(policy, name) for names in metrics.values() for name in names)
     pairs = {case: paired_samples(value) for case, value in rounds.items()}
     samples = {case: len(value) for case, value in pairs.items()}
     return {"version": 1, "profile": profile, "cases": cases, "rounds": rounds,
-            "metrics": metrics, "pairs": pairs, "sampling": sampling,
+            "metrics": metrics, "pairs": pairs, "sampling": sampling, "cancel_phases": list(CANCEL_PHASES),
             "observations": {case: case_observations(policy, case) for case in cases}, "unjudged_warmups": 0,
             "samples": samples, "total_samples": sum(samples.values())}
 
@@ -145,7 +155,7 @@ def validate(sample, case, policy):
     assert set(sample["metrics"]) == expected_metrics(sample["spec"]), "missing/extra measurements"
     for metric, value in sample["metrics"].items():
         assert isinstance(value, (int, float)) and math.isfinite(value) and value >= 0, metric
-        assert metric in policy["metrics"], f"unbudgeted measurement {metric}"
+        assert metric_budget(policy, metric), f"unbudgeted measurement {metric}"
     assert observed["input"] == expected["input"], "missing input observations"
     for phase in expected["input"]:
         values = sample["input_samples_ms"][phase]
@@ -153,6 +163,10 @@ def validate(sample, case, policy):
     actions = sample["action_samples_ms"]
     assert observed["actions"] == expected["actions"], "missing action observations"
     assert all(math.isfinite(value) and value >= 0 for values in actions.values() for value in values)
+    for phase in CANCEL_PHASES:
+        values = actions[f"cancel_{phase}"]
+        if values:
+            assert sample["metrics"][f"cancel_{phase}_ms"] == quantile(values, 0.95), "cancel summary differs from observations"
 
 
 def confidence_lower(differences):
@@ -166,7 +180,7 @@ def assess(controls, comparisons, policy, cases, metrics_for_case=expected_metri
     rows, failures = [], []
     for case in cases:
         for metric in sorted(metrics_for_case(policy["cases"][case])):
-            budget = policy["metrics"][metric]
+            budget = metric_budget(policy, metric)
             calibration = [(left["metrics"][metric], right["metrics"][metric])
                            for left, right in controls[case]]
             deviations = [abs(right - left) for left, right in calibration]
@@ -245,7 +259,9 @@ def main():
     print("RENDERING_SAMPLING=" + json.dumps(plan["sampling"]) +
           "; repeated uses 600 observations per input phase across 30 turns when input=20. "
           "Resize=2 keeps one narrow/wide pair per turn, reducing repeated resize/leak stress; "
-          "single-turn cases retain input=60/resize=40. Paired processes, turns, cancels and budgets are unchanged.", flush=True)
+          "single-turn cases retain input=60/resize=40. Each cancel phase retains 20 observations; "
+          "pre-response and visible-response cancellation are judged separately with the same budget. "
+          "Paired processes, turns and budgets are unchanged.", flush=True)
     print("RENDERING_OBSERVATIONS=" + json.dumps(plan["observations"]), flush=True)
     if args.output.exists() and any(args.output.iterdir()):
         parser.error("output directory is not empty; choose a fresh path to preserve earlier evidence")

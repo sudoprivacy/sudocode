@@ -152,6 +152,7 @@ fn render_performance_workload() {
     assert!(!(mode == "invalid" && case == "heavy"), "intentional native driver failure");
     let selected = if mode == "metadata" && case == "heavy" { "metadata" }
         else if mode == "incomplete" && case == "heavy" { "incomplete" }
+        else if mode.starts_with("cancel-") && side == "candidate" && case == "heavy" { mode.as_str() }
         else if mode == "short-rss" && side == "candidate" && case == "short" { "regressed" }
         else if mode == "regressed" && side == "candidate" && ["long", "heavy"].contains(&case.as_str()) { "regressed" }
         else { "base" };
@@ -195,7 +196,9 @@ fn render_performance_workload() {
                  "metrics": {name: 1 for name in shared.expected_metrics(spec)},
                  "input_samples_ms": {phase: [1] * (sampling["input"] * spec["turns"]) for phase in phases},
                  "action_samples_ms": {"resize": [1] * (sampling["resize"] * spec["turns"]),
-                     "paste": [1] * spec["turns"], "cancel": [1] * (sampling["cancel"] if "wait" in phases else 0)},
+                     "paste": [1] * spec["turns"],
+                     **{f"cancel_{phase}": [1] * (sampling["cancel"] if "wait" in phases else 0)
+                        for phase in shared.CANCEL_PHASES}},
                  "metadata": {"observer": "native-fixture-process"}}
         value["metrics"]["rss_peak_mib"] = 10
         (fixture / f"{case}-base.json").write_text(json.dumps(value))
@@ -289,6 +292,43 @@ fn render_performance_workload() {
             assert not trace and "no completed scenario report" in report["failures"][0]
         results[mode] = {"status": report["status"], "native_invocations": len(trace),
                          "completed_cases": report["completed_cases"], "failures": report.get("failures", [])}
+    # Real native driver calls must refuse either phase's regression even if
+    # the other stays fast, and must not trust a substituted summary or count.
+    cancel_policy = output / "cancel-policy.json"
+    cancel_policy.write_text(json.dumps({**policy, "profiles": {"core": ["heavy"]}}))
+    cancel_results = {}
+    for mode in ["cancel-wait-regression", "cancel-stream-regression", "cancel-missing", "cancel-summary"]:
+        value = json.loads((fixture / "heavy-base.json").read_text())
+        phase = "stream" if mode == "cancel-stream-regression" else "wait"
+        if mode.endswith("regression"):
+            value["action_samples_ms"][f"cancel_{phase}"] = [60] * policy["sampling"]["cancel"]
+            value["metrics"][f"cancel_{phase}_ms"] = 60
+        elif mode == "cancel-missing":
+            value["action_samples_ms"]["cancel_wait"].pop()
+        else:
+            value["metrics"]["cancel_wait_ms"] = 0
+        (fixture / f"heavy-{mode}.json").write_text(json.dumps(value))
+        destination = output / mode
+        try:
+            command(*arguments, "--policy", str(cancel_policy), "--output", str(destination),
+                    extra={"SCODE_ACCEPTANCE_RENDER_FIXTURE": str(fixture), "SCODE_ACCEPTANCE_RENDER_MODE": mode})
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError(f"Cancellation enforcement accepted {mode}")
+        report = json.loads((destination / "report.json").read_text())
+        expected = (f"heavy/cancel_{phase}_ms: paired increase" if mode.endswith("regression") else
+                    "missing action observations" if mode == "cancel-missing" else "cancel summary differs from observations")
+        assert any(expected in failure for failure in report["failures"]), report
+        cancel_results[mode] = {"status": report["status"], "failures": report["failures"]}
+    for phases in [["wait"], ["stream"], ["wait", "wait"], []]:
+        cancel_policy.write_text(json.dumps({**policy, "cancel_phases": phases}))
+        try:
+            command(sys.executable, str(terminal / "benchmark.py"), "--describe-policy", "--policy", str(cancel_policy))
+        except RuntimeError:
+            continue
+        raise AssertionError(f"Cancellation phase omission accepted: {phases}")
+    results["cancellation_phases"] = cancel_results
     # The public evaluator launches the real compiled driver for every pair.
     # These constant fixture reports test enforcement, not terminal performance.
     repeated_policy = {**policy, "profiles": {**policy["profiles"], "stress": ["repeated"]}}

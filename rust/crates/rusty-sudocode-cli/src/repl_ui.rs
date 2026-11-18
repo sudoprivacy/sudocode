@@ -336,6 +336,8 @@ impl ToolCard {
 
 #[derive(Clone, Debug)]
 pub enum UiCommand {
+    /// The event bridge has updated the shared activity projection.
+    ActivityChanged,
     /// Stop the render loop even when shutdown originates outside its input UI.
     Shutdown,
     AgentDirectory(Result<serde_json::Value, String>),
@@ -394,7 +396,7 @@ pub enum UiCommand {
 
 #[derive(Clone)]
 pub struct UiCommandSender {
-    tx: SyncSender<UiCommand>,
+    tx: smol::channel::Sender<UiCommand>,
 }
 
 /// Who opened the question on screen. A question the turn asks always takes
@@ -408,37 +410,45 @@ pub enum QuestionOwner {
 }
 
 impl UiCommandSender {
+    /// Wake the projection after its authoritative activity state changes.
+    #[inline]
+    pub(crate) fn activity_changed(&self) {
+        let _ = self.tx.send_blocking(UiCommand::ActivityChanged);
+    }
+
     pub fn permission_mode(&self, mode: engine_events::PermissionMode) {
-        let _ = self.tx.send(UiCommand::PermissionMode(mode));
+        let _ = self.tx.send_blocking(UiCommand::PermissionMode(mode));
     }
 
     pub fn prompt_accepted(&self, text: String) {
-        let _ = self.tx.send(UiCommand::PromptAccepted(text));
+        let _ = self.tx.send_blocking(UiCommand::PromptAccepted(text));
     }
 
     pub fn shutdown(&self) {
-        let _ = self.tx.send(UiCommand::Shutdown);
+        let _ = self.tx.send_blocking(UiCommand::Shutdown);
     }
 
     pub fn agent_directory(&self, result: Result<serde_json::Value, String>) {
-        let _ = self.tx.send(UiCommand::AgentDirectory(result));
+        let _ = self.tx.send_blocking(UiCommand::AgentDirectory(result));
     }
 
     pub fn attention(&self, state: Arc<engine_events::AttentionState>) {
-        let _ = self.tx.send(UiCommand::Attention(state));
+        let _ = self.tx.send_blocking(UiCommand::Attention(state));
     }
     pub fn open_tasks(&self) {
-        let _ = self.tx.send(UiCommand::OpenTasks);
+        let _ = self.tx.send_blocking(UiCommand::OpenTasks);
     }
 
     pub fn background_task(&self, event: engine_events::BackgroundTaskEvent) {
-        let _ = self.tx.send(UiCommand::BackgroundTask(event));
+        let _ = self.tx.send_blocking(UiCommand::BackgroundTask(event));
     }
     pub fn background_task_error(&self, message: String) {
-        let _ = self.tx.send(UiCommand::BackgroundTaskError(message));
+        let _ = self
+            .tx
+            .send_blocking(UiCommand::BackgroundTaskError(message));
     }
     pub fn tool_queued(&self, id: &str, name: &str, input: &str) {
-        let _ = self.tx.send(UiCommand::ToolQueued {
+        let _ = self.tx.send_blocking(UiCommand::ToolQueued {
             id: id.to_string(),
             name: name.to_string(),
             input: input.to_string(),
@@ -447,63 +457,65 @@ impl UiCommandSender {
     pub fn show_question(&self, question: QuestionPromptView) {
         let _ = self
             .tx
-            .send(UiCommand::ShowQuestion(question, QuestionOwner::Repl));
+            .send_blocking(UiCommand::ShowQuestion(question, QuestionOwner::Repl));
     }
 
     /// Show a question the running turn asks.
     pub fn show_turn_question(&self, question: QuestionPromptView) {
         let _ = self
             .tx
-            .send(UiCommand::ShowQuestion(question, QuestionOwner::Turn));
+            .send_blocking(UiCommand::ShowQuestion(question, QuestionOwner::Turn));
     }
 
     pub fn clear_question(&self) {
-        let _ = self.tx.send(UiCommand::ClearQuestion {
+        let _ = self.tx.send_blocking(UiCommand::ClearQuestion {
             owner: None,
             question_id: None,
         });
     }
 
     pub fn resolve_question(&self, question_id: u64) {
-        let _ = self.tx.send(UiCommand::ClearQuestion {
+        let _ = self.tx.send_blocking(UiCommand::ClearQuestion {
             owner: Some(QuestionOwner::Turn),
             question_id: Some(question_id),
         });
     }
 
     pub(crate) fn set_turn_result(&self, text: &crate::render::StyledLine, turn: u32) {
-        let _ = self.tx.send(UiCommand::SetTurnResult {
+        let _ = self.tx.send_blocking(UiCommand::SetTurnResult {
             text: Arc::new(text.structured()),
             turn,
         });
     }
 
     pub(crate) fn set_tip(&self, tip: engine_core::Tip) {
-        let _ = self.tx.send(UiCommand::SetTip(tip));
+        let _ = self.tx.send_blocking(UiCommand::SetTip(tip));
     }
 
     pub(crate) fn begin_turn(&self) {
-        let _ = self.tx.send(UiCommand::BeginTurn);
+        let _ = self.tx.send_blocking(UiCommand::BeginTurn);
     }
 
     pub(crate) fn set_cache_tip(&self, tip: CacheTip) {
-        let _ = self.tx.send(UiCommand::SetCacheTip(tip));
+        let _ = self.tx.send_blocking(UiCommand::SetCacheTip(tip));
     }
 
     pub(crate) fn set_status_tip(&self, source: StatusSource, tip: Option<engine_core::Tip>) {
-        let _ = self.tx.send(UiCommand::SetStatusTip(source, tip));
+        let _ = self.tx.send_blocking(UiCommand::SetStatusTip(source, tip));
     }
 
     pub(crate) fn set_workspace_position(&self, label: Option<String>) {
-        let _ = self.tx.send(UiCommand::SetWorkspacePosition(label));
+        let _ = self
+            .tx
+            .send_blocking(UiCommand::SetWorkspacePosition(label));
     }
 
     pub fn update_todos(&self, todos: Vec<runtime::Todo>) {
-        let _ = self.tx.send(UiCommand::UpdateTodos(todos));
+        let _ = self.tx.send_blocking(UiCommand::UpdateTodos(todos));
     }
 
     pub fn tool_started(&self, id: &str, name: &str, input: &str) {
-        let _ = self.tx.send(UiCommand::ToolStarted {
+        let _ = self.tx.send_blocking(UiCommand::ToolStarted {
             id: id.to_string(),
             name: name.to_string(),
             input: input.to_string(),
@@ -511,7 +523,9 @@ impl UiCommandSender {
     }
 
     pub fn tool_finished(&self, id: &str) {
-        let _ = self.tx.send(UiCommand::ToolFinished { id: id.to_string() });
+        let _ = self
+            .tx
+            .send_blocking(UiCommand::ToolFinished { id: id.to_string() });
     }
 
     pub fn pending_input(
@@ -520,7 +534,7 @@ impl UiCommandSender {
         delivery: engine_events::InputDelivery,
     ) {
         let display = queued_message::preview(input.display, input.source);
-        let _ = self.tx.send(UiCommand::InputUpsert {
+        let _ = self.tx.send_blocking(UiCommand::InputUpsert {
             id: input.id,
             display,
             is_human: input.source == engine_events::InputSource::Human,
@@ -529,7 +543,7 @@ impl UiCommandSender {
     }
 
     pub fn pending_input_remove(&self, id: u64) {
-        let _ = self.tx.send(UiCommand::InputRemove(id));
+        let _ = self.tx.send_blocking(UiCommand::InputRemove(id));
     }
 }
 
@@ -1200,7 +1214,7 @@ struct ReplContext {
     prose_preview: Arc<Mutex<ProsePreview>>,
     output_rx: Arc<Mutex<Receiver<OutputMsg>>>,
     terminal_handoff: Arc<Mutex<Option<TerminalHandoff>>>,
-    ui_rx: Arc<Mutex<Receiver<UiCommand>>>,
+    ui_rx: smol::channel::Receiver<UiCommand>,
     input_tx: SyncSender<InputEvent>,
     spinner: ActivityState,
     permission_mode: String,
@@ -1244,7 +1258,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let output_rx = Arc::clone(&ctx.output_rx);
     let terminal_handoff = Arc::clone(&ctx.terminal_handoff);
     let terminal_handoff_for_future = Arc::clone(&ctx.terminal_handoff);
-    let ui_rx = Arc::clone(&ctx.ui_rx);
+    let ui_rx = ctx.ui_rx.clone();
     let input_tx = ctx.input_tx.clone();
     let spinner = ctx.spinner.clone();
     let permission_mode = ctx.permission_mode.clone();
@@ -1764,18 +1778,39 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let stdout_for_future = stdout.clone();
     let spinner_for_future = spinner.clone();
     let output_rx_for_future = Arc::clone(&output_rx);
-    let ui_rx_for_future = Arc::clone(&ui_rx);
+    let ui_rx_for_future = ui_rx.clone();
     let stderr_redir_for_future = Arc::clone(&stderr_redir);
     let input_tx_for_future = input_tx.clone();
 
-    // 80ms tick loop: drain output/control channels, update spinner text.
+    // Control changes wake the UI; streaming output and animation retain their
+    // 80ms batching cadence. A control burst never postpones the next tick.
     hooks.use_future(async move {
+        let cadence = Duration::from_millis(80);
+        let mut next_tick = Instant::now() + cadence;
         let mut todo_hide_deadline: Option<Instant> = None;
         let mut stderr_text = Utf8Stream::default();
         let mut task_clock_tick = Instant::now();
         let mut background_tick = Instant::now();
         loop {
-            smol::Timer::after(Duration::from_millis(80)).await;
+            let mut first_command = smol::future::race(
+                async {
+                    match ui_rx_for_future.recv().await {
+                        Ok(command) => Some(command),
+                        // Keep draining output on the clock if the control
+                        // sender closes; a closed channel must not busy-loop.
+                        Err(_) => std::future::pending().await,
+                    }
+                },
+                async {
+                    smol::Timer::at(next_tick).await;
+                    None
+                },
+            )
+            .await;
+            let animation_tick = Instant::now() >= next_tick;
+            if animation_tick {
+                next_tick = Instant::now() + cadence;
+            }
             let mut is_preview_changed = false;
 
             // Drain stderr redirect — route captured text through stdout
@@ -1833,215 +1868,218 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 }
             }
 
-            if let Ok(rx) = ui_rx_for_future.lock() {
-                loop {
-                    match rx.try_recv() {
-                        Ok(UiCommand::PromptAccepted(text)) => {
-                            input_history::append(&mut history.write(), &text);
+            loop {
+                match first_command.take().map_or_else(|| ui_rx_for_future.try_recv(), Ok) {
+                    Ok(UiCommand::ActivityChanged) => {},
+                    Ok(UiCommand::PromptAccepted(text)) => {
+                        input_history::append(&mut history.write(), &text);
+                    }
+                    Ok(UiCommand::PermissionMode(mode)) => {
+                        if active_permission_mode.read().as_str() != mode.as_str() {
+                            active_permission_mode.set(mode.as_str().to_owned());
                         }
-                        Ok(UiCommand::PermissionMode(mode)) => {
-                            if active_permission_mode.read().as_str() != mode.as_str() {
-                                active_permission_mode.set(mode.as_str().to_owned());
-                            }
+                    }
+                    Ok(UiCommand::Shutdown) => {
+                        should_exit.set(true);
+                    }
+                    Ok(UiCommand::AgentDirectory(result)) => {
+                        tasks_for_future.lock().unwrap_or_else(std::sync::PoisonError::into_inner).peers(result);
+                        frame.set(frame.get().wrapping_add(1));
+                    }
+                    Ok(UiCommand::Attention(state)) => {
+                        tasks_for_future.lock().unwrap_or_else(std::sync::PoisonError::into_inner).attention(state);
+                        frame.set(frame.get().wrapping_add(1));
+                    }
+                    Ok(UiCommand::OpenTasks) => {
+                        let mut browser = tasks_for_future.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        browser.open();
+                        if browser.tab == tasks::TaskTab::Peers {
+                            let _ = input_tx_for_future.send(InputEvent::RefreshAgents);
                         }
-                        Ok(UiCommand::Shutdown) => {
-                            should_exit.set(true);
-                        }
-                        Ok(UiCommand::AgentDirectory(result)) => {
-                            tasks_for_future.lock().unwrap_or_else(std::sync::PoisonError::into_inner).peers(result);
+                        frame.set(frame.get().wrapping_add(1));
+                    }
+                    Ok(UiCommand::BackgroundTask(event)) => {
+                        let changed = tasks_for_future
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .update(event);
+                        if changed {
                             frame.set(frame.get().wrapping_add(1));
                         }
-                        Ok(UiCommand::Attention(state)) => {
-                            tasks_for_future.lock().unwrap_or_else(std::sync::PoisonError::into_inner).attention(state);
-                            frame.set(frame.get().wrapping_add(1));
-                        }
-                        Ok(UiCommand::OpenTasks) => {
-                            let mut browser = tasks_for_future.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                            browser.open();
-                            if browser.tab == tasks::TaskTab::Peers {
-                                let _ = input_tx_for_future.send(InputEvent::RefreshAgents);
-                            }
-                            frame.set(frame.get().wrapping_add(1));
-                        }
-                        Ok(UiCommand::BackgroundTask(event)) => {
-                            let changed = tasks_for_future
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .update(event);
-                            if changed {
-                                frame.set(frame.get().wrapping_add(1));
+                    }
+                    Ok(UiCommand::BackgroundTaskError(message)) => {
+                        footer_hint
+                            .set(Some((message, Instant::now() + Duration::from_secs(3))));
+                    }
+                    Ok(UiCommand::ShowQuestion(question, owner)) => {
+                        // A turn's question always wins the slot over a REPL
+                        // picker; the REPL is told its picker is gone.
+                        let is_question_shown =
+                            !matches!(*input_slot.read(), InputSlot::TextInput);
+                        if is_question_shown && owner != question_owner.get() {
+                            let _ = input_tx_for_future.send(InputEvent::QuestionSuperseded);
+                            if owner == QuestionOwner::Repl {
+                                continue;
                             }
                         }
-                        Ok(UiCommand::BackgroundTaskError(message)) => {
-                            footer_hint
-                                .set(Some((message, Instant::now() + Duration::from_secs(3))));
+                        question_owner.set(owner);
+                        // A request's immutable description belongs to
+                        // history. Only its first field presents it; the
+                        // live slot owns the current field's controls.
+                        // A revisited question was answered, so its
+                        // description is already in history.
+                        if question.index == 0 && question.initial_value.is_none() {
+                            if let Some(description) = &question.description {
+                                let document = prompt_text::render_document(
+                                    description,
+                                    &question.presentation,
+                                    crate::render::query_terminal_width(),
+                                );
+                                write_iocraft_output(&stdout_for_future, &document, true);
+                            }
                         }
-                        Ok(UiCommand::ShowQuestion(question, owner)) => {
-                            // A turn's question always wins the slot over a REPL
-                            // picker; the REPL is told its picker is gone.
-                            let is_question_shown =
-                                !matches!(*input_slot.read(), InputSlot::TextInput);
-                            if is_question_shown && owner != question_owner.get() {
-                                let _ = input_tx_for_future.send(InputEvent::QuestionSuperseded);
-                                if owner == QuestionOwner::Repl {
-                                    continue;
-                                }
-                            }
-                            question_owner.set(owner);
-                            // A request's immutable description belongs to
-                            // history. Only its first field presents it; the
-                            // live slot owns the current field's controls.
-                            // A revisited question was answered, so its
-                            // description is already in history.
-                            if question.index == 0 && question.initial_value.is_none() {
-                                if let Some(description) = &question.description {
-                                    let document = prompt_text::render_document(
-                                        description,
-                                        &question.presentation,
-                                        crate::render::query_terminal_width(),
-                                    );
-                                    write_iocraft_output(&stdout_for_future, &document, true);
-                                }
-                            }
-                            tasks_for_future
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .close();
-                            let slot = if question.force_fuzzy_select
-                                || question.options.len() > DIALPAD_MAX_OPTIONS
-                            {
-                                InputSlot::FuzzySelect(FuzzySelectState::new(question))
+                        tasks_for_future
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .close();
+                        let slot = if question.force_fuzzy_select
+                            || question.options.len() > DIALPAD_MAX_OPTIONS
+                        {
+                            InputSlot::FuzzySelect(FuzzySelectState::new(question))
+                        } else {
+                            let cursor = if question.allow_custom_input && question.initial_text().is_some() {
+                                question.options.len()
                             } else {
-                                let cursor = if question.allow_custom_input && question.initial_text().is_some() {
-                                    question.options.len()
-                                } else {
-                                    question.initial_cursor()
-                                };
-                                dialpad_cursor.set(cursor);
-                                dialpad_input.set(question.initial_text().unwrap_or_default().to_string());
-                                InputSlot::DialPad(question)
+                                question.initial_cursor()
                             };
-                            input_slot.set(slot);
+                            dialpad_cursor.set(cursor);
+                            dialpad_input.set(question.initial_text().unwrap_or_default().to_string());
+                            InputSlot::DialPad(question)
+                        };
+                        input_slot.set(slot);
+                        input_value.set(String::new());
+                    }
+                    Ok(UiCommand::ClearQuestion { owner, question_id }) => {
+                        let matches = match &*input_slot.read() {
+                            InputSlot::DialPad(q) | InputSlot::FuzzySelect(FuzzySelectState { question: q, .. }) => question_id.is_none() || q.question_id == question_id,
+                            InputSlot::TextInput => false,
+                        };
+                        if !matches { continue; }
+                        let is_plain_input = matches!(*input_slot.read(), InputSlot::TextInput);
+                        if !is_plain_input && owner.is_none_or(|owner| owner == question_owner.get()) {
+                            input_slot.set(InputSlot::TextInput);
                             input_value.set(String::new());
                         }
-                        Ok(UiCommand::ClearQuestion { owner, question_id }) => {
-                            let matches = match &*input_slot.read() {
-                                InputSlot::DialPad(q) | InputSlot::FuzzySelect(FuzzySelectState { question: q, .. }) => question_id.is_none() || q.question_id == question_id,
-                                InputSlot::TextInput => false,
-                            };
-                            if !matches { continue; }
-                            let is_plain_input = matches!(*input_slot.read(), InputSlot::TextInput);
-                            if !is_plain_input && owner.is_none_or(|owner| owner == question_owner.get()) {
-                                input_slot.set(InputSlot::TextInput);
-                                input_value.set(String::new());
-                            }
-                        }
-                        Ok(UiCommand::SetTip(tip)) => footer_tips.write().set(tip),
-                        Ok(UiCommand::SetCacheTip(view)) => {
-                            footer_tips.write().status(StatusSource::Cache, view.tip);
-                            tasks_for_future
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .set_cache_advice(view.advice, view.actionable);
-                            frame.set(frame.get().wrapping_add(1));
-                        }
-                        Ok(UiCommand::SetWorkspacePosition(label)) => {
-                            footer_tips.write().position(label);
-                        }
-                        Ok(UiCommand::SetStatusTip(source, tip)) => {
-                            footer_tips.write().status(source, tip);
-                            frame.set(frame.get().wrapping_add(1));
-                        }
-                        Ok(UiCommand::BeginTurn) => {
-                            footer_tips.write().begin_turn();
-                            tasks_for_future
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .turn_began();
-                        }
-                        Ok(UiCommand::SetTurnResult { text, turn }) => {
-                            turn_result.set(Some((turn, text)));
-                            // A fire or another process may have changed the jobs.
-                            tasks_for_future
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .refresh_scheduled();
-                        }
-                        Ok(UiCommand::UpdateTodos(todos)) => {
-                            if let Ok(mut items) = todo_items_for_future.lock() {
-                                let has_incomplete = todos
-                                    .iter()
-                                    .any(|t| t.status != runtime::TodoStatus::Completed);
-                                if todos.is_empty() {
-                                    // Empty list → hide immediately
-                                    items.clear();
-                                    todo_hide_deadline = None;
-                                } else if has_incomplete {
-                                    // Has open todos → show, cancel any hide timer
-                                    *items = todos;
-                                    todo_hide_deadline = None;
-                                } else if todo_hide_deadline.is_none() {
-                                    // All terminal → start 5s hide timer
-                                    *items = todos;
-                                    todo_hide_deadline =
-                                        Some(Instant::now() + Duration::from_secs(5));
-                                } else {
-                                    *items = todos;
-                                }
-                            }
-                        }
-                        Ok(UiCommand::ToolQueued { id, name, input }) => {
-                            if let Ok(mut pending) = pending_for_future.lock() {
-                                pending.push(PendingItem::Tool(ToolCard::new(id, &name, &input)));
-                            }
-                        }
-                        Ok(UiCommand::ToolStarted { id, name, input }) => {
-                            if let Ok(mut pending) = pending_for_future.lock() {
-                                if let Some(PendingItem::Tool(card)) = pending.iter_mut().find(
-                                    |item| matches!(item, PendingItem::Tool(card) if card.id == id),
-                                ) {
-                                    if card.input != input {
-                                        card.content =
-                                            Arc::new(crate::cli::format::tool_call_start_content(
-                                                &name, &input,
-                                            ));
-                                        card.input = input;
-                                    }
-                                    card.status = crate::cli::format::ToolStatus::Running;
-                                }
-                            }
-                        }
-                        Ok(UiCommand::ToolFinished { id }) => {
-                            // Only clear the transient overlay entry. The
-                            // finished card's permanent content is written to
-                            // scrollback by the render engine on the ordered
-                            // `output` channel — never from here — so the
-                            // overlay stays a pure projection.
-                            if let Ok(mut pending) = pending_for_future.lock() {
-                                pending
-                                    .retain(|p| !matches!(p, PendingItem::Tool(c) if c.id == id));
-                            }
-                        }
-                        // Waiting for an answer has no spinner-driven redraw.
-                        // Input ownership changes must wake their own frame.
-                        Ok(UiCommand::InputUpsert { id, display, is_human, delivery }) => {
-                            if let Ok(mut pending) = pending_for_future.lock() {
-                                let row = PendingItem::Input { id, display, is_human, delivery };
-                                if let Some(existing) = pending.iter_mut().find(|item| matches!(item, PendingItem::Input { id: value, .. } if *value == id)) {
-                                    *existing = row;
-                                } else { pending.push(row); }
-                            }
-                            frame.set(frame.get().wrapping_add(1));
-                        }
-                        Ok(UiCommand::InputRemove(id)) => {
-                            if let Ok(mut pending) = pending_for_future.lock() {
-                                pending.retain(|item| !matches!(item, PendingItem::Input { id: value, .. } if *value == id));
-                            }
-                            frame.set(frame.get().wrapping_add(1));
-                        }
-                        Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Disconnected) => break,
                     }
+                    Ok(UiCommand::SetTip(tip)) => footer_tips.write().set(tip),
+                    Ok(UiCommand::SetCacheTip(view)) => {
+                        footer_tips.write().status(StatusSource::Cache, view.tip);
+                        tasks_for_future
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .set_cache_advice(view.advice, view.actionable);
+                        frame.set(frame.get().wrapping_add(1));
+                    }
+                    Ok(UiCommand::SetWorkspacePosition(label)) => {
+                        footer_tips.write().position(label);
+                    }
+                    Ok(UiCommand::SetStatusTip(source, tip)) => {
+                        footer_tips.write().status(source, tip);
+                        frame.set(frame.get().wrapping_add(1));
+                    }
+                    Ok(UiCommand::BeginTurn) => {
+                        // Completion output can arrive before Idle. Keep
+                        // its result until the next turn actually begins.
+                        if turn_result.read().is_some() {
+                            turn_result.set(None);
+                        }
+                        footer_tips.write().begin_turn();
+                        tasks_for_future
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .turn_began();
+                    }
+                    Ok(UiCommand::SetTurnResult { text, turn }) => {
+                        turn_result.set(Some((turn, text)));
+                        // A fire or another process may have changed the jobs.
+                        tasks_for_future
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .refresh_scheduled();
+                    }
+                    Ok(UiCommand::UpdateTodos(todos)) => {
+                        if let Ok(mut items) = todo_items_for_future.lock() {
+                            let has_incomplete = todos
+                                .iter()
+                                .any(|t| t.status != runtime::TodoStatus::Completed);
+                            if todos.is_empty() {
+                                // Empty list → hide immediately
+                                items.clear();
+                                todo_hide_deadline = None;
+                            } else if has_incomplete {
+                                // Has open todos → show, cancel any hide timer
+                                *items = todos;
+                                todo_hide_deadline = None;
+                            } else if todo_hide_deadline.is_none() {
+                                // All terminal → start 5s hide timer
+                                *items = todos;
+                                todo_hide_deadline =
+                                    Some(Instant::now() + Duration::from_secs(5));
+                            } else {
+                                *items = todos;
+                            }
+                        }
+                    }
+                    Ok(UiCommand::ToolQueued { id, name, input }) => {
+                        if let Ok(mut pending) = pending_for_future.lock() {
+                            pending.push(PendingItem::Tool(ToolCard::new(id, &name, &input)));
+                        }
+                    }
+                    Ok(UiCommand::ToolStarted { id, name, input }) => {
+                        if let Ok(mut pending) = pending_for_future.lock() {
+                            if let Some(PendingItem::Tool(card)) = pending.iter_mut().find(
+                                |item| matches!(item, PendingItem::Tool(card) if card.id == id),
+                            ) {
+                                if card.input != input {
+                                    card.content =
+                                        Arc::new(crate::cli::format::tool_call_start_content(
+                                            &name, &input,
+                                        ));
+                                    card.input = input;
+                                }
+                                card.status = crate::cli::format::ToolStatus::Running;
+                            }
+                        }
+                    }
+                    Ok(UiCommand::ToolFinished { id }) => {
+                        // Only clear the transient overlay entry. The
+                        // finished card's permanent content is written to
+                        // scrollback by the render engine on the ordered
+                        // `output` channel — never from here — so the
+                        // overlay stays a pure projection.
+                        if let Ok(mut pending) = pending_for_future.lock() {
+                            pending
+                                .retain(|p| !matches!(p, PendingItem::Tool(c) if c.id == id));
+                        }
+                    }
+                    // Waiting for an answer has no spinner-driven redraw.
+                    // Input ownership changes must wake their own frame.
+                    Ok(UiCommand::InputUpsert { id, display, is_human, delivery }) => {
+                        if let Ok(mut pending) = pending_for_future.lock() {
+                            let row = PendingItem::Input { id, display, is_human, delivery };
+                            if let Some(existing) = pending.iter_mut().find(|item| matches!(item, PendingItem::Input { id: value, .. } if *value == id)) {
+                                *existing = row;
+                            } else { pending.push(row); }
+                        }
+                        frame.set(frame.get().wrapping_add(1));
+                    }
+                    Ok(UiCommand::InputRemove(id)) => {
+                        if let Ok(mut pending) = pending_for_future.lock() {
+                            pending.retain(|item| !matches!(item, PendingItem::Input { id: value, .. } if *value == id));
+                        }
+                        frame.set(frame.get().wrapping_add(1));
+                    }
+                    Err(smol::channel::TryRecvError::Empty | smol::channel::TryRecvError::Closed) => break,
                 }
             }
 
@@ -2093,11 +2131,8 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             } else {
                 background_tick = Instant::now();
             }
-            if state == EngineState::Running || is_preview_changed {
+            if (state == EngineState::Running && animation_tick) || is_preview_changed {
                 frame.set(idx.wrapping_add(1));
-            }
-            if state != EngineState::Idle && turn_result.read().is_some() {
-                turn_result.set(None);
             }
             if foreground_state.get() != state {
                 foreground_state.set(state);
@@ -2738,7 +2773,7 @@ pub fn spawn_repl_ui(
     turn_result: Option<(&crate::render::StyledLine, u32)>,
 ) -> ReplHandle {
     let (output_tx, output_rx) = mpsc::sync_channel::<OutputMsg>(512);
-    let (ui_tx, ui_rx) = mpsc::sync_channel::<UiCommand>(16);
+    let (ui_tx, ui_rx) = smol::channel::bounded::<UiCommand>(16);
     let (input_tx, input_rx) = mpsc::sync_channel::<InputEvent>(16);
     let spinner = ActivityState::new();
 
@@ -2754,7 +2789,7 @@ pub fn spawn_repl_ui(
         prose_preview: Arc::new(Mutex::new(ProsePreview::default())),
         output_rx: Arc::new(Mutex::new(output_rx)),
         terminal_handoff: Arc::new(Mutex::new(None)),
-        ui_rx: Arc::new(Mutex::new(ui_rx)),
+        ui_rx,
         input_tx: input_tx.clone(),
         spinner: spinner.clone(),
         permission_mode: permission_mode.to_string(),

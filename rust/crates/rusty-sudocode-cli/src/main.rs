@@ -3239,7 +3239,10 @@ fn run_repl_iocraft_dispatch(
                     EngineEvent::PromptRejected { message, .. } if !rendering => {
                         let _ = completion_tx.send(CoordinatorEvent::InputError(message.clone()));
                     }
-                    EngineEvent::State(state) => activity.observe_engine_state(*state),
+                    EngineEvent::State(state) => {
+                        activity.observe_engine_state(*state);
+                        event_ui.activity_changed();
+                    }
                     EngineEvent::TurnStarted {
                         label,
                         model,
@@ -3309,6 +3312,7 @@ fn run_repl_iocraft_dispatch(
             }
             requests.close();
             activity.observe_engine_state(engine_events::EngineState::Idle);
+            event_ui.activity_changed();
             let _ = completion_tx.send(CoordinatorEvent::EngineClosed);
         })
         .expect("spawn REPL engine event bridge");

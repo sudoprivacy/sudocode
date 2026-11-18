@@ -2290,6 +2290,51 @@ CLI source retains pinned-daemon, cross-node CLI and authenticated
       <td>The Linux queue restores a pinned checkout with isolated Cargo inputs
       and outputs; only main pushes publish missing exact keys. Compiler, runner
       image, recipe, paths and codegen settings bind the key.
+      The existing main publisher may transport compiler inputs from its exact
+      accepted queue head's newest successful attempt under that producer's
+      unchanged image-specific key. It checks source/provenance, the original
+      successful journey, artifact digest and a bounded regular-file archive;
+      imported programs never execute during publication. Warm queues emit small
+      identity data; cold queues export compiler data, with explicit data-path
+      qualification for infrastructure changes. Missing older exports retain
+      normal main prewarming; corrupt or stale present exports refuse. This
+      adds no test-result reuse, image-equivalence waiver or second cache writer.
+      Source/local controls and actual hosted publication/warm consumption remain
+      separate milestones; transfer cost and whole-lifecycle savings need evidence.
+      <p><strong>Queue-to-main publication delivered:</strong>
+      <a href="https://github.com/sudoprivacy/sudocode/pull/1497">PR #1497</a>
+      normally merged <code>ef550200</code> with the exact qualified tree and all
+      eleven owned blobs unchanged. Full native/Docker contract and the original
+      current co-host/A2A queue jobs passed. Main then verified 883 pinned source
+      files and a 956,046,468-byte compiler archive, skipped prewarming, and
+      actually saved persistent cache <code>10720544088</code>: 773,897,615 bytes
+      under the producer's unchanged exact key. Imported programs and old test
+      results were not executed/reused. Both actual runner images were
+      <code>20261111.196.1</code>. This qualified publication with matching
+      images. Cross-image behavior remains unqualified.</p>
+      <p><strong>First observed matching-key consumer:</strong>
+      <a href="https://github.com/sudoprivacy/sudocode/actions/runs/44300701626/job/134789845637">PR #1496's real merge-queue job</a>
+      restored cache <code>10720544088</code> under its original key on the same
+      image revision. Normal Cargo ran the unchanged search, authorization and
+      restart case against the newly built co-host. The command took
+      <strong>17.598s</strong> versus the preceding cold <strong>193.735s</strong>,
+      or 9.08% of the earlier command time. One case passed and 21 were filtered.
+      The queue exported only identity metadata, and the following main job
+      found the exact key and skipped the download, import and save.
+      Different runner instances and co-host hashes make this an observed
+      command comparison. The queue job took 325s including all its other
+      steps. The full comparable PR lifecycle target remains unproved.
+      PR #1496 changed release manifests and notes without a Rust source file,
+      so it stays outside the predefined Rust comparison cohort.</p>
+      <p>The complete bounded source/queue/main/status-publisher snapshot has
+      39 unique job records including unallocated skips and 33.600 known hosted
+      runner-minutes, with no unknown interval among those records. Original
+      source-pin/fixture failures, foreground interruption and its owned-container
+      cleanup remain separate local engineering costs. PR creation to merge was
+      829s; it excludes preceding source development and author qualification.
+      <a href="https://github.com/sudoprivacy/sudocode/blob/main/docs/ci-vfs-queue-publication-20261118.json">Original source, cache and cost records</a>.
+      No new infrastructure PR enters the fixed Rust population, which remains
+      1/20; no whole-lifecycle one-tenth proof or net saving is claimed.</p>
       A fallback may share dependencies across source pins only under the same
       compiler context. The old Git tree and saved identity are verified before
       fetching the required pin with hooks disabled. Old workspace outputs are
@@ -2307,10 +2352,10 @@ CLI source retains pinned-daemon, cross-node CLI and authenticated
       time, with different runners/current runtime hashes, not a controlled causal,
       full-job or whole-lifecycle speedup. Its original one case passed; 21 filtered
       cases are not additional executions.</p>
-      <p>The completed main publisher records a 721,722,007-byte cache. Its
+      <p>The earlier PR #1493 main publisher recorded a 721,722,007-byte cache. Its
       <code>20261111.82.6</code> runner image differs from the consumer's
       <code>20261111.196.1</code>, so keys differ and an actual matching-image warm
-      consumer hit remains unqualified. No compiler identity was relaxed or cache
+      consumer hit was unqualified at that snapshot. No compiler identity was relaxed or cache
       aliased. The identified 52 source/queue/main/status-publisher job records
       have 24.717 known hosted runner-minutes, including the failed source; all
       identified real intervals are known, but unlinked failed-publisher discovery

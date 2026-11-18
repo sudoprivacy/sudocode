@@ -32,6 +32,7 @@ REVIEWED_VERIFIER_LAYOUTS = {
     "352ee3b249fb1e16aac60de13f8bfa442668eedd7a4b41c9981d4415d037b3d7",
     "bda03cd870bb222bcbb38092f32c11b0d5ff51231f6d9d23cd4bf299e8b5efdd",
     "ee11ddac8a14ea9a0d79355589c50fff2bac9f76f0c3dadce1ead90d4292000f",
+    "e34b53b967976f01755ce30d77584a5e8465d73075c7e0f97de15eac5279f8f4",
 }
 
 
@@ -466,7 +467,7 @@ POLICY_FIXTURE_INPUTS = {
     ".github/scripts/local_acceptance.py": [
         "100644",
         "blob",
-        "5071f83781baf49dd12664cddfcdcb7a8d547ce8"
+        "4a465cd8487ad28e6b1302b48940a0b1cad03256"
     ],
     ".github/scripts/nexus_pin_workflow_e2e.py": [
         "100644",
@@ -476,7 +477,7 @@ POLICY_FIXTURE_INPUTS = {
     ".github/workflows/rust-ci.yml": [
         "100644",
         "blob",
-        "8b1f091c2c552c9b54ccffcbc40510b5fcf2ed39"
+        "e4b1db9ad9ff72d16f54c848962bc21115b4b08a"
     ],
     ".github/workflows/model-compat.yml": [
         "100644",
@@ -603,7 +604,8 @@ def main():
                            ".github/scripts/live_model_evidence.cjs", ".github/scripts/model_compat.py"]
             daemon_inputs = ["rust/**", "e2e/nexus-a2a/**", "e2e/shared-services/**", ".github/ci/**",
                              ".github/local-acceptance/parallel_guard.py", ".github/scripts/local_acceptance.py",
-                             ".github/scripts/vfs_search_cache.py", ".github/actions/vfs-search-cache/**",
+                             ".github/scripts/vfs_search_cache.py", ".github/scripts/vfs_search_publication.py",
+                             ".github/actions/vfs-search-cache/**",
                              ".github/workflows/ci-vfs-search-cache.yml", *queue_inputs]
             # Acceptance metadata changes execution authorization, not provider
             # requests. Keep these identities with the acceptance authority.
@@ -646,7 +648,7 @@ def main():
                 daemon_paths.append(executor_path)
             # These helpers only prepare the separate fixed search driver.
             # They cannot change the CLI, its pinned daemon or A2A harness.
-            a2a = any(path not in {".github/scripts/vfs_search_cache.py",
+            a2a = any(path not in {".github/scripts/vfs_search_cache.py", ".github/scripts/vfs_search_publication.py",
                                   ".github/workflows/ci-vfs-search-cache.yml"}
                       and not path.startswith(".github/actions/vfs-search-cache/")
                       for path in daemon_paths)
@@ -684,9 +686,11 @@ def main():
                                                    "rust/crates/runtime/src/response_archive/gzip.rs"}
                      for path in paths)
     vfs_cache = any(path in {".github/ci/cohost-plugin-crypto.toml",
-                             ".github/scripts/vfs_search_cache.py", ".github/workflows/rust-ci.yml",
+                             ".github/scripts/vfs_search_cache.py", ".github/scripts/vfs_search_publication.py",
+                             ".github/workflows/rust-ci.yml",
                              ".github/workflows/ci-vfs-search-cache.yml", ".github/scripts/ci_input_scope.py",
-                             "e2e/local-acceptance/vfs_search_cache_acceptance.py"}
+                             "e2e/local-acceptance/vfs_search_cache_acceptance.py",
+                             "e2e/local-acceptance/vfs_search_publication_acceptance.py"}
                     or path.startswith(".github/actions/vfs-search-cache/") for path in paths)
     policy_fixtures = {}
     policy_fixtures_required = policy_fixture_scope(paths, name, policy_fixtures)

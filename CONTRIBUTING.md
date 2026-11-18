@@ -224,6 +224,27 @@ time. The required command prints this split. A real Git/Cargo/native-process
 guard verifies feature compilation, dev execution and refusal of a missing stamp;
 it adds no product journey coverage.
 
+A follow-up push to a branch whose single open PR is ready for review does not
+wait for those checks. The hook publishes the head's signed execution plan, lets
+the push through, and runs the same checks in the background in the branch's
+own worktree under `~/.nexus/local-acceptance/deferred/`, so the author's
+checkout stays free. `LOCAL_ACCEPTANCE_DEFERRED` prints the log path. A newer
+head stops the check for the older one. The required `Local acceptance` status
+stays pending, and merge stays blocked, until that check publishes its signed
+receipt and requests trusted finalization. A first push, a draft PR, a branch
+without complementary native hosts and `SCODE_ACCEPTANCE_PUSH=blocking` keep
+verifying before the push. A background check records its outcome beside its
+log; the next push to that branch and `doctor` report one that failed, ended
+without a result or could not request finalization.
+`python .github/scripts/local_acceptance.py doctor` lists this host's
+prerequisites (Python modules, the signing key's sign/verify round trip, gh,
+PowerShell 7, the MSVC toolchain, the compiler cache and each shared compiler
+store's size and last write, and Docker) with the fix for each; it grants no
+acceptance. The checks themselves
+also verify the MSVC toolchain and Docker before joining the host queue, and a
+compiler-cache server that does not answer a probe compile within 2 minutes is
+replaced by plain Cargo for that run.
+
 The queue separates CLI daemon journeys from co-host/search acceptance. CLI
 source changes retain the real pinned daemon, cross-node CLI and authenticated
 sender journeys. The independent co-host duet, VFS search owner/restart and
@@ -351,6 +372,42 @@ the existing release/performance gates are unchanged.
 Cache hits never substitute a previous test result. The required command prints builds and stores timings and failure logs.
 The main publisher alone performs explicit prewarming. Consumers invoke normal
 `cargo test`, which compiles its driver and runs the original case's plugin build.
+The same main publisher can instead retain compiler inputs from the newest
+successful current attempt of its exact accepted merge-group head. The original
+co-host/search/feature steps and uploads must all succeed; source hashes, original
+Cargo command/log, artifact digest and bounded archive inventory are checked.
+The producer's complete original key, including `ImageVersion`, is retained.
+Transferring that archive across runner images does not authorize compiling or
+executing it on the publishing image. The publisher only verifies/stores it;
+future consumers still require their own exact compiler context and real journey.
+An exact warm queue key exports only small identity data; a missing key exports
+the compiler archive. Cache-infrastructure changes also exercise the data path.
+Absent older exports retain the existing main prewarm fallback. A present corrupt,
+foreign, stale-attempt or mismatched export refuses instead of masking the error.
+Only this existing main workflow saves the cache; no second cache writer, compiler
+image alias, acceptance signer or cached test-result authority is introduced.
+Archive transfer/storage costs and a subsequent matching-image consumer must be
+measured before claiming warm savings; local fixture success alone is insufficient.
+PR #1497 supplied actual hosted publication after its full native/Docker contract
+and original queue journeys passed. Main verified the accepted producer data,
+skipped prewarming, and saved a persistent 773,897,615-byte cache under the
+unchanged producer key. Both actual images were `20261111.196.1`; this run
+qualifies publication under the matching image only. The linked
+39 job records, including unallocated skips, total 33.600 known hosted
+runner-minutes; local failures and interruptions are retained separately. See
+[the original source/publication/cost records](docs/ci-vfs-queue-publication-20261118.json).
+These engineering costs are not recurring savings or proof of the lifecycle
+one-tenth target.
+
+PR #1496's actual merge queue restored that exact main cache key on image
+`20261111.196.1` and ran the same VFS search and restart case against its
+newly built co-host. The command elapsed time was 17.598s versus the previous
+cold 193.735s (9.08%). The warm run passed one case and filtered 21. Its queue
+exported only identity metadata, and the following main publisher found the
+existing exact key and skipped the archive download, import and save. Different
+runner instances and co-host revisions limit the timing comparison to those
+two observed commands. The queue job, PR lifecycle and cross-image behavior
+need their own measurements.
 The required job refuses a redundant pre-test build directory; this avoids extra
 switches between the plugin's semantic and default-off dependency variants.
 Outer builds use the cluster package metadata that Cargo supplies to the test's

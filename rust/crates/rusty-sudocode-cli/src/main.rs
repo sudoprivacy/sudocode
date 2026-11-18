@@ -17,9 +17,11 @@ mod init;
 mod input_queue;
 mod render;
 mod render_engine;
+mod repl_prompts;
 mod repl_ui;
 mod startup;
 mod stderr_capture;
+mod vault;
 mod windows_console;
 
 use crate::render::TextRole;
@@ -27,6 +29,10 @@ use engine_core::{
     EngineCommand, EngineDelegate, EngineEvent, EngineHandle, EngineSession, TurnComplete,
 };
 use render_engine::{EngineEventRenderer, RenderOutcome};
+use repl_prompts::{
+    cancel_pending_question_answer, consume_pending_question_answer, PendingQuestionAnswer,
+    SessionPrompts,
+};
 
 use std::env;
 use std::fs;
@@ -536,6 +542,12 @@ fn run_config_account(
 }
 
 fn main() {
+    // The builtin vault plugin's tools answer before anything else runs: argument
+    // parsing and config loading can write to stderr, and a tool never may.
+    if let Some(tool) = vault::requested_tool(&env::args().skip(1).collect::<Vec<_>>()) {
+        vault::run(tool);
+        return;
+    }
     startup::initialize();
     // Must run before any output so early raw ANSI escapes render correctly on
     // the Windows console, and so the color-tier detection that reads the same
@@ -1018,6 +1030,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 ws_port,
             )?;
         }
+        CliAction::AcpManaged => run_acp_managed()?,
         CliAction::CacheStats { output_format } => run_cache_stats(output_format)?,
         CliAction::State { output_format } => run_worker_state(output_format)?,
         CliAction::Init { output_format } => run_init(output_format)?,
@@ -2445,38 +2458,6 @@ impl Drop for SignalCancelGuard {
     }
 }
 
-/// iocraft-based REPL dispatch. Spawns the iocraft render loop on a
-/// dedicated thread and runs the coordinator loop on the current thread.
-/// The coordinator reads `InputEvent`s from the iocraft UI and dispatches
-/// turns on runner threads, with iocraft owning stdin+stdout.
-type PendingQuestionAnswer = Arc<Mutex<Option<(u64, tokio::sync::oneshot::Sender<String>)>>>;
-
-fn consume_pending_question_answer(
-    pending: &PendingQuestionAnswer,
-    question_id: Option<u64>,
-    text: String,
-) -> bool {
-    let mut pending = pending
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if pending
-        .as_ref()
-        .is_none_or(|(id, _)| Some(*id) != question_id)
-    {
-        return false;
-    }
-    let (_, tx) = pending.take().expect("matched pending question");
-    tx.send(text).is_ok()
-}
-
-fn cancel_pending_question_answer(pending: &PendingQuestionAnswer) -> Option<u64> {
-    pending
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take()
-        .map(|(id, _)| id)
-}
-
 /// Callback type for interactive slash commands that need user selection
 /// via iocraft's InputSlot (replaces dialoguer FuzzySelect/Select in the
 /// iocraft REPL path).
@@ -2617,241 +2598,6 @@ fn show_effort_selection(
             None
         },
     ))
-}
-
-/// Keep the event pump draining while the existing input owner awaits a reply.
-/// The engine serializes interactions, so at most one reply worker is parked.
-fn relay_prompt_reply<T: Send + 'static>(
-    commands: mpsc::Sender<EngineCommand>,
-    reply: runtime::PromptReply<T>,
-    answer: impl FnOnce(T) -> EngineCommand + Send + 'static,
-) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
-        let _ = commands.send(answer(futures::executor::block_on(reply)));
-    })
-}
-
-#[derive(Clone)]
-struct IocraftQuestionPrompter {
-    cancelled: Arc<Mutex<Arc<std::sync::atomic::AtomicBool>>>,
-    ui: repl_ui::UiCommandSender,
-    pending_answer: PendingQuestionAnswer,
-}
-
-impl IocraftQuestionPrompter {
-    fn new(ui: repl_ui::UiCommandSender, pending_answer: PendingQuestionAnswer) -> Self {
-        Self {
-            ui,
-            pending_answer,
-            cancelled: Arc::default(),
-        }
-    }
-
-    fn show_field(
-        &self,
-        request: &runtime::QuestionPromptRequest,
-        index: usize,
-        earlier: Option<&runtime::QuestionPromptAnswer>,
-        question_id: u64,
-    ) {
-        let field = &request.fields[index];
-        self.ui.show_turn_question(repl_ui::QuestionPromptView {
-            question_id: Some(question_id),
-            presentation: request.presentation.clone(),
-            title: request.title.clone(),
-            description: request.description.clone(),
-            index,
-            total: request.fields.len(),
-            prompt: field.prompt.clone(),
-            options: field
-                .options
-                .iter()
-                .map(|option| repl_ui::QuestionOptionView {
-                    label: option.label.clone(),
-                    value: option.value.clone(),
-                    description: option.description.clone(),
-                    recommended: option.recommended,
-                    is_navigable: false,
-                })
-                .collect(),
-            allow_custom_input: field.allow_custom_input,
-            custom_input_hint: field.custom_input_hint.clone(),
-            force_fuzzy_select: false,
-            back_value: (index > 0).then(|| repl_ui::QUESTION_BACK.to_string()),
-            initial_value: earlier.map(|answer| answer.value.clone()),
-        });
-    }
-
-    fn prepare_answer_receiver(
-        &self,
-        cancelled: &std::sync::atomic::AtomicBool,
-        request: &runtime::QuestionPromptRequest,
-        index: usize,
-        earlier: Option<&runtime::QuestionPromptAnswer>,
-    ) -> Result<(u64, tokio::sync::oneshot::Receiver<String>), String> {
-        static NEXT_FIELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let id = NEXT_FIELD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        {
-            let mut pending = self
-                .pending_answer
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
-                return Err("question prompt cancelled".into());
-            }
-            if pending.is_some() {
-                return Err("question prompt already pending".to_string());
-            }
-            *pending = Some((id, tx));
-            // Publish under the same guard as cancellation, so a resolved
-            // request cannot enqueue a stale ShowQuestion after its dismissal.
-            self.show_field(request, index, earlier, id);
-        }
-        Ok((id, rx))
-    }
-
-    fn answer_for_field(
-        field: &runtime::QuestionField,
-        raw_answer: String,
-    ) -> runtime::QuestionPromptAnswer {
-        let matched = field
-            .options
-            .iter()
-            .find(|option| option.value == raw_answer);
-        let label = matched
-            .map(|option| option.label.clone())
-            .or_else(|| (!raw_answer.is_empty()).then(|| raw_answer.clone()));
-        runtime::QuestionPromptAnswer {
-            id: field.id.clone(),
-            value: raw_answer,
-            label,
-        }
-    }
-}
-
-impl runtime::QuestionPrompter for IocraftQuestionPrompter {
-    fn cancel_pending(&mut self) {
-        self.cancelled
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        if let Some(id) = cancel_pending_question_answer(&self.pending_answer) {
-            self.ui.resolve_question(id);
-        }
-    }
-
-    fn ask(
-        &mut self,
-        request: &runtime::QuestionPromptRequest,
-    ) -> Result<Vec<runtime::QuestionPromptAnswer>, String> {
-        futures::executor::block_on(self.begin_question(request))
-    }
-
-    fn begin_question(
-        &mut self,
-        request: &runtime::QuestionPromptRequest,
-    ) -> runtime::PromptReply<Result<Vec<runtime::QuestionPromptAnswer>, String>> {
-        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        *self
-            .cancelled
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&cancelled);
-        let this = self.clone();
-        let request = request.clone();
-        Box::pin(async move {
-            // Answers are kept per question so going back restores them.
-            let mut answers: Vec<Option<runtime::QuestionPromptAnswer>> =
-                vec![None; request.fields.len()];
-            let mut index = 0;
-            while index < request.fields.len() {
-                let (id, rx) = this.prepare_answer_receiver(
-                    &cancelled,
-                    &request,
-                    index,
-                    answers[index].as_ref(),
-                )?;
-                let raw = if let Ok(answer) = rx.await {
-                    answer.trim().to_string()
-                } else {
-                    this.ui.resolve_question(id);
-                    return Err("question prompt cancelled".into());
-                };
-                this.ui.resolve_question(id);
-                if raw == repl_ui::QUESTION_BACK {
-                    index = index.saturating_sub(1);
-                    continue;
-                }
-                let answer = Self::answer_for_field(&request.fields[index], raw);
-                if !request.fields[index].accepts_value(&answer.value) {
-                    continue;
-                }
-                answers[index] = Some(answer);
-                index += 1;
-            }
-            Ok(answers.into_iter().flatten().collect())
-        })
-    }
-}
-
-impl runtime::PermissionPrompter for IocraftQuestionPrompter {
-    fn decide(
-        &mut self,
-        request: &runtime::PermissionRequest,
-    ) -> runtime::PermissionPromptDecision {
-        futures::executor::block_on(self.begin_decision(request))
-    }
-
-    fn begin_decision(
-        &mut self,
-        request: &runtime::PermissionRequest,
-    ) -> runtime::PromptReply<runtime::PermissionPromptDecision> {
-        let question = runtime::QuestionPromptRequest {
-            presentation: runtime::QuestionPresentation::Question,
-            title: Some(format!("Approve {}?", request.tool_name)),
-            description: Some(
-                format!(
-                    "{}\n{}",
-                    request.input,
-                    request.reason.as_deref().unwrap_or_default()
-                )
-                .into(),
-            ),
-            fields: vec![runtime::QuestionField {
-                id: "permission".into(),
-                prompt: "Allow this tool call?".into(),
-                kind: runtime::QuestionKind::SingleSelect,
-                required: true,
-                allow_custom_input: false,
-                custom_input_hint: None,
-                options: vec![
-                    runtime::QuestionOption {
-                        label: "Allow once".into(),
-                        value: "allow".into(),
-                        description: None,
-                        recommended: false,
-                    },
-                    runtime::QuestionOption {
-                        label: "Deny".into(),
-                        value: "deny".into(),
-                        description: None,
-                        recommended: false,
-                    },
-                ],
-            }],
-        };
-        let reply = runtime::QuestionPrompter::begin_question(self, &question);
-        Box::pin(async move {
-            match reply.await {
-                Ok(answers) if answers.first().is_some_and(|a| a.value == "allow") => {
-                    runtime::PermissionPromptDecision::Allow
-                }
-                _ => runtime::PermissionPromptDecision::Deny {
-                    reason: "tool permission denied or cancelled".into(),
-                },
-            }
-        })
-    }
 }
 
 // ──────────────────────────────────────────────────────────────────────
@@ -3184,7 +2930,8 @@ fn spawn_a2a_health_tip(agent: String, ui: repl_ui::UiCommandSender) {
         .spawn(move || {
             let mut shown = None;
             loop {
-                let tip = a2a_health_tip(&engine_host::peer::status(&agent).health);
+                let status = engine_host::peer::status(&agent);
+                let tip = a2a_health_tip(&status.health, status.error.as_deref());
                 if tip != shown {
                     ui.set_status_tip(repl_ui::StatusSource::A2a, tip.clone());
                     shown = tip;
@@ -3194,7 +2941,10 @@ fn spawn_a2a_health_tip(agent: String, ui: repl_ui::UiCommandSender) {
         });
 }
 
-fn a2a_health_tip(health: &runtime::mailbox::ReceiverHealth) -> Option<engine_core::Tip> {
+fn a2a_health_tip(
+    health: &runtime::mailbox::ReceiverHealth,
+    binding_error: Option<&str>,
+) -> Option<engine_core::Tip> {
     // Important, not Urgent, for both: it stays visible at the prompt, but the
     // footer does not hold it through every turn of a session that may not use
     // A2A at all.
@@ -3203,6 +2953,19 @@ fn a2a_health_tip(health: &runtime::mailbox::ReceiverHealth) -> Option<engine_co
     }
     let priority = engine_core::TipPriority::Important;
     let what = match health.failing.as_slice() {
+        [] if health.level == "fail"
+            && binding_error
+                .is_some_and(|error| error.contains(runtime::nexus_mailbox::JOINING_CAUSE)) =>
+        {
+            "joining this machine's node".to_string()
+        }
+        [] if health.level == "fail"
+            && binding_error.is_some_and(|error| {
+                error.contains(runtime::nexus_mailbox::MISSING_CREDENTIAL_CAUSE)
+            }) =>
+        {
+            "not joined".to_string()
+        }
         [] if health.level == "fail" => "node binding unusable".to_string(),
         [] => "receiving not yet recovered".to_string(),
         [(scope, _)] => format!("{scope} failing"),
@@ -3451,13 +3214,28 @@ fn run_repl_iocraft_dispatch(
     let completion_tx = coord_tx.clone();
     let requests = inputs.requests.clone();
     let activity = repl_spinner.clone();
-    let history_ui = repl_ui_cmd.clone();
+    let event_ui = repl_ui_cmd.clone();
+    let mut prompts = SessionPrompts::new(
+        repl_ui_cmd.clone(),
+        pending_question_answer.clone(),
+        commands.clone(),
+    );
     thread::Builder::new()
         .name("repl-engine-events".into())
         .spawn(move || {
             let mut rendering = false;
             while let Ok(event) = engine_events.recv() {
+                if prompts.observe(&event) {
+                    continue;
+                }
+                // Background work keeps publishing while the parent is idle.
+                // Its UI uses the same seam as every other engine consumer.
                 match &event {
+                    EngineEvent::AgentDirectory(result) => {
+                        event_ui.agent_directory(result.clone());
+                        continue;
+                    }
+                    EngineEvent::Compaction(progress) => activity.observe_compaction(progress),
                     EngineEvent::PromptRejected { message, .. } if !rendering => {
                         let _ = completion_tx.send(CoordinatorEvent::InputError(message.clone()));
                     }
@@ -3487,11 +3265,11 @@ fn run_repl_iocraft_dispatch(
                         continue;
                     }
                     EngineEvent::PromptAccepted { text } => {
-                        history_ui.prompt_accepted(text.clone());
+                        event_ui.prompt_accepted(text.clone());
                         continue;
                     }
                     EngineEvent::PermissionModeChanged { mode } => {
-                        history_ui.permission_mode(*mode);
+                        event_ui.permission_mode(*mode);
                         continue;
                     }
                     EngineEvent::InputCommitted(input) => {
@@ -3592,17 +3370,32 @@ fn run_repl_iocraft_dispatch(
     // The engine reserves the next idle boundary; neither frontend owns a
     // second scheduling queue or can start work around this reservation.
     let mut next_turn_lease: Option<engine_core::LifecycleGuard> = None;
+    let mut claimed_command: Option<(engine_core::LifecycleGuard, engine_events::QueuedCommand)> =
+        None;
 
     loop {
-        let Ok(event) = coord_rx.recv() else {
-            mailbox_abort.abort();
-            let _ = commands.send(EngineCommand::Close);
-            cancel_pending_question_answer(&pending_question_answer);
-            repl_ui_cmd.clear_question();
-            if let Some(h) = runner_handle.take() {
-                let _ = h.join();
-            }
-            break;
+        let (command_lease, event) = if let Some((lease, command)) = claimed_command.take() {
+            (
+                Some(lease),
+                CoordinatorEvent::Human(repl_ui::InputEvent::Submit {
+                    text: command.text,
+                    display: command.display,
+                    pasted: command.pasted,
+                }),
+            )
+        } else {
+            let Ok(event) = coord_rx.recv() else {
+                mailbox_abort.abort();
+                let _ = commands.send(EngineCommand::Close);
+                cancel_pending_question_answer(&pending_question_answer);
+                repl_ui_cmd.clear_question();
+                if let Some(h) = runner_handle.take() {
+                    let _ = h.join();
+                }
+                break;
+            };
+
+            (None, event)
         };
 
         // Expanded prompts can still contain an exit command. Give both input
@@ -3634,7 +3427,6 @@ fn run_repl_iocraft_dispatch(
                     repl_output.clone(),
                     repl_ui_cmd.clone(),
                     repl_spinner.clone(),
-                    Arc::clone(&pending_question_answer),
                 ));
             }
             CoordinatorEvent::TurnFinished { handled } => {
@@ -3657,12 +3449,16 @@ fn run_repl_iocraft_dispatch(
             }
             CoordinatorEvent::InputState(state) => {
                 // This is only a projection. The engine owns every transition.
-                for old in &input_state.pending {
-                    if !state.pending.iter().any(|input| input.id == old.id) {
+                for old in input_state.pending.iter().filter(|input| !input.active) {
+                    if !state
+                        .pending
+                        .iter()
+                        .any(|input| !input.active && input.id == old.id)
+                    {
                         repl_ui_cmd.pending_input_remove(old.id);
                     }
                 }
-                for item in &state.pending {
+                for item in state.pending.iter().filter(|input| !input.active) {
                     if !input_state.pending.iter().any(|old| old == item) {
                         repl_ui_cmd.pending_input(
                             engine_events::InputView {
@@ -3761,6 +3557,9 @@ fn run_repl_iocraft_dispatch(
                     repl_ui_cmd.clear_question();
                     let _ = commands.send(EngineCommand::Cancel);
                 }
+                repl_ui::InputEvent::RefreshAgents => {
+                    let _ = commands.send(EngineCommand::RefreshAgents);
+                }
                 repl_ui::InputEvent::BackgroundTask(action) => {
                     let _ = commands.send(EngineCommand::BackgroundTask { action });
                 }
@@ -3840,10 +3639,13 @@ fn run_repl_iocraft_dispatch(
                     let trimmed = text.trim();
                     let parsed = SlashCommand::parse(trimmed);
                     let is_running = input_state.running;
+                    let is_queued_command = matches!(&parsed, Ok(Some(SlashCommand::Compact)))
+                        || is_running
+                            && matches!(&parsed, Ok(Some(command)) if matches!(slash_command_turn_policy(command), TurnPolicy::AfterTurn));
                     // A command's report follows its own `❯` line in
                     // scrollback, as a prompt's turn does. Text that is not a
                     // command (`Ok(None)`) runs as a prompt and is echoed there.
-                    if !matches!(parsed, Ok(None)) {
+                    if !matches!(parsed, Ok(None)) && !is_queued_command {
                         echo_input(&repl_output, &human(text.clone()).input.view());
                     }
                     // Task inspection is local UI, so it remains available
@@ -3855,6 +3657,21 @@ fn run_repl_iocraft_dispatch(
                     if matches!(&parsed, Ok(Some(SlashCommand::Help))) {
                         repl_output.println(&render_repl_help());
                         continue;
+                    }
+                    match &parsed {
+                        Ok(Some(SlashCommand::Unknown(name))) => {
+                            repl_output.println(&format_unknown_slash_command(name));
+                            continue;
+                        }
+                        Err(error) => {
+                            repl_output.println(&format!(
+                                "{}{error}{}",
+                                theme().fg_seq(TextRole::Error),
+                                RESET
+                            ));
+                            continue;
+                        }
+                        _ => {}
                     }
                     if let (true, Ok(Some(command))) = (is_running, &parsed) {
                         match slash_command_turn_policy(command) {
@@ -3881,19 +3698,36 @@ fn run_repl_iocraft_dispatch(
                                 continue;
                             }
                             TurnPolicy::AfterTurn => {
-                                let name = trimmed.split_whitespace().next().unwrap_or(trimmed);
-                                repl_output.println(&format!(
-                                    "{}'{name}' can't run while a turn is running.{RESET}",
-                                    theme().fg_seq(TextRole::Secondary),
-                                ));
+                                if let Err(error) =
+                                    inputs.queue_command(engine_events::QueuedCommand {
+                                        text,
+                                        display,
+                                        pasted,
+                                    })
+                                {
+                                    repl_output.println(&error);
+                                }
                                 continue;
                             }
                         }
                     }
+                    if matches!(&parsed, Ok(Some(SlashCommand::Compact))) {
+                        drop(command_lease);
+                        if let Err(error) = inputs.queue_command(engine_events::QueuedCommand {
+                            text,
+                            display,
+                            pasted,
+                        }) {
+                            repl_output.println(&error);
+                        }
+                        continue;
+                    }
                     // The engine grants the idle lifecycle lease atomically.
                     // Keep it through an interactive picker so a remote prompt
                     // cannot take the session lock underneath its callback.
-                    let lease = if matches!(&parsed, Ok(Some(_))) {
+                    let lease = if command_lease.is_some() {
+                        command_lease
+                    } else if matches!(&parsed, Ok(Some(_))) {
                         match inputs.requests.lifecycle(&commands, true) {
                             Ok(lease) => Some(lease),
                             Err(error) => {
@@ -4019,13 +3853,8 @@ fn run_repl_iocraft_dispatch(
                             true
                         }
                         Ok(None) => false,
-                        Err(error) => {
-                            repl_output.println(&format!(
-                                "{}{error}{}",
-                                theme().fg_seq(TextRole::Error),
-                                RESET
-                            ));
-                            true
+                        Err(_) => {
+                            unreachable!("invalid commands were reported before session admission")
                         }
                     };
                     if is_slash {
@@ -4121,6 +3950,20 @@ fn run_repl_iocraft_dispatch(
             selection_lease = next_turn_lease
                 .take()
                 .filter(|_| pending_slash_selection.is_some());
+        }
+        if !input_state.running
+            && !input_state.paused
+            && input_state
+                .pending
+                .first()
+                .is_some_and(|input| input.command && input.display.trim() != "/compact")
+            && selection_lease.is_none()
+            && next_turn_lease.is_none()
+        {
+            match inputs.requests.take_command(&commands) {
+                Ok(command) => claimed_command = command,
+                Err(error) => repl_output.println(&error),
+            }
         }
     }
 
@@ -4246,7 +4089,6 @@ fn spawn_iocraft_turn(
     output: repl_ui::OutputSender,
     ui: repl_ui::UiCommandSender,
     spinner: render::activity::ActivityState,
-    pending_question_answer: PendingQuestionAnswer,
 ) -> thread::JoinHandle<()> {
     // The engine owns the abort signal (reset at the start of each turn, fired
     // by the pump on EngineCommand::Cancel), so the runner no longer manages it.
@@ -4254,14 +4096,7 @@ fn spawn_iocraft_turn(
         .name("repl-runner".into())
         .spawn(move || {
             let mut cli = cli_shared.lock().expect("LiveCli mutex poisoned");
-            match cli.run_turn_iocraft(
-                &label,
-                &model,
-                &output,
-                &ui,
-                &spinner,
-                pending_question_answer,
-            ) {
+            match cli.run_turn_iocraft(&label, &model, &output, &ui, &spinner) {
                 Ok(_) => {}
                 Err(error) => {
                     output.println(&format!(
@@ -4342,6 +4177,14 @@ fn run_acp_server(
     } else {
         rt.block_on(engine_acp::acp_stdio_server::run_acp_stdio_server(config))
     }
+}
+
+/// One managed agent for the host that started this process. Its model,
+/// workspace and storage all come from the host's private bootstrap.
+fn run_acp_managed() -> Result<(), Box<dyn std::error::Error>> {
+    let config_home = runtime::default_config_home();
+    runtime::model_capabilities::load(&config_home, &runtime::fs_backend::StdFsBackend);
+    tokio::runtime::Runtime::new()?.block_on(engine_acp::managed_child::run_managed_stdio())
 }
 
 /// Parse an on/off toggle value. Accepts `on|true|1` and `off|false|0`
@@ -4501,8 +4344,6 @@ struct TurnPresentation<'a> {
     output: Option<&'a repl_ui::OutputSender>,
     ui: Option<&'a repl_ui::UiCommandSender>,
     is_rendered: bool,
-    /// How the host already drew this turn's inputs; saved with the prompt.
-    shown: &'a [engine_events::InputView],
 }
 
 impl LiveCli {
@@ -4812,7 +4653,6 @@ impl LiveCli {
             output,
             ui,
             is_rendered,
-            shown,
         } = presentation;
         // The interactive paths draw the stream; the `--output-format` paths
         // collect silently (they print only the final text / JSON), so the
@@ -4830,13 +4670,11 @@ impl LiveCli {
             self.engine_handle.commands.send(EngineCommand::Prompt {
                 blocks,
                 context: None,
-                shown: shown.iter().map(engine_events::InputView::echo).collect(),
+                shown: Vec::new(),
             })?;
         }
 
         let mut outcome = TurnOutcome::default();
-        let mut prompt_replies: Vec<thread::JoinHandle<()>> = Vec::new();
-        let mut active_prompt = None;
         while let Ok(ev) = self.engine_handle.events.recv() {
             // Collect the JSON-output data from the event stream (the old paths
             // read it off the finished turn; TurnComplete drops the message
@@ -4844,13 +4682,6 @@ impl LiveCli {
             // message only — reset it at each ToolCall (a message boundary), the
             // last-assistant-message semantics the JSON output has always used.
             match &ev {
-                EngineEvent::InteractionResolved { id } if active_prompt == Some(*id) => {
-                    question_prompter.cancel_pending();
-                    for reply in prompt_replies.drain(..) {
-                        let _ = reply.join();
-                    }
-                    active_prompt = None;
-                }
                 EngineEvent::SessionDisplay(view) => outcome.display = Some(view.clone()),
                 EngineEvent::TurnComplete(tc) => outcome.complete = Some(tc.clone()),
                 EngineEvent::Error { message }
@@ -4992,17 +4823,6 @@ impl LiveCli {
             match action {
                 RenderOutcome::Continue => {}
                 RenderOutcome::NeedPermission { id, request } => {
-                    if ui.is_some() {
-                        active_prompt = Some(id);
-                        let reply = permission_prompter.begin_decision(&request);
-                        let commands = self.engine_handle.commands.clone();
-                        prompt_replies.push(relay_prompt_reply(commands, reply, move |decision| {
-                            EngineCommand::PermissionAnswer { id, decision }
-                        }));
-                        continue;
-                    }
-                    // The prompter reads stdin (cooked mode); pause the sync-REPL
-                    // key monitor so it doesn't steal the approval keystrokes.
                     if let Some(monitor) = cancel_monitor {
                         monitor.suspend();
                     }
@@ -5021,15 +4841,6 @@ impl LiveCli {
                         .send(EngineCommand::PermissionAnswer { id, decision })?;
                 }
                 RenderOutcome::NeedQuestion { id, request } => {
-                    if ui.is_some() {
-                        active_prompt = Some(id);
-                        let reply = question_prompter.begin_question(&request);
-                        let commands = self.engine_handle.commands.clone();
-                        prompt_replies.push(relay_prompt_reply(commands, reply, move |answers| {
-                            EngineCommand::QuestionAnswer { id, answers }
-                        }));
-                        continue;
-                    }
                     if let Some(monitor) = cancel_monitor {
                         monitor.suspend();
                     }
@@ -5048,12 +4859,6 @@ impl LiveCli {
                 RenderOutcome::Done if input.is_none() && !ended => {}
                 RenderOutcome::Done => break,
             }
-        }
-        // Release cancelled receivers and drain their UI cleanup before the
-        // next turn can install a new question in the same input slot.
-        question_prompter.cancel_pending();
-        for reply in prompt_replies {
-            let _ = reply.join();
         }
         Ok(outcome)
     }
@@ -5114,7 +4919,6 @@ impl LiveCli {
                 output: None,
                 ui: None,
                 is_rendered: true,
-                shown: &[],
             },
             permission_prompter.as_mut(),
             question_prompter.as_mut(),
@@ -5283,7 +5087,6 @@ impl LiveCli {
         output: &repl_ui::OutputSender,
         ui: &repl_ui::UiCommandSender,
         spinner_state: &render::activity::ActivityState,
-        pending_question_answer: PendingQuestionAnswer,
     ) -> Result<bool, Box<dyn std::error::Error>> {
         ui.begin_turn();
         let turn_start = Instant::now();
@@ -5294,10 +5097,8 @@ impl LiveCli {
         spinner_state.prepare_turn(model, token_budget);
         let spinner_ref = render::SpinnerRef::from_activity_state(spinner_state);
 
-        let mut question_prompter =
-            IocraftQuestionPrompter::new(ui.clone(), pending_question_answer);
-
-        let mut permission_prompter = question_prompter.clone();
+        let mut question_prompter = NoopQuestionPrompter;
+        let mut permission_prompter = AutoDenyPermissionPrompter;
 
         let outcome = self.drive_turn(
             None,
@@ -5306,7 +5107,6 @@ impl LiveCli {
                 output: Some(output),
                 ui: Some(ui),
                 is_rendered: true,
-                shown: &[],
             },
             &mut permission_prompter,
             &mut question_prompter,
@@ -5316,6 +5116,17 @@ impl LiveCli {
         // Explicit cancellation finishes this input. The mailbox sink decides
         // whether the receiver is still running and can acknowledge delivery.
         let is_handled = outcome.complete.is_some();
+        if input.trim() == "/compact" {
+            // Maintenance does not create a model turn or reset its statistics.
+            // The management response owns the full result, including message
+            // counts. Failed operations report through Compaction and TurnFailed.
+            if let Some(status) = self.resume_status_line() {
+                ui.set_turn_result(&status, self.lifecycle.usage_snapshot().turns());
+            }
+            self.refresh_completions();
+            ui.set_cache_tip(self.cache_ttl_tip());
+            return Ok(is_handled);
+        }
         match outcome.complete {
             Some(tc) if tc.cancelled => {
                 output.println(&format!(
@@ -5387,7 +5198,6 @@ impl LiveCli {
                 output: None,
                 ui: None,
                 is_rendered: false,
-                shown: &[],
             },
             permission_prompter,
             &mut question_prompter,

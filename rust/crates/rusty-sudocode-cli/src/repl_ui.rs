@@ -42,6 +42,7 @@ use crate::render::activity::{ActivityState, ToolActivity};
 use engine_events::EngineState;
 use iocraft::prelude::*;
 
+mod agents;
 mod ansi_text;
 mod choice_text;
 mod footer;
@@ -337,6 +338,8 @@ impl ToolCard {
 pub enum UiCommand {
     /// Stop the render loop even when shutdown originates outside its input UI.
     Shutdown,
+    AgentDirectory(Result<serde_json::Value, String>),
+    Attention(Arc<engine_events::AttentionState>),
     BackgroundTask(engine_events::BackgroundTaskEvent),
     BackgroundTaskError(String),
     OpenTasks,
@@ -417,6 +420,13 @@ impl UiCommandSender {
         let _ = self.tx.send(UiCommand::Shutdown);
     }
 
+    pub fn agent_directory(&self, result: Result<serde_json::Value, String>) {
+        let _ = self.tx.send(UiCommand::AgentDirectory(result));
+    }
+
+    pub fn attention(&self, state: Arc<engine_events::AttentionState>) {
+        let _ = self.tx.send(UiCommand::Attention(state));
+    }
     pub fn open_tasks(&self) {
         let _ = self.tx.send(UiCommand::OpenTasks);
     }
@@ -954,6 +964,7 @@ pub(crate) struct CacheTip {
 /// Events from the iocraft UI to the coordinator thread.
 #[derive(Debug, PartialEq, Eq)]
 pub enum InputEvent {
+    RefreshAgents,
     /// A submitted line. `text` is the full content (paste placeholders
     /// expanded) sent to the model; `display` is the compact echo form (paste
     /// collapsed). The coordinator — not the UI — writes the `❯ display` echo to
@@ -997,9 +1008,9 @@ pub enum InputEvent {
 #[inline]
 pub(crate) const fn running_input_controls(has_pending_input: bool) -> &'static str {
     if has_pending_input {
-        "Enter steer · Tab queue · Esc flush · Ctrl+C cancel"
+        "Esc flush · Ctrl+C cancel · Enter steer · Tab queue"
     } else {
-        "Enter steer · Tab queue · Esc/Ctrl+C cancel"
+        "Esc/Ctrl+C cancel · Enter steer · Tab queue"
     }
 }
 
@@ -1347,11 +1358,17 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     // Navigation is local; cancellation always reaches the
                     // same handler below, including double Ctrl+C to exit.
                     if focus != TaskFocus::Input && !is_cancel {
+                        let previous_tab = browser.tab;
                         match (focus, code) {
+                            (TaskFocus::List | TaskFocus::Detail, _) if browser.tab == tasks::TaskTab::Peers => {
+                                if browser.peer_key(code) {
+                                    let _ = input_tx_for_events.send(InputEvent::RefreshAgents);
+                                }
+                            }
                             (TaskFocus::List | TaskFocus::Detail, _) if browser.tab == tasks::TaskTab::Scheduled => {
                                 browser.scheduled_key(code);
                             }
-                            (TaskFocus::List, KeyCode::Left | KeyCode::Right) => browser.switch_tab(),
+                            (TaskFocus::List, KeyCode::Left | KeyCode::Right) => browser.switch_tab(code == KeyCode::Right),
                             (TaskFocus::Footer, KeyCode::Enter | KeyCode::Down) => browser.open(),
                             (TaskFocus::Footer, KeyCode::Esc | KeyCode::Up) => browser.close(),
                             (TaskFocus::List, KeyCode::Down) => browser.move_selection(true),
@@ -1391,6 +1408,15 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             }
                             _ => {}
                         }
+                        if browser.tab == tasks::TaskTab::Peers && previous_tab != browser.tab {
+                            let _ = input_tx_for_events.send(InputEvent::RefreshAgents);
+                        }
+                        frame.set(frame.get().wrapping_add(1));
+                        return;
+                    }
+                    if code == KeyCode::Left && modifiers.is_empty() && input_value.read().is_empty() {
+                        browser.open_agents();
+                        let _ = input_tx_for_events.send(InputEvent::RefreshAgents);
                         frame.set(frame.get().wrapping_add(1));
                         return;
                     }
@@ -1821,8 +1847,20 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         Ok(UiCommand::Shutdown) => {
                             should_exit.set(true);
                         }
+                        Ok(UiCommand::AgentDirectory(result)) => {
+                            tasks_for_future.lock().unwrap_or_else(std::sync::PoisonError::into_inner).peers(result);
+                            frame.set(frame.get().wrapping_add(1));
+                        }
+                        Ok(UiCommand::Attention(state)) => {
+                            tasks_for_future.lock().unwrap_or_else(std::sync::PoisonError::into_inner).attention(state);
+                            frame.set(frame.get().wrapping_add(1));
+                        }
                         Ok(UiCommand::OpenTasks) => {
-                            tasks_for_future.lock().unwrap_or_else(std::sync::PoisonError::into_inner).open();
+                            let mut browser = tasks_for_future.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            browser.open();
+                            if browser.tab == tasks::TaskTab::Peers {
+                                let _ = input_tx_for_future.send(InputEvent::RefreshAgents);
+                            }
                             frame.set(frame.get().wrapping_add(1));
                         }
                         Ok(UiCommand::BackgroundTask(event)) => {
@@ -2182,14 +2220,13 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .any(|item| matches!(item, PendingItem::Input { .. }));
-    // The keys for the current state follow the workspace position. Only turn
-    // and queue state choose them — never typing — so the footer changes when
+    // Only turn and queue state choose the keys — never typing — so the footer changes when
     // a turn starts or ends, as the rest of the screen does, and keystrokes
     // never redraw it. While queued input exists, Esc flushes it.
     let keys = if turn_active {
         running_input_controls(pending_input)
     } else if pending_input {
-        "Enter send · Esc flush · ↑ edit queued"
+        "Esc flush · Enter send · ↑ edit queued"
     } else if submitted {
         "/help"
     } else {
@@ -2204,6 +2241,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         let hints = FooterHints {
             transient: native_hint,
             keys,
+            has_pending_input: pending_input,
         };
         hooks.use_memo(
             || {
@@ -2259,19 +2297,23 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         .foreground_color
         .and_then(ansi_text::ui_color);
     let question_style = chrome_theme.style(TextRole::Brand);
+    // Rows without a marker start their text right of the gutter. The brand
+    // spinner is the active status's marker; background status places its own.
+    let gutter =
+        |text: &Arc<StyledText>| Arc::new(crate::render::text_layout::wrap_in_gutter(text, w));
     let status_text = match &status_slot {
         StatusSlot::Active(s) => ansi(s),
         StatusSlot::Background { full, .. } => full.clone(),
-        StatusSlot::TurnResult(s) => s.clone(),
+        StatusSlot::TurnResult(s) => gutter(s),
         StatusSlot::Empty => Arc::default(),
     };
     let status_summary = match &status_slot {
-        StatusSlot::Active(_) => ansi("Status: turn active"),
+        StatusSlot::Active(_) => gutter(&ansi("Status: turn active")),
         StatusSlot::Background { summary, .. } => summary.clone(),
-        StatusSlot::TurnResult(_) => ansi("Status: last turn (collapsed)"),
+        StatusSlot::TurnResult(_) => gutter(&ansi("Status: last turn (collapsed)")),
         StatusSlot::Empty => Arc::default(),
     };
-    let heading = ansi_with_style(
+    let heading = gutter(&ansi_with_style(
         question.map_or_default(|q| {
             let title = q.title.as_ref().map(|title| format!("[{title}]"));
             if q.description.is_some() {
@@ -2284,7 +2326,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             }
         }),
         question_style,
-    );
+    ));
     let mut controls = if let Some(panel) = task_panel.clone() {
         ansi(panel)
     } else {
@@ -2333,7 +2375,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     w,
                     activity_state == EngineState::Running && is_pulse_low_now(),
                 )),
-                summary: ansi(pending_summary),
+                summary: gutter(&ansi(pending_summary)),
             },
             Slot {
                 // Retain main's stable spinner/result height while the
@@ -2348,8 +2390,16 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             },
             Slot {
                 minimum_full_rows: 0,
-                full: ansi(crate::cli::format::todo::panel(&todos, 10, w)),
-                summary: ansi(crate::cli::format::todo::panel(&todos, 0, w)),
+                full: gutter(&ansi(crate::cli::format::todo::panel(
+                    &todos,
+                    10,
+                    w.saturating_sub(crate::render::GUTTER_COLS),
+                ))),
+                summary: gutter(&ansi(crate::cli::format::todo::panel(
+                    &todos,
+                    0,
+                    w.saturating_sub(crate::render::GUTTER_COLS),
+                ))),
             },
             Slot {
                 minimum_full_rows: 0,

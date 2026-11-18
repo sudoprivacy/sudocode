@@ -54,6 +54,17 @@ impl InputClient {
             .ok_or_else(|| "Engine returned no input receipt".into())
     }
 
+    pub fn queue_command(
+        &self,
+        command: engine_core::engine_events::QueuedCommand,
+    ) -> Result<(), String> {
+        self.action(InputAction::QueueCommand {
+            client_id: format!("terminal:{}", self.requests.next_id()),
+            command,
+        })
+        .map(|_| ())
+    }
+
     pub fn recall(&self) -> Option<String> {
         let receipt = self.action(InputAction::RecallText).ok()?;
         let texts: Vec<_> = receipt["recalled"]

@@ -34,6 +34,7 @@
 // field of an `EngineEvent` / `EngineCommand` without ever naming `runtime`
 // (or the lower `api`) directly. These are plain data — no behaviour crosses
 // the seam.
+pub use runtime::attention::{AttentionRequest, AttentionState, RequestPhase};
 pub use runtime::background_tasks::{
     BackgroundTask, BackgroundTaskEvent, BackgroundTaskKind, BackgroundTaskStatus,
 };
@@ -103,7 +104,7 @@ pub enum BackgroundTaskAction {
 ///
 /// The engine allocates ids; renderers echo them verbatim. Ids are unique
 /// within a single engine session, including across cancelled turns.
-pub type RequestId = u64;
+pub use runtime::attention::RequestId;
 
 pub use runtime::subagent_completion::{ContextRef, TaskCompletion};
 
@@ -130,6 +131,15 @@ pub struct PromptContext {
 /// Delivery control is independent of transport and never inferred from a key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputAction {
+    /// Native commands wait in the same FIFO as model inputs.
+    QueueCommand {
+        client_id: String,
+        command: QueuedCommand,
+    },
+    /// Atomically claim the next native command and its idle lifecycle fence.
+    TakeCommand {
+        token: u64,
+    },
     Submit {
         client_id: String,
         draft: Option<serde_json::Value>,
@@ -158,12 +168,23 @@ pub enum InputAction {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingInput {
+    /// Accepted into the current turn, though not yet durably committed.
+    pub active: bool,
+    pub command: bool,
     pub id: u64,
     pub client_id: String,
     pub display: String,
     pub pasted: Vec<std::ops::Range<usize>>,
     pub source: InputSource,
     pub delivery: InputDelivery,
+}
+
+/// Native command presentation handed back only after the engine grants ownership.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct QueuedCommand {
+    pub text: String,
+    pub display: String,
+    pub pasted: Vec<std::ops::Range<usize>>,
 }
 
 /// Authoritative projection. Clients render this instead of scheduling inputs.
@@ -307,6 +328,10 @@ pub enum EngineEvent {
     PromptAccepted {
         text: String,
     },
+    /// One request-derived projection for every frontend; no transcript parsing.
+    Attention(std::sync::Arc<AttentionState>),
+    /// On-demand directory result. This is a snapshot, not a liveness lease.
+    AgentDirectory(Result<serde_json::Value, String>),
     /// Persisted into this turn, rather than merely accepted by its input channel.
     InputCommitted(InputView),
     /// Not consumed: return ownership to the submitting surface.
@@ -498,6 +523,8 @@ pub enum EngineCommand {
     ReplayInteractions {
         request_id: Option<u64>,
     },
+    /// Refresh navigation without running a model or blocking cancellation.
+    RefreshAgents,
     /// Answer the matching host-context request. Failure forbids a stale turn.
     HostContextAnswer {
         id: RequestId,
@@ -506,6 +533,10 @@ pub enum EngineCommand {
     /// Read current runtime metadata without starting or interrupting a turn.
     /// The reply is a [`EngineEvent::CommandResult`] with this request ID.
     RuntimeStatus {
+        request_id: u64,
+    },
+    /// Read the same outstanding-request projection emitted by `Attention`.
+    Attention {
         request_id: u64,
     },
     Input {

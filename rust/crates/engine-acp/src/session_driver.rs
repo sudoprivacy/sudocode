@@ -47,6 +47,11 @@ impl ConnectionState {
     }
 }
 
+struct InteractionTask {
+    task: tokio::task::JoinHandle<()>,
+    is_attention: bool,
+}
+
 pub(crate) struct SessionDriver {
     commands: std::sync::mpsc::Sender<EngineCommand>,
     handle: Mutex<Option<EngineHandle>>,
@@ -59,7 +64,7 @@ pub(crate) struct SessionDriver {
     requests: engine_core::CommandRequests,
     bridge_stopped: Mutex<std::sync::mpsc::Receiver<()>>,
     abort: Mutex<runtime::HookAbortSignal>,
-    interactive: Mutex<HashMap<engine_core::RequestId, tokio::task::JoinHandle<()>>>,
+    interactive: Mutex<HashMap<engine_core::RequestId, InteractionTask>>,
     input_turn: AtomicU64,
     native_input: AtomicBool,
     input_state: tokio::sync::watch::Sender<Option<engine_core::engine_events::InputState>>,
@@ -144,7 +149,38 @@ impl SessionDriver {
         driver
     }
 
+    fn retain_interactions(&self, keep: impl Fn(engine_core::RequestId, &InteractionTask) -> bool) {
+        self.interactive
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|id, pending| {
+                let retained = !pending.task.is_finished() && keep(*id, pending);
+                if !retained {
+                    pending.task.abort();
+                }
+                retained
+            });
+    }
+
     fn on_event(self: &Arc<Self>, session_id: &str, event: EngineEvent) {
+        if let EngineEvent::Attention(state) = &event {
+            // Request removal, including cancellation, owns reply teardown.
+            // A parent turn ending does not cancel detached-child questions.
+            self.retain_interactions(|id, pending| {
+                !pending.is_attention || state.requests.iter().any(|request| request.id == id)
+            });
+            if let Some(connection) = self
+                .connection
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .connection
+                .clone()
+            {
+                let _ = connection
+                    .send_notification(crate::attention_control::notification(session_id, state));
+            }
+            return;
+        }
         if let EngineEvent::SessionChanged { session_id } = &event {
             self.durable_session_id
                 .lock()
@@ -171,7 +207,7 @@ impl SessionDriver {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(id)
             {
-                task.abort();
+                task.task.abort();
             }
         }
         if self.answer_interaction(session_id, &event) {
@@ -183,14 +219,7 @@ impl SessionDriver {
                 | EngineEvent::TurnFailed { .. }
                 | EngineEvent::PromptRejected { .. }
         ) {
-            for (_, task) in self
-                .interactive
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .drain()
-            {
-                task.abort();
-            }
+            self.retain_interactions(|_, pending| pending.is_attention);
         }
         self.publish_input_update(session_id, &event);
         match event {
@@ -260,8 +289,14 @@ impl SessionDriver {
                 .interactive
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            interactive.retain(|_, task| !task.is_finished());
-            interactive.insert(id, task);
+            interactive.retain(|_, pending| !pending.task.is_finished());
+            interactive.insert(
+                id,
+                InteractionTask {
+                    task,
+                    is_attention: false,
+                },
+            );
             return true;
         }
         // Requests belong to the session, including automatically resumed queued turns.
@@ -276,42 +311,26 @@ impl SessionDriver {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .connection
                 .clone();
-            let abort = self
-                .abort
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
             if let Some(connection) = connection {
                 let answer = match &event {
                     EngineEvent::PermissionRequest { id, request } => {
                         crate::acp_sdk_server::answer_permission(
-                            session_id, *id, request, self, abort, connection,
+                            session_id, *id, request, self, connection,
                         )
                     }
                     EngineEvent::QuestionRequest { id, request } => {
                         crate::acp_sdk_server::answer_question(
-                            session_id, *id, request, self, abort, connection,
+                            session_id, *id, request, self, connection,
                         )
                     }
                     _ => unreachable!(),
                 };
-                let mut interactive = self
-                    .interactive
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                interactive.retain(|_, task| !task.is_finished());
                 let id = match event {
                     EngineEvent::PermissionRequest { id, .. }
                     | EngineEvent::QuestionRequest { id, .. } => *id,
                     _ => unreachable!(),
                 };
-                if let Some(previous) = interactive.get(&id) {
-                    if !self.replaying_interactions.load(Ordering::Acquire) {
-                        return true;
-                    }
-                    previous.abort();
-                }
-                interactive.insert(id, tokio::spawn(answer));
+                self.start_interaction(id, answer);
             } else if !self.has_native_renderer() {
                 match event {
                     EngineEvent::PermissionRequest { id, .. } => {
@@ -334,6 +353,32 @@ impl SessionDriver {
             return true;
         }
         false
+    }
+
+    /// Replace a client RPC only during explicit recovery of the same engine request.
+    fn start_interaction(
+        &self,
+        id: engine_core::RequestId,
+        answer: futures::future::BoxFuture<'static, ()>,
+    ) {
+        let mut interactive = self
+            .interactive
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        interactive.retain(|_, pending| !pending.task.is_finished());
+        if let Some(previous) = interactive.get(&id) {
+            if !self.replaying_interactions.load(Ordering::Acquire) {
+                return;
+            }
+            previous.task.abort();
+        }
+        interactive.insert(
+            id,
+            InteractionTask {
+                task: tokio::spawn(answer),
+                is_attention: true,
+            },
+        );
     }
 
     #[inline]
@@ -627,13 +672,14 @@ impl SessionDriver {
         .map_err(|e| e.to_string())?
     }
 
-    pub(crate) async fn runtime_status(self: &Arc<Self>) -> Result<Value, String> {
+    pub(crate) async fn observation(
+        self: &Arc<Self>,
+        command: fn(u64) -> EngineCommand,
+    ) -> Result<Value, String> {
         let driver = Arc::clone(self);
-        tokio::task::spawn_blocking(move || {
-            driver.request(|request_id| EngineCommand::RuntimeStatus { request_id })
-        })
-        .await
-        .map_err(|error| error.to_string())?
+        tokio::task::spawn_blocking(move || driver.request(command))
+            .await
+            .map_err(|error| error.to_string())?
     }
 
     pub(crate) async fn replay_interactions(self: &Arc<Self>) -> Result<Value, String> {
@@ -970,6 +1016,7 @@ impl SessionDriver {
             && !matches!(
                 command,
                 EngineCommand::RuntimeStatus { .. }
+                    | EngineCommand::Attention { .. }
                     | EngineCommand::HistoryPage { .. }
                     | EngineCommand::ReplayInteractions { .. }
                     | EngineCommand::Input { .. }

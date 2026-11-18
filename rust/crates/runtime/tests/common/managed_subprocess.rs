@@ -166,16 +166,17 @@ fn start(
     env: &HashMap<String, String>,
     agent: &str,
     model: &str,
-    resume_session_id: Option<&str>,
+    resume: Option<&str>,
 ) -> (Value, i32) {
-    let started = cohost_rpc(
-        operator,
-        "managed_agent.start_session_v1",
-        &json!({"agent_id":agent,"model":model,"resume_session_id":resume_session_id,"spawn_spec":{
-            "cmd":binary,"args":["--auth","api-key","--model",model,"acp"],
-            "env":env,"cwd":workspace.cwd()}}),
-    )
-    .unwrap();
+    let mut request = json!({"agent_id":agent,"model":model,"spawn_spec":{
+        "cmd":binary,"args":["--auth","api-key","--model",model,"acp"],
+        "env":env,"cwd":workspace.cwd()}});
+    // The host fixes its recovery mode at start: it forwards session/load only
+    // for the exact durable ID selected here.
+    if let Some(sid) = resume {
+        request["resume_session_id"] = json!(sid);
+    }
+    let started = cohost_rpc(operator, "managed_agent.start_session_v1", &request).unwrap();
     let pid = i32::try_from(started["os_pid"].as_u64().expect("real child OS PID")).unwrap();
     assert_ne!(pid, i32::try_from(std::process::id()).unwrap());
     assert!(running(pid), "reported child PID is not running: {started}");

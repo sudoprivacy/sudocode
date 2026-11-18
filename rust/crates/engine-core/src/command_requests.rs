@@ -90,6 +90,34 @@ impl CommandRequests {
         self.acquire_lifecycle(commands, true, true)
     }
 
+    /// Claim one native command and the engine's fence in a single transition.
+    pub fn take_command(
+        &self,
+        commands: &mpsc::Sender<crate::EngineCommand>,
+    ) -> Result<Option<(LifecycleGuard, crate::engine_events::QueuedCommand)>, String> {
+        let token = self.next_id();
+        let guard = LifecycleGuard {
+            commands: commands.clone(),
+            token,
+        };
+        let value = self
+            .begin(|id| {
+                commands
+                    .send(crate::EngineCommand::Input {
+                        id,
+                        action: crate::engine_events::InputAction::TakeCommand { token },
+                    })
+                    .map_err(|error| error.to_string())
+            })?
+            .wait(Some(Duration::from_secs(30)))?;
+        match value.get("command") {
+            Some(command) => serde_json::from_value(command.clone())
+                .map(|command| Some((guard, command)))
+                .map_err(|error| error.to_string()),
+            None => Ok(None),
+        }
+    }
+
     fn acquire_lifecycle(
         &self,
         commands: &mpsc::Sender<crate::EngineCommand>,

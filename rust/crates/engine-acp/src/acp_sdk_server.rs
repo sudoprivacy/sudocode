@@ -318,6 +318,8 @@ struct DirectSendRequest {
     to: String,
     message: String,
     summary: String,
+    #[serde(default)]
+    delivery: Option<engine_core::engine_events::InputDelivery>,
     /// ACP lets any request carry `_meta`; it is accepted and ignored.
     #[serde(rename = "_meta", default)]
     _meta: Option<serde::de::IgnoredAny>,
@@ -655,7 +657,10 @@ async fn recover_session(
             )
             .await
             .map_err(AcpError::internal)?;
-        let status = driver.runtime_status().await.map_err(AcpError::internal)?;
+        let status = driver
+            .observation(|request_id| engine_core::EngineCommand::RuntimeStatus { request_id })
+            .await
+            .map_err(AcpError::internal)?;
         Some(json!({"interactions":interactions,"input":input,"status":status}))
     } else {
         None
@@ -1851,11 +1856,12 @@ fn initialize_meta(subagent_events: Option<u64>) -> Map<String, serde_json::Valu
     sudocode_ns.insert("inputDelivery".to_string(), json!({ "version": 1 }));
     sudocode_ns.insert("hostContext".to_string(), json!({ "version": 1 }));
     sudocode_ns.insert("runtimeStatus".to_string(), json!({ "version": 1 }));
+    sudocode_ns.insert("attention".to_string(), json!({ "version": 1 }));
     // `_sudocode/a2a/send` and `_sudocode/a2a/agent_list`.
     sudocode_ns.insert(
         "directA2a".to_string(),
         json!({
-            "version": 1, "errorOutcomes": 1, "hostAudit": 1,
+            "version": 1, "errorOutcomes": 1, "hostAudit": 1, "delivery": 1,
         }),
     );
     // `session/new` accepts `_meta.sudocode.forkFrom` (see
@@ -3018,6 +3024,7 @@ struct AcpQuestionFieldPayload {
 #[serde(rename_all = "camelCase")]
 struct AcpAskUserQuestionRequestPayload {
     session_id: String,
+    request_id: engine_core::RequestId,
     tool_call_id: String,
     title: Option<String>,
     description: Option<String>,
@@ -3065,20 +3072,14 @@ impl Drop for ClientInteraction {
 async fn client_interaction<T: JsonRpcResponse>(
     request: agent_client_protocol::SentRequest<T>,
     connection: ConnectionTo<Client>,
-    abort: HookAbortSignal,
-) -> Option<Result<T, Error>> {
+) -> Result<T, Error> {
     let mut pending = ClientInteraction {
         connection,
         request_id: Some(request.id()),
     };
-    tokio::select! {
-        biased;
-        () = abort.cancelled() => None,
-        response = request.block_task() => {
-            pending.request_id = None;
-            Some(response)
-        }
-    }
+    let response = request.block_task().await;
+    pending.request_id = None;
+    response
 }
 
 /// Ask the client to decide one engine permission request, then hand the
@@ -3088,11 +3089,11 @@ pub(crate) fn answer_question(
     id: engine_core::RequestId,
     question_req: &runtime::QuestionPromptRequest,
     driver: &Arc<crate::session_driver::SessionDriver>,
-    abort: HookAbortSignal,
     cx_reply: ConnectionTo<Client>,
 ) -> futures::future::BoxFuture<'static, ()> {
     let payload = AcpAskUserQuestionRequestPayload {
         session_id: session_id.to_owned(),
+        request_id: id,
         tool_call_id: format!("ask-{}", uuid_v4()),
         title: question_req.title.clone(),
         description: question_req
@@ -3137,27 +3138,23 @@ pub(crate) fn answer_question(
                         StdArc::from(raw),
                     ))),
                     cx_reply,
-                    abort,
                 )
                 .await;
                 match answer {
-                    None => Err("turn cancelled".into()),
-                    Some(Ok(resp)) => {
-                        serde_json::from_value::<AcpAskUserQuestionResponsePayload>(resp)
-                            .map_err(|error| format!("deserialize: {error}"))
-                            .map(|payload| {
-                                payload
-                                    .answers
-                                    .into_iter()
-                                    .map(|answer| QuestionPromptAnswer {
-                                        id: answer.id,
-                                        value: answer.value,
-                                        label: answer.label,
-                                    })
-                                    .collect::<Vec<_>>()
-                            })
-                    }
-                    Some(Err(error)) => Err(error.to_string()),
+                    Ok(resp) => serde_json::from_value::<AcpAskUserQuestionResponsePayload>(resp)
+                        .map_err(|error| format!("deserialize: {error}"))
+                        .map(|payload| {
+                            payload
+                                .answers
+                                .into_iter()
+                                .map(|answer| QuestionPromptAnswer {
+                                    id: answer.id,
+                                    value: answer.value,
+                                    label: answer.label,
+                                })
+                                .collect::<Vec<_>>()
+                        }),
+                    Err(error) => Err(error.to_string()),
                 }
             }
             Err(error) => Err(error.to_string()),
@@ -3184,15 +3181,18 @@ pub(crate) fn answer_permission(
     id: engine_core::RequestId,
     request: &PermissionRequest,
     driver: &Arc<crate::session_driver::SessionDriver>,
-    abort: HookAbortSignal,
     cx: ConnectionTo<Client>,
 ) -> futures::future::BoxFuture<'static, ()> {
-    let request = build_acp_permission_request(session_id.to_string(), request);
+    let mut request = build_acp_permission_request(session_id.to_string(), request);
+    request.tool_call.meta = Some(Map::from_iter([(
+        "sudocode".into(),
+        json!({"attention":{"requestId":id}}),
+    )]));
     let driver = Arc::clone(driver);
     async move {
-        let answer = client_interaction(cx.send_request(request), cx, abort).await;
+        let answer = client_interaction(cx.send_request(request), cx).await;
         let decision = match answer {
-            Some(Ok(response)) => match map_permission_response(response) {
+            Ok(response) => match map_permission_response(response) {
                 Some(decision) => decision,
                 None if driver.has_native_renderer() => return,
                 None => PermissionPromptDecision::Deny {
@@ -3212,9 +3212,10 @@ pub(crate) fn answer_permission(
 /// The session, tool and tool input a direct A2A request asks for.
 /// Observe one engine through its command lane without acquiring a turn
 /// listener or the session lock, including while input or tools are pending.
-async fn read_runtime_status(
+async fn read_session_observation(
     registry: Arc<SessionRegistry>,
     params: serde_json::Value,
+    command: fn(u64) -> engine_core::EngineCommand,
 ) -> Result<serde_json::Value, Error> {
     let request: RuntimeStatusRequest = serde_json::from_value(params)
         .map_err(|error| Error::invalid_params().data(error.to_string()))?;
@@ -3222,10 +3223,12 @@ async fn read_runtime_status(
         .driver(&request.session_id)
         .ok_or_else(|| Error::invalid_params().data("Unknown session"))?;
     let mut status = driver
-        .runtime_status()
+        .observation(command)
         .await
         .map_err(|error| Error::internal_error().data(error))?;
-    if registry.native_control {
+    if registry.native_control
+        && matches!(command(0), engine_core::EngineCommand::RuntimeStatus { .. })
+    {
         status["durableSessionId"] = serde_json::Value::String(driver.durable_session_id());
     }
     Ok(status)
@@ -3238,11 +3241,14 @@ fn direct_a2a_call(
     let invalid = |error: serde_json::Error| DirectToolError::Refused(error.to_string());
     if method == DIRECT_SEND_METHOD {
         let request: DirectSendRequest = serde_json::from_value(params).map_err(invalid)?;
-        let input = json!({
+        let mut input = json!({
             "to": request.to,
             "message": request.message,
             "summary": request.summary,
         });
+        if let Some(delivery) = request.delivery {
+            input["delivery"] = json!(delivery);
+        }
         Ok((request.session_id, "send", input))
     } else {
         let request: DirectAgentListRequest = serde_json::from_value(params).map_err(invalid)?;
@@ -3444,7 +3450,7 @@ pub(crate) async fn run_acp_on_transport(
                 let allowed = match &dispatch {
                     Dispatch::Request(message, _) | Dispatch::Notification(message) => matches!(
                         message.method(),
-                        "initialize" | "session/list" | "session/cancel" | "session/close" | "session/prompt" | "_sudocode/session/input" | RUNTIME_STATUS_METHOD | crate::recovery::METHOD
+                        "initialize" | "session/list" | "session/cancel" | "session/close" | "session/prompt" | "_sudocode/session/input" | RUNTIME_STATUS_METHOD | crate::recovery::METHOD | crate::attention_control::METHOD
                     ),
                     Dispatch::Response(..) => true,
                 };
@@ -4516,13 +4522,24 @@ pub(crate) async fn run_acp_on_transport(
                         Ok(Handled::Yes)
                     }
                     Dispatch::Request(message, responder)
-                        if message.method() == RUNTIME_STATUS_METHOD =>
+                        if matches!(
+                            message.method(),
+                            RUNTIME_STATUS_METHOD | crate::attention_control::METHOD
+                        ) =>
                     {
                         let registry = Arc::clone(&registry);
-                        let (_, params) = message.into_parts();
+                        let (method, params) = message.into_parts();
+                        let command: fn(u64) -> engine_core::EngineCommand = if method
+                            == crate::attention_control::METHOD
+                        {
+                            |request_id| engine_core::EngineCommand::Attention { request_id }
+                        } else {
+                            |request_id| engine_core::EngineCommand::RuntimeStatus { request_id }
+                        };
                         cx.spawn(async move {
-                            responder
-                                .respond_with_result(read_runtime_status(registry, params).await)?;
+                            responder.respond_with_result(
+                                read_session_observation(registry, params, command).await,
+                            )?;
                             Ok(())
                         })?;
                         Ok(Handled::Yes)

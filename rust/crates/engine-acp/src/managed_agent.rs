@@ -9,6 +9,7 @@ use a2a::session::{SessionEndpoint, SessionPayload};
 use engine_host::managed_agent::{prepare_managed_agent, PreparedManagedAgent};
 use engine_host::managed_context::ManagedRuntimeContext;
 use engine_host::SessionEngine;
+use kernel::core::agents::host_cleanup::ManagedHostCleanup;
 use managed_agent::session_transport::{HostSessionIo, SessionTransport};
 use managed_agent::{SpawnHandle, SpawnOptions, SpawnTask};
 use runtime::spawn_task::{AgentDescriptor, AgentState, KernelConvenience};
@@ -172,25 +173,19 @@ impl<K: KernelConvenience + KernelFsAccess + Send + Sync + 'static> SpawnTask<K>
         Err("managed sessions require a session mailbox endpoint".into())
     }
 
-    fn spawn_with_options(
-        &self,
-        kernel: Arc<K>,
-        desc: AgentDescriptor,
-        options: SpawnOptions,
-        observer: StateObserver,
-    ) -> Result<Box<dyn SpawnHandle>, String> {
-        self.spawn_host(kernel, &desc, &options, observer, None)
-    }
-
+    /// The registry's only entry for an in-process host. `cleanup` is this
+    /// incarnation's native retirement latch: it is completed once, by this
+    /// host, after every writer and receiver has joined, and only an accepted
+    /// joined outcome may publish `Closed` and `Terminated`.
     fn spawn_with_cleanup(
         &self,
         kernel: Arc<K>,
         desc: AgentDescriptor,
         options: SpawnOptions,
-        cleanup: kernel::core::agents::host_cleanup::ManagedHostCleanup,
+        cleanup: ManagedHostCleanup,
         observer: StateObserver,
     ) -> Result<Box<dyn SpawnHandle>, String> {
-        self.spawn_host(kernel, &desc, &options, observer, Some(cleanup))
+        self.spawn_host(kernel, &desc, &options, observer, &cleanup)
     }
 }
 
@@ -201,7 +196,7 @@ impl SudoCodeSpawnAdapter {
         desc: &AgentDescriptor,
         options: &SpawnOptions,
         observer: StateObserver,
-        cleanup: Option<kernel::core::agents::host_cleanup::ManagedHostCleanup>,
+        cleanup: &ManagedHostCleanup,
     ) -> Result<Box<dyn SpawnHandle>, String> {
         let mut startup_registry: Option<Arc<SessionRegistry>> = None;
         let mut startup_lease_failure: Option<Arc<Mutex<Option<String>>>> = None;
@@ -263,17 +258,10 @@ impl SudoCodeSpawnAdapter {
                     // Dropping the owned executor also joins any mailbox I/O that was
                     // in flight when its async reader or writer was cancelled.
                     drop(runtime);
-                    if let Some(cleanup) = &host_cleanup {
-                        if !cleanup.complete(outcome.clone()) {
-                            eprintln!(
-                                "managed session {agent_pid} cleanup unconfirmed ({reason}): {:?}",
-                                cleanup.outcome()
-                            );
-                            return;
-                        }
-                    } else if let Err(error) = outcome {
+                    if !host_cleanup.complete(outcome) {
                         eprintln!(
-                            "managed session {agent_pid} cleanup unconfirmed ({reason}): {error}"
+                            "managed session {agent_pid} cleanup unconfirmed ({reason}): {:?}",
+                            host_cleanup.outcome()
                         );
                         return;
                     }
@@ -299,9 +287,7 @@ impl SudoCodeSpawnAdapter {
                     .as_deref()
                     .map_or(Ok(()), lease_release_outcome)
             });
-            if let Some(cleanup) = cleanup {
-                cleanup.complete(closed);
-            }
+            cleanup.complete(closed);
         }
         result
     }

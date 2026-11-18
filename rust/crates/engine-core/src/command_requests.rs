@@ -78,6 +78,24 @@ impl CommandRequests {
         commands: &mpsc::Sender<crate::EngineCommand>,
         allow_inputs: bool,
     ) -> Result<LifecycleGuard, String> {
+        self.acquire_lifecycle(commands, allow_inputs, false)
+    }
+
+    /// Hold the next turn while a frontend chooses settings during active work.
+    /// The holder must observe an idle `InputState` before touching the session.
+    pub fn reserve_lifecycle(
+        &self,
+        commands: &mpsc::Sender<crate::EngineCommand>,
+    ) -> Result<LifecycleGuard, String> {
+        self.acquire_lifecycle(commands, true, true)
+    }
+
+    fn acquire_lifecycle(
+        &self,
+        commands: &mpsc::Sender<crate::EngineCommand>,
+        allow_inputs: bool,
+        after_turn: bool,
+    ) -> Result<LifecycleGuard, String> {
         let token = self.next_id();
         let guard = LifecycleGuard {
             commands: commands.clone(),
@@ -90,6 +108,7 @@ impl CommandRequests {
                     action: crate::engine_events::InputAction::AcquireLifecycle {
                         token,
                         allow_inputs,
+                        after_turn,
                     },
                 })
                 .map_err(|error| error.to_string())

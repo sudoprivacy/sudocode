@@ -621,6 +621,54 @@ async fn drive_input(
         .map_err(AcpError::internal)
 }
 
+async fn recover_session(
+    req: crate::recovery::RecoveryRequest,
+    registry: SharedSessionRegistry,
+    connection: ConnectionTo<Client>,
+) -> Result<serde_json::Value, AcpError> {
+    if req.offset != 0 && req.revision.is_none() {
+        return Err(AcpError::invalid_params(
+            "history pages after offset zero require a revision",
+        ));
+    }
+    let driver = registry
+        .driver(&req.session_id)
+        .ok_or_else(|| AcpError::invalid_params("Unknown session"))?;
+    // The control address survives native /clear, /resume and /session fork.
+    // Bind this read to the current transcript, then let the engine validate
+    // that binding again after storage has been read.
+    let durable_session_id = driver.durable_session_id();
+    driver.bind(connection.clone());
+    let history = driver
+        .history_page(durable_session_id.clone(), req.offset, req.revision)
+        .await
+        .map_err(AcpError::internal)?;
+    let current = if req.offset == 0 {
+        let interactions = driver
+            .replay_interactions()
+            .await
+            .map_err(AcpError::internal)?;
+        let input = driver
+            .input(
+                engine_core::engine_events::InputAction::Snapshot,
+                connection,
+            )
+            .await
+            .map_err(AcpError::internal)?;
+        let status = driver.runtime_status().await.map_err(AcpError::internal)?;
+        Some(json!({"interactions":interactions,"input":input,"status":status}))
+    } else {
+        None
+    };
+    if driver.durable_session_id() != durable_session_id {
+        return Err(AcpError::internal("session changed during recovery"));
+    }
+    Ok(
+        json!({"history":history,"current":current,"display":"separate_snapshot",
+        "livePrefixAvailable":false,"inputReplay":"never"}),
+    )
+}
+
 /// Ordinary controller turns use the same session-bound notification and control routes.
 async fn drive_prompt(
     req: PromptRequest,
@@ -777,6 +825,7 @@ async fn submit_native_prompt(
                     input: engine_core::engine_events::TurnInput {
                         id: 0,
                         display: prompt_text.clone(),
+                        pasted: Vec::new(),
                         text: prompt_text,
                         source: engine_core::engine_events::InputSource::Human,
                         attachments: images
@@ -3395,7 +3444,7 @@ pub(crate) async fn run_acp_on_transport(
                 let allowed = match &dispatch {
                     Dispatch::Request(message, _) | Dispatch::Notification(message) => matches!(
                         message.method(),
-                        "initialize" | "session/list" | "session/cancel" | "session/close" | "session/prompt" | "_sudocode/session/input" | RUNTIME_STATUS_METHOD
+                        "initialize" | "session/list" | "session/cancel" | "session/close" | "session/prompt" | "_sudocode/session/input" | RUNTIME_STATUS_METHOD | crate::recovery::METHOD
                     ),
                     Dispatch::Response(..) => true,
                 };
@@ -3439,6 +3488,7 @@ pub(crate) async fn run_acp_on_transport(
                             ));
                     subagent_completions.store(completion_version, Ordering::SeqCst);
                     let mut meta = initialize_meta(subagent_version);
+                    meta.get_mut("sudocode").unwrap()["sessionRecovery"] = json!({"version":1,"historyFormat":"sudocode-conversation-jsonl/1"});
                     // Hosted sessions have no client of their own to own peer
                     // input; their host already routes it.
                     let owns_peer_input = if hosted {
@@ -3463,7 +3513,7 @@ pub(crate) async fn run_acp_on_transport(
                     }
                     if native_control {
                         let capabilities = meta.get_mut("sudocode").unwrap().as_object_mut().unwrap();
-                        capabilities.retain(|name, _| name == "runtimeStatus" || name == "inputDelivery");
+                        capabilities.retain(|name, _| name == "runtimeStatus" || name == "inputDelivery" || name == "sessionRecovery");
                         capabilities.insert("nativeTerminalControl".into(),
                             json!({"version":1,"inputOwner":"shared","answers":"firstValid"}));
                     }
@@ -4451,6 +4501,20 @@ pub(crate) async fn run_acp_on_transport(
                 // its first cron request on; one watcher per connection.
                 let cron_watching = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 async move |dispatch: Dispatch, cx: ConnectionTo<Client>| match dispatch {
+                    Dispatch::Request(message, responder) if crate::recovery::RecoveryRequest::matches_method(message.method()) => {
+                        let registry = Arc::clone(&registry);
+                        let connection = cx.clone();
+                        cx.spawn(async move {
+                            let (method, params) = message.into_parts();
+                            let result = match crate::recovery::RecoveryRequest::parse_message(&method, &params) {
+                                Ok(request) => recover_session(request, registry, connection).await.map_err(|error| acp_error_to_sdk(&error)),
+                                Err(error) => Err(error),
+                            };
+                            responder.respond_with_result(result)?;
+                            Ok(())
+                        })?;
+                        Ok(Handled::Yes)
+                    }
                     Dispatch::Request(message, responder)
                         if message.method() == RUNTIME_STATUS_METHOD =>
                     {

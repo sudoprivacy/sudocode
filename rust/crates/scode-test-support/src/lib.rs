@@ -1601,8 +1601,12 @@ fn unique_temp_dir(label: &str) -> PathBuf {
     ))
 }
 
+#[path = "../../rusty-sudocode-cli/tests/support/node_home.rs"]
+pub mod node_home;
 #[allow(dead_code)]
 #[path = "../../rusty-sudocode-cli/tests/common/render_measurement.rs"]
 pub mod render_measurement;
+#[path = "../../runtime/tests/common/session_controller.rs"]
+pub mod session_controller;
 #[path = "../../rusty-sudocode-cli/tests/common/terminal_host.rs"]
 pub mod terminal_host;

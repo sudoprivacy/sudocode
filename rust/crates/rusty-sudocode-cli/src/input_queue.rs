@@ -30,6 +30,7 @@ impl InputClient {
         &self,
         text: String,
         display: String,
+        pasted: Vec<std::ops::Range<usize>>,
         source: InputSource,
         delivery: InputDelivery,
     ) -> Result<u64, String> {
@@ -41,6 +42,7 @@ impl InputClient {
                 id: 0,
                 text,
                 display,
+                pasted,
                 source,
                 attachments: Vec::new(),
             },

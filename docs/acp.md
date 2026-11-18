@@ -74,6 +74,61 @@ child's stdio belongs to that protocol; it is not a terminal stream. An ACP
 frontend connects through its Nexus transport adapter and provides its own UI,
 so this placement needs no PTY, terminal forwarding or scrollback replay service.
 
+The development `scode managed` path explicitly requests `session_protocol:
+"acp-live/1"`; it refuses a daemon that returns another protocol. The returned
+endpoint has no transcript path. The authenticated controller submits ACP
+objects through `managed_agent.session_submit_v1` and reads ordered batches
+through `managed_agent.session_read_v1`. Both calls name the original managed
+session and channel generation. Access requires the admitted controller identity,
+owner and zone. Thread and process hosts share the same transport implementation.
+These live calls go to the daemon that admitted the attachment. Its buffer is
+not replicated; reconnecting to another daemon or restarting the admitting
+daemon requires explicit session recovery, not transparent delivery replay.
+
+Live delivery retains at most 1,024 frames and 8 MiB per attachment. Read after
+the last observed sequence to reconnect within that window. `accepted_sequence`
+means transport admission, not engine execution or success; never automatically
+resubmit a prompt after an uncertain result. `resync_required` means the cursor
+fell outside retention and no complete replay is available. Content/state
+restoration uses the separate snapshot described below. Retired delivery buffers
+remain readable for up to 60 seconds, with an eight-channel service
+limit, so the last response can outlive host registry removal. This does not
+attest process exit. Callers omitting protocol selection retain `acp-mailbox/1`.
+
+#### Recovering a surviving engine
+
+`initialize` advertises `_meta.sudocode.sessionRecovery.version = 1` when the
+shared handler supports `_sudocode/session/recover`. After a replay gap, explicitly
+start live delivery after the returned `latest_sequence`, retain the confirmed
+`accepted_sequence` for subsequent submissions, and request:
+
+```json
+{"method":"_sudocode/session/recover","params":{"sessionId":"<ACP control address>"}}
+```
+
+The response has `display: "separate_snapshot"`, `livePrefixAvailable: false`
+and `inputReplay: "never"`. Show the persisted conversation in a separate history
+section from live events received after the cut. Historical streaming fragments
+and the uncommitted prefix of an active response are not reconstructed. The
+first page also returns current engine input/runtime state and republishes its
+unanswered permissions/questions with fresh client RPC IDs. The original
+terminal interaction and engine request remain the same; the first valid answer
+still wins. A replaced RPC cannot answer a later question.
+
+`history` contains `sessionId`, `format: "sudocode-conversation-jsonl/1"`,
+`revision`, byte `offset`, `nextOffset`, `totalBytes` and UTF-8 `text`. Concatenate
+pages before parsing JSONL: a page can split a record but never a UTF-8 character.
+Request subsequent pages with the same control `sessionId`, `offset: nextOffset`
+and `revision`. Each text page is at most 128 KiB. A changed conversation or native
+clear/resume/fork invalidates the revision; discard partial history and restart
+at offset zero. Subsequent pages do not reissue approvals. History is read on
+demand from the existing store, with no additional per-token history cache.
+
+This operation requires the original engine to be alive. If the admitting daemon
+or process is gone, use explicit session load in a new host; pending in-memory
+approvals and uncertain input execution cannot be reconstructed as successful
+delivery. Never automatically replay those inputs.
+
 Keep process and conversation identities separate:
 
 - The managed response's `session_id` is the handle for
@@ -85,10 +140,12 @@ Keep process and conversation identities separate:
   the management handle. A daemon-owned subprocess is killed and reaped; a
   terminal-owned host performs cooperative cleanup. Retain the ACP conversation
   ID separately for recovery.
-- Independent scode recovery uses ACP `session/load` with the saved conversation
-  ID and its available session store. It restores model context without replaying
-  earlier chat updates to the client. The current Nexus subprocess contract
-  does not accept the cohost-only `start_session_v1.resume_session_id` field.
+- Independent scode recovery supplies the saved conversation ID in
+  `start_session_v1.resume_session_id`, then sends ACP `session/load` with that
+  exact ID and its available session store. The service binds the transcript
+  only after the correlated load succeeds. A fresh start instead uses
+  `session/new`; a failed load never silently creates a new conversation.
+  Loading restores model context without replaying earlier chat updates.
 
 `spawn_spec.env` replaces the child's environment. The caller supplies its
 required executable search path, home, scode configuration root and provider
@@ -121,6 +178,10 @@ current interaction only; it does not replay completed turns or terminal history
 Status, cancellation and close use the existing handlers. Session creation,
 loading and configuration changes remain terminal operations in this placement;
 regular `scode acp` serves those operations for an external frontend.
+Native `/model` and `/effort` changes made during a turn apply after that turn,
+before queued terminal or ACP inputs start. An open picker retains that boundary
+until it closes. ACP configuration changes are refused in this placement, so the
+terminal and external client cannot race to apply different settings.
 
 The control `sessionId` remains valid across native clear/resume/fork commands.
 The current transcript is reported separately as `durableSessionId` in
@@ -133,6 +194,12 @@ launcher or terminal relay. Terminal bytes never travel through ACP. Management
 EOF requests normal CLI shutdown and terminal restoration; it is not proof of
 OS exit and cannot forcibly kill a suspended or deadlocked host. This placement
 provides no terminal attach or history replay service.
+
+ACP output retains its message order under backpressure. Management state and
+the current durable transcript ID are bounded projections of the engine: when
+the writer falls behind, their latest values replace unsent intermediate values.
+The initial ready receipt always precedes later state and ACP output. A full ACP
+output queue alone does not terminate the native CLI.
 
 ## Use cases
 

@@ -33,6 +33,24 @@ use crate::session::{
     load_session_reference, new_cli_session_for, SessionHandle,
 };
 
+fn session_effort(session: &AcpCliSession) -> (Option<String>, Option<String>) {
+    let preference = session
+        .runtime
+        .api_client()
+        .reasoning_effort()
+        .map(str::to_string);
+    let effective = runtime::effort::claude_effort(
+        session
+            .runtime
+            .api_client()
+            .wire_model_id()
+            .unwrap_or_default(),
+        preference.as_deref(),
+    )
+    .map(str::to_string);
+    (preference, effective)
+}
+
 /// Resolve which model a resumed session runs on — the Claude Code rule, where
 /// the config is the single source of truth for the model.
 ///
@@ -186,10 +204,31 @@ pub struct CompactionOutcome {
     pub report: Option<runtime::CompactionReport>,
 }
 
+struct SessionSource {
+    identity: runtime::runtime_status::RuntimeIdentity,
+    reader: Option<std::sync::Arc<runtime::SessionSnapshotReader>>,
+}
+
+impl SessionSource {
+    fn new(session: &AcpCliSession) -> Self {
+        Self {
+            identity: runtime::runtime_status::RuntimeIdentity {
+                session_id: Some(session.handle.id.clone()),
+                os_pid: Some(std::process::id()),
+            },
+            reader: session
+                .runtime
+                .session()
+                .snapshot_reader()
+                .map(std::sync::Arc::new),
+        }
+    }
+}
+
 pub struct SessionEngine {
     /// Observation metadata stays readable while a turn owns the model mutex.
     /// The session handle remains its writer, through `rebuild_locked` below.
-    runtime_identity: std::sync::Arc<std::sync::RwLock<runtime::runtime_status::RuntimeIdentity>>,
+    runtime_identity: std::sync::Arc<std::sync::RwLock<SessionSource>>,
     runtime_observation:
         Option<std::sync::Arc<dyn runtime::runtime_status::RuntimeObservationHost>>,
     host_context_required: std::sync::atomic::AtomicBool,
@@ -266,10 +305,7 @@ impl SessionEngine {
         host_prompt_sections: Vec<String>,
         allows_session_replacement: bool,
     ) -> Result<Self, String> {
-        let runtime_identity = runtime::runtime_status::RuntimeIdentity {
-            session_id: Some(session.handle.id.clone()),
-            os_pid: Some(std::process::id()),
-        };
+        let runtime_identity = SessionSource::new(&session);
         Ok(Self {
             runtime_observation: session.host.runtime_observation.clone(),
             runtime_identity: std::sync::Arc::new(std::sync::RwLock::new(runtime_identity)),
@@ -601,10 +637,10 @@ impl SessionEngine {
         session.runtime = runtime;
         let changed = session.handle.id != handle.id;
         session.handle = handle;
-        self.runtime_identity
+        *self
+            .runtime_identity
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .session_id = Some(session.handle.id.clone());
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = SessionSource::new(session);
         if changed {
             if let Some(events) = self.lifecycle_events.get() {
                 events.session_changed(session.handle.id.clone());
@@ -1129,6 +1165,40 @@ fn require_fit_without_compaction(
 }
 
 impl engine_core::EngineDelegate for SessionEngine {
+    fn history_page(
+        &self,
+        session_id: &str,
+        offset: usize,
+        revision: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        let reader = {
+            let source = self
+                .runtime_identity
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if source.identity.session_id.as_deref() != Some(session_id) {
+                return Err("session changed before history recovery".into());
+            }
+            source
+                .reader
+                .clone()
+                .ok_or("session has no persisted history")?
+        };
+        let page = reader.page(offset, revision)?;
+        let source = self
+            .runtime_identity
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !source
+            .reader
+            .as_ref()
+            .is_some_and(|current| std::sync::Arc::ptr_eq(current, &reader))
+        {
+            return Err("session changed during history recovery".into());
+        }
+        Ok(page)
+    }
+
     fn model_name(&self) -> Option<String> {
         Some(self.session_model())
     }
@@ -1151,11 +1221,11 @@ impl engine_core::EngineDelegate for SessionEngine {
         let identity = std::sync::Arc::downgrade(&self.runtime_identity);
         host.bind(std::sync::Arc::new(move || {
             let identity = identity.upgrade()?;
-            let before = identity.try_read().ok()?.clone();
+            let before = identity.try_read().ok()?.identity.clone();
             let status = read()?;
             // A reset can change SID while a turn owns the model mutex. Refuse
             // a torn snapshot without waiting for that turn or retaining it.
-            if before != *identity.try_read().ok()? {
+            if before != identity.try_read().ok()?.identity {
                 return None;
             }
             Some(runtime::runtime_status::RuntimeFacts {
@@ -1798,9 +1868,18 @@ impl SessionLifecycle for SessionEngine {
         let permission_mode = self.locked_permission_mode();
         let session = self.lock_session();
         let model = session.runtime.session().model.clone().unwrap_or_default();
+        let (effort_preference, effort_effective) = session_effort(&session);
         engine_core::engine_events::SessionDisplay {
             session_id: session.handle.id.clone(),
             permission_mode,
+            effort_model: session
+                .runtime
+                .api_client()
+                .wire_model_id()
+                .unwrap_or_default()
+                .to_owned(),
+            effort_preference,
+            effort_effective,
             account: billing_account_for_model(&model, self.auth_override())
                 .name()
                 .map(str::to_owned),
@@ -1926,22 +2005,7 @@ impl SessionLifecycle for SessionEngine {
     }
 
     fn current_effort(&self) -> (Option<String>, Option<String>) {
-        let session = self.lock_session();
-        let preference = session
-            .runtime
-            .api_client()
-            .reasoning_effort()
-            .map(str::to_string);
-        let effective = runtime::effort::claude_effort(
-            session
-                .runtime
-                .api_client()
-                .wire_model_id()
-                .unwrap_or_default(),
-            preference.as_deref(),
-        )
-        .map(str::to_string);
-        (preference, effective)
+        session_effort(&self.lock_session())
     }
 
     fn effort_options(&self, model: &str) -> Result<(String, Vec<String>), String> {

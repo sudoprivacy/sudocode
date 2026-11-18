@@ -225,7 +225,55 @@ fn assert_question_result(env: &TestEnv, round: usize) {
 #[test]
 #[ignore = "requires the authenticated daemon from run-managed-subprocess.sh"]
 fn terminal_and_acp_prompts_share_the_running_session_and_next_turn_queue() {
+    input_queue_journey(None);
+}
+
+#[test]
+#[ignore = "requires the authenticated daemon from run-managed-subprocess.sh"]
+fn a_native_model_change_precedes_queued_terminal_and_acp_inputs() {
+    input_queue_journey(Some("mock-switched-model"));
+}
+
+fn assert_shared_requests(env: &TestEnv, next_model: Option<&str>) {
+    let bodies = env.captured_message_bodies();
+    let last: Value = serde_json::from_str(bodies.last().unwrap()).unwrap();
+    if let Some(model) = next_model {
+        for body in &bodies {
+            let body: Value = serde_json::from_str(body).unwrap();
+            let messages = body["messages"].to_string();
+            if messages.contains("ACP_QUEUED") || messages.contains("LOCAL_QUEUED") {
+                assert_eq!(
+                    body["model"], model,
+                    "every queued request uses the selected model"
+                );
+            } else {
+                assert_ne!(
+                    body["model"], model,
+                    "active turn retains its original model"
+                );
+            }
+            assert!(
+                !messages.contains("/model "),
+                "local settings never reach the model"
+            );
+        }
+    }
+    let history = last["messages"].to_string();
+    assert_eq!(history.matches("ACP_QUEUED").count(), 1, "{history}");
+    assert_eq!(history.matches("LOCAL_QUEUED").count(), 1, "{history}");
+}
+
+fn input_queue_journey(next_model: Option<&str>) {
     let env = TestEnv::new_mock("managed-dual-input");
+    if let Some(model) = next_model {
+        let path = env.config_home().join("sudocode.json");
+        let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        config["models"][model] = json!({
+            "alias":model, "name":"Switched model fixture", "input":["text"],
+            "providers":{"api-key":{"provider":"anthropic","model":model}}
+        });
+        std::fs::write(path, config.to_string()).unwrap();
+    }
     let name = fixture_name();
     let binary = common::scode_bin();
     let mut terminal = env.spawn_binary_with_env(
@@ -241,6 +289,15 @@ fn terminal_and_acp_prompts_share_the_running_session_and_next_turn_queue() {
         common::terminal_host::prose_prompt(&env, "FIRST_NATIVE_TURN", json!({"delay_ms":1}));
     terminal.send(&format!("{first}\r")).unwrap();
     wait_file(&env.workspace_root().join("prose-ready"));
+    if let Some(model) = next_model {
+        terminal.send(&format!("/model {model}\r")).unwrap();
+        common::expect_screen(
+            &terminal,
+            |screen| screen.contains(&format!("Model switches to {model} after this turn.")),
+            env.timeout(),
+            "native settings reserve the next shared turn without blocking input",
+        );
+    }
     let nonce = format!("SHARED_WORKSPACE_{}", std::process::id());
     std::fs::write(env.workspace_root().join("fixture.txt"), &nonce).unwrap();
     let remote = env.prompt("ACP_QUEUED read fixture.txt", "read_file_roundtrip");
@@ -276,21 +333,9 @@ fn terminal_and_acp_prompts_share_the_running_session_and_next_turn_queue() {
         env.timeout(),
         "ACP's actual file tool renders into the same terminal",
     );
-    let bodies = env.captured_message_bodies();
-    let last: Value = serde_json::from_str(bodies.last().unwrap()).unwrap();
-    let history = last["messages"].to_string();
-    assert_eq!(history.matches("ACP_QUEUED").count(), 1, "{history}");
-    assert_eq!(history.matches("LOCAL_QUEUED").count(), 1, "{history}");
+    assert_shared_requests(&env, next_model);
     common::expect_input_line_cleared(&terminal, env.timeout(), "shared turn finished");
-    for marker in ["LOCAL_QUEUED", "ACP_QUEUED", "PROSE_CONTROL"] {
-        terminal.send("\x1b[A").expect("recall accepted input");
-        common::expect_screen(
-            &terminal,
-            |screen| common::input_line_of(screen).contains(marker),
-            env.timeout(),
-            &format!("live history must recall {marker} exactly once in admission order"),
-        );
-    }
+    assert_live_input_history(&mut terminal, next_model, env.timeout());
     terminal
         .send("\x15")
         .expect("clear recalled draft without submitting it");
@@ -309,6 +354,33 @@ fn terminal_and_acp_prompts_share_the_running_session_and_next_turn_queue() {
         [first, remote, local],
         "resume history must retain each frontend's accepted input once, in admission order"
     );
+}
+
+fn assert_live_input_history(
+    terminal: &mut pty_expect::PtySession,
+    next_model: Option<&str>,
+    timeout: Duration,
+) {
+    // Local slash commands belong to editor recall, while only admitted
+    // prompts enter the engine's persisted prompt history below.
+    let model_command = next_model.map(|model| format!("/model {model}"));
+    for marker in [
+        Some("LOCAL_QUEUED"),
+        Some("ACP_QUEUED"),
+        model_command.as_deref(),
+        Some("PROSE_CONTROL"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        terminal.send("\x1b[A").expect("recall accepted input");
+        common::expect_screen(
+            terminal,
+            |screen| common::input_line_of(screen).contains(marker),
+            timeout,
+            &format!("live history must recall {marker} exactly once in admission order"),
+        );
+    }
 }
 
 async fn input_client(cwd: &Path, sid: &str, writer: &ControlWriter, lines: &mut Lines) {
@@ -712,6 +784,16 @@ async fn permission_client(cwd: &Path, writer: &ControlWriter, lines: &mut Lines
             }
         };
         wait_client_file(&cwd.join(format!("native-permission-visible-{round}"))).await;
+        let request = if round == 0 {
+            let recovered = recover_interaction(writer, lines, &request).await;
+            write_message(
+                writer,
+                json!({"jsonrpc":"2.0","id":request["id"],"result":{"outcome":{"outcome":"selected","optionId":"reject_once"}}}),
+            );
+            recovered
+        } else {
+            request
+        };
         let id = request["id"].clone();
         let response = |id: Value, option: &str| json!({"jsonrpc":"2.0", "id":id, "result":{"outcome":{"outcome":"selected","optionId":option}}});
         match round {
@@ -770,6 +852,47 @@ fn write_message(writer: &ControlWriter, message: Value) {
     writer.send_raw(message);
 }
 
+async fn recover_interaction(writer: &ControlWriter, lines: &mut Lines, original: &Value) -> Value {
+    write_message(
+        writer,
+        json!({"jsonrpc":"2.0","id":"recover-pending","method":"_sudocode/session/recover","params":{"sessionId":writer.session_id()}}),
+    );
+    let mut replay = None;
+    let mut cancelled = false;
+    let mut recovered = false;
+    while replay.is_none() || !cancelled || !recovered {
+        let response = message(lines).await;
+        if response["id"] == "recover-pending" {
+            assert!(
+                response.get("error").is_none(),
+                "history must be readable while the engine awaits approval: {response}"
+            );
+            assert_eq!(
+                response["result"]["current"]["interactions"]["pending"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert_eq!(
+                response["result"]["history"]["sessionId"],
+                writer.session_id()
+            );
+            recovered = true;
+        } else if response["method"] == "$/cancel_request" {
+            assert_eq!(response["params"]["requestId"], original["id"]);
+            cancelled = true;
+        } else if response["method"] == original["method"] {
+            assert_ne!(
+                response["id"], original["id"],
+                "a lost client request gets a new RPC identity"
+            );
+            replay = Some(response);
+        }
+    }
+    replay.unwrap()
+}
+
 async fn question_client(cwd: &Path, writer: &ControlWriter, lines: &mut Lines) {
     let mut old_id = Value::Null;
     for round in 0..3 {
@@ -780,6 +903,16 @@ async fn question_client(cwd: &Path, writer: &ControlWriter, lines: &mut Lines) 
             }
         };
         wait_client_file(&cwd.join(format!("native-question-visible-{round}"))).await;
+        let request = if round == 0 {
+            let recovered = recover_interaction(writer, lines, &request).await;
+            write_message(
+                writer,
+                json!({"jsonrpc":"2.0","id":request["id"],"result":{"answers":[{"id":"fruit","value":"STALE_ANSWER"}]}}),
+            );
+            recovered
+        } else {
+            request
+        };
         let id = request["id"].clone();
         if round == 0 {
             old_id = id.clone();
@@ -937,6 +1070,7 @@ fn assert_native_teardown(env: &TestEnv, terminal: &mut pty_expect::PtySession, 
 }
 
 fn assert_native_transcript_changes(env: &TestEnv, terminal: &mut pty_expect::PtySession) {
+    wait_file(&env.workspace_root().join("native-history-revision-ready"));
     let original =
         std::fs::read_to_string(env.workspace_root().join("native-control-ready")).unwrap();
     for (index, command, expected) in [
@@ -1213,6 +1347,17 @@ async fn observe_transcript_switches(
     writer: &ControlWriter,
     lines: &mut Lines,
 ) {
+    let initial = request(
+        writer,
+        lines,
+        30,
+        "_sudocode/session/recover",
+        json!({"sessionId":sid}),
+    )
+    .await;
+    let mut revision = initial["result"]["history"]["revision"].clone();
+    assert!(revision.is_string(), "{initial}");
+    std::fs::write(cwd.join("native-history-revision-ready"), "ready").unwrap();
     for index in 0..3 {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         while !cwd.join(format!("native-identity-{index}")).exists() {
@@ -1234,6 +1379,32 @@ async fn observe_transcript_switches(
             snapshot.get("result").is_some(),
             "stable control address must survive a transcript switch: {snapshot}"
         );
+        let stale = request(
+            writer,
+            lines,
+            40 + index,
+            "_sudocode/session/recover",
+            json!({"sessionId":sid,"revision":revision}),
+        )
+        .await;
+        assert!(
+            stale.get("error").is_some(),
+            "old pages must not cross a transcript switch: {stale}"
+        );
+        let recovery = request(
+            writer,
+            lines,
+            50 + index,
+            "_sudocode/session/recover",
+            json!({"sessionId":sid}),
+        )
+        .await;
+        assert_eq!(
+            recovery["result"]["history"]["sessionId"], snapshot["result"]["durableSessionId"],
+            "the original ACP address recovers the current transcript: {recovery}"
+        );
+        revision = recovery["result"]["history"]["revision"].clone();
+        assert!(revision.is_string());
         std::fs::write(
             cwd.join(format!("native-identity-{index}.json")),
             serde_json::to_vec(&snapshot["result"]).unwrap(),

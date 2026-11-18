@@ -158,10 +158,3 @@ pub fn spawn_scode_in_dir_with_env(
 ) -> Result<PtySession> {
     scode_test_support::spawn_binary_in_dir_with_env(&scode_bin(), dir, args, timeout, env)
 }
-#[path = "../support/node_home.rs"]
-pub mod node_home;
-#[allow(dead_code)]
-pub mod render_measurement;
-#[path = "../../../runtime/tests/common/session_controller.rs"]
-pub mod session_controller;
-pub mod terminal_host;

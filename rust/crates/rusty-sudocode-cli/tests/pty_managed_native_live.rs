@@ -201,30 +201,48 @@ fn stream_without_controller_reads(
     u64::try_from(document.chars().count()).unwrap()
 }
 
-fn await_committed_model_updates(
+fn live_delivery_state(
     client: &NexusVfsClient,
-    transcript: &str,
+    started: &Value,
+) -> a2a::session_live::ReadSessionResponse {
+    serde_json::from_value(
+        call(
+            client,
+            "managed_agent.session_read_v1",
+            &json!({
+                "session_id": started["session_id"],
+                "channel_id": started["session_endpoint"]["channel_id"],
+                "after_sequence": 0, "timeout_ms": 0
+            }),
+        )
+        .unwrap(),
+    )
+    .unwrap()
+}
+
+fn await_published_model_updates(
+    client: &NexusVfsClient,
+    started: &Value,
     initial: u64,
     chunks: u64,
 ) {
-    // Terminal completion is not a durability acknowledgement for the external
-    // frontend. Keep the original burst, and require bounded progress from its
-    // asynchronous publisher before checking retention. The stopped controller
-    // never reads or advances its own cursor during this observation.
+    // Inspect delivery without advancing the stalled controller's cursor. Keep
+    // the same real model burst and progress deadlines; live delivery is not a
+    // durable append acknowledgement and never enters the peer conversation.
     let target = initial + chunks;
     let mut previous = initial;
     while previous < target {
         let checkpoint = (previous + 128).min(target);
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            let tail = client.stat(transcript, "").unwrap().size;
+            let tail = live_delivery_state(client, started).latest_sequence;
             if tail >= checkpoint {
                 previous = tail;
                 break;
             }
             assert!(
                 Instant::now() < deadline,
-                "ACP output stalled: committed {tail}, next checkpoint {checkpoint}, final target {target}"
+                "ACP output stalled: published {tail}, next checkpoint {checkpoint}, final target {target}"
             );
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -253,41 +271,152 @@ fn assert_stalled_reader(
     );
     let endpoint: SessionEndpoint =
         serde_json::from_value(started["session_endpoint"].clone()).unwrap();
-    let initial_tail = client.stat(&endpoint.transcript, "").unwrap().size;
+    assert_eq!(endpoint.protocol, a2a::session::LIVE_SESSION_PROTOCOL);
+    assert_eq!(endpoint.transcript, "");
+    let initial_tail = live_delivery_state(client, started).latest_sequence;
     let chunks = stream_without_controller_reads(env, terminal);
-    let completed_tail = client.stat(&endpoint.transcript, "").unwrap().size;
-    eprintln!("SLOW_READER: initial tail={initial_tail}, terminal-complete tail={completed_tail}, model chunks={chunks}");
-    await_committed_model_updates(client, &endpoint.transcript, initial_tail, chunks);
-    // Prove actual production retention, without advancing the stalled cursor
-    // or changing a daemon limit. No synthetic history is injected in this case.
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if let Err(error) = client.stream_read_at(&endpoint.transcript, 0, false, 0, "") {
-            let error: Value = serde_json::from_str(&error.to_string()).unwrap();
-            assert_eq!(error["code"], -32019, "{error}");
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "committed model updates did not reach retention boundary: tail={}",
-            client.stat(&endpoint.transcript, "").unwrap().size
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let stale = transport.receive().unwrap_err();
-    let stale: Value = serde_json::from_str(&stale).unwrap();
-    assert_eq!(
-        stale["code"], -32019,
-        "stale reader must fail explicitly: {stale}"
+    let completed_tail = live_delivery_state(client, started).latest_sequence;
+    eprintln!(
+        "SLOW_READER: initial tail={initial_tail}, terminal-complete tail={completed_tail}, model chunks={chunks}"
     );
-    call(
-        client,
-        "managed_agent.cancel_v1",
-        &json!({"session_id":started["session_id"],"mode":"session"}),
-    )
-    .unwrap();
+    await_published_model_updates(client, started, initial_tail, chunks);
+    let ready =
+        session_controller::wait_native_session(client, started["agent_id"].as_str().unwrap());
+    assert_eq!(
+        ready["session_id"], started["session_id"],
+        "the original host must remain alive and publish its current idle state"
+    );
+    // The unchanged real model burst must cross the live transport's actual
+    // bound. Do not inject traffic, change its limit or advance the reader.
+    let retained = live_delivery_state(client, started);
+    assert!(retained.resync_required && retained.frames.is_empty());
+    assert!(retained.earliest_sequence > initial_tail + 1);
+    let stale = transport.receive().unwrap_err();
+    assert!(
+        stale.contains("explicit session recovery is required"),
+        "{stale}"
+    );
+    assert!(transport.restart_live_delivery().unwrap().resync_required);
+    let recovered = raw_request(
+        &mut transport,
+        "slow-recover",
+        "_sudocode/session/recover",
+        json!({"sessionId":started["durable_session_id"]}),
+    );
+    assert_eq!(recovered["display"], "separate_snapshot");
+    assert_eq!(recovered["livePrefixAvailable"], false);
+    assert_eq!(recovered["inputReplay"], "never");
+    assert_eq!(
+        recovered["current"]["status"]["foreground"]["state"],
+        "idle"
+    );
+    assert_recovered_text(
+        &recovered["history"]["text"],
+        &format!("{}\nSlowReaderComplete", "x".repeat(3072)),
+    );
+    assert_eq!(
+        env.captured_message_count(),
+        1,
+        "recovery never resubmits a prompt"
+    );
+    common::expect_input_line(
+        terminal,
+        "draft-with-stalled-controller",
+        common::DEFAULT_TIMEOUT,
+        "recovery leaves the terminal draft intact",
+    );
+    assert_history_pages(env, terminal, &mut transport, started);
+    raw_request(
+        &mut transport,
+        "slow-close",
+        "session/close",
+        json!({"sessionId":started["durable_session_id"]}),
+    );
     assert_eq!(terminal.expect_eof().unwrap(), 0);
     await_retirement(client, started);
+}
+
+fn assert_recovered_text(jsonl: &Value, expected: &str) {
+    let messages: Vec<Value> = jsonl
+        .as_str()
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        messages.iter().any(|message| message["role"] == "assistant"
+            && message["blocks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|block| block["text"] == expected)),
+        "snapshot must contain the full persisted assistant message"
+    );
+}
+
+fn assert_history_pages(
+    env: &common::TestEnv,
+    terminal: &mut pty_expect::PtySession,
+    transport: &mut session_controller::ControllerTransport,
+    started: &Value,
+) {
+    let document = format!("{}PagedHistoryComplete", "中文 🎉 history\n".repeat(11000));
+    // The first stream already proved overflow. This second native turn tests
+    // UTF-8 history beyond one wire page without repeating the slow-reader load.
+    let prompt = common::terminal_host::prose_prompt(
+        env,
+        &document,
+        json!({"chunk_chars":4096,"delay_ms":0}),
+    );
+    let marker = common::turn_status_marker(terminal);
+    terminal.send(&format!("\u{15}{prompt}\r")).unwrap();
+    common::expect_turn_complete_after(
+        terminal,
+        &marker,
+        Duration::from_secs(90),
+        "long native history completed",
+    );
+    let mut page = raw_request(
+        transport,
+        "history-first",
+        "_sudocode/session/recover",
+        json!({"sessionId":started["durable_session_id"]}),
+    );
+    let revision = page["history"]["revision"].clone();
+    assert!(page["history"]["nextOffset"].as_u64().is_some());
+    let mut text = String::new();
+    loop {
+        let history = &page["history"];
+        assert_eq!(history["revision"], revision);
+        assert_eq!(
+            history["offset"].as_u64().unwrap(),
+            u64::try_from(text.len()).unwrap()
+        );
+        text.push_str(history["text"].as_str().unwrap());
+        let Some(offset) = history["nextOffset"].as_u64() else {
+            assert_eq!(
+                history["totalBytes"].as_u64().unwrap(),
+                u64::try_from(text.len()).unwrap()
+            );
+            break;
+        };
+        page = raw_request(
+            transport,
+            "history-next",
+            "_sudocode/session/recover",
+            json!({"sessionId":started["durable_session_id"],"offset":offset,"revision":revision}),
+        );
+        assert!(
+            page["current"].is_null(),
+            "later pages do not repeat approval delivery"
+        );
+    }
+    assert_recovered_text(&json!(text), &document);
+    assert_eq!(
+        env.captured_message_count(),
+        2,
+        "only the two native prompts ran"
+    );
 }
 
 #[cfg(unix)]

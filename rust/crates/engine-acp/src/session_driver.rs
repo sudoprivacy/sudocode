@@ -65,6 +65,9 @@ pub(crate) struct SessionDriver {
     input_state: tokio::sync::watch::Sender<Option<engine_core::engine_events::InputState>>,
     lifecycle_observer: Mutex<Option<LifecycleObserver>>,
     durable_session_id: Mutex<String>,
+    interaction_replay: Mutex<()>,
+    replaying_interactions: AtomicBool,
+    history_reads: Mutex<()>,
 }
 
 impl SessionDriver {
@@ -109,6 +112,9 @@ impl SessionDriver {
             input_state: tokio::sync::watch::channel(None).0,
             lifecycle_observer: Mutex::new(None),
             durable_session_id: Mutex::new(session_id.clone()),
+            interaction_replay: Mutex::new(()),
+            replaying_interactions: AtomicBool::new(false),
+            history_reads: Mutex::new(()),
         });
         let (tx, mut rx) = unbounded_channel();
         std::thread::Builder::new()
@@ -299,6 +305,12 @@ impl SessionDriver {
                     | EngineEvent::QuestionRequest { id, .. } => *id,
                     _ => unreachable!(),
                 };
+                if let Some(previous) = interactive.get(&id) {
+                    if !self.replaying_interactions.load(Ordering::Acquire) {
+                        return true;
+                    }
+                    previous.abort();
+                }
                 interactive.insert(id, tokio::spawn(answer));
             } else if !self.has_native_renderer() {
                 match event {
@@ -624,6 +636,49 @@ impl SessionDriver {
         .map_err(|error| error.to_string())?
     }
 
+    pub(crate) async fn replay_interactions(self: &Arc<Self>) -> Result<Value, String> {
+        let driver = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _replay = driver
+                .interaction_replay
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            driver.replaying_interactions.store(true, Ordering::Release);
+            let result = driver.request(|id| EngineCommand::ReplayInteractions {
+                request_id: Some(id),
+            });
+            driver
+                .replaying_interactions
+                .store(false, Ordering::Release);
+            result
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+
+    pub(crate) async fn history_page(
+        self: &Arc<Self>,
+        session_id: String,
+        offset: usize,
+        revision: Option<String>,
+    ) -> Result<Value, String> {
+        let driver = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _read = driver
+                .history_reads
+                .try_lock()
+                .map_err(|_| "a history read is already in progress")?;
+            driver.request(|request_id| EngineCommand::HistoryPage {
+                request_id,
+                session_id,
+                offset,
+                revision,
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+
     pub(crate) async fn cancel_subagent(
         self: &Arc<Self>,
         agent_id: String,
@@ -915,6 +970,8 @@ impl SessionDriver {
             && !matches!(
                 command,
                 EngineCommand::RuntimeStatus { .. }
+                    | EngineCommand::HistoryPage { .. }
+                    | EngineCommand::ReplayInteractions { .. }
                     | EngineCommand::Input { .. }
                     | EngineCommand::Cancel
                     | EngineCommand::Close

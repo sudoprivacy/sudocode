@@ -461,14 +461,6 @@ impl UiCommandSender {
         });
     }
 
-    /// Clear the turn's question, leaving a REPL picker on screen.
-    pub fn clear_turn_question(&self) {
-        let _ = self.tx.send(UiCommand::ClearQuestion {
-            owner: Some(QuestionOwner::Turn),
-            question_id: None,
-        });
-    }
-
     pub(crate) fn set_turn_result(&self, text: &crate::render::StyledLine, turn: u32) {
         let _ = self.tx.send(UiCommand::SetTurnResult {
             text: Arc::new(text.structured()),

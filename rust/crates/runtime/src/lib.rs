@@ -252,7 +252,7 @@ pub use sandbox::{
 pub use session::{
     model_tool_history, ContentBlock, ConversationMessage, HostedSessionIdentity,
     MaintenanceUsageReceipt, MessageRole, Session, SessionCompaction, SessionError, SessionFork,
-    SessionMode, SessionPromptEntry,
+    SessionMode, SessionPromptEntry, SessionSnapshotReader,
 };
 pub use sse::{IncrementalSseParser, SseEvent};
 pub use stale_base::{

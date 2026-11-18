@@ -68,7 +68,8 @@ async fn admit(
     controller: &str,
 ) -> Result<TcpStream, String> {
     let host = LocalHost::bind().await.map_err(|error| error.to_string())?;
-    let request = json!({"agent_id":agent,"local_host":host.offer()});
+    let request = json!({"agent_id":agent,"local_host":host.offer(),
+        "session_protocol":a2a::session::LIVE_SESSION_PROTOCOL});
     let admission = async move {
         tokio::task::spawn_blocking(move || {
             let bytes = client.call(
@@ -88,6 +89,9 @@ async fn admit(
         serde_json::from_value(response["session_endpoint"].clone())
             .map_err(|error| format!("Invalid managed session endpoint: {error}"))?;
     endpoint.validate()?;
+    if endpoint.protocol != a2a::session::LIVE_SESSION_PROTOCOL {
+        return Err("Managed terminal requires a daemon supporting acp-live/1".into());
+    }
     if response["session_id"].as_str().is_none_or(str::is_empty)
         || response["session_id"] != grant["instance"]["pid"]
         || response["session_endpoint"] != grant["session_endpoint"]

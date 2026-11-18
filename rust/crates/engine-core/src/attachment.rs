@@ -215,6 +215,14 @@ impl DeferredDelegate {
 }
 
 impl EngineDelegate for DeferredDelegate {
+    fn history_page(
+        &self,
+        session_id: &str,
+        offset: usize,
+        revision: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        self.get()?.history_page(session_id, offset, revision)
+    }
     fn model_name(&self) -> Option<String> {
         self.get().ok().and_then(|delegate| delegate.model_name())
     }

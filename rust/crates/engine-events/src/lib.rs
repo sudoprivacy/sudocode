@@ -147,6 +147,8 @@ pub enum InputAction {
     AcquireLifecycle {
         token: u64,
         allow_inputs: bool,
+        /// Reserve the next idle boundary without interrupting the current turn.
+        after_turn: bool,
     },
     ReleaseLifecycle {
         token: u64,
@@ -159,6 +161,7 @@ pub struct PendingInput {
     pub id: u64,
     pub client_id: String,
     pub display: String,
+    pub pasted: Vec<std::ops::Range<usize>>,
     pub source: InputSource,
     pub delivery: InputDelivery,
 }
@@ -247,6 +250,9 @@ pub struct ContextOccupancy {
 pub struct SessionDisplay {
     pub session_id: String,
     pub model: String,
+    pub effort_model: String,
+    pub effort_preference: Option<String>,
+    pub effort_effective: Option<String>,
     pub permission_mode: PermissionMode,
     pub usage: runtime::UsageTracker,
     pub context: ContextOccupancy,
@@ -479,6 +485,19 @@ pub enum EngineEvent {
 /// each renderer's ad-hoc prompt path. They all collapse into these variants.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineCommand {
+    /// Read a page of persisted conversation content on demand. This does not
+    /// replay old prompts, approvals, or historical provider streaming chunks.
+    HistoryPage {
+        request_id: u64,
+        session_id: String,
+        offset: usize,
+        revision: Option<String>,
+    },
+    /// Reissue only unanswered interactions from the engine's current request
+    /// table. This is a view refresh, never a new tool or input admission.
+    ReplayInteractions {
+        request_id: Option<u64>,
+    },
     /// Answer the matching host-context request. Failure forbids a stale turn.
     HostContextAnswer {
         id: RequestId,
@@ -516,7 +535,7 @@ pub enum EngineCommand {
         blocks: Vec<ContentBlock>,
         context: Option<PromptContext>,
         /// How the host already drew this prompt. Saved with it so a restored
-        /// session draws it the same way; unlike `context.input_views`, it is
+        /// session draws it the same way; unlike `context.inputs`, it is
         /// not announced again.
         shown: Vec<InputEcho>,
     },

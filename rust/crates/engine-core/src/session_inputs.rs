@@ -79,6 +79,7 @@ impl State {
                     id: item.input.id,
                     client_id: receipt.client_id.clone(),
                     display: item.input.display.clone(),
+                    pasted: item.input.pasted.clone(),
                     source: item.input.source,
                     delivery,
                 })
@@ -336,8 +337,9 @@ impl SessionInputs {
             InputAction::AcquireLifecycle {
                 token,
                 allow_inputs,
+                after_turn,
             } => {
-                if state.lifecycle_held.is_some() || state.queue.is_running() {
+                if state.lifecycle_held.is_some() || (!after_turn && state.queue.is_running()) {
                     return Err(
                         "Session is busy; wait for the current turn or cancel it first".into(),
                     );
@@ -524,6 +526,8 @@ mod tests {
         inbox.begin();
         inputs.observe(&EngineEvent::TurnStarted {
             label: "turn".into(),
+            model: None,
+            inputs: Vec::new(),
         });
     }
 

@@ -13,7 +13,7 @@
 use std::path::{Path, PathBuf};
 
 /// A temporary home whose node record points at `endpoint` and whose
-/// `agents_dir` holds one credential bundle. Removed on drop.
+/// `agents_dir` holds the installed credential bundles. Removed on drop.
 pub struct NodeHome {
     root: PathBuf,
 }
@@ -24,6 +24,7 @@ impl NodeHome {
     ///
     /// `endpoint` may carry a scheme (the harness dials `https://host:port`);
     /// the record holds `host:port`, which is what a node owner publishes.
+    #[must_use]
     pub fn new(label: &str, endpoint: &str, agent: &str, bundle: &Path) -> Self {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -33,17 +34,6 @@ impl NodeHome {
             std::process::id()
         ));
         let agents_dir = root.join("agents");
-        let credential = agents_dir.join(agent);
-        std::fs::create_dir_all(&credential).expect("create the credential directory");
-        for entry in std::fs::read_dir(bundle)
-            .unwrap_or_else(|e| panic!("read the minted bundle {}: {e}", bundle.display()))
-        {
-            let entry = entry.expect("read a bundle entry");
-            if entry.file_type().expect("bundle entry type").is_file() {
-                std::fs::copy(entry.path(), credential.join(entry.file_name()))
-                    .expect("copy a bundle file");
-            }
-        }
         let run = root.join(".nexus").join("run");
         std::fs::create_dir_all(&run).expect("create the node record directory");
         let host_port = endpoint
@@ -57,7 +47,29 @@ impl NodeHome {
             "zone": "sharedzone",
         });
         std::fs::write(run.join("node.json"), record.to_string()).expect("write node.json");
-        Self { root }
+        let home = Self { root };
+        home.install_credential(agent, bundle);
+        home
+    }
+
+    /// Install another identity on this node without relabeling its credential.
+    pub fn install_credential(&self, agent: &str, bundle: &Path) {
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(bundle.join("credential.json")).expect("read the credential identity"),
+        )
+        .expect("parse the credential identity");
+        assert_eq!(manifest["agent"].as_str(), Some(agent));
+        let credential = self.root.join("agents").join(agent);
+        std::fs::create_dir_all(&credential).expect("create the credential directory");
+        for entry in std::fs::read_dir(bundle)
+            .unwrap_or_else(|e| panic!("read the minted bundle {}: {e}", bundle.display()))
+        {
+            let entry = entry.expect("read a bundle entry");
+            if entry.file_type().expect("bundle entry type").is_file() {
+                std::fs::copy(entry.path(), credential.join(entry.file_name()))
+                    .expect("copy a bundle file");
+            }
+        }
     }
 
     /// The child's `HOME` and `USERPROFILE`, so it resolves this record.

@@ -275,7 +275,7 @@ fn cohost_waits_for_permission_cancels_and_runs_the_next_turn() {
         ),
     );
     assert_cohost_permission_turns(&mailbox, &kernel, &started, &fs, sid);
-    let (peer_path, _peer) = exercise_cohost_peer_input(&mailbox, &kernel, &fs);
+    let (peer_path, _peer) = exercise_cohost_peer_input(&mailbox, &kernel, &fs, sid);
     assert_cohost_question_turns(&mailbox, &kernel, &started, sid);
     // Only `send` reaches a peer. The peer's turn above answered in prose and called
     // no tool, and two complete turns have run since, so anything the session would
@@ -496,6 +496,7 @@ fn assert_cohost_permission_turns(
             Some("permission"),
         );
         assert_status(mailbox, sid, "awaiting_input", Some("permission"));
+        let approval = recover_cohost_approval(mailbox, sid, &approval);
         if cancelled {
             send(
                 mailbox,
@@ -551,11 +552,61 @@ fn assert_cohost_permission_turns(
     assert!(persisted.contains("write_file succeeded"));
 }
 
+fn recover_cohost_approval(mailbox: &SessionMailbox<Kernel>, sid: &str, original: &Value) -> Value {
+    send(
+        mailbox,
+        json!({"jsonrpc":"2.0","id":"recover-approval","method":"_sudocode/session/recover","params":{"sessionId":sid}}),
+    );
+    let (recovered, seen) = until(mailbox, |message| message["id"] == "recover-approval");
+    assert!(recovered.get("error").is_none(), "{recovered}");
+    assert_eq!(
+        recovered["result"]["current"]["interactions"]["pending"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(recovered["result"]["history"]["sessionId"], sid);
+    let replay = seen
+        .into_iter()
+        .find(|message| message["method"] == "session/request_permission")
+        .unwrap_or_else(|| {
+            until(mailbox, |message| {
+                message["method"] == "session/request_permission"
+            })
+            .0
+        });
+    assert_ne!(replay["id"], original["id"]);
+    assert_eq!(replay["params"]["options"], original["params"]["options"]);
+    // The replaced RPC can no longer reject the engine's still-live request.
+    send(
+        mailbox,
+        json!({"jsonrpc":"2.0","id":original["id"],"result":{"outcome":{"outcome":"selected","optionId":"reject_once"}}}),
+    );
+    replay
+}
+
+fn subscribe_input_updates(mailbox: &SessionMailbox<Kernel>, sid: &str) {
+    // This client consumes the input-delivery extension below. Ordinary ACP
+    // prompts do not implicitly subscribe to that connection's notifications.
+    send(
+        mailbox,
+        json!({"jsonrpc":"2.0","id":"peer-input-subscription","method":"_sudocode/session/input",
+            "params":{"sessionId":sid,"action":"snapshot"}}),
+    );
+    let (subscribed, _) = until(mailbox, |message| {
+        message["id"] == "peer-input-subscription"
+    });
+    assert!(subscribed["result"]["state"].is_object(), "{subscribed}");
+}
+
 fn exercise_cohost_peer_input(
     mailbox: &SessionMailbox<Kernel>,
     kernel: &Arc<Kernel>,
     fs: &KernelFsBackend<Kernel>,
+    sid: &str,
 ) -> (String, Arc<runtime::mailbox::Mailbox>) {
+    subscribe_input_updates(mailbox, sid);
     // A peer text message enters the same driver and asks the bound controller.
     let peer_path = a2a::conversation_transcript_path(&a2a::conversation_id("worker", "peer"));
     common::provision_stream_transcript(kernel, &peer_path);
@@ -904,28 +955,9 @@ struct FailedPeer {
 
 fn start_failed_peer_delivery(kernel: &Arc<Kernel>) -> FailedPeer {
     let failed_start = start_scripted_worker(kernel, "failed-worker");
-    let failed_endpoint: SessionEndpoint =
-        serde_json::from_value(failed_start["session_endpoint"].clone()).unwrap();
-    let failed_mailbox = SessionMailbox::open(
-        Arc::clone(kernel),
-        OperationContext::new("test-owner", "root", false, Some("operator"), false),
-        failed_endpoint,
-        SessionSide::Controller,
-    )
-    .unwrap();
-    send(
-        &failed_mailbox,
-        json!({"jsonrpc":"2.0","id":"failed-init","method":"initialize",
-        "params":{"protocolVersion":1,"clientCapabilities":{}}}),
-    );
-    until(&failed_mailbox, |message| message["id"] == "failed-init");
-    send(
-        &failed_mailbox,
-        json!({"jsonrpc":"2.0","id":"failed-new","method":"session/new",
-        "params":{"cwd":"/","mcpServers":[]}}),
-    );
-    let (failed_created, _) = until(&failed_mailbox, |message| message["id"] == "failed-new");
+    let (failed_mailbox, failed_created) = open_scripted_controller(kernel, &failed_start);
     let failed_sid = failed_created["result"]["sessionId"].as_str().unwrap();
+    subscribe_input_updates(&failed_mailbox, failed_sid);
     let failed_transcript = format!("/sessions/{failed_sid}/transcript.jsonl");
     let failed_path =
         a2a::conversation_transcript_path(&a2a::conversation_id("failed-worker", "failed-peer"));
@@ -953,7 +985,11 @@ fn start_failed_peer_delivery(kernel: &Arc<Kernel>) -> FailedPeer {
         })
         .unwrap();
     until(&failed_mailbox, |message| {
-        message.to_string().contains("missing parity scenario")
+        message["method"] == "_sudocode/session/input_update"
+            && message["params"]["update"]["kind"] == "error"
+            && message["params"]["update"]["message"]
+                .as_str()
+                .is_some_and(|error| error.contains("missing parity scenario"))
     });
     FailedPeer {
         started: failed_start,

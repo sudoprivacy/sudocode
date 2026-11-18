@@ -11,8 +11,8 @@ use crate::render::{theme, TextRole, RESET};
 use crate::repl_ui::{OutputSender, QuestionOptionView, QuestionPromptView, UiCommandSender};
 use crate::{show_slash_selection, LiveCli, SlashSelectionHandler};
 
-/// What the settings pickers show during a turn, taken by the runner when the
-/// turn starts. Settings change only between turns, so it stays accurate.
+/// Picker fields from the engine's pre-turn display projection. Settings
+/// change only between turns, so no live session lock is needed here.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SettingsView {
     model: String,
@@ -26,21 +26,18 @@ pub(crate) struct SettingsView {
 }
 
 impl SettingsView {
-    /// Taken under the session, before a turn starts.
-    pub(crate) fn capture(cli: &LiveCli) -> Self {
-        let model = cli.lifecycle.current_model();
-        let (effort_preference, effort_effective) = cli.lifecycle.current_effort();
-        let (effort_model, effort_levels) = cli
-            .lifecycle
-            .effort_options(&model)
-            .unwrap_or_else(|_| (model.clone(), Vec::new()));
+    /// Uses the engine's pre-turn projection; opening a picker never locks a running model.
+    pub(crate) fn from_display(display: &engine_core::engine_events::SessionDisplay) -> Self {
         Self {
-            models: cli.lifecycle.known_models(),
-            model,
-            effort_preference,
-            effort_effective,
-            effort_model,
-            effort_levels,
+            model: display.model.clone(),
+            models: display.known_models.clone(),
+            effort_preference: display.effort_preference.clone(),
+            effort_effective: display.effort_effective.clone(),
+            effort_model: display.effort_model.clone(),
+            effort_levels: runtime::effort::claude_levels(&display.effort_model)
+                .iter()
+                .map(|level| (*level).to_owned())
+                .collect(),
         }
     }
 }
@@ -56,7 +53,6 @@ pub(crate) struct PendingSettings {
 }
 
 pub(crate) type SharedPendingSettings = Arc<Mutex<PendingSettings>>;
-pub(crate) type SharedSettingsView = Arc<Mutex<SettingsView>>;
 
 /// Run `/model` or `/effort` while a turn is in progress. Returns the picker
 /// that takes the answer, when one opened.
@@ -186,6 +182,7 @@ pub(crate) fn model_question(models: &[String], current: &str) -> QuestionPrompt
         })
         .collect();
     QuestionPromptView {
+        question_id: None,
         presentation: runtime::QuestionPresentation::Question,
         title: Some("Model".to_string()),
         description: Some(format!("Current: {current}").into()),
@@ -221,6 +218,7 @@ pub(crate) fn effort_question(
         })
         .collect();
     QuestionPromptView {
+        question_id: None,
         presentation: runtime::QuestionPresentation::Question,
         title: Some("Reasoning effort".to_string()),
         description: Some(

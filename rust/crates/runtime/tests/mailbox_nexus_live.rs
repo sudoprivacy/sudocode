@@ -46,6 +46,8 @@ mod lease_fault;
 mod managed_subprocess;
 #[path = "common/paused_transport.rs"]
 mod paused_transport;
+#[path = "common/peer_control.rs"]
+mod peer_control;
 #[path = "common/session_controller.rs"]
 mod session_controller;
 use session_controller::Controller;

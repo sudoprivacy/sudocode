@@ -1,10 +1,13 @@
 //! Test controller for live daemon workflows. Approvals are explicit fixture
 //! decisions; production has no automatic approval policy in its transport.
 
-use a2a::session::{SessionCodec, SessionEndpoint, SessionPayload, SessionSide};
+use a2a::session::{
+    SessionCodec, SessionEndpoint, SessionPayload, SessionSide, LIVE_SESSION_PROTOCOL,
+};
+use a2a::session_live::{DeliveryFrame, ReadSessionResponse};
 use nexus_vfs_client::NexusVfsClient;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc, Arc, Mutex,
@@ -14,6 +17,7 @@ use std::time::{Duration, Instant};
 
 /// Find the one admitted native instance, after its actual engine is ready.
 #[allow(dead_code, reason = "used by the native CLI and measurement fixtures")]
+#[must_use]
 pub fn wait_native_session(client: &NexusVfsClient, agent: &str) -> Value {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -85,50 +89,186 @@ enum Handshake {
 pub struct ControllerTransport {
     client: Arc<NexusVfsClient>,
     endpoint: SessionEndpoint,
-    codec: SessionCodec,
     token: String,
-    offset: Option<u64>,
+    delivery: ControllerDelivery,
+}
+
+enum ControllerDelivery {
+    Mailbox {
+        codec: SessionCodec,
+        offset: Option<u64>,
+    },
+    Live {
+        pid: String,
+        sent: u64,
+        received: u64,
+        pending: VecDeque<DeliveryFrame>,
+    },
 }
 
 impl ControllerTransport {
+    #[must_use]
     pub fn new(client: &Arc<NexusVfsClient>, started: &Value, auth: &str) -> Self {
         let endpoint: SessionEndpoint =
             serde_json::from_value(started["session_endpoint"].clone()).unwrap();
-        let codec = SessionCodec::new(endpoint.clone(), SessionSide::Controller).unwrap();
+        endpoint.validate().unwrap();
+        let delivery = if endpoint.protocol == LIVE_SESSION_PROTOCOL {
+            ControllerDelivery::Live {
+                pid: started["session_id"].as_str().unwrap().into(),
+                sent: 0,
+                received: 0,
+                pending: VecDeque::new(),
+            }
+        } else {
+            ControllerDelivery::Mailbox {
+                codec: SessionCodec::new(endpoint.clone(), SessionSide::Controller).unwrap(),
+                offset: None,
+            }
+        };
         Self {
             client: Arc::clone(client),
             endpoint,
-            codec,
             token: auth.to_string(),
-            offset: None,
+            delivery,
         }
     }
 
+    /// Explicitly abandon expired delivery, then request a separate engine
+    /// snapshot. Accepted inputs are never submitted again after this cut.
+    #[allow(dead_code, reason = "used by native recovery journeys")]
+    pub fn restart_live_delivery(&mut self) -> Result<ReadSessionResponse, String> {
+        let ControllerDelivery::Live {
+            pid,
+            sent,
+            received,
+            pending,
+        } = &mut self.delivery
+        else {
+            return Err("only live delivery supports a recovery cut".into());
+        };
+        let batch = read_live_batch(&self.client, &self.endpoint, &self.token, pid, 0, 0)?;
+        if batch.closed || batch.retired {
+            return Err("cannot recover an ended live attachment".into());
+        }
+        *received = batch.latest_sequence;
+        *sent = batch.accepted_sequence;
+        pending.clear();
+        Ok(batch)
+    }
+
     pub fn send(&mut self, message: Value) -> Result<(), String> {
-        let bytes = self.codec.encode(SessionPayload::Rpc { message })?;
-        let offset = self
-            .client
-            .stream_write(&self.endpoint.transcript, bytes, &self.token)
-            .map_err(|error| error.to_string())?;
-        self.offset.get_or_insert(offset);
+        match &mut self.delivery {
+            ControllerDelivery::Mailbox { codec, offset } => {
+                let bytes = codec.encode(SessionPayload::Rpc { message })?;
+                let written = self
+                    .client
+                    .stream_write(&self.endpoint.transcript, bytes, &self.token)
+                    .map_err(|error| error.to_string())?;
+                offset.get_or_insert(written);
+            }
+            ControllerDelivery::Live { pid, sent, .. } => {
+                let sequence = *sent + 1;
+                let response = self
+                    .client
+                    .call(
+                        "managed_agent.session_submit_v1",
+                        &serde_json::to_vec(&a2a::session_live::SubmitSessionRequest {
+                            session_id: pid.clone(),
+                            channel_id: self.endpoint.channel_id.clone(),
+                            sequence,
+                            payload: SessionPayload::Rpc { message },
+                        })
+                        .map_err(|error| error.to_string())?,
+                        &self.token,
+                    )
+                    .map_err(|error| error.to_string())?;
+                let accepted: Value =
+                    serde_json::from_slice(&response).map_err(|error| error.to_string())?;
+                if accepted["accepted_sequence"] != sequence {
+                    return Err("live submission returned another sequence".into());
+                }
+                *sent = sequence;
+            }
+        }
         Ok(())
     }
 
     pub fn receive(&mut self) -> Result<Option<SessionPayload>, String> {
-        let Some(offset) = self.offset else {
+        if let ControllerDelivery::Live {
+            pid,
+            received,
+            pending,
+            ..
+        } = &mut self.delivery
+        {
+            if pending.is_empty() {
+                let batch = read_live_batch(
+                    &self.client,
+                    &self.endpoint,
+                    &self.token,
+                    pid,
+                    *received,
+                    200,
+                )?;
+                if batch.resync_required {
+                    return Err(
+                        "live ACP replay expired; explicit session recovery is required".into(),
+                    );
+                }
+                pending.extend(batch.frames);
+            }
+            return pending
+                .pop_front()
+                .map(|frame| {
+                    if frame.sequence != *received + 1 {
+                        return Err("live ACP delivery sequence gap".into());
+                    }
+                    *received = frame.sequence;
+                    Ok(frame.payload)
+                })
+                .transpose();
+        }
+        let ControllerDelivery::Mailbox { codec, offset } = &mut self.delivery else {
+            unreachable!()
+        };
+        let Some(cursor) = *offset else {
             thread::sleep(Duration::from_millis(20));
             return Ok(None);
         };
         let result = self
             .client
-            .stream_read_at(&self.endpoint.transcript, offset, true, 200, &self.token)
+            .stream_read_at(&self.endpoint.transcript, cursor, true, 200, &self.token)
             .map_err(|error| error.to_string())?;
-        self.offset = Some(result.next_offset);
+        *offset = Some(result.next_offset);
         if result.data.is_empty() {
             return Ok(None);
         }
-        self.codec.decode(&result.data)
+        codec.decode(&result.data)
     }
+}
+
+fn read_live_batch(
+    client: &NexusVfsClient,
+    endpoint: &SessionEndpoint,
+    token: &str,
+    pid: &str,
+    after_sequence: u64,
+    timeout_ms: u64,
+) -> Result<ReadSessionResponse, String> {
+    let response = client
+        .call(
+            "managed_agent.session_read_v1",
+            &serde_json::to_vec(&a2a::session_live::ReadSessionRequest {
+                session_id: pid.into(),
+                channel_id: endpoint.channel_id.clone(),
+                after_sequence,
+                timeout_ms,
+            })
+            .map_err(|error| error.to_string())?,
+            token,
+        )
+        .map_err(|error| error.to_string())?;
+    serde_json::from_slice(&response).map_err(|error| error.to_string())
 }
 
 fn open_session_request(cwd: &str, resume: Option<&str>) -> Value {
@@ -247,7 +387,14 @@ fn run_controller(
                     let _ = notifications.send(message);
                 }
             }
-            Some(SessionPayload::Closed { .. }) => break,
+            Some(SessionPayload::Closed { reason }) => {
+                if handshake.mode != Handshake::Manual && handshake.ready.is_some() {
+                    return Err(format!(
+                        "session closed during controller handshake: {reason}"
+                    ));
+                }
+                break;
+            }
             None => {}
         }
     }
@@ -255,10 +402,12 @@ fn run_controller(
 }
 
 impl Controller {
+    #[must_use]
     pub fn attach(client: &Arc<NexusVfsClient>, started: &Value, auth: &str) -> Self {
         Self::attach_session(client, started, auth, "/", None)
     }
 
+    #[must_use]
     pub fn attach_session(
         client: &Arc<NexusVfsClient>,
         started: &Value,
@@ -274,12 +423,14 @@ impl Controller {
         dead_code,
         reason = "shared fixture also serves ACP-only test binaries"
     )]
+    #[must_use]
     pub fn attach_native(client: &Arc<NexusVfsClient>, started: &Value, auth: &str) -> Self {
         Self::attach_selected(client, started, auth, "", None, Handshake::Native)
     }
 
     /// Subscribe without answering or cancelling native user interactions.
     #[allow(dead_code, reason = "used by native terminal measurement fixtures")]
+    #[must_use]
     pub fn observe_native(client: &Arc<NexusVfsClient>, started: &Value, auth: &str) -> Self {
         Self::attach_selected(client, started, auth, "", None, Handshake::NativeObserver)
     }
@@ -289,6 +440,7 @@ impl Controller {
         dead_code,
         reason = "native dual-input PTYs drive the raw ACP protocol"
     )]
+    #[must_use]
     pub fn attach_raw(client: &Arc<NexusVfsClient>, started: &Value, auth: &str) -> Self {
         Self::attach_selected(client, started, auth, "", None, Handshake::Manual)
     }
@@ -375,7 +527,7 @@ impl Controller {
     pub fn request(&self, method: &str, params: Value) -> Value {
         self.request_async(method, params)
             .recv_timeout(Duration::from_secs(30))
-            .expect("controller RPC response")
+            .unwrap_or_else(|error| panic!("controller RPC {method}: {error}"))
     }
 
     pub fn request_async(&self, method: &str, params: Value) -> mpsc::Receiver<Value> {

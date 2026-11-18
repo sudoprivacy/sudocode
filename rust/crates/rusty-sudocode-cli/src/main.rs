@@ -3589,12 +3589,9 @@ fn run_repl_iocraft_dispatch(
     // session; the choice waits in `pending_settings` until the turn ends.
     let mut mid_turn_selection: Option<SlashSelectionHandler> = None;
     let pending_settings = cli::turn_settings::SharedPendingSettings::default();
-    // Filled by the runner when each turn starts, while it holds the session.
-    let settings_view = cli::turn_settings::SharedSettingsView::default();
-    cli_shared
-        .lock()
-        .expect("LiveCli mutex poisoned")
-        .turn_settings_view = Some(Arc::clone(&settings_view));
+    // The engine reserves the next idle boundary; neither frontend owns a
+    // second scheduling queue or can start work around this reservation.
+    let mut next_turn_lease: Option<engine_core::LifecycleGuard> = None;
 
     loop {
         let Ok(event) = coord_rx.recv() else {
@@ -3671,6 +3668,7 @@ fn run_repl_iocraft_dispatch(
                             engine_events::InputView {
                                 id: item.id,
                                 display: item.display.clone(),
+                                pasted: item.pasted.clone(),
                                 source: item.source,
                             },
                             item.delivery,
@@ -3696,7 +3694,7 @@ fn run_repl_iocraft_dispatch(
                 let delivery = msg.delivery;
                 let text =
                     runtime::agent_mailbox::compose_next_turn_from_envelopes(&[msg], peer_verified);
-                match inputs.submit(text.clone(), text, source, delivery) {
+                match inputs.submit(text.clone(), text, Vec::new(), source, delivery) {
                     Ok(id) => {
                         peer_receipts.insert(id, ack);
                     }
@@ -3729,6 +3727,7 @@ fn run_repl_iocraft_dispatch(
                     if pending_slash_selection.take().is_some()
                         | mid_turn_selection.take().is_some()
                     {
+                        selection_lease = None;
                         repl_output.println(&format!(
                             "{DIM}(picker closed: the turn asked a question){RESET}"
                         ));
@@ -3755,6 +3754,7 @@ fn run_repl_iocraft_dispatch(
                     }
                 }
                 repl_ui::InputEvent::Cancel => {
+                    mid_turn_selection = None;
                     pending_slash_selection = None;
                     selection_lease = None;
                     cancel_pending_question_answer(&pending_question_answer);
@@ -3807,7 +3807,7 @@ fn run_repl_iocraft_dispatch(
                         _ => unreachable!(),
                     };
                     let human = |text: String| {
-                        input_queue::QueuedInput::human(text, display.clone())
+                        input_queue::QueuedInput::<()>::human(text, display.clone())
                             .with_pasted(pasted.clone())
                     };
                     // `!<cmd>` bash mode: run it here, no model turn. The
@@ -3839,7 +3839,7 @@ fn run_repl_iocraft_dispatch(
                     // turn. Keep the input/control dispatcher nonblocking.
                     let trimmed = text.trim();
                     let parsed = SlashCommand::parse(trimmed);
-                    let is_running = coord.lock().unwrap().is_running();
+                    let is_running = input_state.running;
                     // A command's report follows its own `❯` line in
                     // scrollback, as a prompt's turn does. Text that is not a
                     // command (`Ok(None)`) runs as a prompt and is echoed there.
@@ -3852,16 +3852,28 @@ fn run_repl_iocraft_dispatch(
                         repl_ui_cmd.open_tasks();
                         continue;
                     }
+                    if matches!(&parsed, Ok(Some(SlashCommand::Help))) {
+                        repl_output.println(&render_repl_help());
+                        continue;
+                    }
                     if let (true, Ok(Some(command))) = (is_running, &parsed) {
                         match slash_command_turn_policy(command) {
                             TurnPolicy::Now => {}
                             TurnPolicy::NextTurn => {
+                                if next_turn_lease.is_none() {
+                                    match inputs.requests.reserve_lifecycle(&commands) {
+                                        Ok(lease) => next_turn_lease = Some(lease),
+                                        Err(error) => {
+                                            repl_output.println(&error);
+                                            continue;
+                                        }
+                                    }
+                                }
                                 mid_turn_selection = cli::turn_settings::handle_during_turn(
                                     command,
-                                    &settings_view
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                        .clone(),
+                                    &cli::turn_settings::SettingsView::from_display(
+                                        &session_display,
+                                    ),
                                     &pending_settings,
                                     &repl_ui_cmd,
                                     &repl_output,
@@ -4034,14 +4046,24 @@ fn run_repl_iocraft_dispatch(
                         repl_output.println("Next-turn queue is disabled; use Enter to steer or /config set queue on while idle.");
                         continue;
                     }
-                    if let Err(error) =
-                        inputs.submit(text, display, engine_events::InputSource::Human, delivery)
-                    {
+                    if let Err(error) = inputs.submit(
+                        text,
+                        display,
+                        pasted,
+                        engine_events::InputSource::Human,
+                        delivery,
+                    ) {
                         repl_output.println(&error);
                     }
                 }
                 repl_ui::InputEvent::QuestionAnswer { question_id, text } => {
                     if let Some(handler) = question_id
+                        .is_none()
+                        .then(|| mid_turn_selection.take())
+                        .flatten()
+                    {
+                        mid_turn_selection = (handler.0)(&text, &cli_shared, &repl_output);
+                    } else if let Some(handler) = question_id
                         .is_none()
                         .then(|| pending_slash_selection.take())
                         .flatten()
@@ -4080,6 +4102,26 @@ fn run_repl_iocraft_dispatch(
                 }
             },
         }
+        if next_turn_lease.is_some() && !input_state.running && mid_turn_selection.is_none() {
+            if let Some(runner) = runner_handle.take() {
+                let _ = runner.join();
+            }
+            pending_slash_selection = cli::turn_settings::apply_pending(
+                &pending_settings,
+                &cli_shared,
+                &repl_ui_cmd,
+                &repl_output,
+            );
+            session_display = cli_shared
+                .lock()
+                .expect("LiveCli mutex poisoned")
+                .lifecycle
+                .display_snapshot();
+            // A follow-up effort picker retains the same engine reservation.
+            selection_lease = next_turn_lease
+                .take()
+                .filter(|_| pending_slash_selection.is_some());
+        }
     }
 
     // Refuse inputs that never ran, then finish cursor commits and release
@@ -4088,6 +4130,7 @@ fn run_repl_iocraft_dispatch(
     drop(coord_rx);
     peer_receipts.clear();
     drop(selection_lease);
+    drop(next_turn_lease);
     let _ = mailbox_receiver.join();
 
     // Persist the session before shutting down the REPL — the UI thread may
@@ -4261,9 +4304,6 @@ struct LiveCli {
     iocraft_output: Option<repl_ui::OutputSender>,
     /// What the iocraft REPL's Tab offers for slash-command arguments.
     completions: Option<Arc<Mutex<commands::CompletionContext>>>,
-    /// Where each turn leaves the settings the iocraft REPL's pickers show
-    /// while it runs. `Some` ⇔ the iocraft REPL is active.
-    turn_settings_view: Option<cli::turn_settings::SharedSettingsView>,
 }
 
 fn run_acp_server(
@@ -4641,7 +4681,6 @@ impl LiveCli {
             is_repl: false,
             iocraft_output: None,
             completions: None,
-            turn_settings_view: None,
         }
     }
 
@@ -4791,7 +4830,7 @@ impl LiveCli {
             self.engine_handle.commands.send(EngineCommand::Prompt {
                 blocks,
                 context: None,
-                shown: Vec::new(),
+                shown: shown.iter().map(engine_events::InputView::echo).collect(),
             })?;
         }
 
@@ -5134,7 +5173,6 @@ impl LiveCli {
         let Some(shared) = &self.completions else {
             return;
         };
-        let active = self.lifecycle.session_handle().id;
         // Evaluated on the input thread when Tab is pressed, so it must stay
         // cheap: ids only, never the full listing, which parses every
         // transcript and classifies the workspace with git and tmux.
@@ -5268,7 +5306,7 @@ impl LiveCli {
                 output: Some(output),
                 ui: Some(ui),
                 is_rendered: true,
-                shown,
+                shown: &[],
             },
             &mut permission_prompter,
             &mut question_prompter,

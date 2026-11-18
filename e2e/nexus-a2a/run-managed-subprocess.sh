@@ -65,6 +65,10 @@ authon_wait_log 'Static topology applied' 45
 authon_stop
 FRONTDOOR_ID=managed-process-front-door
 FRONTDOOR_BUNDLE="$(authon_mint "$FRONTDOOR_ID")"
+# Admission authenticates the controller; normal CLI A2A needs its own
+# separately minted identity on both sides of the performance comparison.
+export NEXUS_A2A_NATIVE_CERT_DIR
+NEXUS_A2A_NATIVE_CERT_DIR="$(authon_mint managed-measurement-worker)"
 authon_boot
 authon_wait_log "Zone '$AUTHON_ZONE' registered" 45
 authon_wait_log 'VFS data plane ready' 45
@@ -80,6 +84,13 @@ done
 [ -n "$allowed" ] || { tail -40 "$AUTHON_DATA_DIR/daemon.log" >&2; exit 1; }
 SESSION_BUNDLE="$(mint_session_bundle "$ENDPOINT" "$(shell_path "$FRONTDOOR_BUNDLE")" \
   operator "$AUTHON_DATA_DIR/session-bundle")"
+
+echo '== peer mail waits past ACP traffic without losing its durable acknowledgement =='
+NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$SESSION_BUNDLE" \
+  cargo_in_workspace test "${MANIFEST[@]}" --locked -q -p runtime --test mailbox_nexus_live \
+  peer_control::live_peer_poll_waits_past_control_frames_and_preserves_acknowledgement \
+  -- --ignored --exact --nocapture | tee "$AUTHON_DATA_DIR/peer-control.log"
+grep -F 'test result: ok. 1 passed; 0 failed;' "$AUTHON_DATA_DIR/peer-control.log" >/dev/null
 
 echo "== independent scode: file tools, cancel, exit and ACP recovery =="
 NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$SESSION_BUNDLE" \
@@ -114,7 +125,7 @@ NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$SESSION_BUNDLE" \
   cargo_in_workspace test "${MANIFEST[@]}" --locked -q -p rusty-sudocode-cli --test pty_managed_native \
   -- --ignored --skip native_host_fixture --test-threads=1 --nocapture \
   | tee "$AUTHON_DATA_DIR/managed-dual-input.log"
-grep -F 'test result: ok. 12 passed; 0 failed;' "$AUTHON_DATA_DIR/managed-dual-input.log" >/dev/null
+grep -F 'test result: ok. 13 passed; 0 failed;' "$AUTHON_DATA_DIR/managed-dual-input.log" >/dev/null
 echo 'MANAGED DUAL INPUT E2E OK'
 
 # Additional migration acceptance. This does not replace the fixed-baseline

@@ -253,6 +253,13 @@ fn snapshot_runtime_status(
 }
 
 impl EventSink {
+    pub(crate) fn replay_interaction(&self, event: EngineEvent) {
+        if !self.control.replay(&event) {
+            if let Ok(route) = self.route() {
+                let _ = route.send(event);
+            }
+        }
+    }
     pub(crate) fn new(
         tx: &Arc<std::sync::mpsc::Sender<EngineEvent>>,
         completions: Arc<CompletionState>,

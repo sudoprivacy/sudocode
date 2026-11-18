@@ -1,7 +1,6 @@
 //! Optional observation of the existing pump. The primary renderer keeps its
 //! direct receiver. Output is copied only while a second frontend subscribes.
 
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
@@ -19,9 +18,6 @@ struct State {
     attached: bool,
     closed: bool,
     listener: Option<Listener>,
-    // A read-only projection of unresolved interaction events. Answers still
-    // belong exclusively to the engine request table. No transcript replay.
-    interactions: BTreeMap<crate::RequestId, EngineEvent>,
 }
 
 struct Listener {
@@ -51,21 +47,27 @@ impl ControlObserver {
         Ok((receiver, completion))
     }
 
-    pub(crate) fn observe_output(&self, enabled: bool) {
+    pub(crate) fn observe_output(&self, enabled: bool) -> bool {
+        let previous = self.output.swap(enabled, Ordering::AcqRel);
+        enabled && !previous
+    }
+
+    /// A native terminal keeps its original interaction. Only its management
+    /// observer needs a replay; a retired observer never redirects it to CLI.
+    pub(crate) fn replay(&self, event: &EngineEvent) -> bool {
         let state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let previously = self.output.swap(enabled, Ordering::AcqRel);
-        if enabled && !previously {
-            // Share the event publication lock: attach cannot miss a request
-            // between this snapshot and subsequent live events.
+        if !state.attached {
+            return false;
+        }
+        if self.output.load(Ordering::Acquire) {
             if let Some(listener) = &state.listener {
-                for event in state.interactions.values() {
-                    let _ = listener.events.send(event.clone());
-                }
+                let _ = listener.events.send(event.clone());
             }
         }
+        true
     }
 
     /// No lock or output clone when no management observer is attached.
@@ -95,15 +97,6 @@ impl ControlObserver {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match event {
-            EngineEvent::PermissionRequest { id, .. } | EngineEvent::QuestionRequest { id, .. } => {
-                state.interactions.insert(*id, event.clone());
-            }
-            EngineEvent::InteractionResolved { id } => {
-                state.interactions.remove(id);
-            }
-            _ => {}
-        }
         if interaction && !self.output.load(Ordering::Acquire) {
             return;
         }
@@ -130,7 +123,6 @@ impl Drop for RunningControl {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.closed = true;
-        state.interactions.clear();
         self.0.active.store(false, Ordering::Release);
         if let Some(listener) = state.listener.take() {
             if !std::thread::panicking() {

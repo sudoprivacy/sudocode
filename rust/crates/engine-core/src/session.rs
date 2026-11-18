@@ -69,6 +69,14 @@ use crate::subagent_completion::{CompletionState, EventSink};
 /// The driver never inspects engine internals — it only calls these methods and
 /// forwards the results as [`EngineEvent`]s.
 pub trait EngineDelegate: Send + Sync + 'static {
+    fn history_page(
+        &self,
+        _session_id: &str,
+        _offset: usize,
+        _revision: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        Err("this engine has no persisted conversation reader".into())
+    }
     /// Bind out-of-turn lifecycle changes to this pump's existing event route.
     fn attach_lifecycle(&self, _events: crate::LifecycleEvents) {}
 
@@ -276,7 +284,11 @@ impl EngineHandle {
     /// Subscribe the optional observer to output on the same ordered route.
     /// The primary renderer's receiver and execution path remain direct.
     pub fn observe_output(&self, enabled: bool) {
-        self.control.observe_output(enabled);
+        if self.control.observe_output(enabled) {
+            let _ = self
+                .commands
+                .send(EngineCommand::ReplayInteractions { request_id: None });
+        }
     }
 
     /// Attach one management consumer to this running pump. It receives state
@@ -397,9 +409,29 @@ struct PendingRequest {
     // An answered user request retains input ownership until its lease ends.
     answer: Option<PendingAnswer>,
     input_reason: Option<InputReason>,
+    event: EngineEvent,
 }
 
 impl RequestTable {
+    fn replay(&self, sink: &EventSink) -> Vec<RequestId> {
+        let state = self
+            .requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut pending: Vec<_> = state
+            .pending
+            .iter()
+            .filter(|(_, request)| request.answer.is_some() && request.input_reason.is_some())
+            .collect();
+        pending.sort_unstable_by_key(|(id, _)| **id);
+        pending
+            .into_iter()
+            .map(|(id, request)| {
+                sink.replay_interaction(request.event.clone());
+                *id
+            })
+            .collect()
+    }
     fn alloc(&self) -> RequestId {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
@@ -516,8 +548,10 @@ async fn drive(
         flush_prompt_history(delegate.as_ref(), &evt_tx);
         let tasks = delegate.background_tasks().unwrap_or_default();
         match cmd {
-            EngineCommand::RuntimeStatus { request_id } => {
-                handle_runtime_status(request_id, &tasks, &evt_tx);
+            command @ (EngineCommand::HistoryPage { .. }
+            | EngineCommand::ReplayInteractions { .. }
+            | EngineCommand::RuntimeStatus { .. }) => {
+                read_session(command, &delegate, None, &tasks, &evt_tx);
             }
             EngineCommand::Input { id, action } => {
                 handle_input(delegate.as_ref(), id, action, &evt_tx);
@@ -531,19 +565,9 @@ async fn drive(
                 agent_id,
             } => handle_subagent_cancel(request_id, &agent_id, &evt_tx),
             command @ (EngineCommand::Prompt { .. } | EngineCommand::Management { .. }) => {
-                let (input, context) = TurnInput::from_command(command);
-                if let Err(message) = evt_tx.completions.begin(context.as_ref()) {
-                    // Admission failed before the turn began; do not mutate the
-                    // previous completion transaction.
-                    let _ = evt_tx.reject_prompt(
-                        message,
-                        input.inputs.iter().map(|input| input.id).collect(),
-                    );
+                let Some(input) = admit_turn(command, delegate.as_ref(), &evt_tx) else {
                     continue;
-                }
-                if let Some(context) = &context {
-                    delegate.set_trace_id(&context.trace_id);
-                }
+                };
                 if let Some(reason) = run_one_turn(
                     &delegate,
                     input,
@@ -594,9 +618,7 @@ async fn drive(
             // Cancellation also reaches a lifecycle operation, such as manual
             // compaction, that holds the session's shared abort signal.
             EngineCommand::Cancel => {
-                if let Some(state) = evt_tx.inputs.cancel() {
-                    let _ = evt_tx.send(EngineEvent::InputState(state));
-                }
+                cancel_input_queue(&evt_tx);
                 delegate.abort_signal().abort();
             }
             EngineCommand::PermissionAnswer { .. }
@@ -609,6 +631,30 @@ async fn drive(
         }
     }
     finish_engine_session(delegate.as_ref(), &evt_tx, shutdown);
+}
+
+fn admit_turn(
+    command: EngineCommand,
+    delegate: &dyn EngineDelegate,
+    sink: &EventSink,
+) -> Option<TurnInput> {
+    let (input, context) = TurnInput::from_command(command);
+    if let Err(message) = sink.completions.begin(context.as_ref()) {
+        // Admission precedes the turn and leaves the previous transaction intact.
+        let _ = sink.reject_prompt(message, input.inputs.iter().map(|input| input.id).collect());
+        return None;
+    }
+    if let Some(context) = &context {
+        delegate.set_trace_id(&context.trace_id);
+    }
+    Some(input)
+}
+
+#[inline]
+fn cancel_input_queue(sink: &EventSink) {
+    if let Some(state) = sink.inputs.cancel() {
+        let _ = sink.send(EngineEvent::InputState(state));
+    }
 }
 
 fn flush_prompt_history(delegate: &dyn EngineDelegate, sink: &EventSink) {
@@ -670,6 +716,30 @@ fn handle_completion(id: Option<u64>, action: engine_events::CompletionAction, s
     }
 }
 
+fn read_session(
+    command: EngineCommand,
+    delegate: &Arc<dyn EngineDelegate>,
+    table: Option<&RequestTable>,
+    tasks: &runtime::background_tasks::BackgroundTasks,
+    sink: &EventSink,
+) {
+    match command {
+        EngineCommand::HistoryPage {
+            request_id,
+            session_id,
+            offset,
+            revision,
+        } => history_page(delegate, request_id, session_id, offset, revision, sink),
+        EngineCommand::ReplayInteractions { request_id } => {
+            replay_interactions(request_id, table, sink);
+        }
+        EngineCommand::RuntimeStatus { request_id } => {
+            handle_runtime_status(request_id, tasks, sink);
+        }
+        _ => unreachable!("only read commands enter the shared query route"),
+    }
+}
+
 fn handle_runtime_status(
     id: u64,
     tasks: &runtime::background_tasks::BackgroundTasks,
@@ -678,6 +748,32 @@ fn handle_runtime_status(
     let result =
         serde_json::to_value(sink.runtime_status(tasks)).map_err(|error| error.to_string());
     let _ = sink.send(EngineEvent::CommandResult { id, result });
+}
+
+fn replay_interactions(id: Option<u64>, table: Option<&RequestTable>, sink: &EventSink) {
+    let pending = table.map_or_else(Vec::new, |table| table.replay(sink));
+    if let Some(id) = id {
+        let _ = sink.send(EngineEvent::CommandResult {
+            id,
+            result: Ok(serde_json::json!({"pending":pending})),
+        });
+    }
+}
+
+fn history_page(
+    delegate: &Arc<dyn EngineDelegate>,
+    id: u64,
+    session_id: String,
+    offset: usize,
+    revision: Option<String>,
+    sink: &EventSink,
+) {
+    let delegate = Arc::clone(delegate);
+    let sink = sink.clone();
+    tokio::task::spawn_blocking(move || {
+        let result = delegate.history_page(&session_id, offset, revision.as_deref());
+        let _ = sink.send(EngineEvent::CommandResult { id, result });
+    });
 }
 
 fn handle_subagent_cancel(id: u64, agent_id: &str, sink: &EventSink) {
@@ -847,7 +943,7 @@ fn report_turn_worker_result(
 
 fn spawn_turn_worker(
     delegate: &Arc<dyn EngineDelegate>,
-    input: TurnInput,
+    mut input: TurnInput,
     evt_tx: &EventSink,
     table: &RequestTable,
     subagents: &SubagentRelay,
@@ -967,7 +1063,7 @@ async fn run_one_turn(
                     }
                 }
                 Some(EngineCommand::BackgroundTask { action }) => handle_background_task(action, tasks, evt_tx),
-                Some(EngineCommand::RuntimeStatus { request_id }) => handle_runtime_status(request_id, tasks, evt_tx),
+                Some(command @ (EngineCommand::HistoryPage { .. } | EngineCommand::ReplayInteractions { .. } | EngineCommand::RuntimeStatus { .. })) => read_session(command, delegate, Some(&table), tasks, evt_tx),
                 Some(EngineCommand::Completion { id, action }) => handle_completion(id, action, evt_tx),
                 Some(EngineCommand::CancelSubagent { request_id, agent_id }) => handle_subagent_cancel(request_id, &agent_id, evt_tx),
                 // Both paths abort and reap; only explicit Close persists.
@@ -984,9 +1080,7 @@ async fn run_one_turn(
                 // Cancel aborts the in-flight turn; it then
                 // finishes (cancelled) and we fall through to the `result` arm.
                 Some(EngineCommand::Cancel) => {
-                    if let Some(state) = evt_tx.inputs.cancel() {
-                        let _ = evt_tx.send(EngineEvent::InputState(state));
-                    }
+                    cancel_input_queue(evt_tx);
                     abort.abort();
                     table.cancel_all(evt_tx);
                 }
@@ -1104,7 +1198,7 @@ async fn run_direct_tool(
                 }
                 Some(EngineCommand::DirectTool { request_id, .. }) => refuse_busy(request_id, evt_tx),
                 Some(EngineCommand::BackgroundTask { action }) => handle_background_task(action, tasks, evt_tx),
-                Some(EngineCommand::RuntimeStatus { request_id }) => handle_runtime_status(request_id, tasks, evt_tx),
+                Some(command @ (EngineCommand::HistoryPage { .. } | EngineCommand::ReplayInteractions { .. } | EngineCommand::RuntimeStatus { .. })) => read_session(command, delegate, Some(&table), tasks, evt_tx),
                 Some(EngineCommand::Completion { id, action }) => handle_completion(id, action, evt_tx),
                 Some(EngineCommand::CancelSubagent { request_id, agent_id }) => handle_subagent_cancel(request_id, &agent_id, evt_tx),
                 command @ (Some(EngineCommand::Close) | None) => {
@@ -1117,9 +1211,7 @@ async fn run_direct_tool(
                     table.cancel_all(evt_tx);
                 }
                 Some(EngineCommand::Cancel) => {
-                    if let Some(state) = evt_tx.inputs.cancel() {
-                        let _ = evt_tx.send(EngineEvent::InputState(state));
-                    }
+                    cancel_input_queue(evt_tx);
                     abort.abort();
                     table.cancel_all(evt_tx);
                 }
@@ -1542,6 +1634,7 @@ impl RequestTable {
         // Admission, cancellation and lifecycle publication share this lock.
         // A queued prompt cannot publish AwaitingInput after cancellation.
         if !requests.cancelled {
+            let event = event(id);
             let input_reason = match &answer {
                 PendingAnswer::HostContext(_) => None,
                 PendingAnswer::Permission(_) => Some(InputReason::Permission),
@@ -1552,12 +1645,13 @@ impl RequestTable {
                 PendingRequest {
                     answer: Some(answer),
                     input_reason,
+                    event: event.clone(),
                 },
             );
             if let Some(reason) = input_reason {
                 let _ = tx.send(EngineEvent::State(EngineState::AwaitingInput(reason)));
             }
-            let _ = tx.send(event(id));
+            let _ = tx.send(event);
         }
         RequestLease {
             table: self.clone(),

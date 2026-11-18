@@ -16,14 +16,17 @@ struct ControlObservation {
 }
 
 impl ControlObservation {
-    fn start(client: std::sync::Arc<nexus_vfs_client::NexusVfsClient>, ready: PathBuf) -> Self {
+    fn start(
+        client: std::sync::Arc<nexus_vfs_client::NexusVfsClient>,
+        agent: String,
+        ready: PathBuf,
+    ) -> Self {
         use std::sync::{atomic::Ordering, Arc};
         use std::time::Duration;
         let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop = Arc::clone(&stopped);
         let worker = std::thread::spawn(move || {
-            let started =
-                session_controller::wait_native_session(&client, "managed-measurement-worker");
+            let started = session_controller::wait_native_session(&client, &agent);
             let controller = session_controller::Controller::observe_native(&client, &started, "");
             let snapshot = controller.request(
                 "_sudocode/session/input",
@@ -32,6 +35,7 @@ impl ControlObservation {
             assert!(snapshot["result"]["state"].is_object(), "{snapshot}");
             std::fs::write(ready, controller.session_id()).unwrap();
             let mut counts = std::collections::BTreeMap::<String, u64>::new();
+            let mut closing = None;
             loop {
                 match controller.next_notification(Duration::from_millis(100)) {
                     Ok(message) => {
@@ -45,12 +49,17 @@ impl ControlObservation {
                         *counts.entry(key).or_default() += 1;
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                        if stop.load(Ordering::Acquire) =>
-                    {
-                        break
-                    }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                if stop.load(Ordering::Acquire) {
+                    // The terminal's OS exit is not the control reader's EOF.
+                    // Drain through its actual closure, using the controller's
+                    // existing teardown budget, before checking observations.
+                    let started = closing.get_or_insert_with(std::time::Instant::now);
+                    assert!(
+                        started.elapsed() < Duration::from_secs(30),
+                        "ACP observation did not drain before the teardown deadline"
+                    );
                 }
             }
             controller.wait_closed();
@@ -104,7 +113,12 @@ fn managed_measurement(env: &TestEnv, config: &mut Value) -> Option<ManagedMeasu
         &credential.agent,
         std::path::Path::new(&bundle),
     );
-    node_home::pin_agent_name(env.workspace_root(), "managed-measurement-worker");
+    let native_bundle = std::env::var("NEXUS_A2A_NATIVE_CERT_DIR")
+        .expect("managed measurements require a separate native agent credential");
+    let native = runtime::nexus_mailbox::AgentCredential::load(&native_bundle).unwrap();
+    assert_ne!(native.agent, credential.agent);
+    home.install_credential(&native.agent, std::path::Path::new(&native_bundle));
+    node_home::pin_agent_name(env.workspace_root(), &native.agent);
     if mode != "direct" {
         let mut args = vec![
             json!("managed"),
@@ -138,7 +152,7 @@ fn managed_measurement(env: &TestEnv, config: &mut Value) -> Option<ManagedMeasu
         }
         .connect()
         .unwrap();
-        ControlObservation::start(client, ready)
+        ControlObservation::start(client, native.agent, ready)
     });
     Some(ManagedMeasurement {
         _home: home,

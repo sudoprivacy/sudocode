@@ -11,13 +11,12 @@ table{border-collapse:collapse;width:100%;margin:20px 0}th,td{padding:10px;borde
 .diagram{display:block;width:100%;height:auto;margin:24px 0}pre{overflow:auto;padding:16px;background:#f6f8fa}
 </style>
 <h1>Managed native CLI: startup and ownership</h1>
-<p class="status"><strong>Implementation in progress, 2026-11-09; not qualified.</strong>
-The two-process prototype works in targeted native CLI/ACP journeys, but fails
-the existing memory regression gate with a release CLI and release daemon.
-The recommended revision admits and runs the native CLI in the same
-shell-created process. It removes the resident launcher and retains the common
-managed-session contract. It does not promise independent OS-process supervision
-or performance parity before measurement. ACP-only hosting remains available.</p>
+<p class="status"><strong>Implementation in progress, 2026-11-17; not qualified.</strong>
+The native CLI now obtains managed admission and runs in the same shell-created
+process, with no resident launcher. Functional journeys exercise both native
+and ACP input through one engine. Active ACP measurements still exceed the
+cancellation and CPU budgets, so this implementation is not ready to merge or
+install. ACP-only hosting remains available.</p>
 
 <h2>Separate placement, resources and presentation</h2>
 <table>
@@ -28,13 +27,14 @@ or performance parity before measurement. ACP-only hosting remains available.</p
 <tr><td>Interactive control</td><td>One engine session</td><td>Two input surfaces, one engine-owned queue, one turn loop and one persistence owner. Both surfaces attach to the same session.</td></tr>
 </table>
 
-<h2>Verified starting point</h2>
-<p>The prototype is in the scode working tree based on
-<code>d9bdc67658c6f12aa320f0e64f672a8fe16aceef</code>, with Nexus draft
-<code>7317d9a810d9a347227c6e172c6a50eb26a83213</code>.
+<h2>Development source and shared boundaries</h2>
+<p>The current scode checkout is based on
+<code>dedac6656a3cb89230c533c310d4321cc6082d63</code>, with additional local
+adaptations. Nexus draft <a href="https://github.com/nexi-lab/nexus-vfs/pull/512">#512</a>
+is at <code>bc25434b441ec266a265c1c8d79270d4a98fff40</code>.
 These are development sources, not a merged product. Scode's published
-dependency pin remains <code>v0.8.29-rc.5</code>; local validation uses a private
-unified Nexus patch. Reading newer Nexus source does not update that pin.</p>
+dependency pin is <code>v0.8.29-rc.8</code>; local validation uses a private
+unified Nexus patch. A published unified dependency is still required.</p>
 <ul>
 <li><code>SessionEngine::build</code>, <code>open_persisted</code> and
 <code>for_host</code> share engine state initialization. Their remaining runtime
@@ -51,11 +51,11 @@ policy. It does not automatically inherit the cohost's filesystem or model mount
 implementation sets its abort signal and calls <code>SessionRegistry::cancel_all</code>.
 It does not forcibly kill or synchronously join a worker thread. A successful
 session cancellation retires the registry instance; it is not proof that its
-host has exited. The two-process prototype adds an independent child's
-kill/wait capability, beyond that common session contract.</li>
+host has exited. The retired two-process prototype additionally owned an independent child's
+kill/wait capability; the current native host does not claim that OS authority.</li>
 </ul>
 
-<h2>Recommended revision: one terminal process</h2>
+<h2>Implemented placement: one terminal process</h2>
 <p>The terminal still starts <code>scode managed</code>. That process parses
 native options once, completes ordinary startup preparation, obtains managed
 admission, and continues into the existing CLI entry. It does not spawn another
@@ -152,9 +152,9 @@ the repository's published, unified Nexus pin.</p>
 <tr><td>Cohost thread</td><td>Retire the instance, reject further control and request cancellation/close</td><td>No independent thread kill. The worker cooperates with stop and cleanup.</td></tr>
 <tr><td>Daemon-owned ACP subprocess</td><td>Same session operations</td><td>The daemon owns the actual Child handle and can kill/wait it.</td></tr>
 <tr><td>Recommended terminal-owned CLI</td><td>Same session operations, then normal native terminal cleanup</td><td>The shell owns the process and exit status. No daemon-attested PID, kill-by-client-PID or fabricated wait receipt.</td></tr>
-<tr><td>Current two-process prototype</td><td>Same session operations</td><td>The terminal launcher owns its child, allows a bounded graceful stop and then kills/waits it. This stronger capability costs a resident supervisor.</td></tr>
+<tr><td>Retired two-process prototype</td><td>Same session operations</td><td>The terminal launcher owns its child, allows a bounded graceful stop and then kills/waits it. This stronger capability costs a resident supervisor.</td></tr>
 </table>
-<p>The revised local-host protocol must distinguish <em>session closed</em>
+<p>The local-host protocol distinguishes <em>session closed</em>
 from an observed <em>process exited</em>. Reuse the existing session closure
 contract for terminal-owned hosts; reserve <code>ProcessExit</code> for an
 actual OS wait result. Control EOF means the connection is lost. It cannot
@@ -248,7 +248,7 @@ native terminal/ACP journeys also passed against a real model endpoint using
 the CI release daemon. Prototype Nexus platform CI passed; these results do not qualify the new
 single-process source. Full scode acceptance
 and performance qualification remain pending.</p>
-<h2>Measured prototype cost and remaining evidence</h2>
+<h2>Historical two-process measurements</h2>
 <p>The release CLI plus CI release daemon comparison confirms the memory
 regression; it is not explained by a debug daemon. The same short-turn
 completion phase has the following component medians across seven comparison
@@ -279,26 +279,98 @@ independent ACP recovery journey pass with the corrected controller; strict
 Clippy passes for the affected runtime, CLI and benchmark crates. This repairs
 the measurement prerequisite; the revised single-process implementation still
 needs its own full validation.</p>
-<p>Deleting the resident launcher should remove its allocation/image overhead,
-but this is a design prediction, not a new performance result. The remaining
-control thread, runtime and connection cost must still be measured. An active
-ACP client also requires event encoding and delivery. Do not infer zero cost
-from unchanged terminal I/O. Development still requires a private unified
-Nexus patch; production requires a published unified tag.</p>
+<p>The resident launcher has since been removed. Its historical measurements
+do not qualify the current control thread, runtime and connection. An active
+ACP client still requires event encoding and delivery; the newer measurements
+below retain that cost. Development uses a private unified Nexus patch;
+production requires a published unified tag.</p>
 
 <h2>Current implementation status</h2>
 <table>
-<tr><th>Layer</th><th>Implemented locally</th><th>Validation</th></tr>
-<tr><td>Nexus host transport</td><td>Generic one-use local host offer and registered grant. Removed child bootstrap, terminal supervisor and synthetic OS exit receipts. Daemon-owned children keep real kill/wait.</td><td>Draft source above passed all 44 reported CI checks, including the original release-size budgets. Companion qualification is still required before landing.</td></tr>
-<tr><td>scode entry</td><td>Resolve managed arguments once, then use ordinary setup, admission, engine attachment and native rendering in the same process.</td><td>The single-process implementation passed authenticated mock and configured live-provider journeys, including retained conversation recovery and actual file reads.</td></tr>
-<tr><td>Shared interaction</td><td>Twelve dual-input journeys use authenticated ManagedAgentService admission and the shared framed controller. Native lifecycle tests inspect one process; a stopped external reader exercises terminal input, output and resize through actual retention expiry.</td><td>The original ten interaction and three lifecycle/retention journeys passed. Two new input-subscription/projection regressions and their product changes await validation.</td></tr>
-<tr><td>Performance and release</td><td>Existing paired passive/active ACP matrices and fixed-baseline budgets retained. Active measurements explicitly subscribe to input delivery.</td><td>Passive core, stress and browser comparisons passed. Active cancellation latency and daemon CPU still fail; corrected browser observation passed a focused journey, not its full matrix. No merge, published pin or installation change.</td></tr>
+<tr><th>Layer</th><th>Implemented locally</th><th>Validation and remaining work</th></tr>
+<tr><td>Nexus host transport</td><td>Generic one-use local host offer and registered grant. Child bootstrap, terminal supervisor and synthetic OS exit receipts removed. Daemon-owned children retain real kill/wait.</td><td>All 30 CI checks pass on the Nexus revision above. The PR remains draft pending companion qualification.</td></tr>
+<tr><td>scode entry and interaction</td><td>Normal startup and rendering in one process. One engine queue serves terminal and ACP, with request-ID answer arbitration, queued model changes and truthful joined teardown.</td><td>All 19 current real-daemon cases pass: one peer-control regression, one subprocess recovery, one remote-host workflow, three native lifecycle/retention cases and thirteen dual-input PTYs. Earlier source also passed live-provider journeys; full current live and canonical acceptance remain required.</td></tr>
+<tr><td>Peer receiver</td><td>Filtered ACP records stay within the original peer polling deadline. Real peer mail returns immediately; durable acknowledgement and lease semantics are unchanged.</td><td>Real authenticated daemon regression fails on the old implementation and passes with the correction. The same case is part of the managed-subprocess CI harness.</td></tr>
+<tr><td>Measurement fixtures</td><td>Direct and managed cases receive distinct, valid native/controller identities. The ACP observer drains through actual reader EOF after terminal exit.</td><td>Same-binary controls demonstrate both fixture corrections. Real browser link, drag, input, resize and idle assertions pass in the focused probe.</td></tr>
+<tr><td>Performance and release</td><td>Paired passive/active ACP matrices and fixed-baseline budgets retained. Daemon CPU remains included.</td><td>Current focused release probe still fails active cancellation and CPU parity. Full matrices, published dependency, signed acceptance, scode CI, merge and installation remain outstanding.</td></tr>
 </table>
 <p>Input notifications follow the connection's explicit extension opt-in.
-Internal prompt completion continues to follow every engine projection; only
-unchanged wire snapshots are omitted, using the existing watch state. There is
-no second queue-state cache or batching timer. These corrections require real
-PTY validation and new release measurements before any performance claim.</p>
+Internal prompt completion follows every engine projection; only unchanged
+wire snapshots are omitted through the existing watch state. The native
+renderer consumes the engine projection without reacquiring a turn-held lock.</p>
+
+<h2>Current release diagnostic, not performance qualification</h2>
+<p>The latest probe uses the same release executable for direct and managed
+samples, separately minted identities, and an isolated CI release daemon.
+These are individual diagnostic samples, not medians from the required paired
+matrices. CPU includes the CLI and daemon increment. Native idle output was
+zero in every sample; the original browser workload also passed.</p>
+<table>
+<tr><th>Workload</th><th>Launch</th><th>Cancellation</th><th>CPU</th><th>Peak accounted RSS</th></tr>
+<tr><td>Short</td><td>Direct</td><td>82.6 ms</td><td>350 ms</td><td>30.2 MiB</td></tr>
+<tr><td>Short</td><td>Managed, ACP observing</td><td>244.4 ms</td><td>640 ms</td><td>33.4 MiB</td></tr>
+<tr><td>Heavy</td><td>Direct</td><td>162.9 ms</td><td>380 ms</td><td>34.1 MiB</td></tr>
+<tr><td>Heavy</td><td>Managed, ACP observing</td><td>225.3 ms</td><td>690 ms</td><td>34.8 MiB</td></tr>
+</table>
+<p>Both managed cancellation samples exceed the existing 200 ms absolute
+limit. The CPU difference also requires correction before a full parity claim.
+The fixed rendering baseline remains a separate required comparison.</p>
+
+<h2>ACP transport investigation</h2>
+<pre>Terminal ↔ native renderer ↔ engine-core
+                              ↕ shared ACP handler
+                         local socket / cohost adapter
+                              ↕
+                       SessionMailbox → authenticated sys_write
+                              ↕
+                         Raft-backed conversation log
+                              ↕
+                         external ACP client</pre>
+<p>The local socket already avoids terminal forwarding. The remaining
+<code>SessionMailbox</code> path durably appends each ACP message to the
+participants' ordinary conversation log. Actual sampled stacks show these
+writes reaching Raft and the peer receiver persisting cursors for the same
+log. Keeping filtered records within the existing polling deadline reduces
+that work, but the latest release measurements still fail parity.</p>
+<p>A separate causal experiment used the same frozen executable and original
+short/heavy workloads, with a real authenticated daemon and explicit ACP
+observation. Only the isolated conversation's storage changed: WAL versus an
+8 MiB memory stream, provisioned through the existing RPC. Managed cancellation
+was 206–239 ms with WAL and 162–184 ms with memory. The memory arm still used
+500–510 ms total CPU versus 340 ms for its direct samples; daemon CPU accounted
+for 110–130 ms versus 10–20 ms direct. These individual samples support further
+investigation of per-message calls and duplicate reads. They do not qualify a
+new transport: the memory arm sacrifices durability and cross-node delivery,
+and preallocates capacity before measurement. No product default changed.</p>
+<p>The current development candidate negotiates <code>acp-live/1</code> through
+the existing authenticated service RPC. Both host placements use one transport
+adapter. Controller submissions carry a monotonic sequence; reads return batches
+from a buffer bounded by bytes and frame count. A missing cursor produces an
+explicit recovery requirement. Live frames do not enter the ordinary peer log;
+kernel and Raft write semantics remain unchanged. Existing callers that omit
+protocol selection retain <code>acp-mailbox/1</code>.</p>
+<p>Three real subprocess cases cover short replay, duplicate-input refusal,
+retention loss, private controller authorization and final delivery after host
+retirement. Strict scode compilation and 17 native input/command PTYs passed.
+These are development checks, not actual-daemon or performance qualification
+of the candidate. No new release or migration is approved by these results.</p>
+<table>
+<tr><th>Accepted recovery behavior</th><th>Contract</th><th>Implementation state</th></tr>
+<tr><td>Short disconnect</td><td>Read after the last delivery sequence; no prompt resubmission.</td><td>Bounded transport replay implemented; real subprocess verification passed.</td></tr>
+<tr><td>Replay buffer exceeded</td><td>Restore conversation content and current engine state. A separate recovered section is acceptable; original streaming fragments need not be reproduced.</td><td>Explicit live cut and on-demand history pages implemented. A real-daemon native PTY passes retention loss, complete history, preserved input and Chinese/emoji pagination beyond 128 KiB.</td></tr>
+<tr><td>Pending approval</td><td>Only the still-live engine owns pending request IDs. The first valid answer wins; a prior answer cannot resolve a new request.</td><td>The existing pending table reissues unanswered requests without the turn mutex or a second approval cache. Native dual-input PTYs and the cohost permission journey pass recovery and stale-RPC refusal.</td></tr>
+<tr><td>Engine or daemon restarted</td><td>Restore the persisted conversation through existing session storage; report lost live state and unknown input outcomes honestly.</td><td>No claim that persisted context restores old approvals or proves tool execution.</td></tr>
+</table>
+<p>The shared <code>_sudocode/session/recover</code> handler reads the existing
+session store on demand. UTF-8 JSONL pages carry a conversation-bound revision;
+a changed history or native clear/resume/fork rejects old pages. The frontend
+displays this snapshot separately from subsequent live events. It does not
+invent historical streaming fragments or automatically resubmit uncertain input.
+Current strict compilation, the full thirteen native dual-input journeys and
+cohost approval recovery pass. These are functional development results;
+release performance, canonical acceptance, current CI, merge and installation
+remain outstanding. <code>session/load</code> still restores model context and
+does not by itself replay historical frontend updates.</p>
 
 <h2>Implementation order</h2>
 <ol>

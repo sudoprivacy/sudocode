@@ -7,10 +7,13 @@ export type { CodexConnection, CodexConnectionConfig, CodexNotification, CodexRe
 export * from './codexCallback';
 export * from './codexNativeQueue';
 export * from './codexAutojoin';
+export * from './codexMailboxAdmission';
 export type { CodexMailboxAdmission } from './codexMailboxOwner';
 export { CodexMailboxPresentation } from './codexMailboxPresentation';
 export * from './codexMcp';
 export * from './codexSetup';
+export * from './a2aSetup';
+export * from './claudeSetup';
 export { enrollCodexAgent, runCodexEnrollment, prepareCodexEnrollment, refreshCodexProfiles, type ProfileRefresh } from './codexEnrollment';
 export * from './lifecycle';
 export * from './receiverOwner';

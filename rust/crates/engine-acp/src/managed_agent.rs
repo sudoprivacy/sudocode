@@ -1,4 +1,4 @@
-//! In-process host for the same session mailbox used by subprocess hosting.
+//! In-process host for negotiated managed sessions.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -170,7 +170,7 @@ impl<K: KernelConvenience + KernelFsAccess + Send + Sync + 'static> SpawnTask<K>
         _desc: AgentDescriptor,
         _observer: StateObserver,
     ) -> Result<Box<dyn SpawnHandle>, String> {
-        Err("managed sessions require a session mailbox endpoint".into())
+        Err("managed sessions require an admitted session transport".into())
     }
 
     /// The registry's only entry for an in-process host. `cleanup` is this

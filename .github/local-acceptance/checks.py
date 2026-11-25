@@ -590,19 +590,50 @@ def validate_before_host_lease(names, root, output):
     if os.name == "nt" and any(name.startswith("native-") for name in names):
         print("NATIVE_HOST_TOOLCHAIN=" + json.dumps({"msvc": str(windows_msvc_toolchain()),
                                                      "stage": "before host queue"}), flush=True)
-    if set(names) & {"rendering", "browser"}:
+    if "guard-contract" in names:
+        validate_guard_before_host_lease(root, output)
+    if set(names) & {"guard-contract", "rendering", "browser"}:
         try:
-            subprocess.run(docker_engine_probe_command(30), check=True, capture_output=True)
+            subprocess.run(docker_engine_probe_command(30), check=True, capture_output=True,
+                           text=True, encoding="utf-8", errors="replace")
         except (subprocess.CalledProcessError, OSError) as error:
-            raise RuntimeError("The selected rendering/browser checks need local Docker, which did not answer. "
+            detail = error.stderr.strip() if isinstance(error, subprocess.CalledProcessError) and error.stderr else str(error)
+            raise RuntimeError("The selected acceptance checks could not reach local Docker. "
                                "Start Docker Desktop (or correct DOCKER_HOST/context), then rerun the same "
-                               f"acceptance command; no check has started: {error}") from error
-    if "guard-contract" not in names:
-        return
+                               f"acceptance command. No host queue or container/native field has started. {detail}") from error
+        print("DOCKER_ENGINE_READINESS: server version checked before the host queue; "
+              "all selected acceptance is still required.", flush=True)
+
+
+def validate_guard_before_host_lease(root, output):
     print("GUARD_STATIC_PREFLIGHT: validate protected pins, selection and release recipe before "
           "joining the host queue; no Docker/native field has started. Full guard remains required.", flush=True)
-    executor = stage_profile_executor(root, execution_policy_ref(), "guard-contract",
-                                      output / "guard-contract" / "prequeue-static-policy")
+    policy_ref = execution_policy_ref()
+    static_snapshot = output / "guard-contract" / "prequeue-static-policy"
+    executor = stage_profile_executor(root, policy_ref, "guard-contract", static_snapshot)
+    # The Docker fixture reads the candidate while this validation stages the
+    # policy. They coincide for a frozen contract update. Older or different
+    # candidates still go through their original required full guard.
+    try:
+        _, candidate_ref = run.execution_refs
+    except AttributeError:
+        candidate_ref = None
+    if candidate_ref == policy_ref:
+        program = """import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import local_acceptance
+from ci_input_scope import check_guard_registrations
+local_acceptance.ROOT = Path.cwd()
+try:
+    check_guard_registrations(sys.argv[2])
+except (ValueError, RuntimeError) as error:
+    raise SystemExit(f"GUARD_REGISTRATIONS_REFUSED: {error}")
+"""
+        subprocess.run([sys.executable, "-I", "-B", "-c", program,
+                        str(static_snapshot / ".github/scripts"), policy_ref], cwd=root, check=True)
+        print("GUARD_REGISTRATIONS: reviewed resource, policy and verifier registrations match the committed source.",
+              flush=True)
     spec = importlib.util.spec_from_file_location("prequeue_native_inventory", executor)
     guard = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(guard)
@@ -920,8 +951,44 @@ def native_compiler_run(name, root, output, base, execute):
           "source/features/environment keys. Explicit user wrappers/configuration remain authoritative; "
           "busy storage adds no wait. This is not a source-freshness attestation.", flush=True)
     with module.session(tool, output / "compiler-cache", execute) as active:
-        selected = active.execute
+        def cached_command(argv, cwd, log, env):
+            nonlocal selected
+            try:
+                return active.execute(argv, cwd, log, env)
+            except RuntimeError as error:
+                # The original Cargo executor can discover the Windows SDK.
+                # Keep its command when only the optional standalone wrapper
+                # failed to find the linker, before any cache server started.
+                wrapper_log = active.directory / "wrapper-build.log"
+                if (os.name != "nt" or os.environ.get("LIB") or active.environment is not None
+                        or active.wrapper is not None or not str(error).endswith(f"; evidence: {wrapper_log}")
+                        or not wrapper_log.is_file()
+                        or b"error: linker `link.exe` not found" not in wrapper_log.read_bytes().splitlines()):
+                    raise
+                active.close()
+                selected = execute
+                print("COMPILER_CACHE: wrapper could not find the MSVC linker; running the original native commands.",
+                      flush=True)
+                return selected(argv, cwd, log, env)
+
+        selected = cached_command
         return run(name, root, output, base, command)
+
+
+def hosted_service_journeys(journeys, root, output, execute, env, start):
+    """Run independent hosted journeys concurrently, retaining command order and logs."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def run_one(numbered):
+        index, command = numbered
+        # The original scripts each create private test users and state
+        # beneath their temporary directory. Do not upload that state.
+        with tempfile.TemporaryDirectory(prefix="scode-service-") as temporary:
+            isolation = {key: temporary for key in ("TMPDIR", "TEMP", "TMP")}
+            return execute(command, root, output / f"{index:03d}.log", {**env, **isolation})
+
+    with ThreadPoolExecutor(max_workers=len(journeys)) as pool:
+        return list(pool.map(run_one, enumerate(journeys, start)))
 
 
 def run(name, root, output, base, execute):
@@ -1110,10 +1177,17 @@ def run(name, root, output, base, execute):
         cargo("test", "--no-run", "--locked", *native_cli_test_package_args(root, base),
               "--features", "engine-acp/mailbox", "--test", "pty_model_stream_close")
         binary = target / "debug" / ("scode" + suffix)
-        command(sys.executable, "e2e/shared-services/run.py", "--scode", str(binary),
-                "--artifacts", str(output / "services"))
-        command(sys.executable, "e2e/shared-services/existing_box.py", "--scode", str(binary),
-                "--grpcurl", str(grpcurl), "--artifacts", str(output / "existing-box"))
+        journeys = (
+            (sys.executable, "e2e/shared-services/run.py", "--scode", str(binary),
+             "--artifacts", str(output / "services")),
+            (sys.executable, "e2e/shared-services/existing_box.py", "--scode", str(binary),
+             "--grpcurl", str(grpcurl), "--artifacts", str(output / "existing-box")),
+        )
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            results.extend(hosted_service_journeys(journeys, root, output, execute, env, len(results)))
+        else:
+            for arguments in journeys:
+                command(*arguments)
     elif name == "native-cohost":
         # raft-proto rejects protoc >=4. Pin the same tool on macOS/Windows as
         # the release workflow, and leave the developer's global PATH intact.
@@ -1132,7 +1206,30 @@ def run(name, root, output, base, execute):
             raise RuntimeError("Co-host build version stamp was lost")
     elif name in {"rendering", "browser"}:
         if os.environ.get("SCODE_ACCEPTANCE_CONTAINER") == "1":
-            benchmark(name, root, output, base, command, target)
+            from functools import partial
+
+            @contextmanager
+            def compiler_scope():
+                nonlocal execute
+                module, tool = prepare_compiler_cache(output / "compiler-cache")
+                if tool is None:
+                    yield
+                    return
+                cache = Path("/state/compiler-objects") / f"{tool['cache_namespace']}-{tool['target']}-v2"
+                direct = execute
+                with module.session(tool, output / "compiler-cache", direct, cache) as active:
+                    execute = active.execute
+                    try:
+                        yield
+                    finally:
+                        execute = direct
+
+            with container_source_inputs(root.parent, name) as inputs:
+                frozen = inputs / "candidate"
+                target = native_target_directory(frozen)
+                env["CARGO_TARGET_DIR"] = str(target)
+                benchmark(name, frozen, output, base, partial(command, cwd=frozen), target,
+                          source_mount=root.parent, compiler_scope=compiler_scope)
         else:
             try:
                 policy_ref, candidate_ref = run.execution_refs
@@ -1171,66 +1268,74 @@ def native_guard_files():
     """Bind external tool bytes through the existing executable fingerprint format."""
     return {
         **preflight_guard_files(),
+        "e2e/shared-services/existing_box.py": "1594cb4ad1dfa97b72d37b37465d06a6cdbb1571cd417e44f8038a2353897404",
+        "e2e/shared-services/grpcurl_process_acceptance.py": "cf981be3f4fe49dd81aa79fea387b3f01f78a91aa66ff9fe40e5f4af2e1e72a2",
+        "e2e/shared-services/run.py": "861aedd1b69edfd764929f6631289e79d14debe2aaadae6a63936dded224fb66",
         "e2e/local-acceptance/compiler_storage_acceptance.py": "98e5f5b223ae900da913ed6d1a3f6306ed509def067f26d226dab6d9e7038a1f",
         "e2e/local-acceptance/nextest_failure_stop.py": "f93bab9b27af2513fb7a3d0e02e52c321494c047b67d525432d61f0bcbf20c3d",
         "e2e/local-acceptance/compiler-objects.Cargo.toml": "03837bb466ab1efb3445df6c8f320676e5e88230d3b00bbdc62b3e150269da02",
         "e2e/local-acceptance/compiler-objects.Cargo.lock": "c88ac7c8fa05c6a2779bc8a9d3399b903807914ef87bc3172ec3d1e9a39c0755",
-        "e2e/local-acceptance/compiler_objects_acceptance.py": "defdc7cfadbed750574419a7305940b2a2f4ff5c8640db3f0647070f14633a1c",
+        "e2e/local-acceptance/compiler_objects_acceptance.py": "1308faa13a6a40c55d26a30da2d8f3b706550e5e352b5336c4356355575e86d6",
         ".github/local-acceptance/compiler_cache.py": "dbc0b69e9a8fa93e3cc369eba5729353f42e9b4bf49cf3e5e0b9dbaafcd860b1",
-        "e2e/nexus-a2a/lib.sh": "93afc06508571b4a4b70615ec3f639e59b486d5c94f696b11f728d90f0d34662",
+        "e2e/nexus-a2a/lib.sh": "44bd7d3f6a857c6397ebdece41a396825c43d6d1b8382a3d8279089ca3d90073",
         "e2e/local-acceptance/github_asset_credentials.py": "c448a1ddaa1b38890092251ab8a2e6a47b654fae89a12f0fefca174b41f58a4d",
         ".github/local-acceptance/prepare_tools.py": "de97e4ded288d9b5f6eb5df668663f9628dcf58f5ab15046ac1146ac2b6ae2fb",
+        ".github/actions/rust-toolchain/action.yml": "f4df1878c64a86d2c4258bc2fd572680739f64f5934eea3b703b01ae81cdb73f",
+        ".github/actions/rust-toolchain/cache-command.mjs": "f1d47b1b8a55b967b59123ce14f06be652299d9a50a9ac3b4ad12c4d8f12720d",
+        ".github/actions/rust-toolchain/preinstalled-cache-command.mjs": "ebdef68ac956fcdacb54ec2810fb54b61bdfdcdc408a691aa7d72a976dcb5e40",
+        ".github/actions/rust-toolchain/preinstalled-cache.py": "928c288914e1a780af4dd93d83ed532cea4e5d67ce56af5b2114dec953911e3b",
         ".github/actions/release-artifact/action.yml": "7e7739f00a01541af7f51be3cf403639e8a3d7cc58a19c766577beb904e6eefa",
         ".github/actions/release-artifact/msvc.ps1": "d2f1f373582b2dfaced39e5661dce1beb15e0a7086f552cb2ed4762196a4d447",
         ".github/scripts/release_artifact_acceptance.py": "aab9028c35ebed14bcddc18cadb7385e328395617ff478ed4ccd53f810ac01e0",
         ".github/workflows/release.yml": "15e49f5e939a0da2799a136db79ca3690dfc531ed5f8beb5027d7fd577a8e300",
         "e2e/local-acceptance/release_artifact_acceptance.py": "88aec2bbaaf500d3acdbbd5a6edd28d85ad55a689e66dd1b9646831199b9d4dc",
         "rust/crates/rusty-sudocode-cli/build.rs": "774e7c17a31b6840673de565fe80c03e5809995e4481a9dc04606f711c23bb40",
-        ".github/scripts/ci_input_scope.py": "bdda990ce106b8eaecd9d8a4b3526a7898a63f657b520156196a036ccb6d8d09",
-        ".github/workflows/rust-ci.yml": "c1d62ab3bcab34dc347d4b26225340af331ec84dec300edd115450e01e009140",
+        ".github/scripts/ci_input_scope.py": "b904476e45ba1b79bc6a59a12a8940987422fb8fb5a88bf15e8e6a7e6a57594b",
+        ".github/workflows/rust-ci.yml": "3521b73e758d26223985bd64b9a08c81f74701a56fa9c244629e584d6aaa58d7",
         "e2e/terminal-resize/setup_windows.py": "f10420a57c46d3c673c8120316a5a5dc4cc1a234cbbac94c96831fb85ee4bf4e",
         ".github/actions/vfs-search-cache/functional.toml": "b18466ab7343e44325977e3eb4cf49e8abb744a758aadd9bd1c91519ad871f42",
         ".github/ci/cohost-plugin-crypto.toml": "50136efa17796f552251774f6b02fadd4b82ebc9add28022def5eab6872d0415",
-        ".github/workflows/ci-vfs-search-cache.yml": "6d5590f96f245a85bd841e301cdef9c4dd3d14e7a1dc7645e00f45739eb44139",
+        ".github/workflows/ci-vfs-search-cache.yml": "6e294838acd72f0283ae777c8d366755552cef960a8fe7c84ea0e9c0311d7a8e",
         ".github/actions/vfs-search-cache/action.yml": "0143e64fff113e5394365718792e22dcfb88d361634dc57d85306c3ffac3b596",
-        ".github/local-acceptance/cache_layout.py": "a05dddec002f81abe0b3e928bf9ff6bf435bb693fb977ec9982e19acb3cca5a2",
+        ".github/local-acceptance/cache_layout.py": "f1c0495fc61f0c645d204e7aec1991f3a50d67923f1284d1521a9ecd1c5068da",
         ".github/local-acceptance/cross_platform.py": "0293d33054ba9a251e151a626a4c5dff18b7380201ad1da01ba8dfd1056deb4e",
-        ".github/local-acceptance/gate.py": "d7630a0956482fd93ab45c8b27e8371241f98c5ec64b15f339d39080a87fe412",
-        ".github/local-acceptance/native_guard.py": "54fcccd60beb9319112350a8b4502d49a97ee47336b4e010ce3c7f26aa09df48",
+        ".github/local-acceptance/gate.py": "12df22d6f6467dedf08d83492c615ead950ea541904a66753a2915f6bbe91d40",
+        ".github/local-acceptance/native_guard.py": "ac7016f16686a2c8b50353c30f3d2914d7e3e5efbdf0588a40d0c274c280878c",
         "e2e/local-acceptance/parallel_guards_acceptance.py": "82d58151cae51702e0602852233c730acf6dfa87adcddd8f8fb2da47085afbb6",
         ".github/local-acceptance/parallel_guard.py": "c13f6bcd37333d6f09fe7076530764b5aa668e2ef95bc26fb26fd5adab32c1b2",
         ".github/local-acceptance/nextest_guard.py": "27a0b28c7e09a465f068d1e816fc5cbb5c9f8c9f915dd9065053cf64bdc72c61",
         ".github/local-acceptance/publish.py": "c35807caae9dd5ec1aea1f7af15d6201a9e1df99e50b5d9a771a774e6e3e925d",
-        ".github/scripts/local_acceptance.py": "f67caa3d4c0b7f883acbfafdba87d6ffc5a0a66b6274ae2e6a4b9cb932658b70",
+        ".github/scripts/local_acceptance.py": "76de867ec676fbdf676f03fec6f77fdb35364c18cec5f789a286703d6423cf79",
         ".github/scripts/vfs_search_publication.py": "70d4c329078b83d56d54fd16db25971c71f58f04774c2dccede882601f705c94",
         ".github/scripts/vfs_search_cache.py": "e7c69ed5afd1462892ba3f5472a480ca0d8917c94edfe0fe73a632aedff9aab5",
-        ".github/workflows/ci-dependency-cache.yml": "2f10d4348f5935d91cdd3d1f0159b8782def1c0a5f3e6d21222688ff8b28b92e",
+        ".github/workflows/ci-dependency-cache.yml": "5eaa704184461bbdc67a47bb43d24c457ce5d447019cb9d1bdefe24e0197799e",
         ".github/workflows/local-acceptance-publish.yml": "f787bb8ed1c1e2da68d25d3e2e2c3a9c7d83639c474b4f5388f02c31c1983194",
-        ".github/workflows/local-acceptance.yml": "778fd837986163865db373e5f483ca5a19867a697d1e24faa044e9f1ebff57d5",
-        ".github/workflows/local-acceptance-workspace.yml": "c501c66c31ba758329fbf2424e85834b741d2cb5c15807fa900c98171e4a9418",
+        ".github/workflows/local-acceptance.yml": "4c68140aae586b40ce0cb61217e77359f3c273f92eebbc4974bcacb67c8a4808",
+        ".github/workflows/local-acceptance-workspace.yml": "ef46222e71c38e472b6ca53a86792efb50dd4ba40b96369ded9afba19b1d3a1b",
         "e2e/local-acceptance/carryover_acceptance.py": "2845304e382b512b7ab775f50e27a80d765c41eadb240aa7260ed2dfccdb1767",
         "e2e/local-acceptance/cohost_acceptance.py": "39cd3a272fdcc7aab3d1434911238924edd208fd247db80ae7cb90e6abb80dc0",
-        "e2e/local-acceptance/contract_reads_acceptance.py": "c40da37df440cbad3db58907c488673578b4fe9caab31b4919d2eff30eaf8a37",
-        "e2e/local-acceptance/deferred_push_acceptance.py": "35486dbd718f9f4236811d23d32d82a9771b02a54d34bc9477bd5b0c7b39616d",
-        "e2e/local-acceptance/dependency_scope_acceptance.py": "4fe0969d5ad3b2e37e03de615ad69ba1b484f61e48a24b02e03473a050286d8b",
+        "e2e/local-acceptance/contract_reads_acceptance.py": "0334d86aff40b82a03fc7dd1c668b2f15ab5606e252096819a05d72059c8ebf1",
+        "e2e/local-acceptance/deferred_push_acceptance.py": "ddede2e2c02275e0559d9bd2aed5614c92488f3a43c4a636cf74324e908c1b7d",
+        "e2e/local-acceptance/dependency_scope_acceptance.py": "30ccf72757e1938a067d0af5c53e295f7d7e014997366b4028fd416ea3aed01c",
         "e2e/local-acceptance/docker_health_acceptance.py": "2d03be855f74aeeabe04db9fd2aceccaf2b68936eb6e7d5c2e212e100397e99a",
         "e2e/local-acceptance/examples_acceptance.py": "0c681b8cde0f60c773cfb0eee82f6b0262dd3f7f79d437591cca0daaaae7f581",
-        "e2e/local-acceptance/grouped_targets_acceptance.py": "e6cce07c074efcc1a62293fbfc13aa0581f41114e751a7103f7186046c0de320",
-        "e2e/local-acceptance/host_lease_acceptance.py": "c10e55ff16cd7785257fd380d4691dd767451a04e212b4f04362ac1e0b09fcca",
+        "e2e/local-acceptance/fixture_environment.py": "8b6985281d33187318caa091aea0947f8f6b45ac1c66de65f85f7893a8a444a1",
+        "e2e/local-acceptance/grouped_targets_acceptance.py": "d28aee206a7538b334ff1143916cf44a1c512f8d7118cfcd9f0c40e55425a385",
+        "e2e/local-acceptance/host_lease_acceptance.py": "8b0ac7c41262bd7e74ea68f690073ccfbcf341529525a78b316f865d27b90b3e",
         "e2e/local-acceptance/inherited_lease_acceptance.py": "cd984f8945d635f0ca7d70f6e0435f84bfb919ab466dc5fc24ca70d98e2d8857",
         "e2e/local-acceptance/native.py": "cbc0c624b225a7ccd35139f677b337081f8c770747945b2133a32d036fcad552",
-        "e2e/local-acceptance/native_cache_acceptance.py": "378a8fde4d2d3f9f3c04a690aa7bfa226300a67a6584f9f11860f63905a8958f",
-        "e2e/local-acceptance/native_lint_acceptance.py": "4df1f1dd8855d260bba9305cffe34bb9e48652fef03d673bcfd2388d4c4c10e0",
-        "e2e/local-acceptance/parallel_acceptance.py": "ac3e9f6409f4145dccdbb5958fbd4784d8e10438c36ae8c2626955b239c6ac9a",
-        "e2e/local-acceptance/policy_guard_acceptance.py": "8402735937f6ecc5309db283de3dcf11d61e388bd3d20ff04b501445e9e2665d",
+        "e2e/local-acceptance/native_cache_acceptance.py": "b71091dec05e5a44e372037e0fd73a1a75244c914c0c4d67024694165a268042",
+        "e2e/local-acceptance/native_lint_acceptance.py": "8a0815afe7f5de2e3f4d5831bae8f9bf020fd6e91bd7a0954fc7ccd037dd011a",
+        "e2e/local-acceptance/parallel_acceptance.py": "bac9a257cb0daac0bfe91920dd8f23552bfc98567ded9aa2fd6e340de704fd9a",
+        "e2e/local-acceptance/policy_guard_acceptance.py": "242045ab62ef54ce11c1d5424e824ddfe94460569133e7c651795aa2e5427b29",
         "e2e/local-acceptance/power_acceptance.py": "47344bcd5a9d4910d091355629f19f3f8263ec40aa806740fba26354b7d1b945",
-        "e2e/local-acceptance/profile_compat_acceptance.py": "c85423b23353ac6359e42fe648b2148c6dc68299462b1b92576cf2b7575c36be",
-        "e2e/local-acceptance/publication_acceptance.py": "e45db30c079925d8e193d4aea2fe28f10773e6c54922ede15f405b1c9fb97aae",
+        "e2e/local-acceptance/profile_compat_acceptance.py": "97bbd63bcd0739daa689def0b48f41fb1aba466d40df109b45636df90b839408",
+        "e2e/local-acceptance/publication_acceptance.py": "597998d9fe8cd3bffb9491839d367c85528b6f5638a77258811209ef8382d392",
         "e2e/local-acceptance/release_acceptance.py": "be2826c6e67261e77ccaf7465f9f0e0930de19c84bd069d7ee001f9e7c798d38",
         "e2e/local-acceptance/resource_scheduling_acceptance.py": "5539ff93d2aa9adff6bf7ce93b55cc7f8df440539fcb0cd81e2279bd90c08a1b",
-        "e2e/local-acceptance/resume_acceptance.py": "e5f80815740f65075ffd74894b5f5eadfd51e804576c38bbef64730004ffedd5",
-        "e2e/local-acceptance/run.py": "761454a71f645f71567af35b8982e0e6df1a11708ba69ab3d15e4ab597080fc3",
-        "e2e/local-acceptance/vfs_search_publication_acceptance.py": "2839920dd954dc620ab01f9cf9ce3f85d975a91af0471bb25b21ff0d18871dfb",
+        "e2e/local-acceptance/resume_acceptance.py": "fd8cda7f271679d874c6812c291135d58243aafc37f0a223c46ec5b616aaea43",
+        "e2e/local-acceptance/run.py": "ef574453aa72104babcef103db27f47c9c7f781abab6b0be70a625b5cf7218c5",
+        "e2e/local-acceptance/vfs_search_publication_acceptance.py": "dda7c89b497769b50b66e92a2e96fee63477faab67299b19ee49ee9319d1ccd5",
         "e2e/local-acceptance/vfs_search_cache_acceptance.py": "7fb14b1ff24af6ac74aea6b138b4f06675d501179ee1c7b2e6b9345ebf0ff89f",
         "e2e/startup/reference.rs": "327e5a6fadd9dc707d8bbbd6268ecaa8f27df4945029a6cb51c41b9fc8162578",
         "e2e/startup/run.py": "4fb4ac6b52331b8278459c18f54355bf8f8209d1ea0e87bca01a54c0ba3f77e4",
@@ -1287,7 +1392,7 @@ def stage_profile_executor(root, policy_ref, name, policy_root):
     helper = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(helper)
     helper.ROOT = root
-    expected = {'native-release': 'b8c70f8a98a176d84fbf0df96a0fd424428966fec7b0407e7809cb5714ea5b4a', 'native-context': '2f22a593cd367390c1b09c94bcf15f8338de406c86ba13a04d6394cdbefffac0', 'native-services': 'cb0c5ee358360bfc092c9e6e1c8b56f14f36e367d2a0c0c4e60125239c769e75'}
+    expected = {'native-release': 'e90ec06c9399d80f2e12b1eca8c06bd46ba8169401f5dcd3b9a3c493d22b9a1c', 'native-context': '2d23cbb5403b5f150f994cee1df36a4897ea4a58d5176bb518beae7196f9077e', 'native-services': '8c5889626bd07542997bd5723ebe45adb2c13eaddd6f722a1b16871216e8394c'}
     observed = helper.reachable_profile_commands_hashes(policy_ref, list(expected))
     for name, digest in expected.items():
         if observed[name] != digest:
@@ -1411,7 +1516,7 @@ def guard_image_context(root, policy_ref, context):
     # Keep image bindings inside the existing executable fingerprint format.
     # A changed image/entrypoint must update its pin before any Docker work.
     pins = {
-        "Dockerfile.guard": "23c74b5e91932c62b4ac4b04732b1e63c0015edb7c8669d81a384ce68881b994",
+        "Dockerfile.guard": "18e43024b70b296e4e8ae9cf33c4e54ae3e27bd2019ba91eb6743f5cdbf6bada",
         "guard.py": "e53a8247775bae41059513f4a964bd639146cca0468c92531bd0b40699ceb3f4",
     }
     for name, destination in [("Dockerfile.guard", "Dockerfile"), ("guard.py", "guard.py")]:
@@ -1436,6 +1541,17 @@ def guard_image_context(root, policy_ref, context):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(contents)
         inputs_hash.update(relative.encode() + b"\0" + contents + b"\0")
+    # Use the pinned VFS key's compiler, independent of the workspace compiler.
+    driver_path = ".github/scripts/vfs_search_cache.py"
+    driver = subprocess.check_output(["git", "show", f"{policy_ref}:{driver_path}", "--"], cwd=root)
+    if hashlib.sha256(driver).hexdigest() != native_guard_files()[driver_path]:
+        raise RuntimeError("VFS driver source differs from its protected pin before guard image preparation")
+    versions = re.findall(rb'(?m)^DRIVER_TOOLCHAIN = "([0-9]+\.[0-9]+\.[0-9]+)"$', driver)
+    if len(versions) != 1:
+        raise RuntimeError("Expected one pinned VFS driver Rust release for guard image preparation")
+    version = versions[0] + b"\n"
+    (context / "vfs-rust-version").write_bytes(version)
+    inputs_hash.update(b"vfs-rust-version\0" + version + b"\0")
     for filename, compiler in [("nextest_seed.py", False), ("compiler_seed.py", True)]:
         seed = guard_tool_variant_source(root, policy_ref, compiler)
         (context / filename).write_bytes(seed)
@@ -1444,15 +1560,20 @@ def guard_image_context(root, policy_ref, context):
 
 
 def verify_guard_image(image, command):
-    """Recheck the image's verified tool offline before the decision matrix."""
-    command("docker", "run", "--rm", "--init", "--network", "none", "--entrypoint", "python3",
-            image, "/opt/nextest_seed.py")
-    command("docker", "run", "--rm", "--init", "--network", "none", "--entrypoint", "python3",
-            image, "/opt/compiler_seed.py")
-    print("GUARD_COMPILER_DEPENDENCIES: verify the protected manifest/lock dependencies offline "
-          "before either guard matrix; original compiler and PTY controls remain required.", flush=True)
-    command("docker", "run", "--rm", "--init", "--network", "none", "--entrypoint", "cargo",
-            image, "fetch", "--offline", "--locked", "--manifest-path", "/opt/compiler-objects/Cargo.toml")
+    """Run all three offline preflight checks on the same immutable image."""
+    program = """
+echo 'GUARD_OFFLINE_CHECK: nextest archive and executable'
+python3 /opt/nextest_seed.py
+echo 'GUARD_OFFLINE_CHECK: compiler cache archive and executable'
+python3 /opt/compiler_seed.py
+echo 'GUARD_OFFLINE_CHECK: locked compiler fixture dependencies'
+exec cargo fetch --offline --locked --manifest-path /opt/compiler-objects/Cargo.toml
+"""
+    # Both seeds verify distinct cached tools. Their receipts and Cargo's
+    # registry metadata use separate paths in this disposable container.
+    # Forward interrupts to the running tool while the shell is waiting.
+    command("docker", "run", "--rm", "--init", "--network", "none",
+            "--env", "TINI_KILL_PROCESS_GROUP=1", "--entrypoint", "sh", image, "-ec", program)
 
 
 def prepare_contract_container(root, output, command):
@@ -1560,6 +1681,88 @@ def snapshot(root, ref, destination):
             stream.extractall(destination, filter="data")
 
 
+def pack_container_sources(root, snapshots, directory):
+    """Transport ordinary Git trees as sequential reads across the Windows bind mount."""
+    for ref in dict.fromkeys(snapshots.values()):
+        tree = subprocess.check_output(["git", "ls-tree", "-r", "-z", ref], cwd=root)
+        if any(entry.split(b" ", 1)[0] not in {b"100644", b"100755"}
+               for entry in tree.split(b"\0") if entry):
+            # The existing archive extractor remains responsible for links and submodules.
+            return {}
+    directory.mkdir()
+    digests = {}
+    for label, ref in snapshots.items():
+        with (directory / f"{label}.tar").open("xb+") as archive:
+            subprocess.run(["git", "archive", "--format=tar", ref], cwd=root, stdout=archive, check=True)
+            archive.seek(0)
+            digests[label] = hashlib.file_digest(archive, "sha256").hexdigest()
+    return digests
+
+
+def extract_container_source(path, destination, ref, expected_hash):
+    """Read a regular-file Git archive safely on the pinned container Python."""
+    from pathlib import PurePosixPath
+
+    if checkout_link(path) or not path.is_file():
+        raise RuntimeError(f"Source archive is missing or is not a regular file: {path}")
+    destination.mkdir()
+    # Git's ordinary files all reach the legacy Linux checkout with the mode
+    # supplied by the Windows bind mount. Keep those modes across the transport
+    # change so identical cached inputs do not need to be rewritten by Cargo.
+    directory_mode = stat.S_IMODE(path.parent.stat().st_mode) & 0o777
+    with path.open("rb") as payload:
+        file_mode = stat.S_IMODE(os.fstat(payload.fileno()).st_mode) & 0o777
+        if hashlib.file_digest(payload, "sha256").hexdigest() != expected_hash:
+            raise RuntimeError(f"Source archive digest mismatch: {path}")
+        payload.seek(0)
+        with tarfile.open(fileobj=payload, mode="r:") as archive:
+            if archive.pax_headers.get("comment") != ref:
+                raise RuntimeError(f"Source archive revision mismatch: {path}")
+            seen = set()
+            for member in archive:
+                relative = PurePosixPath(member.name)
+                if (not relative.parts or relative.is_absolute() or ".." in relative.parts
+                        or relative in seen or not (member.isdir() or member.isfile())):
+                    raise RuntimeError(f"Unexpected entry in source Git archive: {member.name}")
+                seen.add(relative)
+                target = destination.joinpath(*relative.parts)
+                if member.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    target.chmod(directory_mode)
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with archive.extractfile(member) as contents, target.open("xb") as copy:
+                        shutil.copyfileobj(contents, copy)
+                    target.chmod(file_mode)
+
+
+def container_source_inputs(inputs, profile):
+    """Expand packed inputs on the container disk before syncing the leased checkout."""
+    from contextlib import nullcontext
+
+    packed = inputs / "archives"
+    if checkout_link(packed):
+        raise RuntimeError("Source archive directory must not be a link")
+    if not packed.exists():
+        return nullcontext(inputs)
+    identity = json.loads((inputs / "identity.json").read_bytes())
+    digests = identity.get(f"{profile}_archive_sha256")
+    labels = ("candidate", "baseline", "trusted") if profile == "rendering" else ("candidate",)
+    if not isinstance(digests, dict) or set(digests) != set(labels):
+        raise RuntimeError(f"{profile} source archive inventory does not match the selected profile")
+
+    @contextmanager
+    def unpacked():
+        # Do not occupy the tmpfs reserved for measured fixtures.
+        with tempfile.TemporaryDirectory(prefix="scode-container-inputs-", dir="/tmp") as folder:
+            staged = Path(folder)
+            for label in labels:
+                extract_container_source(packed / f"{label}.tar", staged / label, identity[label], digests[label])
+            yield staged
+
+    return unpacked()
+
+
 def container_storage():
     return Path.home() / ".cache/sudocode-local-acceptance/linux", "sudocode-acceptance-benchmark-lease"
 
@@ -1590,8 +1793,12 @@ def container(name, root, output, base, command, execute, policy_ref, candidate_
         snapshots.update(baseline=revision(policy["baseline_commit"]), trusted=protected)
     sources = output / "inputs"
     sources.mkdir()
-    for label, ref in snapshots.items():
-        snapshot(root, ref, sources / label)
+    archives = {}
+    if os.name == "nt":
+        archives = pack_container_sources(root, snapshots, sources / "archives")
+    if not archives:
+        for label, ref in snapshots.items():
+            snapshot(root, ref, sources / label)
     context = output / "image-context"
     context_hash = hashlib.sha256()
     for source, destination in [
@@ -1629,6 +1836,8 @@ def container(name, root, output, base, command, execute, policy_ref, candidate_
         "image_id": image_id, "image_tag": image, "context_sha256": context_hash.hexdigest(),
         "rendering_release_reused": previous is not None,
     }
+    if archives:
+        identity[f"{name}_archive_sha256"] = archives
     (output / "container-provenance.json").write_text(json.dumps(identity, indent=2))
     (sources / "identity.json").write_text(json.dumps(identity, indent=2))
     if previous is not None:
@@ -1646,6 +1855,8 @@ def container(name, root, output, base, command, execute, policy_ref, candidate_
     (runner / "local-acceptance").mkdir(parents=True)
     (runner / "scripts").mkdir()
     shutil.copyfile(__file__, runner / "local-acceptance/checks.py")
+    (runner / "local-acceptance/compiler_cache.py").write_bytes(subprocess.check_output(
+        ["git", "show", f"{protected}:.github/local-acceptance/compiler_cache.py"], cwd=root))
     shutil.copyfile(execute.__code__.co_filename, runner / "scripts/local_acceptance.py")
     if name == "browser":
         # The executor owns this harness, including for candidates that predate
@@ -1664,10 +1875,14 @@ def container(name, root, output, base, command, execute, policy_ref, candidate_
               "This isolates render measurements from host disk flushes and does not qualify "
               "persistent-storage performance. Other profiles retain their storage; "
               "exit assertions, deadlines and performance budgets are unchanged.", flush=True)
+    cache_volume = lease_volume + "-cache-v1"
+    # The pinned tool loader uses the default root cache. Give it the existing
+    # leased volume so a new image/context never has to provision the tool again.
     command("docker", "run", "--rm", "--init", "--cpus", "2", "--memory", "8g", "--pids-limit", "2048", *scratch,
             "--mount", f"type=bind,source={sources},target=/inputs,readonly",
             "--mount", f"type=bind,source={output},target=/evidence",
-            "--mount", f"type=volume,source={lease_volume}-cache-v1,target=/state",
+            "--mount", f"type=volume,source={cache_volume},target=/state",
+            "--mount", f"type=volume,source={cache_volume},target=/root/.cache/sudocode-local-acceptance,volume-nocopy",
             "--mount", f"type=bind,source={state},target=/legacy-state,readonly",
             "--mount", f"type=volume,source={lease_volume},target=/locks",
             "--env", "SCODE_ACCEPTANCE_CONTAINER=1", "--env", "CARGO_HOME=/state/cargo",
@@ -1785,10 +2000,11 @@ def exclusive_benchmark_state(directory=Path("/locks")):
         yield
 
 
-def benchmark(name, root, output, base, command, target):
+def benchmark(name, root, output, base, command, target, source_mount, compiler_scope):
     with exclusive_benchmark_state():
         migrate_benchmark_cache(Path("/legacy-state"), Path("/state"))
-        benchmark_locked(name, root, output, base, command, target)
+        benchmark_locked(name, root, output, base, command, target, source_mount=source_mount,
+                         compiler_scope=compiler_scope)
 
 
 def migrate_benchmark_cache(legacy, state):
@@ -1971,19 +2187,22 @@ def benchmark_driver_package(source):
     return "rusty-sudocode-cli"
 
 
-def benchmark_locked(name, root, output, base, command, target):
+def benchmark_locked(name, root, output, base, command, target, source_mount, compiler_scope):
+    from contextlib import nullcontext
+
     if name == "browser":
-        browser_smoke(root.parent, output, command)
+        reused = verified_candidate_release(source_mount)
+        browser_smoke(root, output, command, reused, compiler_scope=compiler_scope)
         return
     # Run the declared workload and paired sampling policy. Moving execution
     # hosts does not change budgets or per-run interaction assertions.
     inputs = root.parent
     work, targets = benchmark_storage(name)
     work.mkdir(parents=True, exist_ok=True)
-    for label in ["candidate", "baseline", "trusted"]:
+    candidate, baseline, trusted = (work / label for label in ("candidate", "baseline", "rendering-driver"))
+    for label, destination in (("candidate", candidate), ("baseline", baseline), ("trusted", trusted)):
         # Sources are disposable copies from this invocation's exact Git archive.
-        replace_checkout(inputs / label, work / label)
-    candidate, baseline, trusted = (work / label for label in ["candidate", "baseline", "trusted"])
+        replace_checkout(inputs / label, destination)
     terminal = trusted / "e2e/terminal-resize"
     plan_log = command(sys.executable, str(terminal / "benchmark.py"), "--describe-policy", "--profile", rendering_profile(),
                        "--policy", str(terminal / "performance-policy.json"))
@@ -1994,16 +2213,17 @@ def benchmark_locked(name, root, output, base, command, target):
     # Dependencies must match the checkout's lock; the image supplies the exact
     # Chromium and its system libraries, not a different JS dependency graph.
     command("npm", "ci", "--prefix", str(terminal))
-    for label, source in [("baseline", baseline), ("candidate", candidate)]:
-        command("cargo", "build", "--locked", "--release", "--manifest-path", str(source / "rust/Cargo.toml"),
-                "--target-dir", str(targets / label), "-p", "rusty-sudocode-cli", "--bin", "scode")
-        shutil.copy2(targets / label / "release/scode", output / f"scode-{label}")
-    # The copied production binaries above stay fixed when dev features build the driver.
-    package, prefix = benchmark_driver_targets(trusted)
-    driver = f"{prefix}_render_performance"
-    log = command("cargo", "test", "--locked", "--release", "--manifest-path", str(trusted / "rust/Cargo.toml"),
-                  "--target-dir", str(targets / "driver"), "-p", package,
-                  "--test", driver, "--no-run", "--message-format=json-render-diagnostics")
+    with (compiler_scope or nullcontext)():
+        for label, source in [("baseline", baseline), ("candidate", candidate)]:
+            command("cargo", "build", "--locked", "--release", "--manifest-path", str(source / "rust/Cargo.toml"),
+                    "--target-dir", str(targets / label), "-p", "rusty-sudocode-cli", "--bin", "scode")
+            shutil.copy2(targets / label / "release/scode", output / f"scode-{label}")
+        # The copied production binaries above stay fixed when dev features build the driver.
+        package, prefix = benchmark_driver_targets(trusted)
+        driver = f"{prefix}_render_performance"
+        log = command("cargo", "test", "--locked", "--release", "--manifest-path", str(trusted / "rust/Cargo.toml"),
+                      "--target-dir", str(targets / "rendering-driver"), "-p", package,
+                      "--test", driver, "--no-run", "--message-format=json-render-diagnostics")
     drivers = compiled_drivers(log, [driver])
     args = [sys.executable, str(terminal / "benchmark.py"), "--driver", drivers[driver],
             "--base", str(output / "scode-baseline"), "--candidate", str(output / "scode-candidate")]
@@ -2040,20 +2260,21 @@ def browser_viewport_cases():
     return ("viewport_browser_interaction", "viewport_browser_resource_exit")
 
 
-def browser_smoke(inputs, output, command):
+def browser_smoke(source, output, command, reused, compiler_scope):
     """Painted-terminal behaviour against the measured release or a dev build.
 
     Typing latency is judged by scoped local rendering; this pass checks
     what only a real browser terminal shows: clickable links, native selection
     surviving streaming, viewport wheel and selection, and an idle terminal.
     """
-    reused = verified_candidate_release(inputs)
+    from contextlib import nullcontext
+
     work, targets = benchmark_storage("rendering" if reused is not None else "browser")
     work.mkdir(parents=True, exist_ok=True)
-    # Rendering has finished with this mutable checkout. Synchronize the actual
-    # candidate, then let normal Cargo dependency tracking validate every input.
+    # Keep the existing browser cache path for paired runs so its artifacts
+    # stay warm. Rendering's policy source and target now live separately.
     candidate = work / ("trusted" if reused is not None else "candidate")
-    replace_checkout(inputs / "candidate", candidate)
+    replace_checkout(source, candidate)
     terminal = candidate / "e2e/terminal-resize"
     command("npm", "ci", "--prefix", str(terminal))
     manifest = str(candidate / "rust/Cargo.toml")
@@ -2061,20 +2282,21 @@ def browser_smoke(inputs, output, command):
     profile = ["--release"] if reused is not None else []
     binary = output / "scode-candidate"
     # Copy before the drivers build: their dev features rebuild the shared graph.
-    if reused is None:
-        command("cargo", "build", "--locked", "--manifest-path", manifest, "--target-dir", build,
-                "-p", "rusty-sudocode-cli", "--bin", "scode")
-        shutil.copy2(targets / "candidate/debug/scode", binary)
-    else:
-        shutil.copy2(reused, binary)
-        print("Browser smoke launches the hash-verified normal release from this rendering invocation; "
-              "native drivers share rendering's release Cargo cache and still build from the candidate.", flush=True)
-    expected_digest = hashlib.sha256(binary.read_bytes()).hexdigest()
-    package, prefix = benchmark_driver_targets(candidate)
-    links, viewport = f"{prefix}_hyperlinks", f"{prefix}_prompt_viewport"
-    log = command("cargo", "test", "--locked", *profile, "--manifest-path", manifest, "--target-dir", build,
-                  "-p", package, "--test", links, "--test", viewport,
-                  "--no-run", "--message-format=json-render-diagnostics")
+    with (compiler_scope or nullcontext)():
+        if reused is None:
+            command("cargo", "build", "--locked", "--manifest-path", manifest, "--target-dir", build,
+                    "-p", "rusty-sudocode-cli", "--bin", "scode")
+            shutil.copy2(targets / "candidate/debug/scode", binary)
+        else:
+            shutil.copy2(reused, binary)
+            print("Browser smoke launches the hash-verified normal release from this rendering invocation; "
+                  "native drivers build from the candidate in their paired release Cargo cache.", flush=True)
+        expected_digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+        package, prefix = benchmark_driver_targets(candidate)
+        links, viewport = f"{prefix}_hyperlinks", f"{prefix}_prompt_viewport"
+        log = command("cargo", "test", "--locked", *profile, "--manifest-path", manifest, "--target-dir", build,
+                      "-p", package, "--test", links, "--test", viewport,
+                      "--no-run", "--message-format=json-render-diagnostics")
     drivers = compiled_drivers(log, [links, viewport])
     smoke = Path(__file__).resolve().parents[2] / "e2e/terminal-resize/gui-smoke.py"
     command(sys.executable, str(smoke), "--driver", drivers[links],

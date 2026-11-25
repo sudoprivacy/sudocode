@@ -274,7 +274,11 @@ outside `host_acceptance_lease` and `perform_check` bodies and the plain
 `profile_reservations(ordered, pending)` declaration. The required policy and
 every non-guard reachable execution fingerprint must still match. Companion
 edits are limited to dispatcher changes with those same non-guard fingerprints,
-the host-lease enforcement fixture and documentation. Changed command runners,
+the host-lease enforcement fixture and documentation. When a scheduling edit
+updates the selector, both commits must register their actual runner Git blobs
+and every other selector statement must match. An added resource layout must
+match the committed runner as computed by the comparison base's verifier.
+Changed command runners,
 imports, globals, runner declarations,
 product code, workflows, unknown inputs or execution fingerprints retain the
 original daemon scope. `acceptance_scheduling_scope` in the mandatory CI JSON
@@ -300,7 +304,10 @@ protected base; PRs use the target merge base, and push records name their prior
 branch commit. The required JSON identifies that source commit and its kind;
 final acceptance continues through the protected gate. An edited candidate
 algorithm cannot bless a changed command. Companion paths are limited to
-those metadata enforcement fixtures and protected pins. New declarations,
+the metadata enforcement fixtures, protected pins and the selector's exact
+runner blob registration. Both selector revisions must name their committed
+runner blob and all other selector statements and registrations must match.
+New declarations,
 function signatures, command effects, policy, signer, workflow, product and
 unknown mixed inputs keep the original daemon checks. The mandatory CI JSON
 prints `acceptance_metadata_scope` with its proof or conservative fallback.
@@ -308,6 +315,8 @@ Preflight and the complete native/Docker contract guard still run. This removes
 general daemon smoke coverage for qualifying verifier-body changes; selected
 journeys keep every case, assertion and deadline. Real private Git PR/push/queue
 controls retain the original 66 scheduling events and 28 bounded metadata events.
+Seven additional metadata events cover the verified registration and require
+full scope for the wrong blob, other selector changes or mixed product input.
 Three old-behavior mutation controls and six actual helper-launched children
 prove that eager module/default/decorator observers can change command
 environments, and that unknown layouts refuse before executing the callback.
@@ -329,6 +338,15 @@ results; the outer harness still closes its private daemon. Daemon
 restart and SIGSTOP stay serial, outside the batch. Real native control
 processes verify overlap, failure and missing/non-ignored-case refusal;
 they add no product coverage. The same seven real daemon cases still run in CI.
+The Linux A2A queue can start the original managed CLI and mock-service bin
+build after the serial CLI lane completes, while the previously prepared fault
+tests run. Both lanes keep the original four-worker allocation. The early step
+only builds binaries. After the join and post-join daemon checks, the original
+managed command verifies freshness with Cargo and runs all managed tests on its
+private daemon. Custom runs keep the original schedule unless explicitly opted
+in. The command artifact records the early build and the CI log marks the later
+freshness check. Compare both timings and the full queue job before crediting a
+saving.
 Changes confined to the A2A shell/Python harness leave the native Rust workspace
 unchanged. They skip its Cargo/PTY product reruns on the author and complementary
 hosts; the Linux queue still executes the changed real-daemon harness. Author
@@ -386,6 +404,13 @@ Absent older exports retain the existing main prewarm fallback. A present corrup
 foreign, stale-attempt or mismatched export refuses instead of masking the error.
 Only this existing main workflow saves the cache; no second cache writer, compiler
 image alias, acceptance signer or cached test-result authority is introduced.
+Changes to the main Rust CI workflow select this publisher as well. The
+accepted merge-group run still supplies the artifact and its original key.
+An accepted queue on image `20261111.82.6` later published under its own key
+from main image `20261111.196.1`. Main verified the original archive and skipped
+the fallback compile. Subsequent consumers still require their own exact
+image and compiler inputs.
+[Original publication job](https://github.com/sudoprivacy/sudocode/actions/runs/44463895201/job/135356918179).
 Archive transfer/storage costs and a subsequent matching-image consumer must be
 measured before claiming warm savings; local fixture success alone is insufficient.
 PR #1497 supplied actual hosted publication after its full native/Docker contract
@@ -465,10 +490,19 @@ command prints `LOCAL_ACCEPTANCE_RESOURCE_SCOPE`, including the selected and
 pending checks. Any pending test, build or container profile holds
 `~/.nexus/local-acceptance/host.lock`; a later invocation prints the holder from
 `host-lease.json`, its active profile and the queue position. Adjacent fresh
-workspace and compile-only examples share one reservation, with a separate
-checkpoint for each. Other fresh profiles rejoin the FIFO, so existing waiters
-run before this invocation's next reservation. A running reservation keeps the
-lease through its execution and checkpoints. Waiters start in arrival order
+workspace and compile-only examples share one reservation. An immediately
+following terminal resize check joins that reservation when all three need
+fresh execution. The profiles keep their original order and separate signed
+checkpoints. An existing waiter starts after the group finishes or a profile
+fails. When native services
+and compiler context both need fresh execution and only rendering or browser
+checks intervene, compiler context runs immediately after native services
+within the same reservation. Adjacent rendering and browser checks also share
+one reservation when both need fresh execution. The browser can use the
+verified release built by that invocation's rendering check. Each profile saves
+its own signed checkpoint. Between reservations, fresh profiles rejoin the FIFO
+behind existing waiters. A running reservation keeps the lease through its
+execution and checkpoints. Waiters start in arrival order
 when it releases the host, including an abrupt exit; each holds a ticket under
 `~/.nexus/local-acceptance/queue/`, and a waiter that exits leaves the queue.
 `e2e/local-acceptance/run.py` fixture checks never take the real lease.
@@ -487,8 +521,12 @@ The native author guard and complementary native jobs run the same real-process
 inheritance controls, including Windows byte-range locks, before long compilation.
 `LOCAL_ACCEPTANCE_RESOURCE_SCOPE` reports the reservation boundary. `attempt.json`
 records the total wait across acquisitions as `host_lease_wait_seconds` and each
-reservation's wait under `host_lease_acquisitions`; shared acquisitions list both
-profiles and count their common wait once. The signed receipt format is unchanged.
+reservation's wait under `host_lease_acquisitions`; shared acquisitions list
+their profiles and count their common wait once. Signed receipts and checkpoints also
+record `timing.invocation_host_lease_wait_seconds` for that invocation's completed
+acquisitions. Resume preserves the earlier signed start separately. A run that
+only reuses prior results records zero newly acquired lease wait. Older signed
+receipts may omit this timing field.
 
 A fresh `guard-contract` also validates its protected input pins, selection
 digest, release recipe and native fixture inventory before joining the host queue. The required
@@ -502,6 +540,16 @@ its argv placeholders do not prepare tools or execute tests. A correctly pinned
 but malformed inventory still refuses while another private workflow holds the
 host, without a ticket or completed guard credit. A valid inventory still waits
 for that holder and executes its required profile.
+When the candidate is the frozen contract being qualified, static admission also
+checks the existing resource executor layout, policy fixture inputs and CI
+verifier layout against that commit. A registration mismatch stops before the
+Docker probe and reports the original refusal. The complete guard still runs
+its original positive and negative controls under the lease.
+After those static checks pass, a fresh guard checks the Docker Engine's server
+version before joining the FIFO, using the same bounded probe as execution.
+An unavailable Engine leaves signed preflight progress and the original client
+error. The guard verifies Docker again after acquiring the lease and publishes
+results only after running every required check.
 Execution stages and validates a separate copy from the protected Git ref again;
 the preliminary snapshot grants no acceptance or execution credit. Already
 verified results and policies without this optional early validator keep their
@@ -554,6 +602,29 @@ The later service journey uses that exact resolved file and verifies its bytes
 again; both original service journeys still run. Real Bash/curl proxy-504,
 invalid-executable, offline-cache and unselected-profile controls protect this
 ordering. These are infrastructure checks and add no product journey credit.
+
+Existing-Box polling retains the full original grpcurl stderr before classifying
+its result. Process exit 2 stops immediately as `GrpcurlProcessError`, even when
+stderr begins with an RPC-looking message or stdout contains successful JSON.
+The pinned client's RPC status codes use an offset of 64, so remote Unknown is
+66 and remains distinct. Existing transport, RPC-status, malformed-JSON and typed
+VFS retry behavior, the 5s client timeout and 30s predicate deadline stay unchanged.
+Both required contract-guard hosts run a real synthetic-process regression with
+the original response body as a negative control. This prevents retrying a failed
+client to a later success; it neither diagnoses nor fixes the retained Windows
+Go runtime crash, replaces the pinned client, nor establishes a lifecycle saving.
+
+The contract image prepares the VFS fixture's independently pinned Rust
+toolchain in a reusable Docker build layer. The version comes from the
+protected VFS cache helper. The image checks the compiler and Cargo offline
+before any fixture uses them. The first build still downloads the toolchain.
+Report warm image results separately from the initial preparation.
+
+The native guard can install both pinned terminal executables from the existing
+checksum-verified archive. The isolated Git/SSH/HTTP protocol cases create
+their own home and lease without seeding compiler and terminal tools they never
+invoke. The full native and Docker executions, command logs and checks remain
+required.
 
 Contract validation requires the Docker Engine version API to answer within
 30 seconds before container/native checks start. Its required output names the
@@ -614,8 +685,14 @@ or invalid scenario stops the matrix. Drivers build in the binary-free
 The matrix is mandatory on the author's local Docker before push for CLI,
 engine-core, PTY harness/helper, rendering-driver and named native observer inputs.
 Cargo/dependency metadata and unrelated crate source do not select it per PR.
-The browser functional smoke remains separate. Required plan output and signed
-evidence attribute both checks to the exact PR head. Foreground/background task
+The browser functional smoke remains separate. Rendering and browser prepare
+the same checksum-pinned compiler tool as the native guard on the existing
+leased Linux volume. They can reuse the verified tool and compiler objects
+across invocations and images. Each profile runs its
+original Cargo commands, and the per-profile cache server stops before any
+rendering sample or browser journey. Cargo still checks current sources,
+features and artifacts. Required plan output and signed evidence attribute
+both checks to the exact PR head. Foreground/background task
 and repeated-turn comparisons run in the `stress` profile on every release
 candidate, which also judges dependency-only changes; see
 [Release acceptance coverage](#release-acceptance-coverage). Their functional
@@ -684,12 +761,12 @@ Other candidates, policies and invocations use their own builds. Browser-only
 acceptance keeps its normal dev build. Native browser drivers and every existing
 interaction still run. When reused, GUI behaviour is checked on the production
 release configuration; that run no longer adds a separate dev-GUI variant.
-Paired browser drivers use the rendering driver's leased release Cargo cache.
-Before Cargo runs, its mutable checkout is synchronized to the exact candidate,
-replacing the earlier policy snapshot. Normal Cargo builds both browser drivers
-and rebuilds changed inputs; no earlier test result is reused. Standalone browser
-drivers keep their dev profile and separate cache. This changes only the paired
-test driver's optimization profile; the product, steps and assertions stay fixed.
+Paired browser drivers keep their existing release Cargo cache. The rendering
+driver uses a separate checkout and Cargo target on the same leased volume, so
+building either driver cannot invalidate the other driver's unchanged inputs.
+Each checkout is synchronized to its exact source. Cargo rebuilds changed
+inputs, and every driver and its required journeys still run. Standalone
+browser drivers keep their dev profile and separate cache.
 Both measurement harnesses verify the expected driver digest before execution.
 The GUI report records its expected and actual candidate digest, and the wrapper
 checks the candidate again after viewport interaction. Corrupt or mismatched
@@ -948,10 +1025,17 @@ On the author's machine, a fresh `native-workspace` and its immediately
 following fresh `native-examples` share one existing FIFO reservation. Their
 order, commands, separate signed results and original command fingerprints
 remain unchanged. Workspace success is checkpointed before examples begin;
-an example failure preserves it for verified resume. All other fresh profiles
-rejoin the FIFO, and reused profiles need no reservation. The mandatory
-`LOCAL_ACCEPTANCE_RESOURCE_SCOPE` output lists the actual reservation groups;
-acquisition timing lists both profiles and counts their common wait once.
+an example failure preserves it for verified resume. Native services and
+compiler context also share a reservation when both need fresh execution and
+no profile besides rendering or browser intervenes. Both Cargo commands remain
+required. If compiler context fails, the signed services checkpoint can still
+be restored. A fresh rendering check and its immediately following fresh
+browser check also share one reservation. A browser failure leaves the
+signed rendering checkpoint available for resume. A later invocation still
+requires its own browser execution and verifies any binary it uses. Reused
+profiles need no reservation. The mandatory `LOCAL_ACCEPTANCE_RESOURCE_SCOPE`
+output lists the actual reservation groups.
+Acquisition timing lists both profiles and counts their common wait once.
 This removes an additional queue admission, not the example build. Hosted
 complementary profiles and all native cases remain unchanged. Real private
 Git/SSH/process controls verify the shared acquisition, the existing waiter's
@@ -1084,9 +1168,15 @@ the original receipt, signature and logs remain in their output directory. The
 required command prints `LOCAL_ACCEPTANCE_OUTPUT_INDEX` with both paths. These
 references only locate evidence: reuse still verifies its signature, source,
 host, protected commands and original log hashes. Invalid references cannot
-approve checks. An index write failure prints
+approve checks. If a newer locator exposes only part of an exact-source run,
+automatic discovery can select an older receipt whose verified compatible
+profiles contain all of those checks plus additional required profiles. The
+original explicit resume path still takes priority. An index write failure prints
 `LOCAL_ACCEPTANCE_OUTPUT_INDEX_UNAVAILABLE` and preserves signed progress for
 explicit `check --resume-from /path/to/output` recovery.
+When the original check knows the PR, its printed resume command retains
+`--dispatch-publish <PR>` so the trusted publisher can finish the existing
+native CI run after the author receipt is published.
 Older external outputs can be discovered without rerunning or re-signing them:
 
 ```bash
@@ -1201,8 +1291,10 @@ computed maps; no global cache changes later reads. Legacy whole-hash/bootstrap
 receipts retain their original verification path. Signatures, source/base,
 current required checks, equivalence rules and refusal conditions remain.
 Both fingerprint formats share one AST projection helper. It copies the module
-shell and the dispatcher that projection mutates; other nodes remain read-only.
-Each profile and later invocation keeps its own dispatch projection. Fingerprint
+shell and the dispatcher that projection mutates. Other statements remain
+read-only, so projections of the same source can reuse their semantic values
+and referenced names within one fingerprint calculation. Each profile and
+later invocation keeps its own dispatch projection. Fingerprint
 bytes and conservative reflection/import behavior remain unchanged, so this
 computation change requires no new equivalence rule or repeated product run.
 Provider tests require explicit local execution or manual provider dispatch;
@@ -1382,6 +1474,11 @@ raw UTF-8 event metadata with UTF-8 mode disabled and the POSIX C locale. The
 controls record the child process's actual default file encoding. The gate
 and publisher share one event-file decoder;
 PR text and workflow metadata do not depend on the runner's locale.
+The acceptance gate fetches the pull ref and two notes namespaces together
+when the pull request belongs to the workflow repository. One atomic fetch
+updates the refs before verification. If Git reports an optional namespace
+missing, the same per-ref fetches used for forks supply the available
+evidence. Signature, signer, source and execution-plan checks still run.
 In the queue, independent failure-only callers stop unfinished jobs in the same
 Rust CI run after Clippy, CLI daemon or cohost acceptance fails. Each caller
 waits only for its own failing dependency. The shared cancellation job has the
@@ -1472,11 +1569,29 @@ Protected metadata can advance while a plan is running. Its original SSH
 signature and contract hash must still authenticate an ancestor of current
 main, and the source contract must remain unchanged. The current responsibility
 plan, every selected command identity, native workflow and dispatcher must match.
+The comparison binds the extracted Git environment filter and its declared
+inputs from the original and current committed executors. Previously signed
+fingerprints retain their format, and legacy receipts use the same filter
+check. The exact inline-to-extracted filter transition retained six native
+journeys plus the SDK, release and preflight recipe approvals in protected
+policy. These approvals apply to the listed fingerprints. Changes to the
+filter, selected profiles or other execution inputs still require current
+evidence.
 The required output prints `LOCAL_ACCEPTANCE_PLAN_REUSED` when these conditions
 permit reuse. Changed commands/assertions, images, native dispatch/workflow,
 required profiles or revoked signers still reject the old plan. Real Git/SSH/HTTP
 controls verify both completion orders, unchanged notes/logs and native jobs
 executed once. A scheduling plan still cannot satisfy completed acceptance.
+
+Two reviewed changes to the native dependency cache can retain an older signed
+plan. The verifier recognizes the trusted toolchain cache command and the
+complete checkout move from `candidate` to `worktree`. This makes the raw Cargo
+configuration sort after the root toolchain pin, matching the publisher's
+cache input order. The verifier binds the committed toolchain action, adapter,
+and cache layout script and compares every other workflow byte. It refuses a
+partial checkout move, other workflow edits, or changes to these scripts. The
+original tests, signers, complementary jobs and deadlines remain required.
+A plan still cannot satisfy completed acceptance.
 
 Compiler-budget or command-completion waiting changes can preserve an older signed execution plan and its
 completed native profiles. The verifier derives this proof from both committed
@@ -1641,6 +1756,11 @@ compiler name. A profile's cache session (tool, wrapper, server, statistics,
 priorities and tool commands) is recorded once, on its first cached command; the others
 name it by SHA-256. Busy disk-cache
 storage uses the original Cargo command immediately, without another wait.
+On Windows without a loaded SDK, the optional cache wrapper can fail to find
+the linker before Cargo starts. That exact diagnostic leaves the wrapper log
+and returns to the original Cargo executor, which can load the installed SDK.
+The profile still runs its full commands. Compiler errors from those commands
+still fail the profile.
 The early workspace-lint handoff keeps its existing exact command recipe.
 `compiler_objects_acceptance.py` runs actual Cargo, nextest, nested Cargo and PTY
 processes with independent outputs, changed features/compile-time environment,
@@ -1785,6 +1905,19 @@ Credentials are only needed when invoking a live model; the build,
 tests, and lints run without them.
 
 ## Rust toolchain
+
+The shared dependency cache warms dev/test inputs on automatic main pushes on
+the existing Linux, Windows and macOS hosts. A cache-only manual dispatch on a
+missing key also warms optimized release dependencies. Tags retain their
+original release builds and acceptance. For a nested native complement, the
+cache layout mirrors the candidate's exact root toolchain file into the action's
+outer workspace. An existing mismatched file refuses before cache use.
+
+The dependency publisher can check the exact key before installing Rust when
+the GitHub-hosted image has the official pinned compiler and its required
+components. That lookup selects the image toolchain only in its subprocesses.
+A prefix hit, miss or failed probe keeps the ordinary numeric installation and
+publisher path. All compilation uses that original path.
 
 `rust-toolchain.toml` pins one exact Rust release with `clippy` and
 `rustfmt`. Local builds, every CI job and both local acceptance images

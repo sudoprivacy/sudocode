@@ -1,6 +1,6 @@
 import { performance } from 'node:perf_hooks';
 import { z } from 'zod';
-import type { CodexConnection, CodexNotification } from './codexConnection';
+import { CodexRequestError, type CodexConnection, type CodexNotification } from './codexConnection';
 import { journalHash, openCodexJournal } from './codexJournal';
 
 const nonempty = z.string().min(1);
@@ -24,9 +24,9 @@ function submission(threadId: string, clientUserMessageId: string, text: string)
     input: [{ type: 'text', text: CODEX_MAILBOX_DELIVERY_PROVENANCE + '\n' + text }] };
 }
 
-/** A separate qualified bound for encoded queue-add params, including the
- * provenance, identity and JSON escaping. Tool-result qualification alone
- * does not prove that the native queue preserves a model-facing input. */
+/** A separate bound for encoded queue-add params, including the provenance,
+ * identity and JSON escaping. The tool-result bound alone does not cover the
+ * model-facing input the native queue carries. */
 export function mailboxSubmissionTextBudget(actor: string, threadId: string, encodedSubmissionBytes: number): number {
   nonempty.parse(actor); nonempty.parse(threadId);
   if (!Number.isSafeInteger(encodedSubmissionBytes) || encodedSubmissionBytes < 4096 || encodedSubmissionBytes > 65536) {
@@ -41,6 +41,8 @@ export function mailboxSubmissionTextBudget(actor: string, threadId: string, enc
 export interface CodexMailboxSnapshot {
   loaded: boolean;
   idle: boolean;
+  /** The lost-submission timer may accrue while this snapshot holds. */
+  recoveryIdle: boolean;
   queueEmpty: boolean;
   epoch: string;
   queued: ReadonlySet<string>;
@@ -56,6 +58,24 @@ export async function readCodexMailboxThread(native: CodexConnection, threadId: 
   if (thread.id !== threadId) throw new Error('Native mailbox thread identity differs');
   if (thread.status.type === 'systemError') throw new Error('Native mailbox thread has a system error; state unknown');
   return thread;
+}
+
+// Stock Codex keeps a new TUI thread in memory until its first user input.
+// The list RPC identifies that state explicitly. Missing threads, unsupported
+// methods, failed later pages and lost replies still leave history unknown.
+export async function requestCodexMailboxPage(
+  native: CodexConnection, method: string, params: { threadId?: string; cursor?: string; limit: number; itemsView?: string; sortDirection?: string },
+): Promise<unknown> {
+  try {
+    return await native.request(method, params);
+  } catch (error) {
+    if (method === 'thread/turns/list' && params.threadId && params.cursor === undefined && error instanceof CodexRequestError) {
+      const rpc = z.object({ code: z.literal(-32600), message: z.string() }).safeParse(error.rpcError);
+      const expected = `thread ${params.threadId} is not materialized yet; thread/turns/list is unavailable before first user message`;
+      if (rpc.success && rpc.data.message === expected) return { data: [], nextCursor: null };
+    }
+    throw error;
+  }
 }
 
 type PageReader = <T>(method: string, params: object,
@@ -88,22 +108,30 @@ async function paginatedWakeHistory(pages: PageReader, threadId: string, finishe
     inputs.set(id, ids);
     return ids;
   }
-  let epoch = 'none';
-  for (const entry of turns) {
+  let epochIndex = turns.length;
+  for (const [index, entry] of turns.entries()) {
     if (entry.status === 'completed' && (await readInputs(entry.id)).some(id => !id || !isWake(id))) {
-      epoch = entry.id;
+      epochIndex = index;
       break;
     }
   }
+  const epoch = turns[epochIndex]?.id ?? 'none';
   const remaining = finishedIds && new Set(finishedIds(epoch)), running = new Set<string>(), finished = new Set<string>();
-  for (const entry of turns) {
+  let blocksRecovery = false;
+  for (const [index, entry] of turns.entries()) {
     if (entry.status === 'inProgress') {
-      for (const id of await readInputs(entry.id)) if (id) running.add(id);
+      for (const id of await readInputs(entry.id)) {
+        if (!id) continue;
+        running.add(id);
+        // Native can retain inProgress headers across completed human turns.
+        // Keep their IDs for reconciliation. A wake of any age still blocks.
+        if (index < epochIndex || isWake(id)) blocksRecovery = true;
+      }
     } else if (!remaining || remaining.size) {
       for (const id of await readInputs(entry.id)) if (id && (!remaining || remaining.delete(id))) finished.add(id);
     }
   }
-  return { epoch, running, finished };
+  return { epoch, running, finished, blocksRecovery };
 }
 
 /** Read every page. A malformed, repeated or overlarge cursor walk refuses;
@@ -114,7 +142,7 @@ export async function readCodexMailboxSnapshot(native: CodexConnection, threadId
     let next: string | undefined;
     const seen = new Set<string>(), values: T[] = [];
     for (let page = 0; page < 10000; page++) {
-      const result = parse(await native.request(method, { limit: 100, ...params, ...(next ? { cursor: next } : {}) }));
+      const result = parse(await requestCodexMailboxPage(native, method, { limit: 100, ...params, ...(next ? { cursor: next } : {}) }));
       values.push(...result.data);
       if (result.nextCursor == null) return values;
       if (seen.has(result.nextCursor)) throw new Error('Native mailbox inventory repeated a cursor');
@@ -123,7 +151,7 @@ export async function readCodexMailboxSnapshot(native: CodexConnection, threadId
     throw new Error('Native mailbox inventory is incomplete after 10000 pages');
   };
   const loaded = await pages('thread/loaded/list', {}, value => z.object({ data: z.array(nonempty), nextCursor: cursor }).parse(value));
-  if (!loaded.includes(threadId)) return { loaded: false, idle: false, queueEmpty: false, epoch: 'none',
+  if (!loaded.includes(threadId)) return { loaded: false, idle: false, recoveryIdle: false, queueEmpty: false, epoch: 'none',
     queued: new Set(), running: new Set(), finished: new Set() };
   const queue = await pages('thread/queue/list', { threadId }, value => z.object({
     data: z.array(z.object({ id: nonempty, clientUserMessageId: nonempty })), nextCursor: cursor,
@@ -131,10 +159,11 @@ export async function readCodexMailboxSnapshot(native: CodexConnection, threadId
   const queued = new Set(queue.map(row => row.clientUserMessageId));
   const metadata = await readCodexMailboxThread(native, threadId, false);
   if (metadata.historyMode === 'paginated') {
-    const history = await paginatedWakeHistory(pages, threadId, finishedIds);
+    const { blocksRecovery, ...history } = await paginatedWakeHistory(pages, threadId, finishedIds);
     const fresh = await readCodexMailboxThread(native, threadId, false);
     if (fresh.historyMode !== 'paginated') throw new Error('Native mailbox history mode changed during observation');
     return { ...history, loaded: fresh.status.type !== 'notLoaded', idle: fresh.status.type === 'idle',
+      recoveryIdle: metadata.status.type === 'idle' && fresh.status.type === 'idle' && !queue.length && !blocksRecovery,
       queueEmpty: queue.length === 0, queued };
   }
   const turns = await pages('thread/turns/list', { threadId, sortDirection: 'desc', itemsView: 'full' },
@@ -156,6 +185,7 @@ export async function readCodexMailboxSnapshot(native: CodexConnection, threadId
     if (inputs.some(id => !id || !isWake(id))) { epoch = value.id; break; }
   }
   return { loaded: thread.status.type !== 'notLoaded', idle: thread.status.type === 'idle',
+    recoveryIdle: thread.status.type === 'idle' && !queue.length && !running.size,
     queueEmpty: queue.length === 0, epoch, queued, running, finished };
 }
 
@@ -168,9 +198,9 @@ export interface CodexMailboxWakeStatus {
 }
 
 /** Internal controller: the caller must hold the shared owner's exclusive
- * lifetime bind, and qualify this actual native connection plus presentation
- * settings. Production attachment wiring remains gated on that qualification.
- * The controller never reconnects, starts a queue, starts a turn or retries an ID. */
+ * lifetime bind and admit this actual native connection and its presentation
+ * bounds. The controller never reconnects, starts a queue, starts a turn or
+ * retries an ID. */
 export function openCodexMailboxWake(options: {
   actor: string; threadId: string; journal: string; native: CodexConnection;
   encodedSubmissionBytes: number;
@@ -213,7 +243,7 @@ export function openCodexMailboxWake(options: {
         });
         if (closed) return;
         if (!view.loaded) { idleSince = undefined; status = { state: 'waiting' }; return; }
-        if (view.idle && view.queueEmpty && !view.running.size) idleSince ??= performance.now();
+        if (view.recoveryIdle) idleSince ??= performance.now();
         else idleSince = undefined;
         if ([...view.queued, ...view.running].some(isWake)) { status = { state: 'waiting' }; return; }
         let exhausted: CodexMailboxWakeStatus | undefined;

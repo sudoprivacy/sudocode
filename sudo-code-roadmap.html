@@ -1229,6 +1229,18 @@ Real Bash/curl proxy-504, invalid-native-executable, offline-cache and unselecte
 profile controls cover this ordering. Both original service journeys remain
 required; product coverage counts and budgets are unchanged. This adds
 infrastructure fault coverage and makes no whole-PR speedup claim.</p>
+<p><strong>Preserve a failed service-client process (2026-11-18).</strong>
+Existing-Box polling saves the complete original stderr and stops on process
+exit 2, including an RPC-looking prefix or successful JSON followed by a crash.
+The original pinned client offsets RPC status exits by 64: remote Unknown66
+retains its original retry behavior, as do transport failures, other RPC statuses,
+malformed JSON and typed VFS errors. The original 5s client timeout,30s predicate,
+real mTLS journeys and client selection remain unchanged. Required author-native
+and Linux container guards use real synthetic child processes and the exact old
+response-body negative control to prove that a failed process cannot be retried
+to a passing result. These controls add no product journey credit. This is a
+process-result acceptance correction, not a cause or fix of the retained Go
+runtime crash or a measured whole-lifecycle speedup.</p>
 <p><strong>Rejoin the FIFO between fresh reservations (2026-11-06, updated 2026-11-11).</strong>
 Each running reservation keeps the existing exclusive host lease through execution
 and each profile's signed checkpoint. Adjacent fresh workspace and compile-only
@@ -1601,13 +1613,27 @@ retain full integrity checks; this removes duplicate post-merge work.</p>
 <p>ACP package integration stays on all four PR hosts. Main keeps builds and
 commit-bound package artifacts for its merged revision, reusing the PR's
 integration result. Obsolete package heads cancel within the same PR/ref.
-Unrelated workflow-only edits skip the three Rust cache publishers; Rust and
-publisher changes still check for new dependency/toolchain/image keys.</p>
+Unrelated workflow-only edits skip the multi-platform Rust dependency warmers.
+Rust and dependency publisher changes still check for new
+dependency/toolchain/image keys.</p>
 <p>Cold cache publishers compile library/bin test targets to retain dev dependencies
 but omit standalone integration executables that the dependency cache discards.
-Full native acceptance still compiles and runs those journeys. The three host
-pools, production release warming and 10 GB quota remain; warm cache hits already
-skip this work. This removes redundant compilation, with no coverage reduction.</p>
+Full native acceptance still compiles and runs those journeys. Automatic main
+publication warms dev/test inputs on the three existing hosts. Cache-only
+manual dispatch retains optimized release warming on a missing key, and tags
+retain their original release builds. The cache quota remains 10 GB.</p>
+<p><strong>Dependency layout and guard input reuse.</strong> The nested native
+complement mirrors the exact toolchain pin into the cache action's outer
+workspace. A local run of the original cache action verified equal keys for the
+publisher and nested consumer. The guard reuses the verified terminal archive
+and skips build-tool copies for the private Git/SSH/HTTP-only fixtures. Both
+original full guard branches remain required. In the inspected signed runs
+the parallel guard took 1,172.246s before and 972.331s after. The bounded
+terminal installer took 201.676s and 3.593s respectively, with archive staging
+outside that interval. Separate sources and host conditions limit the
+comparison. The accepted main dependency warmers found existing keys, so
+they skipped both compile steps in that run.
+<a href="https://github.com/sudoprivacy/sudocode/pull/1512">PR #1512</a>.</p>
 <p>Local benchmark snapshots retain identical source bytes and modes at their
 canonical paths, allowing Cargo to reuse valid artifacts. Changed bytes get fresh
 mtimes; unexpected sources and cached entry links are removed. The exclusive Linux
@@ -1852,8 +1878,10 @@ attempts remain included. The current sample adds 138 publisher attempts consumi
 57.450 physical runner minutes.
 The audited main-push inventory has 88 runs and 454 original attempt-job records,
 adding 2428.233/93.683 known minutes to the two samples.
-Job IDs are deduplicated. These are observational lower bounds from different source,
-coverage and policy epochs; the historical sample already contains early CI changes.</p>
+The original inventory deduplicates GitHub job IDs. The revised summary also coalesces
+confirmed representations of the same runner execution across rerun attempts.
+These are observational lower bounds from different source, coverage and policy epochs.
+The historical sample already contains early CI changes.</p>
 <p><strong>Keep the clocks separate.</strong> Original full-receipt SSH signatures
 for all twenty final source versions authenticate a median recorded author span of
 40.650 minutes. That span includes recorded preparation and waiting,
@@ -1895,32 +1923,513 @@ have four historical and two current PRs, with known hosted medians
 653.875/168.308 minutes.
 Shared production has thirteen/twelve PRs and medians
 924.550/79.808 minutes.
-These small, different groups do not establish a uniform or causal speedup.
-Actual post-policy lifecycle and periodic workspace costs remain required;
-omitted commands are not measured net savings.</p>
+These small, different groups give descriptive comparisons.
+Actual post-policy lifecycle and periodic workspace costs remain required.</p>
 <p><strong>Validator-first workspace migration.</strong> The schema compatibility
 stage retains the protected complete per-PR workspace split across Linux, macOS
 and Windows. Added real Git/SSH/HTTP signed-plan controls cover all three author
 platform representations, exact earlier-full-plan reuse, and refusal of missing
 author/CI coverage or changed metadata. They infer no other-platform product pass.
 The periodic workspace policy and workflow normally landed through <a href="https://github.com/sudoprivacy/sudocode/pull/1473">PR #1473</a> at <code>a78aefb1</code> on 2026-11-17 22:35 UTC. The exact candidate <code>616e7b6b</code> passed all eight original signed author groups and all three hosted full workspace jobs; the normal combined-tree queue passed its three-platform Clippy and real daemon journeys. The original selected author workspace remains required. Other-OS full workspace regression now runs weekly or by manual main dispatch, while selected complementary native journeys remain; an OS-specific workspace failure may first appear after merge. The accepted merge includes newer main source, including Nexus rc.10, so the earlier full candidate receipts are not claimed as a full run of that whole combined tree. Earlier publication refusals, hosted HTTP403 and the first new negative-control failure remain preserved. <a href="https://github.com/sudoprivacy/sudocode/blob/main/docs/ci-workspace-policy-activation-20261118.json">The source, job, normal-merge and measurement boundaries</a> record this activation. The first twenty post-policy Rust-source merges will be selected before reading cost; no new benefit is inferred from activation. The one-tenth lifecycle target remains unproven.</p>
+<p><strong>Observed VFS cache hits and miss.</strong> Three accepted co-host
+jobs requested the same exact key and ran the original search/restart case.
+GitHub step clocks totalled 48s and 48s for the hits, and 242s for the miss.
+These sums include checkout and restore, search, export and identity/data
+uploads. The search step alone took 25s, 23s and 188s. The complete co-host jobs
+took 399s, 364s and 567s. Runner and candidate differences are unadjusted.
+<a href="https://github.com/sudoprivacy/sudocode/actions/runs/44350660116/job/134965607282">#1503 queue</a>,
+<a href="https://github.com/sudoprivacy/sudocode/actions/runs/44398971076/job/135136967219">#1507 queue</a>,
+<a href="https://github.com/sudoprivacy/sudocode/actions/runs/44448338115/job/135306189510">#1510 queue</a>.</p>
+<p><strong>VFS publisher trigger and exact-key readback.</strong> Changes to the
+main Rust CI workflow now select the existing VFS publisher. In the accepted
+#1514 queue, the original search/restart command passed in 172.094s on a cache
+miss with the same key as the three jobs above. The main publisher spent 71s
+verifying and retaining that exact queue archive. It skipped fallback
+compilation and saved a 773,942,858-byte cache under the producer's key. The
+queue and publisher both used image <code>20261111.196.1</code>. A later
+matching-image consumer of this new cache is still pending.
+<a href="https://github.com/sudoprivacy/sudocode/pull/1514">PR #1514</a>,
+<a href="https://github.com/sudoprivacy/sudocode/actions/runs/44456445288/job/135332771097">queue producer</a>,
+<a href="https://github.com/sudoprivacy/sudocode/actions/runs/44457998116/job/135337636687">main publisher</a>.</p>
+<p><strong>Cold queue on a third hosted image.</strong> PR #1518 requested the
+same VFS source and compiler recipe on image <code>20261111.82.6</code>.
+<code>ImageVersion</code> was the only recorded compiler-key input that changed
+from the #1514 comparison. The original search/restart command passed in
+130.228s after an exact-key miss. The accepted main publisher ran on
+<code>20261111.196.1</code>, verified the queue archive and retained it under
+the producer's original key in a 58s job. The prior exact caches were still
+present. A subsequent matching consumer remains pending.
+<a href="https://github.com/sudoprivacy/sudocode/actions/runs/44462781193/job/135353624928">#1518 queue</a>,
+<a href="https://github.com/sudoprivacy/sudocode/actions/runs/44463895201/job/135356918179">#1518 main publication</a>.</p>
+<p><strong>Exact VFS restore and redundant queue export.</strong> PR #1522
+restored the exact compiler key recorded in its queue artifact and passed the
+original search and restart journey. The selector change also caused the queue
+to re-export a 956,066,756-byte archive. Export and data upload occupied 34s
+of the co-host job. The parallel A2A job finished later, so that export did
+not extend this merge's queue span.
+<a href="https://github.com/sudoprivacy/sudocode/actions/runs/44492314277/job/135451174032">Original co-host job</a>,
+<a href="https://github.com/sudoprivacy/sudocode/actions/runs/44492314277/job/135451173973">Original A2A job</a>.</p>
+<p>PR #1524 then restored that same VFS key, passed the original co-host and
+search/restart checks, and uploaded the identity and journey evidence. The
+compiler data upload was skipped. The new identity-only export and upload
+took at most one recorded second in that job.
+<a href="https://github.com/sudoprivacy/sudocode/actions/runs/44515545676/job/135530889592">First observed exact hit without re-export</a>.</p>
+<p><strong>Same Rust tree, different hosted dependency keys.</strong> The
+#1522 and #1523 A2A jobs shared the Rust tree, daemon harness, lockfile and
+effective Rust 1.100.0 compiler. Their job times were 428s and 575s. The cache
+action also fingerprinted an unused Rust 1.99.1 installed in the first image.
+Recomputing the original digests shows that this changed the environment
+key, while the dependency digest stayed the same. The second job found no
+cache. The two runs do not establish how much of the total time difference
+was due to cache reuse.
+<a href="https://github.com/sudoprivacy/sudocode/actions/runs/44492314277/job/135451173973">Original hit</a>,
+<a href="https://github.com/sudoprivacy/sudocode/actions/runs/44505502638/job/135496336484">Original miss</a>.</p>
+<p><strong>Native Linux consumers share the active-toolchain cache prefix.</strong>
+<a href="https://github.com/sudoprivacy/sudocode/pull/1525">PR #1525</a>
+made Linux queue Clippy, A2A and co-host use the same dependency key as the main
+publisher. The first queue jobs ran cold and passed. The subsequent main
+publisher saved cache 10788615872 (1,461,886,294 bytes), and the earlier Linux
+entry was absent from the next main cache listing. The complementary Linux
+workflow now uses the same trusted toolchain adapter. Its workspace layout can
+still change the exact dependency suffix. The cache action can restore by the
+verified prefix while Cargo retains its own freshness checks. The signed-plan
+controls preserve both completion orders, the original checks, and rejection
+of altered deadlines or adapters. The next ordinary merge queue, for
+<a href="https://github.com/sudoprivacy/sudocode/pull/1526">PR #1526</a>,
+restored the exact published cache on both Linux daemon jobs. A2A ran for 397
+seconds compared with 427 seconds in the original cold queue. Co-host ran for
+463 seconds compared with 509. The tracked Rust inputs matched, and the Windows
+grpcurl preparation and its pin changed between those queues. These are observed
+job durations. Complementary Linux cache timing remains unmeasured.
+<a href="https://github.com/sudoprivacy/sudocode/actions/runs/44531123726">First queue run</a>,
+<a href="https://github.com/sudoprivacy/sudocode/actions/runs/44532752476/job/135590101558">Main Linux publication</a>,
+<a href="https://github.com/sudoprivacy/sudocode/actions/runs/44560622130/job/135689180016">Warm A2A</a>,
+<a href="https://github.com/sudoprivacy/sudocode/actions/runs/44560622130/job/135689179969">Warm co-host</a>.</p>
+<p><strong>First observed cold Windows warmer after #1512.</strong> The automatic
+main job ran the dev/test compiler command in 219s and skipped the optimized
+release warmer. It published 2,458,357,241 bytes. The older original job spent
+315s in the release warmer and published 3,205,321,643 bytes. The two runs used
+different compiler environment keys and restore states, so the observed cache
+sizes and job clocks describe those runs. The cache inventory at this
+observation listed 11,771,056,003 bytes against the configured 10 GB limit.
+<a href="https://github.com/sudoprivacy/sudocode/actions/runs/44400653652/job/135142421684">older Windows job</a>,
+<a href="https://github.com/sudoprivacy/sudocode/actions/runs/44463895355/job/135356918863">current Windows job</a>.</p>
+<p><strong>Post-policy source cohort, 15 of 20.</strong> The first fifteen
+eligible Rust-source merges account for 1,160.317 known GitHub runner-minutes.
+The eight added PRs after the first seven are #1531, #1547, #1548, #1551,
+#1552, #1553, #1556 and #1558. The selection continues to require Rust source
+files and complete changed-file lists. Runner occupancy is a lower bound;
+one job's allocation remains unknown.</p>
+<p>Across these 15 sources, the mean from the final revision's earliest
+available validation to merge is 113.772 minutes. Seven PRs have a confirmed
+executed failure, with a mean of 168.290 minutes from the earliest known
+validation to the first retained execution failure. The first retained
+checks may start after unpublished work. In
+<a href="https://github.com/sudoprivacy/sudocode/actions/runs/45217555143/job/137843369274">PR #1558's final macOS Clippy job</a>,
+GitHub assigned its runner after 10 minutes 5 seconds, and assigned execution
+lasted 3 minutes 34 seconds. This is one observed job on the critical path.
+The measured records still leave the end-to-end one-tenth target unproven.</p>
+<p>Including earlier retained revisions, the observed interval to the first
+confirmed executed failure or accepted merge averages 151.811 minutes across
+the same 15 PRs, with a median of 77.255 minutes. An admission refusal before
+any check executes does not end this interval. Missing earlier starts can
+increase the actual duration, and missing earlier failures can move its end
+earlier. Compare these wall-clock intervals separately from the sum of GitHub
+runner occupancy.</p>
+<p>The first fixed cohort cannot reach the published conservative merge
+reference of 18.526 minutes. The 15 recorded final-source intervals already
+sum to 1,706.580 minutes. Even five more intervals of zero minutes would
+leave a mean of at least 85.329 minutes across the full cohort. The reference
+uses historical hosted-only timings. The matched historical author-inclusive
+mean is still unavailable, and missing earlier failures prevent an equivalent
+bound on actual first-failure times.</p>
+<p><strong>November author-inclusive comparison.</strong> The October window
+ended before <a href="https://github.com/sudoprivacy/sudocode/pull/1120">signed
+author acceptance landed on main</a>. A separate, previously selected group
+of 20 Rust-source PRs merged on November 10&ndash;16 has authenticated author
+clocks for every final head. From the earlier of recorded author start and
+the first retained exact-head hosted trigger to merge, its mean was 147.4
+minutes and its median was 71.5. The first 15 Rust-source merges after
+<a href="https://github.com/sudoprivacy/sudocode/pull/1473">the policy change</a>
+had a mean of 113.8 minutes and a median of 71.6.</p>
+<p>The mean interval after the signed author finish fell from 51.8 to 22.7
+minutes. The recorded author interval had a median of 40.7 minutes before
+and 51.8 after. These cohorts had different changes and host loads. The
+intervals can include waiting and overlap with hosted jobs. The November
+comparison leaves the original October reference and fixed cohort intact.
+The end-to-end one-tenth target remains unproven.</p>
+<p>For <a href="https://github.com/sudoprivacy/sudocode/actions/runs/45136487423">PR #1558</a>,
+the hosted publisher reported the native complement passed 498.370 minutes
+before the signed author checks finished. The available signed author interval
+was 506.447 minutes, with 42.453 minutes summed across the recorded commands.
+The original author-attempt and lease timeline is unavailable, so these
+records cannot classify the other time as queueing or execution.</p>
+<p>Across the same 15 PRs, the exact-head Local acceptance success to merge
+averaged 10.976 minutes. The final recorded queue entry to merge averaged
+9.801 minutes, including checks on the queue commit. For
+<a href="https://github.com/sudoprivacy/sudocode/pull/1547">PR #1547</a>,
+40 minutes 4 seconds elapsed between the signed author finish and PR creation.
+The exact-head hosted acceptance run was created three seconds after the PR.</p>
+<p><strong>Windows browser input and receipt verification.</strong>
+<a href="https://github.com/sudoprivacy/sudocode/pull/1563">PR #1563</a>
+merged after the signed Windows and Docker guard and both merge-group workflows
+passed. A matched 1,146-file Windows Docker fixture spent 17.573 and 17.653
+seconds on mounted-file synchronization and 1.053 and 1.044 seconds on the
+archive route. The measurement covers source preparation. The accepted change
+also reuses committed file reads during receipt verification, signs the host
+wait for each invocation, and checks Docker Engine before entering the host
+queue. These measurements leave the full lifecycle target unproven.</p>
+<p><strong>Local reservations and benchmark compilation.</strong>
+<a href="https://github.com/sudoprivacy/sudocode/pull/1569">PR #1569</a>
+shares one host reservation for fresh native services and context.
+<a href="https://github.com/sudoprivacy/sudocode/pull/1571">PR #1571</a>
+does the same for fresh rendering and browser checks. Checkpoints retain
+individual profile outcomes and permit the normal resume. In
+<a href="https://github.com/sudoprivacy/sudocode/pull/1572">PR #1572</a>,
+rendering and browser use a checksum-pinned compiler cache during their
+existing Cargo commands. Independent Linux containers verified tool reuse
+without network access on the second invocation and checked that each cache
+server exited before the compiled program ran. The signed Windows and Docker
+guard, hosted executor fixtures and final main workflows passed. The change
+spent 80 seconds from entry in the merge queue to merge. That clock covers
+this infrastructure PR.</p>
+<p><strong>Browser driver compilation replay.</strong> The original
+<a href="https://github.com/sudoprivacy/sudocode/pull/1469">PR #1469</a>
+sources and Linux image were replayed with the same Cargo target paths in a
+private volume. The browser command took 118.898 seconds without sccache before
+the cache runs, 76.662 seconds with three cache hits, and 119.464 seconds on a
+later run without sccache. The two driver executables and their test listings
+matched across those three runs. A cache-enabled run with zero hits took
+78.224 seconds. The command clocks include cache setup and shutdown where
+applicable. The sequence measures driver compilation and leaves the isolated
+effect of cache hits, browser journey time, and PR lifecycle savings open.</p>
+<p><strong>Original author rendering and workspace clocks.</strong> The original
+<a href="https://github.com/sudoprivacy/sudocode/pull/1469">PR #1469</a> and
+<a href="https://github.com/sudoprivacy/sudocode/pull/1513">PR #1513</a> Windows
+author runs each passed all 36 rendering observations. The timed workload drivers
+accounted for 452.760 of 457.715 seconds and 462.580 of 467.960 seconds in their
+respective scenario commands. The fixed baseline builds took 1.526 and 1.630
+seconds. The candidate release builds took 266.727 and 274.568 seconds. Both runs
+predate the current archive transport and rendering compiler cache.</p>
+<p>For PR #1513, the read-only Docker volume still held the measured release
+binary. Its SHA-256 matched the original report and its Cargo build-unit output.
+The final <code>scode</code> unit marker preceded that output's mtime by 182.242
+seconds. This filesystem interval covers the final unit and does not isolate
+linking or cache savings. See the
+<a href="https://doc.rust-lang.org/stable/nightly-rustc/cargo/compiler/fingerprint/index.html">Cargo fingerprint documentation</a>.</p>
+<p>The two original workspace runs executed 1,208 and 1,209 nextest cases on
+eight workers. Test execution took 311.976 and 340.789 seconds. Dividing the
+recorded case durations across the same eight slots gives lower bounds of
+299.286 and 329.577 seconds. The full nextest commands took 315.428 and 625.518
+seconds. Only PR #1469 is in the fixed merged cohort. These historical component
+clocks leave both present-day savings and the lifecycle target unmeasured.</p>
+<p>Within the fixed 15-PR cohort, five build or manifest changes spent 631.583
+of the 1,160.317 known hosted runner-minutes. Complementary native jobs account
+for 325.283 of those minutes, with 197.800 starting after the policy merge.
+Job start time records when occupancy occurred. An already frozen plan may
+still select checks under an earlier policy.</p>
+<p>The same 15 PRs spent 534.783 known runner-minutes across 68 assigned
+native complement jobs, or 46.1% of the recorded hosted total. This includes
+recorded successful, failed and cancelled work and excludes the SDK jobs.</p>
+<table aria-label="Native complement runner cost in the fixed 15-PR sample">
+  <thead><tr><th scope="col">Host</th><th scope="col">Timed jobs</th>
+  <th scope="col">Runner minutes</th><th scope="col">Native command minutes</th>
+  <th scope="col">Cache step minutes</th></tr></thead>
+  <tbody>
+    <tr><th scope="row">Windows</th><td>29</td><td>245.333</td><td>184.083</td><td>29.533</td></tr>
+    <tr><th scope="row">Linux</th><td>34</td><td>187.433</td><td>152.667</td><td>14.550</td></tr>
+    <tr><th scope="row">macOS</th><td>5</td><td>102.017</td><td>92.217</td><td>5.783</td></tr>
+  </tbody>
+</table>
+<p>Step minutes count published start and completion timestamps. The native
+step includes builds and tests. The cache step includes lookup and restore.
+Some of the jobs also appear in the build-or-manifest subtotal above.
+These times measure work already recorded. The effect of later changes on
+the full lifecycle still needs a comparable sample.</p>
+<p>A later PR-triggered run of the periodic workflow passed its Linux and macOS jobs.
+On Windows, the complementary steps passed in 605s. The full workspace step
+then took 513s and stopped after the resumed-card continuation assertion left
+<code>END</code> at column zero. Nextest reported 614 passes, one failing
+assertion, 80 skips and seven in-flight aborts. Windows full-workspace
+qualification is pending for this change. The workflow-only PR head
+falls outside the Rust-source
+cohort. See the <a href="https://github.com/sudoprivacy/sudocode/actions/runs/45326809815/job/138218284454">original Windows job</a>.</p>
+<p><strong>Windows native command clocks.</strong> The original archives for
+the #1547 Windows complement and #1578 Windows periodic complement record
+563.219 of 837 seconds and 323.843 of 605 seconds, respectively, in the
+examples and cohost Cargo commands. The context and services profiles
+issued byte-identical Cargo argv within each job. The later invocation
+took 0.922 and 1.000 seconds, respectively, with zero Cargo compile lines.
+Both profiles still ran their separate acceptance cases.</p>
+<p>The #1547 job missed the hosted dependency cache. The later job restored
+its exact 2,518,522,496-byte dependency cache key in a 59-second action
+step. Its cohost build still took 199.171 seconds and recorded 132 sccache
+misses and zero hits. The earlier cohost build took 181.578 seconds with
+131 misses and zero hits. The current cache publisher builds the workspace
+library and binary test graph with mailbox support. The cohost daemon target
+also needs its nondefault daemon feature, and native acceptance builds it
+with the model and egress features enabled. These observations come from
+different heads and runner jobs. They show where the jobs spent time and
+leave the effect of a cohost-specific cache to a comparable measurement.
+GitHub reported a 10 GB cache setting and 10,393,505,612 active cache bytes
+at the audit snapshot. Any additional cache would need measurement of its
+publication cost, restore time and effect on other cache entries.
+See the <a href="https://github.com/sudoprivacy/sudocode/actions/runs/44864376045/job/136724775488">original complement</a>
+and <a href="https://github.com/sudoprivacy/sudocode/actions/runs/45326809815/job/138218284454">original periodic Windows job</a>.</p>
+<p><strong>Windows dependency cache scope.</strong> The 29 Windows
+complements in the fixed sample recorded eight exact restores, 20
+prefix restores and one miss. The cache action occupied 1,772 seconds
+across those jobs. Among the 18 runs using the aligned <code>worktree</code>
+layout, all eight with unchanged logged cache input files relative to their
+execution base restored an exact match. All ten with changed input files
+included a changed Cargo lockfile. Nine restored a prefix and one missed.</p>
+<p>The publisher of the later Windows job's restored archive occupied 260
+runner seconds. That included 49 seconds of restore, 137 seconds of workspace
+dependency compilation and 39 seconds of cache cleanup and upload. Cargo's
+locked Windows dependency tree includes 28 package labels in the native
+cohost graph that the current publisher graph lacks, including
+<code>nexus-cluster</code>, <code>raft-proto</code> and
+<code>protobuf-build</code>. Adding cohost features to the existing workspace
+command changes the resolved feature sets of 16 labels already present. Retain
+the ordinary cache graph for a separate cohost comparison. Cargo tree records
+dependency resolution. Compiler object reuse, added archive bytes and net
+runner time still require matched runs. See the
+<a href="https://github.com/sudoprivacy/sudocode/actions/runs/45218960852/job/137847669992">original Windows publisher</a>.</p>
+<p><strong>Native failure timestamps and runner occupancy.</strong> The
+68 original complements include 49 successful jobs with 25,433 runner
+seconds, eight failed jobs with 3,117 seconds and 11 cancelled jobs with
+3,537 seconds. Successful jobs account for 79.3% of known complement
+occupancy. Both same-head Windows grpcurl extraction failures ended before
+product Cargo execution, after spending 107 seconds combined in the cache
+step. Three original Windows resize failures followed 338.128 seconds
+combined between their examples Cargo launches and cache bookkeeping
+markers. That is observed work. Changing the order can also change what
+Cargo reuses on successful and failed runs.</p>
+<p>Job-level REST downloads verified all 68 logs against their original
+job intervals. An earlier CLI fetch returned attempt 3's log for the
+attempt 2 job in one rerun. The distinct direct logs confirm both failures
+and the prior 29 Windows cache and profile-order results. See
+<a href="https://github.com/sudoprivacy/sudocode/actions/runs/44466721029/job/135441523265">attempt 2</a>
+and <a href="https://github.com/sudoprivacy/sudocode/actions/runs/44466721029/job/135610094106">attempt 3</a>.</p>
+<p><strong>Linux real-daemon queue timing.</strong> In the same fixed cohort,
+18 A2A and 13 co-host jobs occupied 202.917 hosted runner-minutes. Among
+11 successful A2A jobs with the current managed harness and original stage
+archives, the remote-context command took a median 44.628 seconds to
+start its test. The test itself took a median 0.550 seconds. The managed
+binary freshness check after the join took a median 0.284 seconds.</p>
+<p>In nine of those 11 jobs, the native lane finished after the fault lane.
+The other two jobs had 13.707 seconds of spare native-lane wall time
+combined. Moving the full remote-context command to the end of that lane
+would exceed the observed spare time in every job if durations held.
+The locked Linux dependency graph also changes feature sets when the
+remote-context package is combined with the CLI test packages. Keep the
+existing package selections and the real post-join test while measuring
+compiler work separately. See the
+<a href="https://github.com/sudoprivacy/sudocode/actions/runs/45217555143/job/137843368203">original queue job</a>
+and its
+<a href="https://github.com/sudoprivacy/sudocode/actions/runs/45217555143/artifacts/14837714645">mailbox fault archive</a>.</p>
+<p><strong>Author FIFO reservation for workspace, examples and resize.</strong>
+The three checks share one reservation when all need fresh execution and
+appear consecutively. Each completion still gets its own signed checkpoint.
+Five original published execution plans had the same verification results
+before and after this change. Measured delivery impact awaits a new
+matching source run. See
+<a href="https://github.com/sudoprivacy/sudocode/pull/1584">the merged reservation change</a>.</p>
+<p><strong>Same-repository acceptance ref fetch.</strong> The signature gate
+and publisher fetch the pull ref and both notes namespaces in one atomic
+Git transaction when all three refs are available. A missing optional
+namespace uses the existing per-ref fetches. Fork notes come from the fork.
+Four sequential trials with the same public pull ref, two matching notes
+and warm object stores measured 5.407 seconds for separate fetches and
+3.203 seconds for the combined fetch, using the two-run median for each.
+This measures Git ref retrieval. Original source, signature, plan and test
+checks remain required.</p>
+<p><strong>Author-side clocks for the first seven tracked merges.</strong>
+The public Git acceptance notes provide 14 verified original receipts across
+the seven PRs. Joining each PR's earliest available signed author start to its
+merge gives a median observed span of 248.672 minutes. The median signed author
+span through that receipt's completion is 128.208 minutes. GitHub's PR-created
+to merge median alone is 190.000 minutes. These medians describe different
+intervals and cannot be added. Two of the available author starts predate the
+policy activation. Earlier unpublished attempts and the first-failure clock
+are still incomplete. These observations give lower bounds on the recorded
+successful spans, with no whole-lifecycle one-tenth conclusion.</p>
+<p><strong>Observed failure and final-source clocks.</strong> On the first
+seven-PR sample, the average interval from the earliest available validation
+of the final source head to merge was 109.131 minutes. Across all known
+revisions of those PRs, it was 763.322 minutes. The earlier revision, local
+work, GitHub assignment and repair gaps are included where original records
+exist. Five PRs have a retained execution failure. Their average from the
+earliest known validation to the first retained execution failure was 204.557
+minutes, separating a missing signed-receipt admission result from the later
+failed tool preparation. These partial observed clocks leave the one-tenth
+target unproven.</p>
+<p>For those first seven final heads, the mean interval from the earliest
+recorded author start to the final invocation was 38.263 minutes. The
+final invocation to the signed check finish averaged 51.012 minutes.
+Signed finish to final queue entry averaged 10.022 minutes, of which
+7.671 minutes fell before the last required complementary check finished.
+In four of the seven PRs those complementary checks started after the
+signed author checks finished. The final queue-entry-to-merge interval,
+including integrated checks, averaged 9.833 minutes. The signed spans
+include unallocated time, so the cohort-wide share of host waiting or
+compiler work is still unknown.</p>
+<p><strong>Native dependency cache lookup.</strong> The Windows complement
+for <a href="https://github.com/sudoprivacy/sudocode/actions/runs/44572600526/job/135731795383">PR #1520</a>
+restored a 2,458,357,241-byte fallback in 74s. Its requested suffix differed
+from the <a href="https://github.com/sudoprivacy/sudocode/actions/runs/44576879047/job/135746630132">main publisher</a>
+even though all 23 committed inputs matched. The upstream action hashes the
+raw toolchain pin and Cargo configuration in path order. The old nested
+checkout reversed that order. A source-layout change aligns the exact key;
+the observed fallback already contained the publisher's bytes, so this
+comparison establishes the mismatch without measuring a time saving.</p>
+<p><strong>Check the dependency cache before installing Rust.</strong>
+<a href="https://github.com/sudoprivacy/sudocode/pull/1587">PR #1587</a> lets
+the dependency publisher query the exact key with the image toolchain after
+verifying the official compiler commit, host, and components. Toolchain
+selection stays inside the lookup command processes. A prefix hit, miss, or
+failed probe runs the original numeric installation and publisher path.</p>
+<p>The <a href="https://github.com/sudoprivacy/sudocode/actions/runs/45220406620">previous publisher run</a>
+and <a href="https://github.com/sudoprivacy/sudocode/actions/runs/45367813218">first main run after merge</a>
+used the same runner image and exact archive key on each platform. The
+new run skipped installation on all three. Assigned runner time changed
+from 14s to 9s on Ubuntu, 20s to 15s on macOS, and 36s to 27s on Windows.
+The paired run totals were 70s and 51s, a 27.1% observed reduction for
+these publisher jobs. Hosted assignment and whole-PR clocks remain separate.</p>
+<p><strong>Protected acceptance publication clocks.</strong> In the fixed
+15 Rust-source merges, the median time from the final proof to the exact
+source's green status was 35s. Publisher creation to runner assignment
+took a median 3s and at most 5s. Checkout took a median 11s, and the final
+verification step took a median 12s up to the status write. These are
+separate medians. The five sources with signed parallel plans had a median
+27.694s from the final proof to publisher creation, while the ten ordinary
+receipts recorded 4s. Those intervals include different author and completion
+handoffs.</p>
+<p>The same sample has 68 publisher job records across 67 runs. Seven assigned
+jobs ran without posting a status and occupied 148s. Five skipped jobs had
+no runner assignment. An older publisher attempt reported an incomplete run
+during a concurrent native rerun. The protected publisher still writes the
+required <code>Local acceptance</code> status for the integrated queue head.
+See the <a href="https://github.com/sudoprivacy/sudocode/actions/runs/44466779212/job/135441297116">original incomplete publication</a>
+and the <a href="https://github.com/sudoprivacy/sudocode/actions/runs/45367655842">successful integrated-head publication</a>.</p>
+<p>The <a href="https://github.com/sudoprivacy/sudocode/pull/1528">shared daemon
+tool change</a> also triggered the normal <a href="https://github.com/sudoprivacy/sudocode/actions/runs/44581106560">VFS publisher</a>.
+The job found the exact key in 29 assigned runner seconds. It skipped compiler
+data download, import, and save.</p>
+<p><strong>SDK integration fixture scheduling.</strong>
+<a href="https://github.com/sudoprivacy/sudocode/pull/1532">PR #1532</a>
+overlaps the autojoin fixture with independent process fixtures, then runs the
+portable-package test after both groups finish. All original test entries,
+assertions and time limits remain in force. On one Windows host with the same
+Node and npm, <code>npm test</code> fell from 156.780s to 110.111s (29.8%).
+On separate GitHub assignments using Node 20.20.2, the prior SDK tree matched
+main before this change. Linux x64 recorded
+<a href="https://github.com/sudoprivacy/sudocode/actions/runs/44572600526/job/135731795461">111.377s</a>
+and <a href="https://github.com/sudoprivacy/sudocode/actions/runs/44604309309/job/135844076757">98.919s</a>.
+Linux ARM64 recorded
+<a href="https://github.com/sudoprivacy/sudocode/actions/runs/44572600526/job/135731795306">128.139s</a>
+and <a href="https://github.com/sudoprivacy/sudocode/actions/runs/44604309309/job/135844077938">94.159s</a>.
+Those two assigned job totals were 285s and 237s. The macOS test passed at
+95.109s in the new run. The final merge tree matched the qualified tree, and
+the <a href="https://github.com/sudoprivacy/sudocode/actions/runs/44605182586">main package run</a>
+passed on all four platforms in 97 assigned runner seconds combined.
+This SDK-only change falls outside the fixed Rust-source cohort.
+The whole-lifecycle one-tenth target remains unproven.</p>
+<p><strong>Periodic native dependency-cache lookup.</strong>
+<a href="https://github.com/sudoprivacy/sudocode/pull/1534">PR #1534</a>
+aligned the periodic workspace checkout and compiler-key adapter with the main
+publisher. All three jobs in the
+<a href="https://github.com/sudoprivacy/sudocode/actions/runs/44623303864">original PR-triggered run</a>
+restored exact keys. Ubuntu passed in 749 assigned runner seconds and macOS
+passed in 1,483. The Windows complementary journeys passed, then the full
+workspace stopped after a terminal-border assertion failed. The original
+nextest log identifies one assertion failure and seven immediately terminated
+peers. The previous successful periodic run took 737s on Ubuntu and 1,557s on
+macOS. Different source revisions and assignments limit this comparison to
+the observed durations. Windows full-workspace timing remains open.</p>
+<p><strong>Hosted service-journey scheduling.</strong>
+<a href="https://github.com/sudoprivacy/sudocode/pull/1535">PR #1535</a>
+starts the two independent service journeys concurrently after the original
+Cargo preparation and gives each its own temporary directory. Both original
+journeys, their assertions, deadlines and individual logs are required. The
+author-host path stays sequential. On one Windows host with the same published
+<a href="https://github.com/sudoprivacy/sudocode/releases/tag/v0.2.44">v0.2.44 CLI</a>
+and pinned grpcurl, the original serial journeys took 118.781s in total across
+two leases and the parallel launch-to-last-exit took 62.017s. Fifteen observations
+confirmed simultaneous listeners on separate ports. The supported Windows and
+Docker guard passed on the final source. The released-binary comparison covers
+these two journeys. The earlier Windows hosted complement ran these same
+entry points sequentially in 58.891s and 82.297s, for 141.188s of process
+execution. That is the hosted serial reference. A hosted concurrent run must
+measure first launch through last exit. Hosted and whole-lifecycle timing
+remain open.</p>
+<p><strong>Windows rendering source preparation.</strong>
+The Windows workflow streams the exact three Git archives into the existing Linux container on
+Windows. On one Docker host, preparation of the warm checkout took 49.821s
+with the mounted directories. Switching those same snapshots to archives
+took 3.650s. All 3,189 file contents, effective modes and unchanged file
+timestamps matched. Real container controls rejected a changed archive and
+preserved the original working directory, image and evidence boundaries.
+The original local contract and merge queue passed. Rendering still executes
+the original scenarios, sample counts, assertions and budgets. A matched
+full rendering run remains unmeasured.
+<a href="https://github.com/sudoprivacy/sudocode/pull/1539">PR #1539</a>.</p>
+<p>The rendering archive change used 1,025.666s for its original signed
+author contract and 256 assigned GitHub runner seconds across the pull
+request, merge group and head-bound publishers. GitHub reported zero billable
+milliseconds for these runs. Runner time, billing report and saved preparation
+time are separate observations.</p>
+<p><strong>Pin Nextest before the real A2A queue job.</strong> The November
+19 queue failure stopped when anonymous release metadata returned HTTP 403.
+The repaired Linux runner downloaded the existing checksum-pinned Nextest in
+the protected preparation step in two assigned seconds, before checking out
+candidate code. The original seven mailbox fault cases passed with zero skips
+or failures. The remaining cross-node and authenticated-node journeys also
+passed. The full daemon job occupied 466 assigned runner seconds in that run.
+<a href="https://github.com/sudoprivacy/sudocode/pull/1538">PR #1538</a>,
+<a href="https://github.com/sudoprivacy/sudocode/actions/runs/44639320338/job/135966339247">original hosted job</a>.</p>
+<p><strong>Build the hosted CLI integration targets together.</strong>
+<a href="https://github.com/sudoprivacy/sudocode/pull/1541">PR #1541</a> prepares
+the four existing CLI targets in one Cargo invocation, then runs all seven
+original test commands in order. The original managed build still starts
+after the CLI tests finish. A private Windows Cargo fixture confirmed that
+a concurrent build can replace the binary a running integration test
+will launch next when the jobs share one output path.</p>
+<p>In the
+<a href="https://github.com/sudoprivacy/sudocode/actions/runs/44644476076/job/135983735758">first accepted hosted run</a>,
+the CLI lane took 129.617s, the joined stage took 183.444s, and the complete
+A2A job took 399 assigned runner seconds. The latest pre-change run measured
+150.368s, 218.995s and 466 runner seconds. Four earlier observations with
+the same Rust tree and five identical harness scripts put the original CLI
+lane at 123.509s to 150.368s. Runner and cache conditions can differ. This
+observed run passed all seven original mailbox fault cases, as well as the
+daemon round-trip, cross-node and authenticated journeys. The comparison
+does not measure an isolated causal speedup or establish the one-tenth goal.</p>
+<p><strong>Stronger signed author progress.</strong> Automatic exact-source
+resume now prefers an older signed record that proves a strict superset of
+currently required, compatible profiles. In a replay of original #1510
+records, this restored workspace and services in addition to preflight while
+keeping the changed guard required. The two restored commands originally ran
+for 1,065.001s combined. Subsequent real attempts are needed to measure actual
+repeat work avoided. <a href="https://github.com/sudoprivacy/sudocode/pull/1522">PR #1522</a>.</p>
 <p><strong>Windows compiler-cache delivery completed (2026-11-18).</strong> <a href="https://github.com/sudoprivacy/sudocode/pull/1488">PR #1488</a> qualified and publicly published the minimal upstream response-file backport; original format, strict Clippy and 619 upstream tests passed with one original ignored case. <a href="https://github.com/sudoprivacy/sudocode/pull/1489">PR #1489</a> then normally landed the exact-hash Windows consumer after all three signed author profiles, the full native/Docker guard and Windows workspace (1,205 passed, 78 skipped). Its merge tree equals the qualified tree. The real Cargo long-file control changes hits/misses from 1/36 to 1/37 and then 2/37; restoring the old bypass still links the correct program but adds no cache hit. Original query, official-tool, invalidation, failure/repair and ownership controls remain. <a href="https://github.com/sudoprivacy/sudocode/blob/main/docs/ci-compiler-cache-delivery-20261118.json">The immutable source/job/cost inventory</a> records 47.750 known hosted runner-minutes across producer, consumer, queue and publication, including failed attempts; later documentation cost is additional. Earliest recorded author start to final consumer checks is 40.616 minutes, including the original API403 and resume gap, and excludes earlier authoring plus later publication. These are engineering costs and bounded cache controls, not representative PR savings, product coverage credit or a shared-target freshness guarantee. The one-tenth lifecycle target remains unproven.</p>
 <p><strong>Reproduce the linked measurements.</strong>
-The <a href="https://github.com/sudoprivacy/sudocode/blob/main/docs/ci-lifecycle-measurement-20261117.json">fixed cohort and job inventory</a>
-contains all forty source/merge associations, original phase events and 5,394
-deduplicated physical job IDs with their original run, attempt, timing and anonymous runner-assignment fields.
-Unknown runner intervals remain null. The table's sums and medians were recomputed
-from these rows; they do not establish a controlled or population-wide speedup.</p>
-<p><strong>Source-mix and outlier sensitivity.</strong> On these same fixed records,
-the ratio of known runner-minute means is 9.09%. Reweighting the four coarse source
-strata to the historical cohort mix changes that ratio to 10.40%; using the current
-mix gives 9.12%. Removing each single PR in turn gives ratios from 7.97% to 11.49%.
-These are descriptive arithmetic checks, not confidence intervals or matched-source
-causal estimates. The sample therefore does not robustly establish the one-tenth
-target. Unknown job costs, local author work, queue waits and separate maintenance
-investment retain their original boundaries; no failed run or validation requirement
-is removed by this calculation. The linked inventory includes every stratum weight,
-mean and all forty omission calculations.</p>
+The <a href="https://github.com/sudoprivacy/sudocode/blob/main/docs/ci-lifecycle-measurement-20261117.json">original fixed cohort and job record inventory</a>
+preserves all forty source/merge associations, phase events and 5,394 original GitHub job IDs.
+The <a href="https://github.com/sudoprivacy/sudocode/blob/main/docs/ci-lifecycle-runner-executions-20261118.json">runner execution accounting audit</a>
+binds 108 original job API responses and identifies 58 carried job records across 50 groups.
+A group shares the same workflow run, source, named runner, start and end times, and complete step timestamps.
+Count its occupied interval once, with all original attempt records preserved.
+Known times total 24,479.700 historical and 2,220.833 current runner-minutes.
+The 355 historical and two current unknown runner intervals remain unknown.</p>
+<p><strong>Source-mix and outlier sensitivity.</strong> With the corrected execution accounting
+the unweighted ratio of known runner-minute means is 9.07%.
+Reweighting the four source strata to the historical mix gives 10.39%, and the current
+mix gives 9.11%. Removing each single PR in turn gives ratios
+from 7.92% to 11.53%.
+The linked audit preserves each weight, mean and omission. These are descriptive checks.
+The one-tenth target still requires comparable lifecycle evidence. Author work, queue waits
+and separate maintenance retain their original measurement scopes.</p>
 <p><strong>Separate repair investment.</strong> The maintained
 <a href="https://github.com/sudoprivacy/pty-expect/pull/10">PTY resize correction</a>
 records 19.150 known assigned runner-minutes across its original failed fixture,
@@ -2234,8 +2743,11 @@ reported outcomes, evidence hashes and the non-additive calculation rules.</p>
       Paired runs reuse the measured normal release and immutable image; browser-only
       runs retain the dev build. Paired drivers share the leased release Cargo cache,
       synchronized to the candidate and rebuilt normally; standalone drivers retain
-      the dev profile/cache. Both drivers still execute, and native harnesses refuse
-      an unexpected driver digest before execution.</td>
+      the dev profile/cache. When both profiles need to run, they share one
+      host reservation. Their Cargo commands can reuse checksum-pinned objects
+      on the existing Linux volume. The cache server exits before any measured
+      sample or browser journey. Both drivers still execute, and native
+      harnesses refuse an unexpected driver digest before execution.</td>
       <td>No; their drivers back no Feature inventory row.</td>
       <td><code>rendering</code> / <code>browser</code>, <code>e2e/terminal-resize/</code></td>
     </tr>
@@ -2269,6 +2781,12 @@ CLI source retains pinned-daemon, cross-node CLI and authenticated
       remain; restart stays before both lanes and SIGSTOP stays after both pass.
       Original per-lane logs and command receipts remain in the fault artifact;
       an existing result directory is refused before either lane starts.
+      The Linux A2A job can start the managed CLI and mock-service bin build
+      after the serial CLI lane completes, while prepared fault binaries still
+      run. The original four test slots remain. The two Cargo writers stay
+      serial. After the full join, the original managed harness checks the bin
+      build with Cargo and runs its original real-daemon tests. Record the early
+      build and later check separately before crediting a queue saving.
       Cargo preparation and ignored-case enumeration finish before the lanes
       start. The fixed nextest executor then uses those same build metadata and
       binaries without reacquiring the CLI build lock. Source contents, helper,
@@ -4241,18 +4759,22 @@ namespace for the new TUI work.</p>
 
 <section id="prompt-viewport-experiment">
 <h5>Native inline prompt surfaces — 2026-10-31</h5>
-<p><strong>Experimental; off by default.</strong> The existing
-<code>promptViewport</code> setting now applies matching shading to the live
-editor and committed prompts. The fixed conversation viewport was removed after
-Windows VS Code testing exposed independent wheel and native scrollbar positions.
-All output uses the existing inline history writer, and the terminal owns
-scrolling and selection.</p>
+<p><strong>Graduated 2026-11-15; always on.</strong> The live editor and
+committed prompts share one shade drawn from the terminal background; it
+replaces the editor's separator lines, which remain wherever no shade can be
+drawn (<code>NO_COLOR</code>, small palettes). The <code>promptViewport</code>
+experiment was removed; a leftover setting is accepted and ignored. Measured on the real terminal host
+(release, three runs each): CPU, input latency and memory unchanged; terminal
+output about 20% larger from the colour codes. The fixed conversation viewport
+was removed earlier after Windows VS Code testing exposed independent wheel and
+native scrollbar positions. All output uses the existing inline history writer,
+and the terminal owns scrolling and selection.</p>
 <ul>
   <li>Keep one output path, one replay formatter and one prompt style. Styling
   must not introduce another transcript store or input/navigation owner.</li>
   <li>Verify native history growth, actual scrollbar dragging and wheel scrolling,
   selection, Unicode drafts, resize and resume through real PTYs and browser
-  terminal interaction. Retain enabled/disabled performance budgets.</li>
+  terminal interaction. Retain the viewport performance budget.</li>
   <li>A composer and prompt header that remain visible during native scrollback
   require terminal-host integration. They are deferred until the host can share
   its scroll position.</li>

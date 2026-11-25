@@ -83,14 +83,18 @@ echo "== 4. restart TLS-on =="
 authon_boot
 authon_wait_log "Zone '$AUTHON_ZONE' registered" 45
 
+# Compile at the original probe boundary so Cargo can still overlap the
+# daemon's readiness work. A failed build must not enter the retry loop.
+echo "== build the mailbox readiness test before probing writability =="
+"${CARGO_TEST[@]}" --no-run
+
 echo "== waiting for a writable single-voter leader =="
 # The probe's output is KEPT, not discarded. This loop retries because a fresh
 # founder needs a moment to become writable, so every early failure is expected
 # and printing each one is noise - but the LAST one is the diagnosis, and
 # `2>/dev/null` threw it away. Everything that can go wrong before the daemon is
-# reachable lands in this loop and used to read as "daemon never became
-# writable": a panic on a missing `NEXUS_A2A_TEST_CERT_DIR`, and a build that
-# never produced the test binary at all (`failed to find tool "cl.exe"`).
+# reachable can look like "daemon never became writable", including a panic on
+# a missing `NEXUS_A2A_TEST_CERT_DIR`. The initial build already ran above.
 wait_for_writable_leader() {
   local ready= probe= i
   for i in $(seq 1 30); do
@@ -185,8 +189,14 @@ PYTHON_BIN="$(python3_bin)"
 MAILBOX_FAULT_OUTPUT="${NEXUS_A2A_FAULT_OUTPUT:-$AUTHON_DATA_DIR/mailbox-faults}"
 export AUTHON_DATA_DIR AUTHON_PORT AUTHON_ZONE AUTHON_NEXUSD_BIN RUST_DIR ENDPOINT
 export CLIENT_BUNDLE DIRECT_SENDER_BUNDLE DIRECT_RECEIVER_BUNDLE
+MANAGED_PREPARE=()
+if [[ "${NEXUS_A2A_EARLY_MANAGED_BUILD:-0}" == 1 && "$(uname -s)" == Linux \
+      && "${SCODE_ACCEPTANCE_TEST_THREADS:-4}" == 4 \
+      && "${NEXUS_A2A_MODEL_LIVE:-0}" != 1 && -z "${SUDOROUTER_API_KEY:-}" ]]; then
+  MANAGED_PREPARE=(--managed-prepare-script "$(native_path "$(pwd)/run-managed-subprocess.sh")")
+fi
 "$PYTHON_BIN" ./cli_mailbox_stages.py --manifest "$(native_path "$RUST_DIR/Cargo.toml")" \
-  --output "$(native_path "$MAILBOX_FAULT_OUTPUT")"
+  --output "$(native_path "$MAILBOX_FAULT_OUTPUT")" "${MANAGED_PREPARE[@]}"
 
 # A daemon that is alive and SILENT - the failure a unit test cannot construct.
 #

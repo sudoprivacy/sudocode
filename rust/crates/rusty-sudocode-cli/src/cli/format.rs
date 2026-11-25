@@ -430,13 +430,13 @@ pub(crate) fn format_input_echo(
     };
     let mut rendered = String::new();
     let mut offset = lead;
-    let surface =
-        runtime::experiments::is_enabled(runtime::experiments::Experiment::PromptViewport)
-            .then(|| theme().prompt_style());
+    // The live editor's shade, where the terminal can draw one; otherwise the
+    // echo is plain text in the terminal's own colors.
+    let surface = Some(theme().prompt_style()).filter(|style| style.background_color.is_some());
     // A shaded surface sets the prompt's foreground explicitly, and faint text
     // over it barely differs from what was typed. There a paste takes the
     // muted foreground instead, as other low-emphasis text does.
-    let (paste_on, paste_off) = match surface.filter(|style| style.background_color.is_some()) {
+    let (paste_on, paste_off) = match surface {
         Some(style) => (
             theme().fg_seq(TextRole::Secondary),
             style
@@ -447,10 +447,14 @@ pub(crate) fn format_input_echo(
     };
     for (idx, line) in raw_lines.iter().enumerate() {
         // Prefix the first line with the same `❯` prompt glyph the live input
-        // box uses. Live commits and replay share this presentation; the
-        // experiment adds the same background to both. Continuation lines indent
-        // by two spaces to align under the text.
-        let prefix = if idx == 0 { PROMPT_PREFIX } else { "  " };
+        // box uses. Live commits and replay share this presentation, shade
+        // included. Continuation lines indent by two spaces to align under
+        // the text.
+        let prefix = if idx == 0 {
+            PROMPT_PREFIX
+        } else {
+            crate::render::GUTTER
+        };
         let body = format!(
             "{prefix}{}",
             mark_pasted(line, offset, pasted, &paste_on, &paste_off)
@@ -459,14 +463,18 @@ pub(crate) fn format_input_echo(
         if idx > 0 {
             rendered.push('\n');
         }
-        if let Some(style) = surface {
-            let styled = style.apply(body).to_string();
-            rendered.push_str(
-                &crate::render::text_layout::wrap_ansi_to_width(&styled, term_width).join("\n"),
-            );
-        } else {
-            rendered.push_str(&body);
-        }
+        let styled = match surface {
+            Some(style) => style.apply(body).to_string(),
+            None => body,
+        };
+        rendered.push_str(
+            &crate::render::text_layout::wrap_ansi_with_indent(
+                &styled,
+                term_width,
+                crate::render::GUTTER_COLS,
+            )
+            .join("\n"),
+        );
     }
     (rendered, raw_lines.len())
 }
@@ -3161,9 +3169,10 @@ mod tests {
         // share the same prompt glyph. Both reference render::PROMPT_PREFIX, so
         // this asserts the echo starts with it — if someone hardcodes a
         // different glyph again (the old `›` bug), this fails.
+        // The echo may carry the editor's shade; the visible text is checked.
         let (echo, _) = format_input_echo("hi", &[], 80);
         assert!(
-            echo.starts_with(crate::render::PROMPT_PREFIX),
+            strip_ansi(&echo).starts_with(crate::render::PROMPT_PREFIX),
             "echo must start with the shared prompt prefix: {echo:?}"
         );
     }

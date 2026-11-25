@@ -572,7 +572,7 @@ POLICY_FIXTURE_INPUTS = {
     ".github/workflows/rust-ci.yml": [
         "100644",
         "blob",
-        "d9d074e3bd8f422d8ec01c8a0a0c141ede1718cf"
+        "743f44ff2f029552cbde650272913c4d7934ca7d"
     ],
     ".github/workflows/model-compat.yml": [
         "100644",

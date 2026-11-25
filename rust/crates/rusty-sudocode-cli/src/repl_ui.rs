@@ -1452,7 +1452,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let mut question_owner = hooks.use_state(|| QuestionOwner::Repl);
     let mut should_exit = hooks.use_state(|| false);
     let mut last_ctrlc = hooks.use_state(|| None::<Instant>);
-    let mut history = hooks.use_state(|| input_history.to_vec());
+    let mut prompt_history = hooks.use_state(|| input_history.to_vec());
     let mut active_permission_mode = hooks.use_state(|| permission_mode);
     let mut history_cursor = hooks.use_state(|| None::<usize>);
     let saved_input = hooks.use_state(String::new);
@@ -1657,7 +1657,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                         if let Some(answer) =
                                             question.multi_answer(&dialpad_checked.read(), Some(selected), &typed)
                                         {
-                                            let _ = input_tx_for_events.send(InputEvent::QuestionAnswer(answer));
+                                            let _ = input_tx_for_events.send(question.answer(answer));
                                         }
                                     } else {
                                         submit_dialpad_selection(question, selected, &input_tx_for_events);
@@ -2087,7 +2087,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 match first_command.take().map_or_else(|| ui_rx_for_future.try_recv(), Ok) {
                     Ok(UiCommand::ActivityChanged) => {},
                     Ok(UiCommand::PromptAccepted(text)) => {
-                        input_history::append(&mut history.write(), &text);
+                        input_history::append(&mut prompt_history.write(), &text);
                     }
                     Ok(UiCommand::PermissionMode(mode)) => {
                         if active_permission_mode.read().as_str() != mode.as_str() {
@@ -2819,7 +2819,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             } else {
                 let tasks_for_edit = Arc::clone(&tasks);
                 let mut input_history = input_history::InputHistory {
-                    history,
+                    history: prompt_history,
                     selected: history_cursor,
                     saved_input,
                     dequeue: dequeue_hook.clone(),

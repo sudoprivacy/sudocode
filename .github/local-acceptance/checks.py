@@ -1291,7 +1291,7 @@ def native_guard_files():
         "e2e/local-acceptance/release_artifact_acceptance.py": "88aec2bbaaf500d3acdbbd5a6edd28d85ad55a689e66dd1b9646831199b9d4dc",
         "rust/crates/rusty-sudocode-cli/build.rs": "774e7c17a31b6840673de565fe80c03e5809995e4481a9dc04606f711c23bb40",
         ".github/scripts/ci_input_scope.py": "b904476e45ba1b79bc6a59a12a8940987422fb8fb5a88bf15e8e6a7e6a57594b",
-        ".github/workflows/rust-ci.yml": "3521b73e758d26223985bd64b9a08c81f74701a56fa9c244629e584d6aaa58d7",
+        ".github/workflows/rust-ci.yml": "906c9396c4b3a746ac4c2232577d83e048e250baf47fca9dffee043f42655443",
         "e2e/terminal-resize/setup_windows.py": "f10420a57c46d3c673c8120316a5a5dc4cc1a234cbbac94c96831fb85ee4bf4e",
         ".github/actions/vfs-search-cache/functional.toml": "b18466ab7343e44325977e3eb4cf49e8abb744a758aadd9bd1c91519ad871f42",
         ".github/ci/cohost-plugin-crypto.toml": "50136efa17796f552251774f6b02fadd4b82ebc9add28022def5eab6872d0415",

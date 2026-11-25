@@ -213,7 +213,7 @@ and trying to claim the already-owned terminal returned <code>EPERM</code>.
 This is terminal-ownership evidence, not product acceptance or a performance result.</p>
 
 <h2>Native input and managed control</h2>
-<pre>scode managed --controller &lt;existing-controller&gt; -- [native scode options]</pre>
+<pre>scode managed --controller-agent-name &lt;agent-name&gt; -- [native scode options]</pre>
 <p>The controller credential comes from the existing local node record and must
 be authorized to manage sessions. It must differ from the terminal agent,
 matching the existing session endpoint contract. This entry does not mint a new

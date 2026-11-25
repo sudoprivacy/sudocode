@@ -157,7 +157,7 @@ it does not implicitly adopt the cohost's kernel filesystem or model mount.
 
 #### Native terminal control
 
-`scode managed --controller <existing-controller> -- [native options]` keeps
+`scode managed --controller-agent-name <agent-name> -- [native options]` keeps
 native terminal I/O local while ACP clients can interact with the same engine.
 Its `initialize` response advertises
 `_meta.sudocode.nativeTerminalControl = { "version": 1, "inputOwner": "shared", "answers": "firstValid" }`.

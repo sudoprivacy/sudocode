@@ -1,7 +1,7 @@
 //! ACP wire adaptation over one persistent engine command/event handle.
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -65,7 +65,6 @@ pub(crate) struct SessionDriver {
     bridge_stopped: Mutex<std::sync::mpsc::Receiver<()>>,
     abort: Mutex<runtime::HookAbortSignal>,
     interactive: Mutex<HashMap<engine_core::RequestId, InteractionTask>>,
-    input_turn: AtomicU64,
     native_input: AtomicBool,
     input_state: tokio::sync::watch::Sender<Option<engine_core::engine_events::InputState>>,
     lifecycle_observer: Mutex<Option<LifecycleObserver>>,
@@ -112,7 +111,6 @@ impl SessionDriver {
             bridge_stopped: Mutex::new(stopped_rx),
             abort: Mutex::new(runtime::HookAbortSignal::default()),
             interactive: Mutex::new(HashMap::new()),
-            input_turn: AtomicU64::new(0),
             native_input: AtomicBool::new(false),
             input_state: tokio::sync::watch::channel(None).0,
             lifecycle_observer: Mutex::new(None),
@@ -387,8 +385,6 @@ impl SessionDriver {
         // the client has never opted into the input-delivery wire extension.
         let projection_changed = if let EngineEvent::InputState(state) = event {
             let previous = self.input_state.send_replace(Some(state.clone()));
-            self.input_turn
-                .store(state.active_turn_id.unwrap_or(0), Ordering::Relaxed);
             // Internal phases still advance the watch and revision. The wire
             // sends a snapshot only when its projected contents change, using
             // that same watch rather than retaining another queue-state copy.
@@ -428,6 +424,12 @@ impl SessionDriver {
     }
 
     fn input_update(&self, event: &EngineEvent) -> Option<Value> {
+        let active_turn = || {
+            self.input_state
+                .borrow()
+                .as_ref()
+                .and_then(|state| state.active_turn_id)
+        };
         match event {
             EngineEvent::InputState(state) => {
                 Some(serde_json::json!({"kind":"state", "state":state}))
@@ -437,16 +439,17 @@ impl SessionDriver {
                     serde_json::json!({"kind":"committed", "clientId":pending.client_id, "display":pending.display, "source":pending.source})
                 })
             }
-            EngineEvent::TurnComplete(complete) if self.input_turn.load(Ordering::Relaxed) != 0 => {
+            EngineEvent::TurnComplete(complete) => {
+                let turn_id = active_turn()?;
                 Some(serde_json::json!({
-                    "kind":"turn_complete", "turnId":self.input_turn.load(Ordering::Relaxed),
+                    "kind":"turn_complete", "turnId":turn_id,
                     "stopReason": if complete.cancelled { "cancelled" } else { "end_turn" },
                     "usage":crate::input_control::usage(complete.turn_usage),
                     "cumulativeUsage":crate::input_control::usage(complete.session_usage),
                 }))
             }
             EngineEvent::TurnFailed { message, .. } | EngineEvent::PromptRejected { message, .. }
-                if self.input_turn.load(Ordering::Relaxed) != 0 =>
+                if active_turn().is_some() =>
             {
                 Some(serde_json::json!({"kind":"error", "message":message}))
             }
@@ -461,7 +464,7 @@ impl SessionDriver {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .and_then(Weak::upgrade);
-        let turn_event = matches!(
+        let listener = matches!(
             &event,
             EngineEvent::TextDelta { .. }
                 | EngineEvent::TurnStarted { .. }
@@ -477,7 +480,14 @@ impl SessionDriver {
                 | EngineEvent::PromptRejected { .. }
                 | EngineEvent::Error { .. }
         )
-        .then(|| event.clone());
+        .then(|| {
+            self.listener
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        })
+        .flatten();
+        let turn_event = listener.map(|tx| (tx, event.clone()));
         if let Some(notification) =
             session_ops::engine_event_to_session_update(session_id, event, route.is_some())
         {
@@ -491,15 +501,8 @@ impl SessionDriver {
                 let _ = connection.send_notification(notification);
             }
         }
-        if let Some(event) = turn_event {
-            if let Some(listener) = self
-                .listener
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
-            {
-                let _ = listener.send(event);
-            }
+        if let Some((listener, event)) = turn_event {
+            let _ = listener.send(event);
         }
     }
 

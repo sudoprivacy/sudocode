@@ -17,9 +17,9 @@ use tokio::sync::oneshot;
 
 #[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
 pub(crate) struct LaunchOptions {
-    /// Existing node credential authorized to manage sessions (distinct from the CLI agent)
-    #[arg(long)]
-    controller: String,
+    /// Nexus agent name of the controller authorized to manage this session
+    #[arg(long, value_name = "AGENT_NAME")]
+    controller_agent_name: String,
     /// Native scode arguments, following -- (for example: -- --resume)
     #[arg(last = true)]
     arguments: Vec<String>,
@@ -59,7 +59,7 @@ pub(crate) fn resolve(
             "scode managed requires an existing terminal for stdin, stdout and stderr".into(),
         );
     }
-    Ok((action, overrides, options.controller))
+    Ok((action, overrides, options.controller_agent_name))
 }
 
 async fn admit(

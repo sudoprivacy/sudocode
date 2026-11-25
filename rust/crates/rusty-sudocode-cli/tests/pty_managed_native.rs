@@ -64,16 +64,7 @@ fn fixture_name() -> String {
 fn expect_question(env: &TestEnv, terminal: &pty_expect::PtySession, header: &str) {
     common::expect_screen(
         terminal,
-        |screen| {
-            // Earlier tool results contain both question strings. Only the
-            // last live field header proves that the next key has an owner.
-            screen
-                .lines()
-                .rfind(|line| {
-                    line.contains("1/2  Pick a fruit?") || line.contains("2/2  Pick a size?")
-                })
-                .is_some_and(|line| line.contains(header))
-        },
+        |screen| common::input_and_footer_of(screen).is_some_and(|area| area.contains(header)),
         env.timeout(),
         header,
     );
@@ -144,11 +135,20 @@ fn question_journey(late: bool) {
     } else {
         "native-control-ready"
     }));
-    let prompt = env.prompt("", "ask_user_question_two_fields");
-    for round in 0..3 {
+    let single = env.prompt("", "ask_user_question_two_fields");
+    let multi = env.tool_batch_prompt(&json!([{"id":"managed-multi", "name":"AskUserQuestion", "input":{"questions":[
+        {"id":"fruit","prompt":"Pick two fruits?","kind":"multi_select","allowCustomInput":false,
+         "options":[{"label":"apple","value":"apple"},{"label":"pear","value":"pear"},{"label":"plum","value":"plum"}]}
+    ]}}]));
+    for round in 0..5 {
+        let (prompt, header) = if round < 3 {
+            (&single, "1/2  Pick a fruit?")
+        } else {
+            (&multi, "1/1  Pick two fruits?")
+        };
         let marker = common::turn_status_marker(&terminal);
         terminal.send(&format!("{prompt}\r")).unwrap();
-        expect_question(&env, &terminal, "1/2  Pick a fruit?");
+        expect_question(&env, &terminal, header);
         std::fs::write(
             env.workspace_root()
                 .join(format!("native-question-visible-{round}")),
@@ -159,10 +159,13 @@ fn question_journey(late: bool) {
             &env.workspace_root()
                 .join(format!("native-question-client-{round}")),
         );
-        if round != 0 {
+        if round == 4 {
+            expect_question(&env, &terminal, header);
+            terminal.send("12\r").unwrap();
+        } else if matches!(round, 1 | 2) {
             // The late answer from round 0 and malformed round-2 payload must
             // leave this actual terminal question available to its human.
-            expect_question(&env, &terminal, "1/2  Pick a fruit?");
+            expect_question(&env, &terminal, header);
             terminal.send("2").unwrap();
             expect_question(&env, &terminal, "2/2  Pick a size?");
             terminal.send("1").unwrap();
@@ -199,8 +202,13 @@ fn assert_question_result(env: &TestEnv, round: usize) {
         .find_map(|message| {
             message["content"].as_array()?.iter().find_map(|block| {
                 (block["type"] == "tool_result"
-                    && block["tool_use_id"] == "toolu_ask_user_question_two_fields")
-                    .then(|| block["content"].clone())
+                    && block["tool_use_id"]
+                        == if round < 3 {
+                            "toolu_ask_user_question_two_fields"
+                        } else {
+                            "managed-multi"
+                        })
+                .then(|| block["content"].clone())
             })
         })
         .expect("the provider receives the actual question result");
@@ -226,9 +234,13 @@ fn assert_question_result(env: &TestEnv, round: usize) {
             )
         })
         .collect();
+    let expected = match round {
+        3 => [("fruit", "pear"), ("fruit", "plum")],
+        4 => [("fruit", "apple"), ("fruit", "pear")],
+        _ => [("fruit", fruit), ("size", size)],
+    };
     assert_eq!(
-        values,
-        [("fruit", fruit), ("size", size)],
+        values, expected,
         "only the first valid answer reaches round {round}: {result}"
     );
 }
@@ -901,7 +913,7 @@ async fn recover_interaction(writer: &ControlWriter, lines: &mut Lines, original
 
 async fn question_client(cwd: &Path, writer: &ControlWriter, lines: &mut Lines) {
     let mut old_id = Value::Null;
-    for round in 0..3 {
+    for round in 0..5 {
         let request = loop {
             let message = message(lines).await;
             if message.get("id").is_some() && message["method"] == "_scode/ask_user_question" {
@@ -930,6 +942,18 @@ async fn question_client(cwd: &Path, writer: &ControlWriter, lines: &mut Lines) 
             write_message(
                 writer,
                 json!({"jsonrpc":"2.0", "id":old_id, "result":{"answers":[{"id":"fruit","value":"STALE_ANSWER"}]}}),
+            );
+        } else if round >= 3 {
+            let second = if round == 3 {
+                "plum"
+            } else {
+                "not-a-declared-choice"
+            };
+            write_message(
+                writer,
+                json!({"jsonrpc":"2.0","id":id,"result":{"answers":[
+                    {"id":"fruit","value":"pear"}, {"id":"fruit","value":second}
+                ]}}),
             );
         } else {
             write_message(
@@ -1238,7 +1262,7 @@ fn native_host_fixture() {
             let mut child = tokio::process::Command::new(binary)
                 .args([
                     "managed",
-                    "--controller",
+                    "--controller-agent-name",
                     &controller_name,
                     "--",
                     "--auth",

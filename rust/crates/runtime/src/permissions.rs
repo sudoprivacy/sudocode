@@ -447,22 +447,33 @@ impl QuestionPromptRequest {
     /// Labels are presentation only; option identity is the declared value.
     #[must_use]
     pub fn accepts_answers(&self, answers: &[QuestionPromptAnswer]) -> bool {
-        let mut seen = std::collections::HashSet::new();
-        for answer in answers {
-            let Some(field) = self.fields.iter().find(|field| field.id == answer.id) else {
-                return false;
-            };
-            if !seen.insert(answer.id.as_str()) || !field.accepts_value(&answer.value) {
-                return false;
-            }
-        }
-        self.fields
+        answers
             .iter()
-            .all(|field| !field.required || seen.contains(field.id.as_str()))
+            .all(|answer| self.fields.iter().any(|field| field.id == answer.id))
+            && self.fields.iter().all(|field| {
+                field.accepts_selection(answers.iter().filter(|answer| answer.id == field.id))
+            })
     }
 }
 
 impl QuestionField {
+    /// Multi-select returns one answer per distinct choice, all bearing this field's ID.
+    pub fn accepts_selection<'a>(
+        &self,
+        answers: impl IntoIterator<Item = &'a QuestionPromptAnswer>,
+    ) -> bool {
+        let mut values = std::collections::HashSet::new();
+        for answer in answers {
+            if (self.kind != QuestionKind::MultiSelect && !values.is_empty())
+                || !self.accepts_value(&answer.value)
+                || !values.insert(answer.value.as_str())
+            {
+                return false;
+            }
+        }
+        !self.required || !values.is_empty()
+    }
+
     /// The same field contract governs local editing and engine admission.
     #[must_use]
     pub fn accepts_value(&self, value: &str) -> bool {
@@ -473,7 +484,7 @@ impl QuestionField {
             || self.options.is_empty()
             || !matches!(
                 self.kind,
-                QuestionKind::SingleSelect | QuestionKind::Boolean
+                QuestionKind::SingleSelect | QuestionKind::MultiSelect | QuestionKind::Boolean
             )
             || self.options.iter().any(|option| option.value == value)
     }

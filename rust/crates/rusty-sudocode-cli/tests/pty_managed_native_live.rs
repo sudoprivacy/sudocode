@@ -77,7 +77,7 @@ fn managed_cli_journey(journey: Journey) {
         &common::scode_bin(),
         &[
             "managed",
-            "--controller",
+            "--controller-agent-name",
             &controller_name,
             "--",
             "--auth",

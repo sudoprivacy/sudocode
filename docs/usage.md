@@ -182,12 +182,12 @@ To let the local Nexus service manage a native CLI in your current terminal,
 use an existing controller identity authorized to manage sessions:
 
 ```bash
-scode managed --controller my-controller -- --model sonnet
-scode managed --controller my-controller -- --resume
+scode managed --controller-agent-name my-controller -- --model sonnet
+scode managed --controller-agent-name my-controller -- --resume
 ```
 
-The controller comes from the configured local node's credential directory and
-must differ from the workspace's agent name. Arguments after `--` are ordinary
+Use the controller’s `agent` name from its `credential.json` in the local node’s
+`agents_dir`. The terminal workspace uses a separate agent name. Arguments after `--` are ordinary
 scode options. This entry requires a local loopback node and a terminal on all
 three standard streams. It does not create a terminal or offer terminal detach/history replay. ACP
 clients can recover bounded live output or a separate persisted conversation

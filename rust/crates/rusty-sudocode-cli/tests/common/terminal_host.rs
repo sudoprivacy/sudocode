@@ -122,7 +122,7 @@ fn managed_measurement(env: &TestEnv, config: &mut Value) -> Option<ManagedMeasu
     if mode != "direct" {
         let mut args = vec![
             json!("managed"),
-            json!("--controller"),
+            json!("--controller-agent-name"),
             json!(&credential.agent),
             json!("--"),
         ];

@@ -230,10 +230,7 @@ impl runtime::QuestionPrompter for IocraftQuestionPrompter {
                 }
                 let field = &request.fields[index];
                 let selected = Self::answers_for_field(field, raw);
-                if !selected
-                    .iter()
-                    .all(|answer| field.accepts_value(&answer.value))
-                {
+                if !field.accepts_selection(&selected) {
                     continue;
                 }
                 answers[index] = Some(selected);

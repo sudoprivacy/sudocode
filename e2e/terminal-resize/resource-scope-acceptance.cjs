@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const { fork } = require('node:child_process');
 const { once } = require('node:events');
+const { launch } = require('./host.cjs');
 const { resources, createApplicationSampler } = require('./resources.cjs');
 
 async function main() {
@@ -20,7 +21,7 @@ async function main() {
   if (process.argv[2] === 'launcher') {
     const leaf = fork(__filename, ['leaf'], { stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
     const [ready] = await once(leaf, 'message');
-    process.send(ready);
+    process.send({ ...ready, checkUpdates: process.env.SCODE_CHECK_UPDATES });
     process.on('message', async () => {
       const exited = once(leaf, 'exit');
       leaf.send('exit');
@@ -31,10 +32,17 @@ async function main() {
     process.on('disconnect', () => { leaf.kill(); process.exit(0); });
     return;
   }
-  const launcher = fork(__filename, ['launcher'], { stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
+  // Exercise the same child environment as the PTY and painted-browser hosts.
+  process.env.SCODE_CHECK_UPDATES = '1';
+  const launcher = launch({ root: __dirname, binary: __filename, args: ['launcher'] }, {}, () => ({
+    spawn(file, args, options) {
+      return fork(file, args, { cwd: options.cwd, env: options.env, stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
+    },
+  }));
   const exited = once(launcher, 'exit');
   try {
     const [ready] = await once(launcher, 'message');
+    assert.equal(ready.checkUpdates, '0', 'release discovery must not run in a measured child');
     const sample = createApplicationSampler(launcher.pid, { resourceScope: 'tree' });
     const root = resources(launcher.pid);
     const active = sample();

@@ -130,6 +130,8 @@ function launch(config, initial, load = name => require(name)) {
   // rule from this where it cannot measure the terminal (Windows).
   const env = { ...process.env, SUDO_CODE_CONFIG_HOME: config.configHome,
     HOME: path.join(config.root, 'home'), TERM: 'xterm-256color', COLORTERM: 'truecolor',
+    // Each sample has a fresh home. Keep release discovery off the rendering benchmark's network and CPU path.
+    SCODE_CHECK_UPDATES: '0',
     COLORFGBG: '15;0', SUDOCODE_INTERRUPT_QUEUE_MODE: 'queue',
     SUDOCODE_TODO_STORE: config.todos, SUDOCODE_MAX_TOOL_USE_CONCURRENCY: '10',
     TERM_PROGRAM: config.unicode === 'graphemes' ? '' : 'vscode',

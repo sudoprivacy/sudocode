@@ -119,31 +119,27 @@ impl SessionDriver {
             replaying_interactions: AtomicBool::new(false),
             history_reads: Mutex::new(()),
         });
-        let (tx, mut rx) = unbounded_channel();
+        let runtime = tokio::runtime::Handle::current();
+        let weak = Arc::downgrade(&driver);
         std::thread::Builder::new()
             .name("acp-engine-events".into())
             .spawn(move || {
+                // Engine events arrive on a blocking receiver. Dispatch in order
+                // here and let asynchronous replies use this session's runtime.
+                let _entered = runtime.enter();
                 while let Ok(event) = events.recv() {
-                    if tx.send(event).is_err() {
+                    let Some(driver) = weak.upgrade() else {
                         break;
-                    }
+                    };
+                    driver.on_event(&session_id, event);
                 }
+                // No reply can follow: wake every request still waiting for one.
+                if let Some(driver) = weak.upgrade() {
+                    driver.requests.close();
+                }
+                let _ = stopped_tx.send(());
             })
             .expect("spawn ACP engine event bridge");
-        let weak = Arc::downgrade(&driver);
-        tokio::spawn(async move {
-            while let Some(event) = rx.recv().await {
-                let Some(driver) = weak.upgrade() else {
-                    break;
-                };
-                driver.on_event(&session_id, event);
-            }
-            // No reply can follow: wake every request still waiting for one.
-            if let Some(driver) = weak.upgrade() {
-                driver.requests.close();
-            }
-            let _ = stopped_tx.send(());
-        });
         driver
     }
 

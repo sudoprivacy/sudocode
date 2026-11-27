@@ -29,6 +29,15 @@ function check(label) {
     if (buffer.getLine(y).translateToString(true).includes('❯ Saved resize conversation'))
       assert(!buffer.getLine(y + 1).isWrapped, `${label}: the shaded echo reflowed into extra rows\n${text}`);
   }
+  // One blank row parts history from the live area at every size. It belongs
+  // to the live layout; no resize may add rows to it or take it away.
+  let status = buffer.length - 1;
+  while (status >= 0 && !buffer.getLine(status).translateToString(true).includes('turn 1')) status--;
+  let above = status - 1;
+  while (above >= 0 && buffer.getLine(above).translateToString(true).trim() === '') above--;
+  assert.equal(status - above - 1, 1, `${label}: blank rows between history and the live area\n${text}`);
+  assert(buffer.getLine(above).translateToString(true).includes('ResizeHistorySentinel'),
+    `${label}: the live area must follow history directly\n${text}`);
   console.log(JSON.stringify({ label, history: 70, chrome: 1, draft: true }));
 }
 async function queuedPeer() {

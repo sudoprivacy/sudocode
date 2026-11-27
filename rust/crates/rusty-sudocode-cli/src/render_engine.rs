@@ -349,8 +349,7 @@ impl EngineEventRenderer {
             }
             self.glyph.end_reasoning();
             // Close partial lines before a legacy spinner pause clears its
-            // current row. The next block observes this gap instead of adding
-            // a second one.
+            // current row. The next block's edge supplies the blank row.
             self.write_history(HistoryPart::Finish);
             self.glyph.visible_col = 0;
         }

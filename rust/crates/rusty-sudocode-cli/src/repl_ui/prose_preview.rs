@@ -53,7 +53,7 @@ pub(crate) struct ProsePreview {
     code: CodePreview,
     source: String,
     position: Option<PreviewPosition>,
-    gap: &'static str,
+    gap: std::borrow::Cow<'static, str>,
     is_dirty: bool,
     is_frozen: bool,
     width: usize,
@@ -69,7 +69,9 @@ impl ProsePreview {
     ) -> bool {
         let gap = self
             .position
-            .map_or("", |position| history.before_stream(position.starts_block));
+            .map_or(std::borrow::Cow::Borrowed(""), |position| {
+                history.before_stream(position.starts_block)
+            });
         let changed = gap != self.gap;
         self.gap = gap;
         self.is_dirty |= changed;
@@ -164,7 +166,7 @@ impl ProsePreview {
             };
             if let (Some(position), Some(markdown)) = (self.position, markdown) {
                 let mut glyph = ResponseGlyphState::from_position(width, position.response);
-                self.rendered.plain(self.gap);
+                self.rendered.plain(&self.gap);
                 self.rendered.append(&glyph.apply_styled(&markdown));
                 // MixedText's measure uses str::lines: the last terminator
                 // advances the cursor but owns no extra row. Keep both

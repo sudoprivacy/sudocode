@@ -1,5 +1,14 @@
 //! Transcript block spacing, shared by streaming, replay and input echoes.
-//! Content owns its internal whitespace; this policy owns only block edges.
+//! Content owns its internal whitespace; this policy owns only the edges
+//! between history blocks.
+//!
+//! Blank rows are written lazily, when something follows them: an edge before
+//! the block after it, and a stream's trailing blank rows (a paragraph break)
+//! only once the same block continues. History therefore never ends with a
+//! blank row. The edge between history and the live area below it belongs to
+//! the live layout (`repl_ui::layout::ChromeLayout`), which draws that row.
+
+use std::borrow::Cow;
 
 /// Rendered content plus its relationship to the preceding history.
 pub(crate) enum HistoryPart {
@@ -15,6 +24,9 @@ pub(crate) struct LayoutPolicy {
     has_content: bool,
     trailing_newlines: usize,
     stream_open: bool,
+    /// Blank rows a stream ended with, not yet written. A continuation of
+    /// the same block writes them first; a new block's edge replaces them.
+    held_newlines: usize,
 }
 
 impl LayoutPolicy {
@@ -31,11 +43,11 @@ impl LayoutPolicy {
         }
     }
 
-    pub(crate) fn before_stream(&self, starts_block: bool) -> &'static str {
+    pub(crate) fn before_stream(&self, starts_block: bool) -> Cow<'static, str> {
         if starts_block || !self.stream_open {
-            self.before_block()
+            Cow::Borrowed(self.before_block())
         } else {
-            ""
+            Cow::Owned("\n".repeat(self.held_newlines))
         }
     }
 
@@ -63,13 +75,24 @@ impl LayoutPolicy {
     pub(crate) fn write(&mut self, part: HistoryPart, mut emit: impl FnMut(&str)) {
         match part {
             HistoryPart::Stream { text, starts_block } if !text.is_empty() => {
-                self.emit(self.before_stream(starts_block), &mut emit);
-                self.emit(&text, &mut emit);
+                let edge = self.before_stream(starts_block);
+                self.held_newlines = 0;
+                self.emit(&edge, &mut emit);
+                let content = text.trim_end_matches('\n');
+                let mut held = text.len() - content.len();
+                self.emit(content, &mut emit);
+                // Close the current line; hold the blank rows after it.
+                if held > 0 && self.has_content && self.trailing_newlines == 0 {
+                    self.emit("\n", &mut emit);
+                    held -= 1;
+                }
+                self.held_newlines = held;
                 self.stream_open = true;
             }
             HistoryPart::Block(text) => {
                 let text = text.trim_matches('\n');
                 if !text.is_empty() {
+                    self.held_newlines = 0;
                     self.emit(self.before_block(), &mut emit);
                     self.emit(text, &mut emit);
                     self.emit("\n", &mut emit);
@@ -77,7 +100,12 @@ impl LayoutPolicy {
                 }
             }
             HistoryPart::Finish => {
-                self.emit(self.before_block(), &mut emit);
+                // Close a partial line only. The blank row after this block
+                // comes from the next block's edge, or from the live layout.
+                if self.has_content && self.trailing_newlines == 0 {
+                    self.emit("\n", &mut emit);
+                }
+                self.held_newlines = 0;
                 self.stream_open = false;
             }
             HistoryPart::Stream { .. } => {}

@@ -46,7 +46,7 @@ def verify_publication(directory, work, clean_environment):
     git("clone", "--quiet", "--branch", "main", origin, verifier, cwd=directory)
     git("config", f"url.{origin}.insteadOf", "https://github.com/acceptance/fixture.git", cwd=verifier)
     # Stage protected code in the verifier; candidate code is fetched/read only.
-    for name in ["gate.py", "publish.py"]:
+    for name in ["gate.py", "publish.py", "hosted_profiles.py"]:
         shutil.copy2(SOURCE / ".github/local-acceptance" / name, verifier / ".github/local-acceptance" / name)
     shutil.copy2(SOURCE / ".github/scripts/check_pr_history.py", verifier / ".github/scripts/check_pr_history.py")
     pull = {"number": 1, "draft": False, "head": {"sha": head, "repo": {"full_name": "acceptance/fixture"}},
@@ -111,7 +111,7 @@ def verify_publication(directory, work, clean_environment):
     def run(identifier, *, title="Local acceptance", conclusion="success", status="completed", attempt=1):
         return {"id": identifier, "path": ".github/workflows/local-acceptance.yml", "status": status,
                 "conclusion": conclusion, "display_title": title, "head_sha": head,
-                "event": "pull_request", "run_attempt": attempt}
+                "event": "pull_request", "run_attempt": attempt, "head_repository": dict(pull["head"]["repo"])}
 
     cases = []
 
@@ -217,6 +217,108 @@ def verify_publication(directory, work, clean_environment):
               refusal="not produced by the trusted publisher")
         queue("queue-first-attempt-failed-refused", run_changes={"run_attempt": 1},
               refusal="not produced by the trusted publisher")
+        # The contributor fork has the candidate but no signing or plan refs.
+        fork = output / "fork.git"
+        git("clone", "--quiet", "--bare", origin, fork, cwd=directory)
+        git("config", f"url.{fork}.insteadOf", "https://github.com/contributor/fork.git", cwd=verifier)
+        for repository in ["acceptance/fixture", "contributor/fork"]:
+            pull["head"]["repo"]["full_name"] = repository
+            git("update-ref", "-d", "refs/notes/local-acceptance", cwd=origin)
+            label = repository.split("/")[0] + "-unsigned"
+            invoke(label, 210, [], gate_only=True, verified_base=trusted)
+            matrix = next(line[7:] for line in (output / (label + ".outputs")).read_text().splitlines()
+                          if line.startswith("matrix="))
+            jobs = json.loads(matrix)["include"]
+            assert len(jobs) == 1 and jobs[0]["checks"] == ["real-process"] and jobs[0]["os"] == "ubuntu-latest"
+            completed = [{"name": "Verify local acceptance", "conclusion": "success"},
+                         {"name": jobs[0]["name"], "conclusion": "success",
+                          "steps": [{"name": "Run the author's selected offline profiles on a hosted worker",
+                                     "conclusion": "success"}]}]
+            invoke(label + "-missing", 210, [run(210)], expected="failure", success=False)
+            invoke(label + "-no-execution", 210, [run(210)], expected="failure", success=False,
+                   publisher_jobs=[completed[0], {**completed[1], "steps": []}])
+            invoke(label + "-passed", 210, [run(210)], expected="success", publisher_jobs=completed)
+            hosted_status = {**published, **state["posts"][0]}
+            bound = {**publisher_run, "run_attempt": 1, "conclusion": "success",
+                     "display_title": "Local acceptance publish " + head}
+            invoke(label + "-queue", 300, [bound, run(210)], merge_group=True,
+                   statuses=[hosted_status], publisher_jobs=completed)
+            invoke(label + "-queue-skipped", 300, [bound, run(210)], merge_group=True, success=False,
+                   statuses=[hosted_status], publisher_jobs=[completed[0], {**completed[1], "conclusion": "skipped"}])
+            invoke(label + "-queue-other-source", 300, [bound, {**run(210), "head_sha": trusted}],
+                   merge_group=True, success=False, statuses=[hosted_status], publisher_jobs=completed)
+            git("update-ref", "refs/notes/local-acceptance", original_note_ref, cwd=origin)
+
+        pull["head"]["repo"]["full_name"] = "acceptance/fixture"
+        worker = verifier / ".github/local-acceptance/hosted_profiles.py"
+        worker_output = output / "hosted-worker"
+        environment = {**clean_environment, "ACCEPTANCE_BASE": trusted, "ACCEPTANCE_CHECKS": "real-process",
+                       "ACCEPTANCE_OUTPUT": str(worker_output)}
+        subprocess.run([sys.executable, str(worker)], cwd=work, env=environment, check=True)
+        commands = json.loads((worker_output / "real-process/commands.json").read_text())
+        assert len(commands) == 2 and all(command["exit_code"] == 0 for command in commands)
+        for changes, diagnostic in [({"GH_TOKEN": "fixture"}, "must not receive GitHub credentials"),
+                                    ({"ACCEPTANCE_CHECKS": ""}, "differs from the protected source plan")]:
+            result = subprocess.run([sys.executable, str(worker)], cwd=work, env={**environment, **changes},
+                                    capture_output=True)
+            assert result.returncode and diagnostic in result.stderr.decode(), result.stderr
+        # Exercise upload discovery as a normal recursive artifact reader. The
+        # profile mimics Docker's mounted scratch layout in a private Git clone.
+        artifact_repo = output / "artifact-source"
+        git("clone", "--quiet", verifier, artifact_repo, cwd=directory)
+        git("config", "user.name", "CI fixture", cwd=artifact_repo)
+        git("config", "user.email", "ci@fixture.invalid", cwd=artifact_repo)
+        artifact_worker = artifact_repo / ".github/local-acceptance/hosted_profiles.py"
+        shutil.copyfile(worker, artifact_worker)
+        profiles = artifact_repo / ".github/local-acceptance/checks.py"
+        profiles.write_text(profiles.read_text() + """
+original = run
+def run(name, root, output, base, execute):
+    from pathlib import Path
+    import os, sys
+    original.execution_refs = run.execution_refs
+    location = output / "container" / "rendering"
+    private = location / "compiler-cache" / "argument-files"
+    private.mkdir(parents=True)
+    (private / "compiler.rsp").write_text("private invocation")
+    private.chmod(0)
+    measurements = location / "measurements"
+    measurements.mkdir()
+    (measurements / "report.json").write_text('{"status":"fixture"}')
+    (location / "scode-candidate").write_text("build output")
+    if os.environ.get("HOSTED_FIXTURE_FAIL"):
+        execute([sys.executable, "-c", "raise SystemExit(27)"], root, output / "failed.log")
+    return original(name, root, output, base, execute)
+""", encoding="utf-8")
+        git("add", ".", cwd=artifact_repo)
+        git("commit", "--quiet", "-m", "Hosted artifact fixture", cwd=artifact_repo)
+        for failed in (False, True):
+            artifact = output / ("failed-artifact" if failed else "passed-artifact")
+            result = subprocess.run([sys.executable, str(artifact_worker)], cwd=artifact_repo, capture_output=True,
+                                    env={**environment, "ACCEPTANCE_OUTPUT": str(artifact),
+                                         "HOSTED_FIXTURE_FAIL": "yes" if failed else ""})
+            private = artifact.with_name(artifact.name + "-work") / "real-process/container/rendering/compiler-cache/argument-files"
+            try:
+                assert (result.returncode != 0) == failed, result.stderr.decode()
+                def scan_error(error):
+                    raise error
+
+                files = set()
+                for folder, directories, filenames in os.walk(artifact, onerror=scan_error):
+                    assert "compiler-cache" not in directories, directories
+                    for filename in filenames:
+                        path = Path(folder) / filename
+                        path.read_bytes()
+                        files.add(path.relative_to(artifact).as_posix())
+                assert "real-process/container/rendering/measurements/report.json" in files, files
+                assert not any("compiler-cache" in path or "scode-candidate" in path for path in files), files
+                assert ("real-process/commands.json" in files) != failed, files
+                assert ("real-process/failed.log" in files) == failed, files
+                if os.name != "nt":
+                    assert private.stat().st_mode & 0o777 == 0
+            finally:
+                if private.exists():
+                    private.chmod(0o700)
         # Model a protected main that has incorporated an ancestor of this PR,
         # while the PR API still reports its old base. Run/sign real commands
         # against that actual new base; do not edit or re-sign an old receipt.

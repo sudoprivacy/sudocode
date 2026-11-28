@@ -8563,6 +8563,62 @@ async fn acp_peer_offers_commit_only_what_the_model_acknowledged() {
     workspace.cleanup();
 }
 
+/// A peerInput version 3 session runs no receiver, so it retries its queued
+/// sends itself: one that is past its age is settled without any tool call.
+#[tokio::test]
+async fn acp_peer_offer_session_retries_its_queued_sends() {
+    use runtime::send_outbox::{QueuedSend, SendOutbox, SendOutcome, MAX_AGE_SECS};
+    const AGENT: &str = "acp-offer-retrier";
+    const PEER: &str = "acp-offer-retry-peer";
+    let server = MockAnthropicService::spawn().await.expect("model fixture");
+    let workspace = TestWorkspace::new("stdio-peer-offer-retry");
+    workspace.create();
+    workspace.write_sudocode_json(&server.base_url());
+
+    // Where the session's mailbox keeps its queued sends: the config home,
+    // keyed by the namespace its conversations live in.
+    let pair_root = runtime::mailbox::local_pair_root_in(&workspace.config_home);
+    let namespace =
+        runtime::mailbox::InboxConvention::new(pair_root.to_string_lossy().into_owned())
+            .agents_dir();
+    let outbox = SendOutbox::in_config_home(&workspace.config_home, &namespace, AGENT);
+    let mut stale = peer_envelope(AGENT, PEER, "never sent");
+    stale.send_id = Some("stale-send".into());
+    outbox.queue(&stale).expect("queue");
+    let queued = outbox.list().expect("list").remove(0);
+    let record = fs::read_dir(workspace.config_home.join("a2a-outbox"))
+        .expect("outbox root")
+        .next()
+        .expect("one namespace")
+        .expect("namespace entry")
+        .path()
+        .join(AGENT)
+        .join("stale-send.json");
+    assert!(record.is_file(), "{}", record.display());
+    let aged = QueuedSend {
+        first_attempt_secs: queued.first_attempt_secs - MAX_AGE_SECS,
+        ..queued
+    };
+    fs::write(&record, serde_json::to_vec(&aged).expect("record")).expect("age the record");
+
+    let (client, _session) = open_offer_session(&workspace, AGENT).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !outbox.list().expect("list").is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the session never retried its queued send"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let settled = outbox.take_settled();
+    assert_eq!(settled.len(), 1, "{settled:?}");
+    assert_eq!(settled[0].send_id, "stale-send");
+    assert_eq!(settled[0].outcome, SendOutcome::Abandoned);
+
+    client.shutdown().await;
+    workspace.cleanup();
+}
+
 /// A frame larger than `maxBytes` is read window by window, each unlocked by
 /// the previous window's token; only the last window carries the ack token.
 #[tokio::test]

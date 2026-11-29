@@ -4013,6 +4013,7 @@ fn parse_toml_string(contents: &str, key: &str) -> Option<String> {
 /// past one line. Before block scalars were understood, `description: >-`
 /// yielded the literal `>-` and the real text was skipped — which matters now
 /// that the description is what the model selects a skill on.
+#[must_use]
 pub fn parse_skill_frontmatter(contents: &str) -> (Option<String>, Option<String>) {
     let metadata = read_skill_frontmatter(contents);
     (metadata.name, metadata.description)

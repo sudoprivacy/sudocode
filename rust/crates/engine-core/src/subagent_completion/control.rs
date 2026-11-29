@@ -59,7 +59,7 @@ impl CompletionState {
             }),
             ..Self::default()
         });
-        state.install_journal(CompletionJournal::open(session, cwd, create)?);
+        state.journal_or_open(|| CompletionJournal::open(session, cwd, create))?;
         Ok(state)
     }
 
@@ -94,17 +94,27 @@ impl CompletionState {
         }))
     }
 
-    /// Called by engine composition before attaching the model delegate.
+    /// Confirm the cold-loaded context against its durable journal, including on
+    /// a retained control route that has so far only probed the store.
     pub fn confirm_loaded_session(
         &self,
         session: &mut runtime::Session,
-        cwd: &std::path::Path,
+        cwd: &Path,
     ) -> Result<(), String> {
-        self.journal()
-            .ok_or("completion journal unavailable")?
-            .confirm_loaded_session(session, cwd)
+        let binding = self
+            .binding
+            .as_ref()
+            .ok_or("session has no durable completion store")?;
+        if session.session_id != binding.session_id
+            || cwd != binding.cwd
+            || session.persistence_path() != Some(binding.path.as_path())
+        {
+            return Err("completion journal identity mismatch".into());
+        }
+        self.load_journal()?.confirm_loaded_session(session, cwd)
     }
 
+    /// Called by engine composition before attaching the model delegate.
     pub fn attach_session(&self, session: &runtime::Session, cwd: &Path) -> Result<(), String> {
         if let Some(journal) = self.journal() {
             journal.attach_session(session, cwd)?;
@@ -124,19 +134,32 @@ impl CompletionState {
             .take();
     }
 
-    fn install_journal(&self, journal: Arc<CompletionJournal>) {
-        let wake = Arc::clone(&self.wake);
-        journal.set_wake(move || wake.notify_one());
-        journal.set_task_protocol(
-            self.delivery
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .tasks,
-        );
-        *self
+    fn journal_or_open(
+        &self,
+        open: impl FnOnce() -> Result<Arc<CompletionJournal>, String>,
+    ) -> Result<Arc<CompletionJournal>, String> {
+        if let Some(journal) = self.journal() {
+            return Ok(journal);
+        }
+        // Replay and cold load may promote the same control-only route. Open
+        // one fenced owner and publish it with the current protocol setting.
+        let delivery = self
+            .delivery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut slot = self
             .journal
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(journal);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(journal) = slot.as_ref() {
+            return Ok(Arc::clone(journal));
+        }
+        let journal = open()?;
+        let wake = Arc::clone(&self.wake);
+        journal.set_wake(move || wake.notify_one());
+        journal.set_task_protocol(delivery.tasks);
+        *slot = Some(Arc::clone(&journal));
+        Ok(journal)
     }
 
     fn probe(&self) -> Result<Value, String> {
@@ -148,25 +171,22 @@ impl CompletionState {
     }
 
     fn load_journal(&self) -> Result<Arc<CompletionJournal>, String> {
-        if let Some(journal) = self.journal() {
-            return Ok(journal);
-        }
-        let b = self
-            .binding
-            .as_ref()
-            .ok_or("session has no durable completion store")?;
-        let mut session = runtime::Session::load_from_path_with(b.fs.as_ref(), &b.path)
-            .map_err(|e| e.to_string())?
-            .with_fs_backend(Arc::clone(&b.fs));
-        if let Some(root) = &b.store_root {
-            session = session.with_session_store_root(root);
-        }
-        if session.session_id != b.session_id {
-            return Err("completion session identity mismatch".into());
-        }
-        self.install_journal(CompletionJournal::open(&session, &b.cwd, false)?);
-        self.journal()
-            .ok_or_else(|| "completion journal not loaded".into())
+        self.journal_or_open(|| {
+            let b = self
+                .binding
+                .as_ref()
+                .ok_or("session has no durable completion store")?;
+            let mut session = runtime::Session::load_from_path_with(b.fs.as_ref(), &b.path)
+                .map_err(|e| e.to_string())?
+                .with_fs_backend(Arc::clone(&b.fs));
+            if let Some(root) = &b.store_root {
+                session = session.with_session_store_root(root);
+            }
+            if session.session_id != b.session_id {
+                return Err("completion session identity mismatch".into());
+            }
+            CompletionJournal::open(&session, &b.cwd, false)
+        })
     }
 
     pub(crate) fn command(&self, action: CompletionAction) -> Result<Value, String> {

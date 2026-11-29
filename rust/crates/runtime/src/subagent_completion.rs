@@ -708,11 +708,12 @@ impl CompletionJournal {
     /// the completion journal or replaying a turn.
     pub fn confirm_loaded_session(&self, session: &mut Session, cwd: &Path) -> Result<(), String> {
         self.attach_session(session, cwd)?;
-        let _write = self.writer.write()?;
+        // Journal mutations also lock state before entering the SID commit barrier.
         let state = self
             .state
             .lock()
             .map_err(|_| "completion journal poisoned")?;
+        let _write = self.writer.write()?;
         if state.deleted.is_some() {
             return Err("session_deleted".into());
         }

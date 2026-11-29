@@ -2323,15 +2323,15 @@ impl SessionRegistry {
                     driver: None,
                 });
             };
-            if let Some(driver) = route.driver.upgrade() {
+            if let Some(driver) = route.driver.upgrade().filter(|d| !d.is_shutting_down()) {
                 return Ok(CompletionRouteSlot {
                     routes,
                     driver: Some(driver),
                 });
             }
-            // Weak::upgrade can fail before the detached engine drops its
-            // journal/native writer. Await that exact lifetime outside the
-            // registry lock, so other sessions can still be admitted.
+            // A shutting-down or dropped driver can still own the journal and
+            // native writer. Await retirement outside the registry lock before
+            // opening a successor, so other sessions can still be admitted.
             let retirement = route.retirement.clone();
             drop(routes);
             if !retirement.wait(std::time::Duration::from_secs(30)) {

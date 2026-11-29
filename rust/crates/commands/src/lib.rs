@@ -4167,7 +4167,11 @@ fn unquote_frontmatter_value(value: &str) -> (String, Option<&str>) {
             .ok()
             .or_else(|| decode_yaml_double_quoted(value));
         let legacy = body.trim();
-        let decoded = decoded.unwrap_or_else(|| legacy.to_owned());
+        // An escape-only whitespace value cannot identify a Skill. Older
+        // listings exposed its literal escape, which callers may still use.
+        let decoded = decoded
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or_else(|| legacy.to_owned());
         let old_spelling = (decoded != legacy && !legacy.is_empty()).then_some(legacy);
         return (decoded, old_spelling);
     }

@@ -357,6 +357,7 @@ fn skill_listing_decodes_quoted_scalars_and_preserves_legacy_values() {
         ("'O''Brien and #1'", "O'Brien and #1"),
         (r#""  spaced label  ""#, "  spaced label  "),
         (r#""Caf\xE9 \U0001F642""#, "Café 🙂"),
+        (r#""\t""#, r"\t"),
         (r#""legacy\x41\q""#, r"legacy\x41\q"),
         ("'old''but'broken'", "old''but'broken"),
         (r#"["legacy"]"#, r#"["legacy"]"#),

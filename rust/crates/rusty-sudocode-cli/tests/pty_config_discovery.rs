@@ -344,6 +344,88 @@ fn skills_list_renders_json() {
     assert_eq!(exit, 0);
 }
 
+/// Skill directories need not match their display names. Check the actual CLI
+/// listing so a directory fallback cannot hide an incorrect frontmatter read.
+#[test]
+fn skill_listing_decodes_quoted_scalars_and_preserves_legacy_values() {
+    let env = TestEnv::new("quoted-skill-scalars");
+    let dir = env.workspace_root().join(".agents/skills/probe");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("SKILL.md");
+    for (source, expected) in [
+        (r#""采购 \"周报\" #1🙂""#, r#"采购 "周报" #1🙂"#),
+        ("'O''Brien and #1'", "O'Brien and #1"),
+        (r#""  spaced label  ""#, "  spaced label  "),
+        (r#""Caf\xE9 \U0001F642""#, "Café 🙂"),
+        (r#""legacy\x41\q""#, r"legacy\x41\q"),
+        ("'old''but'broken'", "old''but'broken"),
+        (r#"["legacy"]"#, r#"["legacy"]"#),
+    ] {
+        let contents = format!("---\nname: {source}\ndescription: {source}\n---\nBody\n");
+        std::fs::write(&path, &contents).unwrap();
+        let mut cli = env.spawn(&["skills", "--output-format", "json"]);
+        let listed = regex::escape(&serde_json::to_string(expected).unwrap());
+        cli.expect(&listed).expect("listed Skill metadata");
+        cli.expect(&listed).expect("both name and description");
+        assert_eq!(cli.expect_eof().unwrap(), 0);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+    }
+}
+
+/// Existing invocations may use a directory, an old display spelling, or a
+/// shortcut. A literal display name wins when another Skill matches only via
+/// one of those conveniences.
+#[test]
+fn skill_tool_loads_exact_names_before_legacy_spellings() {
+    let env = TestEnv::new("skill-name-resolution");
+    let root = env.workspace_root().join(".agents/skills");
+    for (dir, scalar, marker) in [
+        ("regular", "Weekly", "BODY-REGULAR"),
+        ("spaced", r#""  Weekly  ""#, "BODY-SPACED"),
+        ("renamed", r#""  OnlyOld  ""#, "BODY-RENAMED"),
+        ("dollar", r#""$Weekly""#, "BODY-DOLLAR"),
+        ("sign", r#""$""#, "BODY-SIGN"),
+        ("quoted", r#""A \"B\"""#, "BODY-QUOTED"),
+    ] {
+        let path = root.join(dir);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(
+            path.join("SKILL.md"),
+            format!("---\nname: {scalar}\ndescription: Test\n---\n{marker}\n"),
+        )
+        .unwrap();
+    }
+    let mut cli = env.spawn(&["mcp", "serve"]);
+    let init = serde_json::json!({
+        "jsonrpc":"2.0","id":1,"method":"initialize",
+        "params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"skill-probe","version":"1"}}
+    });
+    cli.send(&format!("{init}\r")).unwrap();
+    cli.expect("serverInfo").unwrap();
+    for (id, (name, marker)) in [
+        ("  Weekly  ", "BODY-SPACED"),
+        ("Weekly", "BODY-REGULAR"),
+        (" Weekly ", "BODY-REGULAR"),
+        ("/Weekly", "BODY-REGULAR"),
+        ("$Weekly", "BODY-DOLLAR"),
+        ("$", "BODY-SIGN"),
+        ("OnlyOld", "BODY-RENAMED"),
+        ("$OnlyOld", "BODY-RENAMED"),
+        (r#"A \"B\""#, "BODY-QUOTED"),
+        ("quoted", "BODY-QUOTED"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let call = serde_json::json!({
+            "jsonrpc":"2.0","id":id+2,"method":"tools/call",
+            "params":{"name":"Skill","arguments":{"skill":name}}
+        });
+        cli.send(&format!("{call}\r")).unwrap();
+        cli.expect(marker).expect("original Skill body");
+    }
+}
+
 // ──────────────────────────────────────────────────────────────────────
 // 6. --compact suppresses tool call details
 // ──────────────────────────────────────────────────────────────────────

@@ -2996,7 +2996,7 @@ pub fn resolve_skill_path_with_plugins(
     plugin_load_outcome: Option<&PluginLoadOutcome>,
 ) -> std::io::Result<PathBuf> {
     let requested = skill.trim().trim_start_matches('/').trim_start_matches('$');
-    if requested.is_empty() {
+    if skill.trim().is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "skill must not be empty",
@@ -3004,6 +3004,8 @@ pub fn resolve_skill_path_with_plugins(
     }
 
     let roots = discover_skill_roots_with_plugins(cwd, plugin_load_outcome);
+    let mut normalized_request = None;
+    let mut legacy_label = None;
     for root in &roots {
         let mut entries = Vec::new();
         for entry in fs::read_dir(&root.path)? {
@@ -3016,28 +3018,45 @@ pub fn resolve_skill_path_with_plugins(
                 continue;
             }
             let contents = fs::read_to_string(&skill_path)?;
-            let (name, _) = parse_skill_frontmatter(&contents);
+            let metadata = read_skill_frontmatter(&contents);
             let dir_name = entry.file_name().to_string_lossy().to_string();
-            if let Some(name) = name {
+            if let Some(old_name) = metadata.legacy_name {
+                entries.push((old_name.to_owned(), skill_path.clone(), true));
+            }
+            if let Some(name) = metadata.name {
                 if !name.eq_ignore_ascii_case(&dir_name) {
-                    entries.push((name, skill_path.clone()));
+                    entries.push((name, skill_path.clone(), false));
                 }
             }
-            entries.push((dir_name, skill_path));
+            entries.push((dir_name, skill_path, false));
         }
         entries.sort_by(|left, right| left.0.cmp(&right.0));
-        if let Some((_, path)) = entries
-            .into_iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(requested))
-        {
-            return Ok(path);
+        for (name, path, legacy) in entries {
+            if !legacy && name.eq_ignore_ascii_case(skill) {
+                return Ok(path);
+            }
+            if name.eq_ignore_ascii_case(requested) {
+                if legacy {
+                    legacy_label.get_or_insert(path);
+                } else {
+                    normalized_request.get_or_insert(path);
+                }
+            }
         }
     }
 
-    Err(std::io::Error::new(
-        std::io::ErrorKind::NotFound,
-        format!("unknown skill: {requested}"),
-    ))
+    // A convenience spelling must never select a different Skill ahead of
+    // the one whose actual display name or directory matched the request.
+    normalized_request.or(legacy_label).ok_or_else(|| {
+        if requested.is_empty() {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "skill must not be empty")
+        } else {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("unknown skill: {requested}"),
+            )
+        }
+    })
 }
 
 /// Add an MCP server config to the project-level settings file.
@@ -3995,13 +4014,26 @@ fn parse_toml_string(contents: &str, key: &str) -> Option<String> {
 /// yielded the literal `>-` and the real text was skipped — which matters now
 /// that the description is what the model selects a skill on.
 pub fn parse_skill_frontmatter(contents: &str) -> (Option<String>, Option<String>) {
+    let metadata = read_skill_frontmatter(contents);
+    (metadata.name, metadata.description)
+}
+
+#[derive(Default)]
+struct SkillFrontmatter<'a> {
+    name: Option<String>,
+    description: Option<String>,
+    // Old listings exposed the quoted spelling with its escapes still in it.
+    // Keep it callable behind real display names and directory names.
+    legacy_name: Option<&'a str>,
+}
+
+fn read_skill_frontmatter(contents: &str) -> SkillFrontmatter<'_> {
+    let mut metadata = SkillFrontmatter::default();
     let lines = contents.lines().collect::<Vec<_>>();
     if lines.first().map(|line| line.trim()) != Some("---") {
-        return (None, None);
+        return metadata;
     }
 
-    let mut name = None;
-    let mut description = None;
     let mut index = 1;
     while index < lines.len() {
         let line = lines[index];
@@ -4031,25 +4063,28 @@ pub fn parse_skill_frontmatter(contents: &str) -> (Option<String>, Option<String
         };
 
         let rest = rest.trim();
-        let value = if let Some(style) = BlockScalarStyle::parse(rest) {
+        let (value, legacy_value) = if let Some(style) = BlockScalarStyle::parse(rest) {
             let indent = line.len() - line.trim_start().len();
             let (block, consumed) = read_block_scalar(&lines[index..], indent, style);
             index += consumed;
-            block
+            (block, None)
         } else {
             unquote_frontmatter_value(rest)
         };
 
-        if value.is_empty() {
+        if value.trim().is_empty() {
             continue;
         }
         match key {
-            "name" => name = Some(value),
-            _ => description = Some(value),
+            "name" => {
+                metadata.legacy_name = legacy_value;
+                metadata.name = Some(value);
+            }
+            _ => metadata.description = Some(value),
         }
     }
 
-    (name, description)
+    metadata
 }
 
 /// The two block-scalar forms YAML offers. Chomping (`-`/`+`) only affects
@@ -4124,18 +4159,78 @@ fn read_block_scalar(
     (joined.trim().to_string(), consumed)
 }
 
-fn unquote_frontmatter_value(value: &str) -> String {
-    value
-        .strip_prefix('"')
-        .and_then(|trimmed| trimmed.strip_suffix('"'))
-        .or_else(|| {
-            value
-                .strip_prefix('\'')
-                .and_then(|trimmed| trimmed.strip_suffix('\''))
-        })
-        .unwrap_or(value)
-        .trim()
-        .to_string()
+fn unquote_frontmatter_value(value: &str) -> (String, Option<&str>) {
+    // Parse only complete quoted scalars. Existing plugin files also use plain
+    // strings and malformed quoting; keep their historical display text.
+    if let Some(body) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+        let decoded = serde_json::from_str::<String>(value)
+            .ok()
+            .or_else(|| decode_yaml_double_quoted(value));
+        let legacy = body.trim();
+        let decoded = decoded.unwrap_or_else(|| legacy.to_owned());
+        let old_spelling = (decoded != legacy && !legacy.is_empty()).then_some(legacy);
+        return (decoded, old_spelling);
+    }
+    if let Some(body) = value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
+        let mut decoded = String::new();
+        let mut chars = body.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\'' && chars.next() != Some('\'') {
+                return (body.trim().to_owned(), None);
+            }
+            decoded.push(ch);
+        }
+        let legacy = body.trim();
+        let old_spelling = (decoded != legacy && !legacy.is_empty()).then_some(legacy);
+        return (decoded, old_spelling);
+    }
+    (value.trim().to_owned(), None)
+}
+
+// JSON handles the common double-quoted form, including Unicode surrogate
+// pairs. Translate the additional YAML escapes, then validate the whole value
+// with the same decoder so an invalid escape never partially rewrites a name.
+fn decode_yaml_double_quoted(value: &str) -> Option<String> {
+    let mut json = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\t' {
+            json.push_str(r"\t");
+            continue;
+        }
+        if ch != '\\' {
+            json.push(ch);
+            continue;
+        }
+        let escaped = chars.next()?;
+        let scalar = match escaped {
+            '0' => '\0',
+            'a' => '\x07',
+            'v' => '\x0b',
+            'e' => '\x1b',
+            ' ' | '\t' => escaped,
+            'N' => '\u{85}',
+            '_' => '\u{a0}',
+            'L' => '\u{2028}',
+            'P' => '\u{2029}',
+            'x' | 'U' => {
+                let digits = if escaped == 'x' { 2 } else { 8 };
+                let mut code = 0;
+                for _ in 0..digits {
+                    code = (code << 4) | chars.next()?.to_digit(16)?;
+                }
+                char::from_u32(code)?
+            }
+            _ => {
+                json.push('\\');
+                json.push(escaped);
+                continue;
+            }
+        };
+        let quoted = serde_json::to_string(&scalar).ok()?;
+        json.push_str(&quoted[1..quoted.len() - 1]);
+    }
+    serde_json::from_str(&json).ok()
 }
 
 fn render_agents_report(agents: &[AgentSummary]) -> String {
@@ -4332,6 +4427,22 @@ fn sanitize_skill_prompt_text(value: &str) -> String {
     sanitized
 }
 
+/// A Skill name is an invocation argument. Preserve printable characters
+/// exactly, including spaces; quote Markdown emphasis as inline code rather
+/// than dropping characters from the identifier. Keep every entry on one line.
+fn skill_prompt_name(value: &str) -> String {
+    let line = value.replace(
+        |ch: char| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'),
+        " ",
+    );
+    if !line.contains(['*', '_', '`']) {
+        return line;
+    }
+    let backticks = line.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(backticks + 1);
+    format!("{fence} {line} {fence}")
+}
+
 /// Truncates on a `char` boundary so multi-byte descriptions (CJK skill
 /// summaries are common) are never cut mid-codepoint.
 fn truncate_skill_prompt_text(value: &str, limit: usize) -> String {
@@ -4349,7 +4460,7 @@ fn truncate_skill_prompt_text(value: &str, limit: usize) -> String {
 /// it on invocation, so spending listing budget on one path per *unchosen*
 /// skill buys nothing.
 fn skill_entry_full(skill: &SkillSummary) -> String {
-    let name = sanitize_skill_prompt_text(&skill.name);
+    let name = skill_prompt_name(&skill.name);
     let Some(description) = &skill.description else {
         return format!("- {name}");
     };
@@ -4368,7 +4479,7 @@ fn skill_entry_full(skill: &SkillSummary) -> String {
 /// still resolves, so the skill stays invokable — only the model's ability to
 /// pick it unprompted is lost.
 fn skill_entry_name_only(skill: &SkillSummary) -> String {
-    format!("- {}", sanitize_skill_prompt_text(&skill.name))
+    format!("- {}", skill_prompt_name(&skill.name))
 }
 
 /// Renders the `# Available skills` system-prompt section: one line per active

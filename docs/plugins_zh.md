@@ -180,6 +180,11 @@ description: One-line summary of what this skill does
 模型 `/skills hello` 时读这个文件作为 prompt 内容。
 ```
 
+单行 `name` 和 `description` 支持 YAML 双引号转义，也支持在单引号内用两个单引号表示一个撇号。
+例如 `name: "Weekly \"review\""` 在清单中显示为 `Weekly "review"`。
+调用 `Skill` 时传入清单显示的名称，包括引号内保留的空格。
+如果 `$weekly` 本身是一个名称，它优先于快捷写法和旧版清单显示的转义名称。
+
 **优先级**：插件 skill 的优先级**低于**项目本地 skill
 （`.nexus/sudocode/skills/`）和用户 skill。同名时插件的会被标记为
 `(shadowed by Project roots)`。

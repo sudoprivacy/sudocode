@@ -95,6 +95,7 @@ async fn spliced_attempts_are_rejected_before_their_usage_can_be_combined() {
 /// Explicit zero cache creation in the successful start must remain zero.
 #[tokio::test]
 async fn separate_http_retry_keeps_only_the_successful_response_snapshot() {
+    use telemetry::{MemoryTelemetrySink, SessionTracer, TelemetryEvent};
     let events = retry_usage_events();
     let (addr, hits) = spawn_scripted_server(vec![
         http_response(
@@ -109,9 +110,11 @@ async fn separate_http_retry_keeps_only_the_successful_response_snapshot() {
         ),
     ])
     .await;
+    let sink = Arc::new(MemoryTelemetrySink::default());
     let client = api::ProviderClient::Anthropic(
         AnthropicClient::new("test-key")
             .with_base_url(format!("http://{addr}"))
+            .with_session_tracer(SessionTracer::new("retry-test", sink.clone()))
             .with_retry_policy(2, Duration::from_millis(1), Duration::from_millis(2)),
     );
     let mut stream = client
@@ -124,6 +127,102 @@ async fn separate_http_retry_keeps_only_the_successful_response_snapshot() {
     assert_eq!(response.usage.cache_creation_input_tokens, 0);
     assert_eq!(response.usage.cache_read_input_tokens, 129_965);
     assert_eq!(hits.load(Ordering::SeqCst), 2);
+    let trace = sink.events();
+    let starts: Vec<_> = trace
+        .iter()
+        .filter_map(|event| match event {
+            TelemetryEvent::HttpRequestStarted {
+                attempt,
+                request_id,
+                ..
+            } => Some((*attempt, request_id)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        starts
+            .iter()
+            .map(|(attempt, _)| *attempt)
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    let bodies: Vec<_> = trace
+        .iter()
+        .filter_map(|event| match event {
+            TelemetryEvent::HttpRequestDebug {
+                request_id, body, ..
+            } => Some((request_id, body)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bodies.len(), 1, "the unchanged model body is recorded once");
+    assert_eq!(bodies[0].0, starts[0].1);
+    assert!(bodies[0].1.get("messages").is_some());
+}
+
+#[tokio::test]
+async fn stream_replay_links_its_attempt_to_the_initial_request_trace() {
+    use telemetry::{MemoryTelemetrySink, SessionTracer, TelemetryEvent};
+    let success = http_response(
+        "200 OK",
+        "text/event-stream",
+        &native_event_body(&retry_usage_events()[1..]),
+    );
+    let incomplete = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 256\r\nConnection: close\r\n\r\n: ping\n\n";
+    let (addr, hits) =
+        spawn_scripted_server(vec![incomplete.to_owned(), success.clone(), success]).await;
+    let sink = Arc::new(MemoryTelemetrySink::default());
+    let client = api::ProviderClient::Anthropic(
+        AnthropicClient::new("test-key")
+            .with_base_url(format!("http://{addr}"))
+            .with_session_tracer(SessionTracer::new("replay-test", sink.clone()))
+            .with_retry_policy(2, Duration::from_millis(1), Duration::from_millis(2)),
+    );
+    for _ in 0..2 {
+        let mut stream = client
+            .stream_message(&sample_request(), None)
+            .await
+            .unwrap();
+        stream.collect_response("claude-opus-5-5").await.unwrap();
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+    let events = sink.events();
+    let starts: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            TelemetryEvent::HttpRequestStarted {
+                attempt,
+                request_id,
+                attributes,
+                ..
+            } => Some((
+                *attempt,
+                request_id.as_str(),
+                attributes
+                    .get("initial_request_id")
+                    .and_then(|v| v.as_str()),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        starts
+            .iter()
+            .map(|(number, ..)| *number)
+            .collect::<Vec<_>>(),
+        [1, 2, 1]
+    );
+    assert_ne!(starts[0].1, starts[1].1);
+    assert_eq!(starts[1].2, Some(starts[0].1));
+    assert!(starts[0].2.is_none() && starts[2].2.is_none());
+    let bodies: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            TelemetryEvent::HttpRequestDebug { request_id, .. } => Some(request_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bodies, [starts[0].1, starts[2].1]);
 }
 
 /// Output deltas are cumulative snapshots, while omitted input fields retain

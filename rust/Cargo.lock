@@ -4987,6 +4987,7 @@ dependencies = [
  "base64 0.22.1",
  "flate2",
  "fs2",
+ "lib",
  "nexus-vfs-client",
  "prost 0.13.5",
  "prost-build 0.13.5",

@@ -152,6 +152,10 @@ interface OperationRecord {
   nexusArgv: string[];
 }
 
+function operationIntent(claim: CodexAgentClaim, grant: OperatorGrant): OperationRecord {
+  return {version:2,claim,nativeCanonicalWorkspace:canonicalWorkspace(claim.workspace),nexusArgv:grant.nexusArgv};
+}
+
 /** A reservation written before {@link OperationRecord}: it pinned the whole
  * operator record by hash, so the issuer is only recognisable by that hash. */
 interface LegacyOperationRecord {
@@ -191,8 +195,7 @@ export function readCompletedCodexEnrollment(file: string, claim: CodexAgentClai
   const {grant,grantSha256}=grantFor(file,claim);
   const dir=path.join(grant.stateDirectory,claim.actor);
   const workspace=path.join(dir,'workspace');
-  const intent: OperationRecord={version:2,claim,nativeCanonicalWorkspace:canonicalWorkspace(claim.workspace),
-    nexusArgv:grant.nexusArgv};
+  const intent=operationIntent(claim,grant);
   const previous=readJson(path.join(dir,'operation.json')) as OperationRecord|LegacyOperationRecord;
   const refusal=resumeRefusal(previous,intent,grantSha256,true);
   if(refusal)throw new Error(refusal);
@@ -209,6 +212,44 @@ export function readCompletedCodexEnrollment(file: string, claim: CodexAgentClai
     throw new Error('Completed enrollment differs from the saved actor workspace or ACP session');
   }
   return {result,profile};
+}
+
+function verifyIssuedCredential(minted: unknown, claim: CodexAgentClaim): void {
+  const receipt=minted as Partial<Record<'actor'|'credentialDirectory'|'operationId'|'version',unknown>> | null;
+  if(!receipt || Object.keys(receipt).sort().join(',')!=='actor,credentialDirectory,operationId,version'
+      || receipt.version!==1 || receipt.actor!==claim.actor || receipt.operationId!==claim.operationId
+      || typeof receipt.credentialDirectory!=='string' || !path.isAbsolute(receipt.credentialDirectory)) {
+    throw new CodexEnrollmentError('unknown','Operator enrollment returned another operation or credential');
+  }
+  const credential=readJson(path.join(receipt.credentialDirectory,'credential.json')) as {agent?:string;version?:number};
+  if(credential.agent!==claim.actor || credential.version!==1){
+    throw new CodexEnrollmentError('unknown','Minted credential is for another actor');
+  }
+}
+
+/** Resume the SDK stages of an existing reservation using the native operator's offline receipt. */
+export async function completeIssuedCodexEnrollment(file: string, originalFile: string, claim: CodexAgentClaim): Promise<void> {
+  const {grant}=grantFor(file,claim);
+  const dir=path.join(grant.stateDirectory,claim.actor);
+  const resultFile=path.join(dir,'result.json');
+  if(lstatSync(resultFile,{throwIfNoEntry:false}))return;
+  const original=grantFor(originalFile,claim);
+  if(original.grant.stateDirectory!==grant.stateDirectory)throw new Error('The operator grants name different enrollment stores');
+  const intent=operationIntent(claim,original.grant);
+  const previous=readJson(path.join(dir,'operation.json')) as OperationRecord|LegacyOperationRecord;
+  const refusal=resumeRefusal(previous,intent,original.grantSha256,false);
+  if(refusal)throw new Error(refusal);
+
+  const argv=grant.nexusArgv;
+  const executable=process.platform==='win32'?'nexus-agent-enroll.exe':'nexus-agent-enroll';
+  if(argv.length!==3 || path.basename(argv[0])!==executable || argv[1]!=='--grant' || !path.isAbsolute(argv[2])){
+    throw new Error('An installed nexus-agent-enroll --grant command with --receipt-only support is required');
+  }
+  if(lstatSync(path.join(dir,'profile.json'),{throwIfNoEntry:false}) && !lstatSync(path.join(dir,'session.json'),{throwIfNoEntry:false})){
+    throw new Error('The enrollment profile lacks its saved ACP session');
+  }
+  verifyIssuedCredential(await runEnrollmentCommand([...argv,'--receipt-only'],claim),claim);
+  await completeEnrollment(grant,claim,intent.nativeCanonicalWorkspace,dir,resultFile);
 }
 
 /** Operator implementation of enrollmentArgv. Called only after an owner has
@@ -231,8 +272,7 @@ export async function enrollCodexAgent(file: string, claim: CodexAgentClaim): Pr
   mkdirSync(actorDirectory,{recursive:true,mode:0o700});
   const operation=path.join(actorDirectory,'operation.json');
   const resultFile=path.join(actorDirectory,'result.json');
-  const intent: OperationRecord={version:2,claim,nativeCanonicalWorkspace:canonicalWorkspace(claim.workspace),
-    nexusArgv:grant.nexusArgv};
+  const intent=operationIntent(claim,grant);
   try {createRecord(operation,intent);}
   catch(error){
     if((error as NodeJS.ErrnoException).code!=='EEXIST')throw error;
@@ -254,18 +294,8 @@ export async function enrollCodexAgent(file: string, claim: CodexAgentClaim): Pr
       throw error;
     }
     throw new CodexEnrollmentError('unknown',String(error));
-  }) as {
-    version:number;actor:string;operationId:string;credentialDirectory:string;
-  };
-  if(!minted || Object.keys(minted).sort().join(',')!=='actor,credentialDirectory,operationId,version'
-      || minted.version!==1 || minted.actor!==claim.actor || minted.operationId!==claim.operationId
-      || typeof minted.credentialDirectory!=='string' || !path.isAbsolute(minted.credentialDirectory)) {
-    throw new CodexEnrollmentError('unknown','Operator enrollment returned another operation or credential');
-  }
-  const credential=readJson(path.join(minted.credentialDirectory,'credential.json')) as {agent?:string;version?:number};
-  if(credential.agent!==claim.actor || credential.version!==1){
-    throw new CodexEnrollmentError('unknown','Minted credential is for another actor');
-  }
+  });
+  verifyIssuedCredential(minted,claim);
   // The credential is issued. The remaining stages are local and replay their
   // records, so any failure among them resumes the same operation.
   try {return await completeEnrollment(grant,claim,intent.nativeCanonicalWorkspace,actorDirectory,resultFile);}

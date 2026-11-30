@@ -230,10 +230,49 @@ async function main(){
     fs.writeFileSync(runtime,JSON.stringify({version:1,mode:'codex-autojoin',native:config.native,
       stateDirectory:recoveryDirectory,peers:[],auditLog:path.join(root,'recovery.jsonl'),
       endpoint:{port:port.port,token:'0'.repeat(64)},enrollmentArgv:[process.execPath,entry,'--enroll-codex','--config',grantFile]}));
-    const recover=()=>JSON.parse(execFileSync(process.execPath,[entry,'--recover-codex-binding',selected.threadId,'--config',runtime],
+    const recover=(...options: string[])=>JSON.parse(execFileSync(process.execPath,[entry,'--recover-codex-binding',selected.threadId,'--config',runtime,...options],
       {encoding:'utf8',stdio:['ignore','pipe','pipe']}));
     try {assert.throws(recover,/owner is already running/);}
     finally {await new Promise<void>(resolve=>listener.close(()=>resolve()));}
+    const sdkResult=readyBindings[0].records.find(row=>path.basename(row.file)==='result.json')!;
+    const savedReservation=readyBindings[0].records.find(row=>path.basename(row.file)==='operation.json')!;
+    const beforeRefusals=mintRows().length;
+    fs.unlinkSync(sdkResult.file);
+    try {
+      assert.throws(()=>recover('--original-grant',lostGrant),/another Node operator command/);
+      assert.throws(()=>recover('--original-grant',grantFile),/--receipt-only support/);
+      assert.throws(()=>recover('--original-grant','relative'),/absolute SDK grant file/);
+      assert.throws(()=>recover('--original-grant',grantFile,'--enroll-codex'),/requires an absolute SDK grant/);
+      assert.equal(mintRows().length,beforeRefusals);
+      assert.deepEqual(fs.readFileSync(savedReservation.file),savedReservation.bytes);
+      assert.equal(fs.readFileSync(recoveryFile,'utf8'),heldBytes);
+      if(process.platform!=='win32'){
+        // Use a portable Node script as the executable in this POSIX fixture.
+        const verifier=path.join(root,'nexus-agent-enroll');
+        fs.copyFileSync(path.join(sdk,'test/fixtures/operatorMint.cjs'),verifier);fs.chmodSync(verifier,0o700);
+        const nodeGrant=path.join(root,'node-grant.json'),currentGrant=path.join(root,'current-grant.json');
+        fs.writeFileSync(currentGrant,JSON.stringify({...grant,nexusArgv:[verifier,'--grant',nodeGrant]}));
+        const installed=fs.readFileSync(runtime);
+        const rotated=JSON.parse(installed.toString());
+        rotated.enrollmentArgv[4]=currentGrant;
+        fs.writeFileSync(runtime,JSON.stringify(rotated));
+        try {
+          const sessionCount=sessionsCreated();
+          fs.writeFileSync(nodeGrant,JSON.stringify({receipt:path.join(root,'absent-receipt')}));
+          assert.throws(()=>recover('--original-grant',grantFile),/No issued receipt/);
+          assert.equal(fs.existsSync(sdkResult.file),false);
+          assert.equal(fs.readFileSync(recoveryFile,'utf8'),heldBytes);
+          fs.writeFileSync(nodeGrant,JSON.stringify({receipt:path.join(root,'operations',selected.actor+'.receipt')}));
+          const restored=recover('--original-grant',grantFile);
+          assert.equal(restored.acpSessionId,acp.sessionId);
+          assert.deepEqual(recover('--original-grant',grantFile),restored);
+          assert.equal(sessionsCreated(),sessionCount);
+          assert.equal(mintRows().length,beforeRefusals);
+          assert.deepEqual(fs.readFileSync(sdkResult.file),sdkResult.bytes);
+          assert.deepEqual(fs.readFileSync(savedReservation.file),savedReservation.bytes);
+        } finally {fs.writeFileSync(runtime,installed);fs.writeFileSync(recoveryFile,heldBytes);}
+      }
+    } finally {fs.writeFileSync(sdkResult.file,sdkResult.bytes);}
     const saved=readyBindings[0].records.find(row=>path.basename(row.file)==='session.json')!;
     fs.writeFileSync(saved.file,JSON.stringify({...JSON.parse(saved.bytes.toString()),sessionId:randomUUID()}));
     try {
@@ -247,6 +286,7 @@ async function main(){
     const settledBytes=fs.readFileSync(recoveryFile);
     assert.deepEqual(JSON.parse(settledBytes.toString()),selected);
     assert.deepEqual(recover(),settled);
+    assert.deepEqual(recover('--original-grant',grantFile),settled);
     assert.deepEqual(fs.readFileSync(recoveryFile),settledBytes);
     assert.equal(mintRows().length,mintCount);
     assert.equal(sessionsCreated(),sessionCount);

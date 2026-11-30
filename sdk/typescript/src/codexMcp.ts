@@ -12,7 +12,7 @@ import { connectCodexAutojoin, type CodexAgentClaim, type CodexAgentProfile, typ
 import type { CodexMailboxAdmission } from './codexMailboxOwner';
 import type { CodexMailboxPresentation } from './codexMailboxPresentation';
 import { runEnrollmentCommand } from './enrollmentCommand';
-import { readCompletedCodexEnrollment } from './codexEnrollment';
+import { completeIssuedCodexEnrollment, readCompletedCodexEnrollment } from './codexEnrollment';
 import { validateCodexConnectionConfig, CodexCleanupUnknownError, type CodexConnectionConfig } from './codexConnection';
 import { ScodeCleanupUnknownError } from './scodeAcp';
 import { registerCommandShutdown } from './lifecycle';
@@ -143,7 +143,7 @@ export async function prepareExistingCodexBinding(file: string, existing: Existi
 }
 
 /** Settle one original binding from the configured operator's completed records. */
-export async function recoverCompletedCodexBinding(file: string, threadId: string) {
+export async function recoverCompletedCodexBinding(file: string, threadId: string, originalGrant?: string) {
   if (!identifier(threadId)) throw new Error('An original Codex thread ID is required');
   const {config} = readConfig(file);
   const argv = config.enrollmentArgv;
@@ -158,7 +158,12 @@ export async function recoverCompletedCodexBinding(file: string, threadId: strin
     }
     const {actor,operationId,workspace} = binding;
     assertWorkspace(binding, workspace);
-    const {result,profile} = readCompletedCodexEnrollment(argv[4], {version:1,actor,operationId,threadId,workspace});
+    const claim: CodexAgentClaim = {version:1,actor,operationId,threadId,workspace};
+    if (originalGrant !== undefined && binding.state === 'recovery_required'
+        && binding.configFile === undefined && binding.acp === undefined && binding.workspaceBinding === undefined) {
+      await completeIssuedCodexEnrollment(argv[4],originalGrant,claim);
+    }
+    const {result,profile} = readCompletedCodexEnrollment(argv[4],claim);
     const restored: CodexBinding = {...binding, state:'ready', configFile:result.configFile};
     bindProfile(restored, profile, result.workspaceBinding);
     if ((binding.configFile !== undefined && binding.configFile !== restored.configFile)

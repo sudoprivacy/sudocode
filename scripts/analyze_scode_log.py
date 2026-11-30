@@ -28,6 +28,7 @@ class RequestInfo:
     """Information about a single request."""
 
     request_id: str
+    initial_request_id: str | None = None
     started_at: datetime | None = None
     succeeded_at: datetime | None = None
     failed_at: datetime | None = None
@@ -160,6 +161,9 @@ def analyze_log(log_path: Path) -> dict[str, SessionInfo]:
 
                 req = session.requests[request_id]
                 req.started_at = timestamp
+                initial = attrs.get("initial_request_id")
+                if isinstance(initial, str):
+                    req.initial_request_id = initial
                 req.attempt = attrs.get("attempt", 1)
                 req.method = attrs.get("method")
                 req.path = attrs.get("path")
@@ -278,6 +282,12 @@ def analyze_log(log_path: Path) -> dict[str, SessionInfo]:
                     "error_chain": attrs.get("error_chain"),
                 })
 
+    for session in sessions.values():
+        for req in session.requests.values():
+            if req.body is None and req.initial_request_id:
+                initial = session.requests.get(req.initial_request_id)
+                if initial is not None:
+                    req.body = initial.body
     return sessions
 
 
@@ -552,6 +562,8 @@ def print_report(sessions: dict[str, SessionInfo]) -> None:
 
             # Request IDs for tracking and reconciliation
             print(f"  Client Request ID: {req.request_id}")
+            if req.initial_request_id:
+                print(f"  Initial Request ID: {req.initial_request_id}")
             if req.provider_request_id:
                 print(f"  Provider Request ID (header): {req.provider_request_id}")
             if req.provider_response_request_id:

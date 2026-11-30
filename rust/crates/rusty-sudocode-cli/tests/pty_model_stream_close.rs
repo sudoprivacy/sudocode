@@ -1,5 +1,7 @@
 //! Exercise real CLI failures from interrupted, empty, refused or rejected requests.
 mod common;
+#[path = "support/request_evidence.rs"]
+mod request_evidence;
 
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -1691,6 +1693,9 @@ fn check_liveness_with_provider(
     };
     let bodies = provider.bodies.lock().unwrap();
     observed.assert_liveness_replay(&bodies, expected_requests, is_tool, continues);
+    if matches!(kind, ResponseKind::NativeHeartbeat) {
+        assert_eq!(request_evidence::accepted_messages(&log), *bodies);
+    }
     observed.assert_liveness_completion(&bodies, is_tool, always_drops, interactive);
 }
 

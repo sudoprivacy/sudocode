@@ -199,7 +199,12 @@ export function readCompletedCodexEnrollment(file: string, claim: CodexAgentClai
   const previous=readJson(path.join(dir,'operation.json')) as OperationRecord|LegacyOperationRecord;
   const refusal=resumeRefusal(previous,intent,grantSha256,true);
   if(refusal)throw new Error(refusal);
-  const result=readJson(path.join(dir,'result.json')) as CodexAgentProfile;
+  let result: CodexAgentProfile;
+  try {result=readJson(path.join(dir,'result.json')) as CodexAgentProfile;}
+  catch(error){
+    if((error as NodeJS.ErrnoException).code==='ENOENT')throw new Error('The original enrollment is missing its completed SDK result (result.json)');
+    throw error;
+  }
   const configFile=path.join(dir,'profile.json');
   if(result.actor!==claim.actor || result.configFile!==configFile || !result.workspaceBinding){
     throw new Error('Completed enrollment lacks its original actor, profile or workspace binding');
@@ -248,7 +253,11 @@ export async function completeIssuedCodexEnrollment(file: string, originalFile: 
   if(lstatSync(path.join(dir,'profile.json'),{throwIfNoEntry:false}) && !lstatSync(path.join(dir,'session.json'),{throwIfNoEntry:false})){
     throw new Error('The enrollment profile lacks its saved ACP session');
   }
-  verifyIssuedCredential(await runEnrollmentCommand([...argv,'--receipt-only'],claim),claim);
+  const receipt=await runEnrollmentCommand([...argv,'--receipt-only'],claim).catch(error=>{
+    if(error instanceof CodexEnrollmentError)throw error;
+    throw new Error(`Check that the installed Nexus operator supports --receipt-only. ${error instanceof Error?error.message:String(error)}`);
+  });
+  verifyIssuedCredential(receipt,claim);
   await completeEnrollment(grant,claim,intent.nativeCanonicalWorkspace,dir,resultFile);
 }
 

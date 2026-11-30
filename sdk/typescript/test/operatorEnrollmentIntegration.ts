@@ -246,23 +246,55 @@ async function main(){
       assert.equal(mintRows().length,beforeRefusals);
       assert.deepEqual(fs.readFileSync(savedReservation.file),savedReservation.bytes);
       assert.equal(fs.readFileSync(recoveryFile,'utf8'),heldBytes);
-      if(process.platform!=='win32'){
-        // Use a portable Node script as the executable in this POSIX fixture.
-        const verifier=path.join(root,'nexus-agent-enroll');
-        fs.copyFileSync(path.join(sdk,'test/fixtures/operatorMint.cjs'),verifier);fs.chmodSync(verifier,0o700);
-        const nodeGrant=path.join(root,'node-grant.json'),currentGrant=path.join(root,'current-grant.json');
-        fs.writeFileSync(currentGrant,JSON.stringify({...grant,nexusArgv:[verifier,'--grant',nodeGrant]}));
-        const installed=fs.readFileSync(runtime);
-        const rotated=JSON.parse(installed.toString());
-        rotated.enrollmentArgv[4]=currentGrant;
-        fs.writeFileSync(runtime,JSON.stringify(rotated));
-        try {
-          const sessionCount=sessionsCreated();
+      const verifier=path.join(root,process.platform==='win32'?'nexus-agent-enroll.exe':'nexus-agent-enroll');
+      const nodeGrant=path.join(root,'node-grant.json'),currentGrant=path.join(root,'current-grant.json');
+      fs.writeFileSync(currentGrant,JSON.stringify({...grant,nexusArgv:[verifier,'--grant',nodeGrant]}));
+      const installed=fs.readFileSync(runtime);
+      const rotated=JSON.parse(installed.toString());
+      rotated.enrollmentArgv[4]=currentGrant;
+      fs.writeFileSync(runtime,JSON.stringify(rotated));
+      try {
+        const sessionCount=sessionsCreated();
+        const frozen=JSON.stringify({...selected,state:'recovery_required'});
+        fs.writeFileSync(recoveryFile,frozen);
+        assert.throws(()=>recover('--original-grant',grantFile),/missing its completed SDK result/);
+        assert.equal(fs.readFileSync(recoveryFile,'utf8'),frozen);
+        fs.writeFileSync(recoveryFile,heldBytes);
+
+        // This native process rejects the supplied arguments before producing a receipt.
+        fs.copyFileSync(process.execPath,verifier,fs.constants.COPYFILE_FICLONE);
+        assert.throws(()=>recover('--original-grant',grantFile),/receipt-only.*exited.*without a response/i);
+        assert.equal(fs.existsSync(sdkResult.file),false);
+        assert.equal(fs.readFileSync(recoveryFile,'utf8'),heldBytes);
+        assert.equal(sessionsCreated(),sessionCount);
+        assert.equal(mintRows().length,beforeRefusals);
+        if(process.platform!=='win32'){
+          fs.copyFileSync(path.join(sdk,'test/fixtures/operatorMint.cjs'),verifier);
+          fs.chmodSync(verifier,0o700);
           fs.writeFileSync(nodeGrant,JSON.stringify({receipt:path.join(root,'absent-receipt')}));
           assert.throws(()=>recover('--original-grant',grantFile),/No issued receipt/);
           assert.equal(fs.existsSync(sdkResult.file),false);
           assert.equal(fs.readFileSync(recoveryFile,'utf8'),heldBytes);
-          fs.writeFileSync(nodeGrant,JSON.stringify({receipt:path.join(root,'operations',selected.actor+'.receipt')}));
+          const savedReceipt=path.join(root,'operations',selected.actor+'.receipt');
+          const wrongReceipt=path.join(root,'other-operation.receipt');
+          const issued=JSON.parse(fs.readFileSync(savedReceipt,'utf8'));
+          fs.writeFileSync(nodeGrant,JSON.stringify({receipt:wrongReceipt}));
+          for(const mismatch of [{actor:readyBindings[1].binding.actor},{operationId:randomUUID()}]){
+            fs.writeFileSync(wrongReceipt,JSON.stringify({...issued,...mismatch}));
+            assert.throws(()=>recover('--original-grant',grantFile),/another operation or credential/);
+            assert.equal(fs.existsSync(sdkResult.file),false);
+            assert.equal(fs.readFileSync(recoveryFile,'utf8'),heldBytes);
+            assert.equal(sessionsCreated(),sessionCount);
+          }
+          fs.writeFileSync(nodeGrant,JSON.stringify({receipt:savedReceipt}));
+          const savedSession=readyBindings[0].records.find(row=>path.basename(row.file)==='session.json')!;
+          fs.unlinkSync(savedSession.file);
+          try {
+            assert.throws(()=>recover('--original-grant',grantFile),/lacks its saved ACP session/);
+            assert.equal(fs.existsSync(sdkResult.file),false);
+            assert.equal(fs.readFileSync(recoveryFile,'utf8'),heldBytes);
+            assert.equal(sessionsCreated(),sessionCount);
+          } finally {fs.writeFileSync(savedSession.file,savedSession.bytes);}
           const restored=recover('--original-grant',grantFile);
           assert.equal(restored.acpSessionId,acp.sessionId);
           assert.deepEqual(recover('--original-grant',grantFile),restored);
@@ -270,8 +302,8 @@ async function main(){
           assert.equal(mintRows().length,beforeRefusals);
           assert.deepEqual(fs.readFileSync(sdkResult.file),sdkResult.bytes);
           assert.deepEqual(fs.readFileSync(savedReservation.file),savedReservation.bytes);
-        } finally {fs.writeFileSync(runtime,installed);fs.writeFileSync(recoveryFile,heldBytes);}
-      }
+        }
+      } finally {fs.writeFileSync(runtime,installed);fs.writeFileSync(recoveryFile,heldBytes);}
     } finally {fs.writeFileSync(sdkResult.file,sdkResult.bytes);}
     const saved=readyBindings[0].records.find(row=>path.basename(row.file)==='session.json')!;
     fs.writeFileSync(saved.file,JSON.stringify({...JSON.parse(saved.bytes.toString()),sessionId:randomUUID()}));

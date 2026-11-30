@@ -87,7 +87,7 @@ async function main(): Promise<void> {
       + '  Use --native-argv JSON_ARGV instead of --native-codex to preserve an official wrapper command.\n'
       + '  --native-env-file PRIVATE_JSON pins the complete native environment, including CODEX_HOME.\n'
       + '  --peer-policy node-namespace explicitly accepts peer DATA from the verified Node namespace; default: allowlist.\n'
-      + '  --peer-input-version 3 reads peer frames through scode_inbox and wakes an idle root (requires node-namespace); default: 2.\n'
+      + '  --peer-input-version 3 reads admitted peer frames through scode_inbox and wakes an idle root; default: 2.\n'
       + 'scode-acp-bridge --bind-codex --config FILE --binding EXISTING_MAPPING_FILE  (prepare only, while bridge is stopped)\n'
       + 'scode-acp-bridge --recover-codex-binding THREAD_ID --config FILE  (settle a completed enrollment while the owner is stopped)\n'
       + 'scode-acp-bridge --codex --config FILE  (global Codex MCP entry)\n'

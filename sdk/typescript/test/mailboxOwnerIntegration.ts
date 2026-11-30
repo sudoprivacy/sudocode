@@ -98,7 +98,7 @@ async function main() {
   const ownerAddress = reservation.address(); assert.ok(ownerAddress && typeof ownerAddress !== 'string');
   await new Promise<void>(resolve => reservation.close(() => resolve()));
   fs.writeFileSync(runtime, JSON.stringify({ version: 1, mode: 'codex-autojoin', native, stateDirectory, auditLog: audit,
-    peers: [], peerPolicy: 'node-namespace', enrollmentArgv: [process.execPath, __filename, '--enroll', directory],
+    peers: ['peer','conversation'], enrollmentArgv: [process.execPath, __filename, '--enroll', directory],
     endpoint: { port: ownerAddress.port, token: '12'.repeat(32) } }), { mode: 0o600 });
   const attach = async (registrationId?: string) => {
     const transport = new StdioClientTransport({ command: process.execPath, stderr: 'inherit',
@@ -141,10 +141,6 @@ async function main() {
   };
   try {
     await assert.rejects(runCodexMcp(runtime, __filename, 'broken'), /Invalid MCP registration ID/);
-    await assert.rejects(connectCodexAutojoin({ native, stateDirectory, peers: [],
-      mailbox: { encodedResultBytes: 8192, encodedSubmissionBytes: 4096, qualified: async () => true },
-      async resolveAgent() { throw new Error('must not enroll'); } }),
-    /Invalid Codex/, 'v3 must not silently broaden the legacy allowlist');
     await open();
     assert.equal((await status()).length, 1, 'the native fixture supplies one valid loaded root');
     assert.equal((await status())[0].state, 'native_unqualified');
@@ -157,6 +153,7 @@ async function main() {
     await waitQueue(1);
     assert.equal(rows(path.join(directory, 'enrollment.jsonl')).length, 1);
     assert.equal(rows(path.join(directory, 'acp.jsonl')).find(row => row.method === 'initialize').peerOwned, 3);
+    assert.deepEqual(rows(path.join(directory, 'acp.jsonl')).find(row => row.method === 'initialize').peers, ['conversation','peer']);
     assert.deepEqual(rows(callbackLog + '.migration.jsonl').map(row => row.value.state), ['native_custody', 'offered', 'offered']);
     assert.deepEqual(offers()[0].params.legacy.map((entry: any) => entry.eventId), legacy.slice(1));
     assert.equal(rows(callbackLog + '.wake.jsonl')[0].value.key.conversation, `legacy:${legacy[1]}`,

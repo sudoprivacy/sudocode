@@ -34,7 +34,7 @@ export interface CodexMcpConfig {
   peers: string[];
   peerPolicy?: 'allowlist' | 'node-namespace';
   /** 3 reads peer frames through `scode_inbox` and wakes an idle root with one
-   * queued turn (requires `node-namespace`); 2, the default, keeps the durable
+   * queued turn. Version 2, the default, keeps the durable
    * callback, which requires the native durableQueueAddOnce capability. */
   peerInputVersion?: 2 | 3;
   /** Explicit operator-owned adapter to the existing authorized enrollment path. */
@@ -202,7 +202,6 @@ function validateConfig(config: CodexMcpConfig): void {
       || !Array.isArray(config.peers) || config.peers.some(peer=>typeof peer!=='string'||!peer)
       || (config.peerPolicy!==undefined && !['allowlist','node-namespace'].includes(config.peerPolicy))
       || (config.peerInputVersion!==undefined && ![2,3].includes(config.peerInputVersion))
-      || (config.peerInputVersion===3 && config.peerPolicy!=='node-namespace')
       || !Number.isInteger(config.endpoint?.port) || config.endpoint.port < 1024 || config.endpoint.port > 65535
       || !/^[0-9a-f]{64}$/.test(config.endpoint.token)) throw new Error('Invalid Codex autojoin MCP configuration');
   validateCodexConnectionConfig(config.native);

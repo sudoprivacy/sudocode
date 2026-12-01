@@ -3,10 +3,10 @@
 //!
 //! The model list is read from the `SCODE_COMPAT_MODELS` environment
 //! variable (comma-separated model IDs). When the variable is unset or
-//! empty, a small built-in default set (`DEFAULT_COMPAT_MODELS`) is used
-//! so a bare live run still exercises real passthrough instead of passing
-//! vacuously. CI's `model-compat.yml` overrides the default with the full
-//! model list fetched from sudorouter's `/v1/models` endpoint in bounded batches.
+//! empty, the model selected by `SCODE_LIVE_MODEL` (default `sonnet`) is used
+//! so a bare live run checks the developer's selected route instead of
+//! unrelated or retired deployments. Explicit manual compatibility acceptance
+//! can override this with a catalog list in bounded batches.
 //!
 //! These are **live-only** tests — passthrough requires a real proxy.
 //! In mock mode the test exits immediately (no mock scenario needed).
@@ -15,15 +15,14 @@
 //!
 //! ```bash
 //! # Single model
-//! SCODE_TEST_BACKEND=live SCODE_COMPAT_MODELS=o3-mini \
+//! SCODE_TEST_BACKEND=live SCODE_COMPAT_MODELS=gpt-6-luna \
 //!   cargo test --test pty_model_compat -- --test-threads=1
 //!
 //! # Multiple models
-//! SCODE_TEST_BACKEND=live SCODE_COMPAT_MODELS=o3-mini,doubao-seed-1-6-251015,gpt-4o \
+//! SCODE_TEST_BACKEND=live SCODE_COMPAT_MODELS=claude-sonnet-4-6,gpt-6-luna \
 //!   cargo test --test pty_model_compat -- --test-threads=1
 //!
-//! # CI: the model-compat.yml workflow populates SCODE_COMPAT_MODELS
-//! # from the sudorouter /v1/models endpoint automatically.
+//! # Select only models available to the chosen auth profile.
 //! ```
 
 mod common;
@@ -327,16 +326,8 @@ fn assistant_answer(root: &Path) -> Result<String, String> {
         .collect::<String>())
 }
 
-/// Model IDs exercised when `SCODE_COMPAT_MODELS` is unset or empty, so a
-/// bare `SCODE_TEST_BACKEND=live cargo test --test pty_model_compat` run
-/// verifies real passthrough instead of passing vacuously. Both are
-/// unconfigured-in-`sudocode.json` IDs that sudorouter serves (spanning two
-/// model families), so `--auth proxy` genuinely goes down the passthrough
-/// path. CI's `model-compat.yml` overrides this with the full endpoint list.
-const DEFAULT_COMPAT_MODELS: &[&str] = &["o3-mini", "doubao-seed-1-6-251015"];
-
 /// Parse the `SCODE_COMPAT_MODELS` env var into a list of model IDs,
-/// falling back to [`DEFAULT_COMPAT_MODELS`] when it is unset or empty.
+/// falling back to the selected live model when it is unset or empty.
 fn compat_models() -> Vec<String> {
     let from_env: Vec<String> = std::env::var("SCODE_COMPAT_MODELS")
         .unwrap_or_default()
@@ -346,10 +337,7 @@ fn compat_models() -> Vec<String> {
         .map(ToString::to_string)
         .collect();
     if from_env.is_empty() {
-        DEFAULT_COMPAT_MODELS
-            .iter()
-            .map(ToString::to_string)
-            .collect()
+        vec![common::live_model()]
     } else {
         from_env
     }
@@ -377,8 +365,7 @@ fn model_compat_sweep() {
         return;
     }
 
-    // Never empty: falls back to DEFAULT_COMPAT_MODELS when the env is unset,
-    // so a live run always exercises at least the built-in default set.
+    // A bare live run checks the same route as the other selected live journeys.
     let models = compat_models();
 
     eprintln!(

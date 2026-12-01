@@ -760,8 +760,8 @@ protocol does not restart a native server, change credentials, create threads
 or override approvals.
 
 The `CodexAutojoinConfig.mailbox` path uses negotiated scode `peerInput` v3
-offers and model acknowledgements. Runtime JSON `peerInputVersion: 3` (with
-`peerPolicy: "node-namespace"`) enables it with `codexMailboxAdmission()`, which
+offers and model acknowledgements. New autojoin configurations use `peerInputVersion: 3` with the configured
+peer policy. This enables `codexMailboxAdmission()`, which
 sets both bounds, `encodedSubmissionBytes` for native queue-add params and
 `encodedResultBytes` for an MCP tool result, to 8192 bytes and admits a thread
 once its actual server answers `thread/queue/list`, `thread/turns/list` and
@@ -773,7 +773,7 @@ With either a v3 runtime or a provider passed by an operator embedding the
 elected SDK owner as `runCodexMcpOwner(configFile, admission)`, which takes
 precedence, authenticated stdio clients discover `scode_inbox` on the existing
 owner connection. Each call resolves the native caller thread and uses that
-thread's admitted receiver. A runtime without `peerInputVersion` selects v2.
+thread's admitted receiver. An existing runtime without `peerInputVersion` selects v2.
 
 To adopt one previously bound session, supply its `threadId`, `actor` and
 `acpSessionId` in `admission.existingBinding`. Startup checks the ready binding

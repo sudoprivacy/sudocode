@@ -2555,8 +2555,9 @@ fn retry_and_automatic_compaction_preserve_session_fields() {
     turn(&mut cli, "Begin the next step.");
     capture.retry_next.store(true, Ordering::Relaxed);
     turn(&mut cli, "Continue the retry step.");
-    let accepted = request_evidence::accepted_messages(
+    let accepted = request_evidence::accepted_requests(
         &env.workspace_root().join("cache-prefix-requests.jsonl"),
+        &["/messages"],
     );
     assert_eq!(
         accepted.len(),

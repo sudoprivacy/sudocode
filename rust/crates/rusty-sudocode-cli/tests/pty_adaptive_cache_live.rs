@@ -118,7 +118,7 @@ fn transcript(dir: &Path) -> Option<PathBuf> {
 }
 
 fn requests(path: &Path) -> Vec<Value> {
-    request_evidence::accepted_messages(path)
+    request_evidence::accepted_requests(path, &["/messages"])
 }
 
 fn turn(cli: &mut pty_expect::PtySession, prompt: &str) {

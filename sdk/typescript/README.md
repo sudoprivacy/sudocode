@@ -812,6 +812,12 @@ the loaded thread's identity and status. Pending event IDs are reconciled with
 the native queue and history before the owner records who holds each message.
 The owner checks the callback files again after the native reads.
 
+After a v3 mailbox has acknowledged migrated messages, keep
+`peerInputVersion: 3` when reverting the SDK. Use a fallback SDK and scode
+that support the configured peer policy and the same migration journal.
+The original v2 inbox can still list those messages as pending. Restarting
+its callback can submit them again, even after the mailbox ACK.
+
 On threads with paginated history, the owner reads turn headers and pages the
 inputs of active turns. To choose a wake budget, it walks completed turns back
 to the most recent one containing a non-wake input. A completed turn containing

@@ -1209,28 +1209,26 @@ where
 /// Preserve missing-entry, admission and write-outcome errors from the VFS
 /// response envelope.
 fn vfs_err(payload: &[u8]) -> io::Error {
-    // The node's error enum, `RpcErrorCode` in nexus-vfs `transport/src/grpc.rs`.
-    const FILE_NOT_FOUND: i64 = -32007;
-    const PERMISSION_ERROR: i64 = -32003;
-    const ACCESS_DENIED: i64 = -32018;
-    const OUTCOME_UNKNOWN: i64 = -32020;
-    const NOT_COMMITTED: i64 = -32021;
+    use contracts::RpcErrorCode;
 
     let text = String::from_utf8_lossy(payload).into_owned();
     let code = serde_json::from_str::<serde_json::Value>(&text)
         .ok()
-        .and_then(|v| v.get("code").and_then(serde_json::Value::as_i64));
+        .and_then(|v| v.get("code").and_then(serde_json::Value::as_i64))
+        .and_then(RpcErrorCode::from_wire);
     let outcome = match code {
-        Some(OUTCOME_UNKNOWN) => Some(MutationOutcome::Unknown),
-        Some(NOT_COMMITTED) => Some(MutationOutcome::NotCommitted),
+        Some(RpcErrorCode::OutcomeUnknown) => Some(MutationOutcome::Unknown),
+        Some(RpcErrorCode::NotCommitted) => Some(MutationOutcome::NotCommitted),
         _ => None,
     };
     if let Some(outcome) = outcome {
         return mutation_failure(io::ErrorKind::Other, outcome, text);
     }
     let kind = match code {
-        Some(FILE_NOT_FOUND) => io::ErrorKind::NotFound,
-        Some(PERMISSION_ERROR | ACCESS_DENIED) => io::ErrorKind::PermissionDenied,
+        Some(RpcErrorCode::FileNotFound) => io::ErrorKind::NotFound,
+        Some(RpcErrorCode::PermissionError | RpcErrorCode::AccessDenied) => {
+            io::ErrorKind::PermissionDenied
+        }
         _ => io::ErrorKind::Other,
     };
     io::Error::new(kind, text)
@@ -1389,6 +1387,18 @@ mod tests {
         let missing = vfs_err(&envelope(-32007));
         assert_eq!(missing.kind(), io::ErrorKind::NotFound);
         assert_eq!(MutationOutcome::of(&missing), None);
+
+        for denied in [-32003, -32018] {
+            assert_eq!(
+                vfs_err(&envelope(denied)).kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+        for other in [-32006, -99999, i64::MIN, i64::MAX] {
+            let error = vfs_err(&envelope(other));
+            assert_eq!(error.kind(), io::ErrorKind::Other);
+            assert_eq!(MutationOutcome::of(&error), None);
+        }
 
         let lost: Result<tonic::Response<()>, _> = Err(tonic::Status::unavailable("reset"));
         let lost = mutation_result(lost, |()| Ok(())).unwrap_err();

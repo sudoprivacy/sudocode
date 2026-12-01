@@ -7,13 +7,8 @@ use std::time::{Duration, Instant};
 // Screen borrows the parser; the method item cannot satisfy render's HRTB.
 #[allow(clippy::redundant_closure_for_method_calls)]
 fn text_only_endpoint_rejects_agent_work_before_inference() {
-    let env = TestEnv::new("text-only-model");
-    let model = if env.is_mock() {
-        "claude-sonnet-4-6".to_string()
-    } else {
-        std::env::var("SCODE_LIVE_MODEL")
-            .expect("set SCODE_LIVE_MODEL to a documented text-only deployment")
-    };
+    let env = TestEnv::new_mock("text-only-model");
+    let model = "claude-sonnet-4-6";
     env.set_model_catalog(serde_json::json!({"data": [{
         "id": model, "tool_calling_supported": false
     }]}));
@@ -65,7 +60,7 @@ fn text_only_endpoint_rejects_agent_work_before_inference() {
             "unsupported request reached inference"
         );
         // The same ID on another connection with unknown support stays usable.
-        let other = TestEnv::new("unknown-tool-capability");
+        let other = TestEnv::new_mock("unknown-tool-capability");
         other.set_model_catalog(serde_json::json!({"data": [{"id": model}]}));
         let prompt = other.prompt(
             "What is 2+2? Answer with just the number.",

@@ -137,8 +137,8 @@ fn cohost_mailbox_and_file_operations_preserve_an_unavailable_mount() {
     router.add_mount("/shared", "root", Some(backend), false);
     assert!(!fs.exists(path).unwrap());
     assert!(!fs.exists("/shared/transcript").unwrap());
-    assert!(mailbox.list_recipients().unwrap().is_empty());
-    assert!(mailbox.list_conversations().unwrap().is_empty());
+    assert_eq!(mailbox.list_recipients().unwrap(), Vec::<String>::new());
+    assert_eq!(mailbox.list_conversations().unwrap(), Vec::<String>::new());
 }
 
 #[test]

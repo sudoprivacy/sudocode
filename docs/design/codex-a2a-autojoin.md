@@ -304,6 +304,15 @@ and publishes the ready binding. Missing records or conflicting frozen
 fields leave the binding in its prior state. Running it again verifies the
 ready binding without issuing credentials or starting ACP.
 
+When the issuer has already completed the original operation under a new
+Node operator, `--original-grant FILE` lets the same command finish the SDK
+stages of a held enrollment. Both SDK grants must select the same store.
+The saved reservation authenticates the original grant (legacy hash or
+recorded Node command). The current native operator must return its verified
+offline receipt for that actor and operation. Only then can the SDK start or
+load ACP using its existing enrollment stages. An already frozen binding
+requires the full completed SDK records.
+
 For an existing fixed-session Agent, prepare a private mapping document with
 exactly `threadId`, `workspace` (native cwd), `actor`, `configFile` (existing ACP
 profile), and `acpSessionId` (original SID). Run the common package's

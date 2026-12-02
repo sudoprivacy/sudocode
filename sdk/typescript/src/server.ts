@@ -58,7 +58,7 @@ async function main(): Promise<void> {
     enrollment: {type:'string'}, peers: {type:'string'}, port: {type:'string'},
     'peer-policy': {type:'string'}, 'peer-input-version': {type:'string'},
     'bind-codex': {type:'boolean'}, binding: {type:'string'},
-    'recover-codex-binding': {type:'string'},
+    'recover-codex-binding': {type:'string'}, 'original-grant': {type:'string'},
     'enroll-codex': {type:'boolean'}, 'refresh-codex-profiles': {type:'boolean'},
     'claude-watch': {type:'boolean'}, 'claude-deliver': {type:'boolean'}, claude: {type:'boolean'},
     'init-codex-operator': {type:'boolean'}, 'nexus-operator': {type:'string'}, 'scode-argv': {type:'string'}, 'scode-env': {type:'string'},
@@ -67,6 +67,10 @@ async function main(): Promise<void> {
     'caller-argv': {type:'string'},
     'setup-codex': {type:'boolean'}, 'codex-command': {type:'string'}, 'codex-argv': {type:'string'}, 'approve-tools': {type:'boolean'},
   } });
+  if (values['original-grant'] !== undefined && (!values['recover-codex-binding'] || !path.isAbsolute(values['original-grant'])
+      || Object.keys(values).some(key=>!['config','recover-codex-binding','original-grant'].includes(key)))) {
+    throw new Error('--original-grant requires an absolute SDK grant file and --recover-codex-binding');
+  }
   if (values['registration-id'] !== undefined && (!values.codex
       || Object.keys(values).some(key => !['config','codex','registration-id'].includes(key)))) {
     throw new Error('--registration-id applies only to the configured Codex MCP client');
@@ -89,7 +93,7 @@ async function main(): Promise<void> {
       + '  --peer-policy node-namespace explicitly accepts peer DATA from the verified Node namespace; default: allowlist.\n'
       + '  --peer-input-version 3 reads peer frames through scode_inbox and wakes an idle root (requires node-namespace); default: 2.\n'
       + 'scode-acp-bridge --bind-codex --config FILE --binding EXISTING_MAPPING_FILE  (prepare only, while bridge is stopped)\n'
-      + 'scode-acp-bridge --recover-codex-binding THREAD_ID --config FILE  (settle a completed enrollment while the owner is stopped)\n'
+      + 'scode-acp-bridge --recover-codex-binding THREAD_ID --config FILE [--original-grant FILE]  (verify a completed enrollment or finish SDK setup from an issued receipt while the owner is stopped)\n'
       + 'scode-acp-bridge --codex --config FILE  (global Codex MCP entry)\n'
       + 'scode-acp-bridge --claude --config FILE  (Claude Code MCP entry: one Agent per session, no launch flag)\n'
       + 'scode-acp-bridge --claude-watch --config FILE  (Claude Code SessionStart and CwdChanged hook: watch the session\'s delivery spool)\n'
@@ -198,8 +202,8 @@ async function main(): Promise<void> {
     await runClaudeMcp(values.config);return;
   }
   if(values['recover-codex-binding'] !== undefined){
-    if(Object.keys(values).some(key=>!['config','recover-codex-binding'].includes(key)))throw new Error('Select one binding recovery mode');
-    console.log(JSON.stringify(await recoverCompletedCodexBinding(values.config,values['recover-codex-binding'])));
+    if(Object.keys(values).some(key=>!['config','recover-codex-binding','original-grant'].includes(key)))throw new Error('Select one binding recovery mode');
+    console.log(JSON.stringify(await recoverCompletedCodexBinding(values.config,values['recover-codex-binding'],values['original-grant'])));
     return;
   }
   if(values['bind-codex']){

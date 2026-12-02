@@ -375,6 +375,18 @@ with its installed runtime configuration. The command verifies the completed
 operator records and saves the original actor, operation and ACP session as
 `ready`. Repeating it verifies the same binding.
 
+If Nexus has already issued the **original operation** after a Node operator
+change and the SDK has no completed result, pass `--original-grant FILE` to
+the same recovery command. Supply the absolute path to the SDK enrollment
+grant used when the operation started. Keep its original contents and state
+directory. The runtime's current grant must select the native
+`nexus-agent-enroll --grant FILE` command with `--receipt-only` support.
+With the shared owner stopped, the SDK verifies the original reservation,
+checks the issued credential offline, and creates or resumes that operation's
+ACP session under the current launch policy. If the issuer has no receipt,
+finish the original operation at the issuer first. Once the SDK result is
+saved, future readbacks use the saved records and need only the current grant.
+
 To qualify ordinary native startup after its one-time machine preparation, run
 the existing lifecycle test with `--autojoin --managed-package-root
 /absolute/path/to/@openai/codex` as well as `--codex`, `--output` and the selected

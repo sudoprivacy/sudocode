@@ -34,8 +34,7 @@ export interface CodexMcpConfig {
   peers: string[];
   peerPolicy?: 'allowlist' | 'node-namespace';
   /** 3 reads peer frames through `scode_inbox` and wakes an idle root with one
-   * queued turn. Version 2, the default, keeps the durable
-   * callback, which requires the native durableQueueAddOnce capability. */
+   * queued turn. Existing configs without this field use the v2 callback. */
   peerInputVersion?: 2 | 3;
   /** Explicit operator-owned adapter to the existing authorized enrollment path. */
   enrollmentArgv: string[];
@@ -65,7 +64,7 @@ function nativeCommands(file:string,codexArgv:string[],entry:string):{
  */
 export function prepareCodexMcp(file: string, nativeCommand: string | string[] | CodexConnectionConfig, enrollmentArgv: string[], peers: string[],
   entry: string, port = 23262, peerPolicy: CodexMcpConfig['peerPolicy'] = 'allowlist', commandEntry?:string,
-  peerInputVersion?: CodexMcpConfig['peerInputVersion']): {
+  peerInputVersion: CodexMcpConfig['peerInputVersion'] = 3): {
     configFile: string; registrationArgv: string[]; nativePreparationArgv: string[]; nativeProxyArgv: string[];
     ownerPreparationArgv?: string[]; userEntryArgv: string[]; installationArgv?:string[]; installed: false;
   } {
@@ -80,7 +79,7 @@ export function prepareCodexMcp(file: string, nativeCommand: string | string[] |
   mkdirSync(parent,{recursive:true,mode:0o700});
   const config: CodexMcpConfig = {version:1,mode:'codex-autojoin',native,
     stateDirectory:path.join(parent,'codex-agents'),auditLog:path.join(parent,'codex-network.jsonl'),
-    peers,peerPolicy,...(peerInputVersion===undefined?{}:{peerInputVersion}),enrollmentArgv,
+    peers,peerPolicy,peerInputVersion,enrollmentArgv,
     endpoint:{port,token:randomBytes(32).toString('hex')}};
   // Validate before publishing. This initializer neither runs the enrollment
   // command nor copies its authority into the runtime package.

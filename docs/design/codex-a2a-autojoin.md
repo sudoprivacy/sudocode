@@ -348,12 +348,13 @@ queue. On unload or owner exit, it drains an ACK already in flight before
 closing its ACP child. Legacy v2 inboxes remain immutable, with cutover outcomes
 in a separate hash-only ledger after the old owner has exited.
 
-Runtime JSON `peerInputVersion: 3` selects this path (initializer flag
-`--peer-input-version 3`). The default peer policy admits the names in
-`--peers`. The SDK checks that scode confirmed those names before opening the
-session. An empty list leaves every conversation pending. Version 2, the default,
-keeps the durable callback. The owner then admits each thread with
-`codexMailboxAdmission`: one 8192-byte bound for MCP results and queue
+The initializer writes `peerInputVersion: 3` in new configurations. The default
+peer policy admits the names in `--peers`. The SDK checks that scode confirmed
+those names before opening the session. An empty list leaves every conversation
+pending. Existing configurations without a version and configurations created
+with `--peer-input-version 2` use the durable callback.
+
+For version 3 the owner admits each thread with `codexMailboxAdmission`, with one 8192-byte bound for MCP results and queue
 submissions, and a check that the thread's actual server answers its mailbox
 methods, as [Native admission](peer-mailbox-delivery.md#native-admission)
 describes. This path uses the stock app-server queue, so its installer

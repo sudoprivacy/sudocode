@@ -54,7 +54,7 @@ fn text_only_endpoint_rejects_agent_work_before_inference() {
     assert!(
         !events.iter().any(|event| matches!(
             event["event"].as_str(),
-            Some("request_debug" | "request_succeeded" | "request_failed")
+            Some("request_started" | "request_debug" | "request_succeeded" | "request_failed")
         )),
         "unsupported request attempted inference"
     );

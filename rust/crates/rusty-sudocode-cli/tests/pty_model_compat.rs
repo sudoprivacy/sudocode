@@ -107,7 +107,9 @@ fn latest_provider_refusal(path: &Path) -> Option<serde_json::Value> {
         };
         match event["event"].as_str() {
             Some("provider_refusal") => return Some(event["attributes"].clone()),
-            Some("request_succeeded" | "request_failed" | "request_debug") => return None,
+            Some("request_started" | "request_succeeded" | "request_failed" | "request_debug") => {
+                return None
+            }
             _ => {}
         }
     }
@@ -124,7 +126,9 @@ fn unsupported_tool_capability(path: &Path, model: &str) -> bool {
             continue;
         };
         match event["event"].as_str() {
-            Some("request_debug" | "request_succeeded" | "request_failed") => return false,
+            Some("request_started" | "request_debug" | "request_succeeded" | "request_failed") => {
+                return false
+            }
             Some("model_capability_rejected") => {
                 let attributes = &event["attributes"];
                 rejected |= attributes["model"] == model

@@ -5,12 +5,12 @@
     "nexus-fuse-plugin": "0.6.64"
   },
   "sha256": {
-    "v0.8.29-rc.16/nexusd-cluster-linux-aarch64.tar.gz": "f9ad25934fb2e6e3259e34c1f48f4b702bc976bc6ab186a8a862b0dd9e89c3a0",
-    "v0.8.29-rc.16/nexusd-cluster-linux-x86_64.tar.gz": "0b2c29e9cb5cc8ecb3081e99b4fece91de9023ae8322e7139ae7710aaf66286f",
-    "v0.8.29-rc.16/nexusd-cluster-macos-aarch64.tar.gz": "5f2e9d3891e133e16f9c974c774019555f799fd8425879f6aa23e1ddbdc0c8a4",
-    "v0.8.29-rc.16/nexusd-cluster-macos-x86_64.tar.gz": "f53d23ab6563049136eb749361b25f7fb23388bfce5a1c98b125be40d40caba6",
-    "v0.8.29-rc.16/nexusd-cluster-windows-aarch64.zip": "5972fd3800259ffb1810ef14b2345c8fee6653a44f5ff153eaebf92e8dc00b5b",
-    "v0.8.29-rc.16/nexusd-cluster-windows-x86_64.zip": "b74c331b6594d5e29d0dc244ac7f5c714362889e97b9a2e638d0920110a51ae6",
+    "v0.8.29-rc.17/nexusd-cluster-linux-aarch64.tar.gz": "404e924947bd6792da2721367ee9851d247917b8cf2d82e0224e9ffb487d0f62",
+    "v0.8.29-rc.17/nexusd-cluster-linux-x86_64.tar.gz": "381b25413bca7c3d1b50e24cac22b2f7362fb44307ef0322df276c71c5e17e5c",
+    "v0.8.29-rc.17/nexusd-cluster-macos-aarch64.tar.gz": "87837545208d96e92aaae0915ea9f35b35b2d81a01cea6319e56627676987855",
+    "v0.8.29-rc.17/nexusd-cluster-macos-x86_64.tar.gz": "682a3a4e65ecadb687c413df2eb7b977a56620e80f2b9562a77cffc2c29ea8f5",
+    "v0.8.29-rc.17/nexusd-cluster-windows-aarch64.zip": "4636f07d85656a485dcef4dee85d8288f03f96843b54f21d547c0221fff898f9",
+    "v0.8.29-rc.17/nexusd-cluster-windows-x86_64.zip": "33ca842c58d5a7ecc77332632fc583ba15ecdcadd813b9957d3673d9c75230ef",
     "vault-v0.5.68/nexus-vault-linux-x86_64.tar.gz": "60e752e48ddcd34887fd181e302164ba69d1f5f284a700f3486689344815f914",
     "vault-v0.5.68/nexus-vault-macos-arm64.tar.gz": "4d0a0814c94bc9dff4934331885d2d811ee51a13c9c661377fef0f9ca6f4c018",
     "vault-v0.5.68/nexus-vault-macos-x86_64.tar.gz": "6380f3435ea549db9f0c7399ea402600a07efce0f73df94a1bce54b966385525",

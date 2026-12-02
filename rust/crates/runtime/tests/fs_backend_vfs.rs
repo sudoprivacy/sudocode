@@ -85,6 +85,63 @@ fn vfs_backend(kernel: &Arc<Kernel>) -> KernelFsBackend<Kernel> {
 }
 
 #[test]
+fn cohost_directory_reads_distinguish_absence_from_an_empty_directory() {
+    let kernel = kernel_with_root_backend();
+    let fs = vfs_backend(&kernel);
+    fs.create_dir_all("/ws/empty").unwrap();
+    assert!(fs.readdir("/ws/empty").unwrap().is_empty());
+    let error = fs.readdir("/ws/no-such-directory").unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+}
+
+#[test]
+fn cohost_mailbox_and_file_operations_preserve_an_unavailable_mount() {
+    use runtime::mailbox::{InboxConvention, Mailbox};
+
+    let kernel = kernel_with_root_backend();
+    let fs = Arc::new(vfs_backend(&kernel));
+    let mailbox = Mailbox::new(
+        fs.clone(),
+        "agent-x".into(),
+        InboxConvention::new("/shared"),
+    );
+    let router = kernel.vfs_router_arc();
+    router.add_federation_mount("/shared", "root", None, "peer-zone", "/", false);
+    let path = "/shared/agents";
+    assert!(matches!(
+        kernel.try_stat(path, "root"),
+        Err(KernelError::Federation(_))
+    ));
+    for error in [
+        fs.stat(path).unwrap_err(),
+        fs.read_link(path).unwrap_err(),
+        fs.readdir(path).unwrap_err(),
+        fs.create_dir_all(path).unwrap_err(),
+        fs.create_append_log("/shared/transcript", 4096)
+            .unwrap_err(),
+    ] {
+        assert!(
+            matches!(
+                error
+                    .get_ref()
+                    .and_then(|cause| cause.downcast_ref::<KernelError>()),
+                Some(KernelError::Federation(_))
+            ),
+            "{error:?}"
+        );
+    }
+    assert!(mailbox.list_recipients().is_err());
+    assert!(mailbox.list_conversations().is_err());
+
+    let backend = Arc::new(runtime::test_support::MemObjectStore::default());
+    router.add_mount("/shared", "root", Some(backend), false);
+    assert!(!fs.exists(path).unwrap());
+    assert!(!fs.exists("/shared/transcript").unwrap());
+    assert!(mailbox.list_recipients().unwrap().is_empty());
+    assert!(mailbox.list_conversations().unwrap().is_empty());
+}
+
+#[test]
 fn p1a_resource_targets_require_the_same_delegated_zone_for_cohost_and_subprocess() {
     let kernel = kernel_with_backend("tenant-zone");
     let permission_checks = Arc::new(AtomicUsize::new(0));

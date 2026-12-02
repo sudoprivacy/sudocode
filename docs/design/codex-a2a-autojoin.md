@@ -349,7 +349,9 @@ closing its ACP child. Legacy v2 inboxes remain immutable, with cutover outcomes
 in a separate hash-only ledger after the old owner has exited.
 
 Runtime JSON `peerInputVersion: 3` selects this path (initializer flag
-`--peer-input-version 3`, with `--peer-policy node-namespace`); 2, the default,
+`--peer-input-version 3`). The default peer policy admits the names in
+`--peers`. The SDK checks that scode confirmed those names before opening the
+session. An empty list leaves every conversation pending. Version 2, the default,
 keeps the durable callback. The owner then admits each thread with
 `codexMailboxAdmission`: one 8192-byte bound for MCP results and queue
 submissions, and a check that the thread's actual server answers its mailbox

@@ -2705,7 +2705,10 @@ impl ResponseCheck<'_> {
                 "safe replay must preserve the request bytes"
             );
             if matches!(kind, ResponseKind::NativeHeartbeat) {
-                assert_eq!(request_evidence::accepted_messages(self.log_path), bodies);
+                assert_eq!(
+                    request_evidence::accepted_requests(self.log_path, &["/messages"]),
+                    bodies
+                );
             }
         }
     }

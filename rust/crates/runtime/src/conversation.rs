@@ -169,29 +169,31 @@ fn shows_todo_list(block: &ContentBlock) -> bool {
     }
 }
 
-/// History as it may be sent to `running_model`: reasoning is only replayed to
-/// the model that produced it.
+/// History as it may be sent to `target_model`: an Anthropic model is never
+/// sent reasoning that another vendor's model produced.
 ///
-/// Each assistant message records the model selected when it ran (the same
-/// namespace as [`ConversationRuntime::running_model`], aliases included). A
-/// thinking signature is bound to the model that issued it, so another model
-/// gains no cache from it, and plaintext reasoning from one vendor replayed to
-/// another is what Anthropic refuses outright as `reasoning_extraction`
-/// (non-retryable): after a glm-5.3-flash -> claude-opus-5-5 switch, every Opus
-/// turn failed because GLM's signed thinking was replayed. Visible text and
-/// tool calls are kept; messages with no recorded model replay unchanged.
+/// Anthropic refuses a request carrying another vendor's plaintext reasoning as
+/// `reasoning_extraction` (non-retryable): after a glm-5.3-flash ->
+/// claude-opus-5-5 switch, every Opus turn failed because GLM's signed
+/// thinking was replayed. Such a block buys no cache either, because its
+/// signature is not Anthropic's. Reasoning between Anthropic models is kept, so
+/// switching among them leaves the replayed history byte-identical, and
+/// non-Anthropic targets replay exactly as before. Visible text and tool calls
+/// are always kept; messages with no recorded model replay unchanged.
 pub(crate) fn replayable_history(
     messages: &[ConversationMessage],
-    running_model: &str,
+    target_model: &str,
 ) -> Vec<ConversationMessage> {
+    if !crate::config::is_anthropic_model(target_model) {
+        return messages.to_vec();
+    }
     messages
         .iter()
         .map(|message| {
-            let foreign = !running_model.is_empty()
-                && message
-                    .model
-                    .as_deref()
-                    .is_some_and(|produced_by| produced_by != running_model);
+            let foreign = message
+                .model
+                .as_deref()
+                .is_some_and(|produced_by| !crate::config::is_anthropic_model(produced_by));
             if !foreign {
                 return message.clone();
             }
@@ -1849,6 +1851,14 @@ where
     /// because on resume `session.model` still records the transcript's old
     /// model while the runtime already runs on the current config default.
     /// Empty only when a unit test builds a runtime without announcing a model.
+    /// The model id a request goes out as: the provider's wire id when the
+    /// client knows it, else the selected model.
+    fn request_model(&self) -> String {
+        self.api_client
+            .wire_model_id()
+            .map_or_else(|| self.running_model().to_string(), str::to_string)
+    }
+
     fn running_model(&self) -> &str {
         self.prompt_known_model
             .as_deref()
@@ -2344,7 +2354,7 @@ where
     fn history_request(&self, source: &Session) -> ApiRequest {
         ApiRequest {
             system_prompt: self.system_prompt.clone(),
-            messages: replayable_history(&source.messages, self.running_model()),
+            messages: replayable_history(&source.messages, &self.request_model()),
             trace_id: self.trace_id.clone(),
             pre_compact_discovered_tools: source
                 .compaction
@@ -4053,19 +4063,20 @@ mod tests {
         }
 
         #[test]
-        fn the_selected_alias_keeps_its_own_reasoning() {
-            // Messages record the selected model, which may be an alias the
-            // provider resolves to a different wire id.
-            let history = [turn(Some("claude-sonnet"))];
-            assert_eq!(replayable_history(&history, "claude-sonnet"), history);
+        fn switching_between_anthropic_models_keeps_reasoning() {
+            // A model switch must leave the replayed history byte-identical.
+            let history = [turn(Some("claude-sonnet")), turn(Some("claude-opus-4-8"))];
+            assert_eq!(replayable_history(&history, "claude-opus-5-5"), history);
         }
 
         #[test]
-        fn unrecorded_or_unknown_models_replay_unchanged() {
-            let history = [turn(None)];
-            assert_eq!(replayable_history(&history, "claude-opus-5-5"), history);
-            let history = [turn(Some("glm-5.3-flash"))];
-            assert_eq!(replayable_history(&history, ""), history);
+        fn other_targets_and_unrecorded_models_replay_unchanged() {
+            let history = [turn(Some("claude-opus-5-5")), turn(None)];
+            assert_eq!(replayable_history(&history, "glm-5.3-flash"), history);
+            assert_eq!(
+                replayable_history(&history[1..], "claude-opus-5-5"),
+                history[1..]
+            );
         }
     }
 

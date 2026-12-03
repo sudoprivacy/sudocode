@@ -1,5 +1,7 @@
 //! Exercise real CLI failures from interrupted, empty, refused or rejected requests.
 mod common;
+#[path = "support/request_evidence.rs"]
+mod request_evidence;
 
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -2702,6 +2704,9 @@ impl ResponseCheck<'_> {
                 bodies[first..].iter().all(|body| body == &bodies[first]),
                 "safe replay must preserve the request bytes"
             );
+            if matches!(kind, ResponseKind::NativeHeartbeat) {
+                assert_eq!(request_evidence::accepted_messages(self.log_path), bodies);
+            }
         }
     }
     fn assert_liveness_completion(

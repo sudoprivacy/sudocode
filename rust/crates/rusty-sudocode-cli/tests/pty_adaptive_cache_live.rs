@@ -76,7 +76,8 @@ impl Drop for Evidence {
             let attributes = &event["attributes"];
             let error = attributes["error"].as_str().unwrap_or_default();
             json!({"event":event["event"], "request_id":attributes["request_id"],
-                "attempt":attributes["attempt"], "status":attributes["status"], "retryable":attributes["retryable"],
+                "initial_request_id":attributes["initial_request_id"], "attempt":attributes["attempt"],
+                "status":attributes["status"], "retryable":attributes["retryable"],
                 "http_400":error.contains("400 Bad Request"),
                 "thinking_signature_rejection":error.contains("signature") && error.contains("thinking"),
                 "prefix_rejection":error.contains("different conversation")})

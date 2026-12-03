@@ -241,6 +241,9 @@ pub enum TelemetryEvent {
         #[serde(default, skip_serializing_if = "Map::is_empty")]
         attributes: Map<String, Value>,
     },
+    /// The model transport captures the body on the first HTTP attempt.
+    /// A replay with a new wire ID links to this record through
+    /// `request_started.attributes.initial_request_id` in the same session.
     HttpRequestDebug {
         session_id: String,
         /// Unique request ID for tracking and reconciliation with LLM providers.

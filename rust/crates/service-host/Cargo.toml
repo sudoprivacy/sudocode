@@ -11,6 +11,7 @@ axum.workspace = true
 base64 = "0.22"
 fs2 = "0.4"
 flate2 = "1"
+lib = { workspace = true, features = ["transport"] }
 nexus-vfs-client = { path = "../nexus-vfs-client" }
 prost = "0.13"
 prost-types = "0.13"

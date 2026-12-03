@@ -72,20 +72,25 @@ version-1 declaration contains these fields:
 | `binary`, `binarySha256` | Absolute existing native executable and lowercase SHA-256 |
 | `dataDir`, `identityDir` | Separate absolute original persistence directories |
 | `nodeId` | Original opaque Node ID, as a decimal string |
-| `caSha256`, `certificateSha256` | Original `dataDir/tls/ca.pem` and `node.pem` SHA-256 |
+| `caSha256` | SHA-256 of the registered cluster CA file at `dataDir/tls/ca.pem` |
 | `localEndpoint` | Numeric loopback address on the Node's existing port |
 | `advertiseAddr`, `bindAddr`, `hostname`, `serverName` | Existing native listener and TLS declaration |
 | `acceptEnrollments` | Optional existing native enrollment-listener choice; defaults to false |
 
 The native Node ID file contains eight big-endian bytes; it is not a text file.
-Registration and every recovery validate the executable, Node ID, TLS pins,
-metastore, root Raft storage and every persisted zone's Raft storage. Missing
-state is refused rather than initialized. The Node's persisted configuration
+Registration verifies the executable digest. Each launch of the Node executable,
+including credential operations, verifies it again. An externally running Node
+can be reused through its authenticated loopback listener. Registration and
+recovery check the persisted Node ID, the current Node certificate against the
+registered CA, the metastore, and Raft storage for the root and every persisted
+zone. The Node's persisted configuration
 decides native resume; the supervisor does not pass `cluster-init`, peers,
 tokens, force, insecure flags or caller-supplied Nexus environment settings.
 No installation, version transition, client-record publication or credential
-mint occurs on this path. A rotated Node certificate requires a new explicit
-operator ownership transition rather than silently accepting a changed pin.
+mint occurs on this path. The same Node can renew its certificate and key under
+the registered CA. Registration records the current public certificate digest
+in `certificateSha256` for version-1 readers. Operators can omit this field from
+the input declaration.
 
 After multi-agent selection, fresh interactive startup, interactive
 `scode --resume`, and `scode acp` share preparation of the selected runtime.

@@ -1,12 +1,14 @@
-//! Wire evidence for the cache PTYs, independent of terminal fixture support.
+//! Correlated wire evidence, independent of terminal fixture support.
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-/// Return one body per HTTP-accepted message request, in acceptance order.
-/// Status retries can share a wire ID. Stream replay can receive a new one
-/// whose start identifies the logical call's captured body.
-pub fn accepted_messages(log: &Path) -> Vec<Value> {
+/// Return one body per HTTP-accepted request to the selected endpoints, in
+/// acceptance order. Status retries can share a wire ID. Stream replay can
+/// receive a new one whose start identifies the logical call's captured body.
+/// Every retry must preserve that body; every success must have a captured
+/// logical request. Callers verify usage and prefix reuse where applicable.
+pub fn accepted_requests(log: &Path, endpoints: &[&str]) -> Vec<Value> {
     let events: Vec<Value> = std::fs::read_to_string(log)
         .unwrap()
         .lines()
@@ -27,14 +29,17 @@ pub fn accepted_messages(log: &Path) -> Vec<Value> {
             continue;
         }
         if event["event"] != "request_debug"
-            || !attributes["body"]["messages"].is_array()
-            || !attributes["url"]
-                .as_str()
-                .unwrap()
-                .split('?')
-                .next()
-                .unwrap()
-                .ends_with("/messages")
+            || !(attributes["body"]["messages"].is_array()
+                || attributes["body"]["input"].is_array())
+            || !endpoints.iter().any(|endpoint| {
+                attributes["url"]
+                    .as_str()
+                    .unwrap()
+                    .split('?')
+                    .next()
+                    .unwrap()
+                    .ends_with(endpoint)
+            })
         {
             continue;
         }
@@ -56,7 +61,9 @@ pub fn accepted_messages(log: &Path) -> Vec<Value> {
         .filter_map(|event| {
             let attributes = &event["attributes"];
             if event["event"] != "request_succeeded"
-                || !attributes["path"].as_str().unwrap().ends_with("/messages")
+                || !endpoints
+                    .iter()
+                    .any(|endpoint| attributes["path"].as_str().unwrap().ends_with(endpoint))
             {
                 return None;
             }

@@ -151,15 +151,14 @@ fn send_message_resumes_subagent_and_next_turn_acks_followup() {
             .contains(FOLLOW_UP_SENTINEL),
         "worker's final reply must acknowledge the follow-up: {worker}"
     );
-    let session_path = env.workspace_root().join(".sudocode-agents").join(format!(
-        "{}.session.jsonl",
-        worker["agentId"].as_str().unwrap()
-    ));
-    let user_turns = std::fs::read_to_string(session_path)
-        .expect("worker session")
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter(|event| event["message"]["role"] == "user")
+    let session_path = worker["sessionFile"]
+        .as_str()
+        .expect("worker manifest exposes its saved transcript");
+    let session = runtime::Session::load_from_path(session_path).expect("worker session");
+    let user_turns = session
+        .messages()
+        .iter()
+        .filter(|message| message.role == runtime::MessageRole::User)
         .count();
     assert!(
         user_turns >= 2,

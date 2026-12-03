@@ -405,7 +405,7 @@ fn interactive_setup_defaults_to_local_without_installing_services() {
 
 #[test]
 fn first_interactive_launch_offers_setup_before_a_session_is_started() {
-    let env = common::TestEnv::new("runtime-first-launch");
+    let env = common::TestEnv::new_mock("runtime-first-launch");
     let config = env.workspace_root().join("fresh-configuration");
     let services = env.workspace_root().join("first-launch-services");
     let mut child = env.spawn_with_env(
@@ -466,7 +466,7 @@ fn interactive_resume_keeps_an_unavailable_box_and_reports_the_actual_session_er
 
 #[test]
 fn first_interactive_resume_offers_setup_before_its_session_error() {
-    let env = common::TestEnv::new("runtime-resume-no-choice");
+    let env = common::TestEnv::new_mock("runtime-resume-no-choice");
     let config = env.workspace_root().join("fresh-configuration");
     let services = env.workspace_root().join("resume-services");
     let mut child = env.spawn_with_env(
@@ -491,7 +491,7 @@ fn first_interactive_resume_offers_setup_before_its_session_error() {
 
 #[test]
 fn first_interactive_resume_multi_agent_choice_reuses_the_configured_box() {
-    let env = common::TestEnv::new("runtime-first-resume-box");
+    let env = common::TestEnv::new_mock("runtime-first-resume-box");
     let config = env.workspace_root().join("fresh-configuration");
     let services = env.workspace_root().join("resume-services");
     let agents = env.workspace_root().join("existing-agents");

@@ -169,6 +169,44 @@ fn shows_todo_list(block: &ContentBlock) -> bool {
     }
 }
 
+/// History as it may be sent to `running_model`: reasoning is only replayed to
+/// the model that produced it.
+///
+/// Each assistant message records the model selected when it ran (the same
+/// namespace as [`ConversationRuntime::running_model`], aliases included). A
+/// thinking signature is bound to the model that issued it, so another model
+/// gains no cache from it, and plaintext reasoning from one vendor replayed to
+/// another is what Anthropic refuses outright as `reasoning_extraction`
+/// (non-retryable): after a glm-5.3-flash -> claude-opus-5-5 switch, every Opus
+/// turn failed because GLM's signed thinking was replayed. Visible text and
+/// tool calls are kept; messages with no recorded model replay unchanged.
+pub(crate) fn replayable_history(
+    messages: &[ConversationMessage],
+    running_model: &str,
+) -> Vec<ConversationMessage> {
+    messages
+        .iter()
+        .map(|message| {
+            let foreign = !running_model.is_empty()
+                && message
+                    .model
+                    .as_deref()
+                    .is_some_and(|produced_by| produced_by != running_model);
+            if !foreign {
+                return message.clone();
+            }
+            let mut message = message.clone();
+            message.blocks.retain(|block| {
+                !matches!(
+                    block,
+                    ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }
+                )
+            });
+            message
+        })
+        .collect()
+}
+
 /// Fully assembled request payload sent to the upstream model client.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiRequest {
@@ -2306,7 +2344,7 @@ where
     fn history_request(&self, source: &Session) -> ApiRequest {
         ApiRequest {
             system_prompt: self.system_prompt.clone(),
-            messages: source.messages.clone(),
+            messages: replayable_history(&source.messages, self.running_model()),
             trace_id: self.trace_id.clone(),
             pre_compact_discovered_tools: source
                 .compaction
@@ -3969,6 +4007,68 @@ fn offload_preview_end(output: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
+    mod replayable_history {
+        use super::super::replayable_history;
+        use crate::session::{ContentBlock, ConversationMessage};
+
+        fn turn(model: Option<&str>) -> ConversationMessage {
+            let mut message = ConversationMessage::assistant_with_usage(
+                vec![
+                    ContentBlock::Thinking {
+                        thinking: "reasoning".to_string(),
+                        signature: Some("sig".to_string()),
+                    },
+                    ContentBlock::RedactedThinking {
+                        data: "\"ciphertext\"".to_string(),
+                    },
+                    ContentBlock::Text {
+                        text: "answer".to_string(),
+                    },
+                ],
+                None,
+            );
+            message.model = model.map(str::to_string);
+            message
+        }
+
+        fn has_reasoning(message: &ConversationMessage) -> bool {
+            message.blocks.iter().any(|block| {
+                matches!(
+                    block,
+                    ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }
+                )
+            })
+        }
+
+        #[test]
+        fn another_models_reasoning_is_dropped_but_its_answer_kept() {
+            let history = [turn(Some("glm-5.3-flash")), turn(Some("claude-opus-5-5"))];
+            let replayed = replayable_history(&history, "claude-opus-5-5");
+
+            assert!(!has_reasoning(&replayed[0]));
+            assert!(
+                matches!(&replayed[0].blocks[..], [ContentBlock::Text { text }] if text == "answer")
+            );
+            assert_eq!(replayed[1], history[1]);
+        }
+
+        #[test]
+        fn the_selected_alias_keeps_its_own_reasoning() {
+            // Messages record the selected model, which may be an alias the
+            // provider resolves to a different wire id.
+            let history = [turn(Some("claude-sonnet"))];
+            assert_eq!(replayable_history(&history, "claude-sonnet"), history);
+        }
+
+        #[test]
+        fn unrecorded_or_unknown_models_replay_unchanged() {
+            let history = [turn(None)];
+            assert_eq!(replayable_history(&history, "claude-opus-5-5"), history);
+            let history = [turn(Some("glm-5.3-flash"))];
+            assert_eq!(replayable_history(&history, ""), history);
+        }
+    }
+
     use super::{
         auto_compact_threshold_for_model, build_assistant_message, is_concurrency_safe_tool,
         max_tool_use_concurrency, push_thinking_block, ApiClient, ApiRequest, AssistantEvent,

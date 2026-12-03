@@ -20,7 +20,10 @@ fn text_only_endpoint_rejects_agent_work_before_inference() {
     let trace_path = env.workspace_root().join("capability-events.jsonl");
     let mut session = env.spawn_with_env(
         &["--compact", "--permission-mode", "read-only", &prompt],
-        &[("SCODE_LOG_PATH", trace_path.to_str().unwrap())],
+        &[
+            ("SCODE_LOG_BODIES", "1"),
+            ("SCODE_LOG_PATH", trace_path.to_str().unwrap()),
+        ],
     );
     // Observe the rendered error before EOF: ConPTY can report process exit
     // while its final output is still being drained by the reader thread.

@@ -183,6 +183,19 @@ fn request_diagnostics(path: &Path) -> serde_json::Value {
 /// Explicit provider availability failures are `Skip`; process timeouts,
 /// incorrect answers and unexplained nonzero exits are `Fail`.
 #[allow(clippy::redundant_closure_for_method_calls)]
+/// Isolated config plus a request log that keeps full bodies, which the
+/// compatibility report reads back.
+fn capture_env<'a>(
+    config_home: &'a std::path::Path,
+    request_log: &'a std::path::Path,
+) -> [(&'static str, &'a std::path::Path); 3] {
+    [
+        ("SUDO_CODE_CONFIG_HOME", config_home),
+        ("SCODE_LOG_PATH", request_log),
+        ("SCODE_LOG_BODIES", std::path::Path::new("1")),
+    ]
+}
+
 fn test_one_model(env: &TestEnv, model: &str) -> ModelResult {
     let workspace = HarnessWorkspace::new(&format!("compat-{model}"));
     let request_log = workspace.root.join("model-requests.jsonl");
@@ -199,10 +212,7 @@ fn test_one_model(env: &TestEnv, model: &str) -> ModelResult {
             "What is 2+2? Answer with just the number.",
         ],
         MODEL_TIMEOUT,
-        &[
-            ("SUDO_CODE_CONFIG_HOME", env.config_home()),
-            ("SCODE_LOG_PATH", &request_log),
-        ],
+        &capture_env(env.config_home(), &request_log),
     );
 
     let mut sess = match spawn_result {

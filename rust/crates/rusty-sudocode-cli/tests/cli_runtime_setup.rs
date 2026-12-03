@@ -293,6 +293,7 @@ fn acp_honors_the_selected_runtime_without_prompting_or_replacing_an_unowned_box
         });
         let log = root.path().join("setup-diagnostics.jsonl");
         let result = command(root.path())
+            .env("SCODE_LOG_BODIES", "1")
             .env("SCODE_LOG_PATH", &log)
             .arg("acp")
             .output()
@@ -449,6 +450,7 @@ fn interactive_resume_keeps_an_unavailable_box_and_reports_the_actual_session_er
             ("HOME", &home.to_string_lossy()),
             ("USERPROFILE", &home.to_string_lossy()),
             ("SCODE_CHECK_UPDATES", "0"),
+            ("SCODE_LOG_BODIES", "1"),
             ("SCODE_LOG_PATH", &log.to_string_lossy()),
         ],
     );

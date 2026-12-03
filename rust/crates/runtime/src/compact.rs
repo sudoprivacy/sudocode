@@ -559,7 +559,10 @@ impl PreparedCompaction {
                 }
             },
             messages: if cache_safe {
-                self.source.messages[..self.keep_from].to_vec()
+                crate::conversation::replayable_history(
+                    &self.source.messages[..self.keep_from],
+                    model,
+                )
             } else {
                 build_compaction_messages(&self.source.messages[..self.keep_from], &prompt)
             },

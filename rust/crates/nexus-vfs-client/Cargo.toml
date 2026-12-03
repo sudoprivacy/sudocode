@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+contracts = { workspace = true }
 kernel = { workspace = true }
 lib = { workspace = true, features = ["transport"] }
 tonic = { version = "0.14", features = ["transport", "tls-ring"] }

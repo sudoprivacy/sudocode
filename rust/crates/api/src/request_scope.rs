@@ -19,6 +19,7 @@ pub(crate) struct RequestScope(Arc<ScopeState>);
 #[derive(Default)]
 struct ScopeState {
     policy: OnceLock<RetryPolicy>,
+    initial_trace_request_id: OnceLock<String>,
     attempts: AtomicU32,
     transport: Mutex<Option<TransportState>>,
 }
@@ -34,6 +35,12 @@ pub(crate) struct TransportState {
 }
 
 impl RequestScope {
+    pub fn initial_trace_request_id(&self, request_id: &str) -> &str {
+        self.0
+            .initial_trace_request_id
+            .get_or_init(|| request_id.to_owned())
+    }
+
     pub fn current() -> Option<Self> {
         CURRENT.try_with(Clone::clone).ok().flatten()
     }

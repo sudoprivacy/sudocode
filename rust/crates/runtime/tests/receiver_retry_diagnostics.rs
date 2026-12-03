@@ -348,6 +348,7 @@ fn fixture_command(root: &Path, log: &Path) -> Command {
     command
         .args(["--exact", "child_receiver", "--nocapture"])
         .env("SCODE_RETRY_FIXTURE_ROOT", root.to_str().unwrap())
+        .env("SCODE_LOG_BODIES", "1")
         .env("SCODE_LOG_PATH", log);
     command
 }

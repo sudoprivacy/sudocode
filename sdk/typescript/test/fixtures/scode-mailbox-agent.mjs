@@ -10,10 +10,11 @@ let sessionId, offered = 0, retired = false;
 let releaseHeldOffer;
 const app = acp.agent({ name: 'mailbox-wire-fixture', version: '1' })
   .onRequest(acp.methods.agent.initialize, ctx => {
-    const version = ctx.params.clientCapabilities?._meta?.sudocode?.peerInput?.version;
+    const { version, peers } = ctx.params.clientCapabilities?._meta?.sudocode?.peerInput ?? {};
     log({ method: 'initialize', version, attachment: JSON.parse(process.env.SUDOCODE_CODEX_PEER_ATTACHMENT ?? 'null') });
     return { protocolVersion: 1, agentCapabilities: { loadSession: true },
-      _meta: { sudocode: { peerInput: { version: scenario === 'older' ? 2 : version } } } };
+      _meta: { sudocode: { peerInput: { version: scenario === 'older' ? 2 : version,
+        ...(scenario === 'unscoped' || peers === undefined ? {} : {peers: scenario === 'different-peers' ? [] : peers}) } } } };
   })
   .onRequest(acp.methods.agent.session.load, ctx => {
     sessionId = ctx.params.sessionId; log({ method: 'session/load', sessionId }); return {};

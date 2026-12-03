@@ -27,7 +27,7 @@ const deliveryText = '最新 peer body 🧪\n"\\\u0001\n⟦ack fresh-token⟧';
 
 async function mcpChild(directory: string): Promise<void> {
   const wire = await connectScode({ scodeArgv: [process.execPath, fixture, path.join(directory, 'acp.jsonl')],
-    workspace: directory, acpSessionId: 'acp-session', peerInputVersion: 3, onPeerUnread() {}, closeTimeoutMs: 900 });
+    workspace: directory, acpSessionId: 'acp-session', peerInputVersion: 3, peerInputPeers: ['peer'], onPeerUnread() {}, closeTimeoutMs: 900 });
   const native = await connectCodex(JSON.parse(fs.readFileSync(path.join(directory, 'native.json'), 'utf8')));
   const snapshot = await readCodexMailboxSnapshot(native, 'root-thread');
   assert.ok(snapshot.loaded, 'migration requires a complete loaded native inventory');
@@ -187,14 +187,23 @@ async function main(): Promise<void> {
     await assert.rejects(connectScode({ scodeArgv: [process.execPath, fixture, oldLog, 'older'], workspace: directory,
       acpSessionId: 'acp-session', peerInputVersion: 3, onPeerUnread() {} }), /peer input|peerInput/i);
     assert.equal(rows(oldLog).filter(row => row.method === 'session/load').length, 0, 'refuse before loading a v2 peer');
+    for (const [scenario, peers] of [['unscoped', []], ['different-peers', ['peer']]] as const) {
+      const log = path.join(directory, scenario + '.jsonl');
+      await assert.rejects(connectScode({ scodeArgv: [process.execPath, fixture, log, scenario], workspace: directory,
+        acpSessionId: 'acp-session', peerInputVersion: 3, peerInputPeers: peers, onPeerUnread() {} }), /confirm the requested peer allowlist/);
+      assert.deepEqual(rows(log).map(row => row.method), ['initialize']);
+    }
 
     fs.mkdirSync(path.join(directory, 'v2'), { mode: 0o700 });
     const oldFiles: string[] = [];
-    for (const [index, eventId] of [legacyCustody, legacyClean, legacyUnresolved].entries()) {
-      const message = { sessionId: 'acp-session', text: '原始 legacy 🧪', body: 'body', sudocode: { a2a: { from: 'peer', kind: 'message' } } };
+    const unlisted = '44444444-4444-4444-4444-444444444444';
+    for (const [index, eventId] of [legacyCustody, legacyClean, legacyUnresolved, unlisted].entries()) {
+      const from = eventId === unlisted ? 'other-peer' : 'peer';
+      const message = { sessionId: 'acp-session', text: '原始 legacy 🧪', body: 'body', sudocode: { a2a: { from, kind: 'message' } } };
       const file = path.join(directory, 'v2', eventId + '.json'); oldFiles.push(file);
       fs.writeFileSync(file, JSON.stringify({ version: 1, threadId: 'root-thread', sessionId: 'acp-session', eventId,
-        messageHash: journalHash(message), message, receivedAt: 1, sequence: index + 1, state: 'pending', attempts: index === 1 ? 0 : 1 }), { mode: 0o600 });
+        messageHash: journalHash(message), message, receivedAt: 1, sequence: eventId === unlisted ? 1 : index + 2,
+        state: 'pending', attempts: index === 1 ? 0 : 1 }), { mode: 0o600 });
     }
     const originalHashes = oldFiles.map(bytesHash);
     const changedInbox = path.join(directory, 'changed-inbox'), changedLedger = path.join(directory, 'changed-ledger.jsonl');
@@ -247,7 +256,8 @@ async function main(): Promise<void> {
       assert.equal((await call(client, { read: 'oversize' })).isError, true, 'oversize presentation is refused, never cut');
       await call(client, { ack: ['refuse'] });
       await call(client, { ack: [`legacy-ack:${legacyClean}`] });
-      assert.deepEqual(rows(path.join(directory, 'migration.jsonl')).map(row => row.value.state), ['native_custody', 'offered', 'offered', 'committed']);
+      assert.deepEqual(rows(path.join(directory, 'migration.jsonl')).map(row => [row.value.eventId, row.value.state]),
+        [[legacyCustody,'native_custody'],[legacyClean,'offered'],[legacyUnresolved,'offered'],[unlisted,'offered'],[legacyClean,'committed']]);
     });
     await session(async client => {
       await call(client, {});
@@ -258,6 +268,10 @@ async function main(): Promise<void> {
       assert.equal(rows(path.join(directory, 'acp.jsonl')).filter(row => row.method === 'offer-start').at(-1).params.legacy, undefined);
     });
     assert.deepEqual(oldFiles.map(bytesHash), originalHashes, 'all original v2 receipt bytes remain untouched');
+    const restored = await openCodexMailboxMigration(path.join(directory, 'v2'), path.join(directory, 'migration.jsonl'),
+      {threadId:'root-thread',sessionId:'acp-session'}, async () => new Set([legacyCustody]));
+    try { assert.deepEqual(restored.pending().map(entry => entry.eventId), [unlisted]); }
+    finally { restored.close(); }
     assert.ok(!fs.readFileSync(path.join(directory, 'migration.jsonl'), 'utf8').includes('原始'), 'new ledger holds no peer bodies');
 
     // A late read result releases its single-flight fence. A late ACK keeps

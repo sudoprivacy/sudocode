@@ -1,5 +1,7 @@
 //! Exercise real CLI failures from interrupted, empty, refused or rejected requests.
 mod common;
+#[path = "support/request_evidence.rs"]
+mod request_evidence;
 
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -412,7 +414,10 @@ fn raw_stream_capture_preserves_signed_content_through_resume() {
     let provider = StreamProvider::new(ResponseKind::SignedCapture);
     configure_peer(&env, &provider, ResponseKind::SignedCapture);
     let log = env.workspace_root().join("capture-events.jsonl");
-    let variables = [("SCODE_LOG_PATH", log.to_str().unwrap())];
+    let variables = [
+        ("SCODE_LOG_BODIES", "1"),
+        ("SCODE_LOG_PATH", log.to_str().unwrap()),
+    ];
     let mut cli = env.spawn_with_env(&["--print", "Report the stream result"], &variables);
     assert_eq!(cli.expect_eof().unwrap(), 0);
     let screen = common::expect_screen(
@@ -1178,6 +1183,7 @@ fn check_response(kind: ResponseKind) {
     let mut cli = env.spawn_with_env(
         &args,
         &[
+            ("SCODE_LOG_BODIES", "1"),
             ("SCODE_LOG_PATH", log_path.to_str().unwrap()),
             ("SUDOCODE_API_READ_TIMEOUT", "2"),
         ],
@@ -1636,6 +1642,7 @@ fn check_liveness_with_provider(
         &args,
         &[
             ("SUDOCODE_API_READ_TIMEOUT", read_timeout),
+            ("SCODE_LOG_BODIES", "1"),
             ("SCODE_LOG_PATH", log.to_str().unwrap()),
         ],
     );
@@ -2702,6 +2709,12 @@ impl ResponseCheck<'_> {
                 bodies[first..].iter().all(|body| body == &bodies[first]),
                 "safe replay must preserve the request bytes"
             );
+            if matches!(kind, ResponseKind::NativeHeartbeat) {
+                assert_eq!(
+                    request_evidence::accepted_requests(self.log_path, &["/messages"]),
+                    bodies
+                );
+            }
         }
     }
     fn assert_liveness_completion(

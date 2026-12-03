@@ -115,7 +115,7 @@ export async function connectCodexAutojoin(config: CodexAutojoinConfig): Promise
         || !Number.isSafeInteger(config.mailbox.encodedResultBytes) || config.mailbox.encodedResultBytes < 4096
         || config.mailbox.encodedResultBytes > 65536
         || !Number.isSafeInteger(config.mailbox.encodedSubmissionBytes) || config.mailbox.encodedSubmissionBytes < 4096
-        || config.mailbox.encodedSubmissionBytes > 65536 || config.peerPolicy !== 'node-namespace'))
+        || config.mailbox.encodedSubmissionBytes > 65536))
       || typeof config.resolveAgent !== 'function'
       || (config.pollIntervalMs !== undefined && (!Number.isFinite(config.pollIntervalMs) || config.pollIntervalMs < 100))) {
     throw new Error('Invalid Codex autojoin configuration');
@@ -182,6 +182,7 @@ export async function connectCodexAutojoin(config: CodexAutojoinConfig): Promise
         SUDOCODE_CODEX_PEER_ATTACHMENT: JSON.stringify({actor:binding.actor,workspace:path.basename(thread.cwd) || 'filesystem root'}),
       }, ...(config.mailbox ? {
         peerInputVersion: 3 as const, onPeerUnread: () => { void owner.mailbox?.evaluate(); },
+        ...(config.peerPolicy === 'node-namespace' ? {} : { peerInputPeers: config.peers }),
       } : { onPeerMessage: (message: ScodePeerMessage) => {
         if (!native.connected) throw new Error('Native durable ingress unavailable; retain delivery upstream');
         if(callback) { callback.receive(message); return; }

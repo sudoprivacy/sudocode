@@ -76,7 +76,8 @@ impl Drop for Evidence {
             let attributes = &event["attributes"];
             let error = attributes["error"].as_str().unwrap_or_default();
             json!({"event":event["event"], "request_id":attributes["request_id"],
-                "attempt":attributes["attempt"], "status":attributes["status"], "retryable":attributes["retryable"],
+                "initial_request_id":attributes["initial_request_id"], "attempt":attributes["attempt"],
+                "status":attributes["status"], "retryable":attributes["retryable"],
                 "http_400":error.contains("400 Bad Request"),
                 "thinking_signature_rejection":error.contains("signature") && error.contains("thinking"),
                 "prefix_rejection":error.contains("different conversation")})
@@ -118,7 +119,7 @@ fn transcript(dir: &Path) -> Option<PathBuf> {
 }
 
 fn requests(path: &Path) -> Vec<Value> {
-    request_evidence::accepted_messages(path)
+    request_evidence::accepted_requests(path, &["/messages"])
 }
 
 fn turn(cli: &mut pty_expect::PtySession, prompt: &str) {
@@ -188,7 +189,10 @@ fn thinking_replay_live_repairs_edited_prefix_once_and_resumes_new_signatures() 
         log: log.clone(),
         cache: env.config_home().join("cache/prompt-cache"),
     };
-    let variables = [("SCODE_LOG_PATH", log.to_str().unwrap())];
+    let variables = [
+        ("SCODE_LOG_BODIES", "1"),
+        ("SCODE_LOG_PATH", log.to_str().unwrap()),
+    ];
     let mut cli = env.spawn_with_env(&["--permission-mode", "read-only"], &variables);
     cli.set_default_timeout(WAIT);
     common::expect_input_line_cleared(&cli, WAIT, "live replay ready");
@@ -279,7 +283,10 @@ fn effort_live_read_adjust_and_resume_use_persisted_preference() {
         log: log.clone(),
         cache: env.config_home().join("cache/prompt-cache"),
     };
-    let extra_env = [("SCODE_LOG_PATH", log.to_str().unwrap())];
+    let extra_env = [
+        ("SCODE_LOG_BODIES", "1"),
+        ("SCODE_LOG_PATH", log.to_str().unwrap()),
+    ];
     let mut cli = env.spawn_with_env(&["--permission-mode", "read-only"], &extra_env);
     cli.set_default_timeout(WAIT);
     common::expect_input_line_cleared(&cli, WAIT, "live effort ready");
@@ -375,7 +382,10 @@ fn adaptive_live_tool_chain_compaction_and_resume_read_cache() {
         log: log.clone(),
         cache: env.config_home().join("cache/prompt-cache"),
     };
-    let extra_env = [("SCODE_LOG_PATH", log.to_str().unwrap())];
+    let extra_env = [
+        ("SCODE_LOG_BODIES", "1"),
+        ("SCODE_LOG_PATH", log.to_str().unwrap()),
+    ];
     let mut cli = env.spawn_with_env(
         &[
             "--reasoning-effort",

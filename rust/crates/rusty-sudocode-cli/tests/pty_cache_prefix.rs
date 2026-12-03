@@ -1600,7 +1600,10 @@ fn spawn_with_env(env: &TestEnv, path: &std::path::Path, extra: &[(&str, &str)])
         })
         .filter(|turn| turn != "0");
     let log = env.workspace_root().join("cache-prefix-requests.jsonl");
-    let mut variables = vec![("SCODE_LOG_PATH", log.to_str().unwrap())];
+    let mut variables = vec![
+        ("SCODE_LOG_BODIES", "1"),
+        ("SCODE_LOG_PATH", log.to_str().unwrap()),
+    ];
     variables.extend_from_slice(extra);
     let cli = env.spawn_with_env(
         &[
@@ -2555,8 +2558,9 @@ fn retry_and_automatic_compaction_preserve_session_fields() {
     turn(&mut cli, "Begin the next step.");
     capture.retry_next.store(true, Ordering::Relaxed);
     turn(&mut cli, "Continue the retry step.");
-    let accepted = request_evidence::accepted_messages(
+    let accepted = request_evidence::accepted_requests(
         &env.workspace_root().join("cache-prefix-requests.jsonl"),
+        &["/messages"],
     );
     assert_eq!(
         accepted.len(),

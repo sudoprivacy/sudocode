@@ -62,7 +62,10 @@ fn independent_cli_keeps_writing_the_active_trace_after_peer_rotation() {
     let first = TestEnv::new_mock("shared-log-retained-writer");
     let second = TestEnv::new_mock("shared-log-rotator");
     let path = first.workspace_root().join("shared-trace.jsonl");
-    let variables = [("SCODE_LOG_PATH", path.to_str().unwrap())];
+    let variables = [
+        ("SCODE_LOG_BODIES", "1"),
+        ("SCODE_LOG_PATH", path.to_str().unwrap()),
+    ];
     let mut retained = first.spawn_with_env(&["--permission-mode", "read-only"], &variables);
     retained.expect("❯").expect("first runtime ready");
     turn(&first, &mut retained, "TRACE_BEFORE_PEER_ROTATION");

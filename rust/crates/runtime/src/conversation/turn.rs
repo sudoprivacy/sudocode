@@ -354,7 +354,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         loop {
             let request = ApiRequest {
                 system_prompt: self.system_prompt.clone(),
-                messages: self.session.messages.clone(),
+                messages: super::replayable_history(&self.session.messages, &self.request_model()),
                 trace_id: self.trace_id.clone(),
                 pre_compact_discovered_tools: self
                     .session

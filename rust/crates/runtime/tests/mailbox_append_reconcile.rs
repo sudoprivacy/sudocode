@@ -650,10 +650,15 @@ fn the_retrier_delivers_a_queued_send_without_a_receiver() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(
-        faulty.outbox("alice").list().unwrap().is_empty(),
-        "a delivered send leaves the queue"
-    );
+    // The record is removed after the append returns, so it can still be
+    // there for a moment after bob sees the message.
+    while !faulty.outbox("alice").list().unwrap().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "a delivered send leaves the queue"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 
     abort.abort();
     let asked = Instant::now();

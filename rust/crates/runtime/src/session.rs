@@ -182,6 +182,10 @@ struct CheckpointReceipt {
     head: String,
     view_revision: u64,
     metadata_hash: [u8; 32],
+    /// Set when the receipt describes history replayed at load rather than
+    /// a checkpoint this process wrote. It holds only while the transcript's
+    /// head is still the one that was loaded.
+    restored: bool,
 }
 
 impl fmt::Debug for SessionPersistence {
@@ -1198,6 +1202,7 @@ impl Session {
         {
             return Ok(());
         }
+        self.forget_stale_restore(path, writer)?;
         let frame = self.history_checkpoint(path)?;
         if self.checkpoint_unchanged(path, &frame)? {
             return Ok(());
@@ -1322,6 +1327,46 @@ impl Session {
         Ok(session)
     }
 
+    /// Drop a load-time receipt once the transcript has moved past (or no
+    /// longer holds) the head it was loaded at; the next save then writes a
+    /// complete checkpoint exactly as it would without one.
+    fn forget_stale_restore(
+        &self,
+        path: &Path,
+        writer: &crate::session_writer::SessionWriter,
+    ) -> Result<(), SessionError> {
+        let Some(persistence) = self
+            .persistence
+            .as_ref()
+            .filter(|persistence| persistence.path == path)
+        else {
+            return Ok(());
+        };
+        let mut receipt = persistence
+            .checkpoint
+            .lock()
+            .map_err(|_| SessionError::Format("checkpoint receipt poisoned".into()))?;
+        let Some(restored) = receipt.as_ref().filter(|receipt| receipt.restored) else {
+            return Ok(());
+        };
+        if writer
+            .history_head()
+            .map_err(SessionError::Format)?
+            .as_deref()
+            == Some(restored.head.as_str())
+        {
+            return Ok(());
+        }
+        *receipt = None;
+        drop(receipt);
+        persistence
+            .committed_messages
+            .lock()
+            .map_err(|_| SessionError::Format("history commit cache poisoned".into()))?
+            .clear();
+        Ok(())
+    }
+
     /// Record that the history just replayed from this transcript is already
     /// durable, so saving it unchanged writes nothing.
     ///
@@ -1367,6 +1412,7 @@ impl Session {
                 head: head.clone(),
                 view_revision: self.view_revision,
                 metadata_hash,
+                restored: true,
             });
         Ok(())
     }
@@ -1479,7 +1525,8 @@ impl Session {
             .checkpoint
             .lock()
             .map_err(|_| SessionError::Format("checkpoint receipt poisoned".into()))?
-            .is_some();
+            .as_ref()
+            .is_some_and(|receipt| !receipt.restored);
         if initialized {
             return Ok(());
         }
@@ -1488,6 +1535,7 @@ impl Session {
             return Ok(());
         }
         let _write = writer.write().map_err(SessionError::Format)?;
+        self.forget_stale_restore(&persistence.path, &writer)?;
         let initialized = persistence
             .checkpoint
             .lock()
@@ -2293,6 +2341,7 @@ impl Session {
                 head: head.to_owned(),
                 view_revision: self.view_revision,
                 metadata_hash,
+                restored: false,
             });
         Ok(())
     }

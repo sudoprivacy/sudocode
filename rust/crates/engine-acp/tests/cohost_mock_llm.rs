@@ -1285,14 +1285,16 @@ fn a_cohost_whose_session_lease_was_broken_is_not_terminated() {
         states.observer(),
     )
     .expect("spawn the co-host");
+    let cleanup = handle.cleanup.clone();
+    // The first write into the session dir breaks its lease. Loading an
+    // unchanged session writes nothing, so that write is the turn's own.
+    complete_turn_then_stop(&world, agent_id, handle);
     let lease = broken
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone()
         .expect("a write into the session ran while the host held its lease");
     eprintln!("[test] broke the session lease {lease}");
-    let cleanup = handle.cleanup.clone();
-    complete_turn_then_stop(&world, agent_id, handle);
     assert!(
         !states.terminated_within(Duration::from_secs(30)),
         "a host that could not release its lease must not be reported terminated"

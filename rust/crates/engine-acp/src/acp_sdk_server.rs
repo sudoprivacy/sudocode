@@ -3686,6 +3686,7 @@ pub(crate) async fn run_acp_on_transport(
                             None
                         };
                         let load_registry = Arc::clone(&registry);
+                        let load_sid = sid.clone();
                         let result = tokio::task::spawn_blocking(move || {
                             if let Some((engine, live_cwd)) = live {
                                 let cwd = engine_host::session::canonical_session_cwd(&cwd)
@@ -3817,6 +3818,7 @@ pub(crate) async fn run_acp_on_transport(
                                 .await;
                             }
                             Err(e) => {
+                                session_ops::record_load_failure(&load_sid, &e);
                                 responder.respond_with_error(acp_error_to_sdk(&e))?;
                             }
                         }

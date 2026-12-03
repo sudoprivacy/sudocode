@@ -39,7 +39,7 @@ pub fn session_message_request(
         options,
         tools,
         session,
-        convert_messages(&request.messages),
+        convert_history(&request.messages, false, Some(model)),
     )
 }
 
@@ -85,7 +85,7 @@ impl ProviderClient {
         history: &[ConversationMessage],
     ) -> Vec<InputMessage> {
         let keep_unsigned = matches!(self, Self::OpenAi(client) | Self::Xai(client) if client.replays_unsigned_reasoning(model));
-        convert_history(history, keep_unsigned)
+        convert_history(history, keep_unsigned, Some(model))
     }
 
     /// Build a request using this provider's history replay policy.
@@ -204,14 +204,35 @@ impl ProviderClient {
 /// Convert active conversation messages to provider input, preserving tool pairs.
 #[must_use]
 pub fn convert_messages(messages: &[ConversationMessage]) -> Vec<InputMessage> {
-    convert_history(messages, false)
+    convert_history(messages, false, None)
 }
 
-fn convert_history(messages: &[ConversationMessage], keep_unsigned: bool) -> Vec<InputMessage> {
+/// Whether reasoning recorded on `message` may be replayed to `target_model`.
+///
+/// Thinking is only ever replayed to the model that produced it. A signature
+/// is bound to the model that issued it, so another model gains no cache from
+/// it, and plaintext reasoning from one vendor sent to another is what
+/// Anthropic's distillation check refuses outright (`reasoning_extraction`,
+/// non-retryable): a session that switched glm-5.3-flash -> claude-opus-5-5
+/// failed every Opus turn because GLM's signed thinking was replayed.
+/// Messages saved before the producing model was recorded keep replaying.
+fn replays_reasoning_to(message: &ConversationMessage, target_model: Option<&str>) -> bool {
+    match (message.model.as_deref(), target_model) {
+        (Some(produced_by), Some(target)) => produced_by == target,
+        _ => true,
+    }
+}
+
+fn convert_history(
+    messages: &[ConversationMessage],
+    keep_unsigned: bool,
+    target_model: Option<&str>,
+) -> Vec<InputMessage> {
     let history = runtime::model_tool_history(messages);
     let messages = history.as_ref();
     let mut result: Vec<InputMessage> = Vec::with_capacity(messages.len());
     for message in messages {
+        let replay_reasoning = replays_reasoning_to(message, target_model);
         let role = match message.role {
             MessageRole::System | MessageRole::User | MessageRole::Tool => "user",
             MessageRole::Assistant => "assistant",
@@ -221,6 +242,11 @@ fn convert_history(messages: &[ConversationMessage], keep_unsigned: bool) -> Vec
             .iter()
             .filter_map(|block| match block {
                 ContentBlock::Text { text } => Some(InputContentBlock::Text { text: text.clone() }),
+                ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }
+                    if !replay_reasoning =>
+                {
+                    None
+                }
                 // Send a signed thinking block back. Dropping it is what a
                 // client is tempted to do — the block is not addressed to the
                 // user and costs bytes — but the assistant turn we replay then
@@ -365,9 +391,10 @@ fn convert_history(messages: &[ConversationMessage], keep_unsigned: bool) -> Vec
 
 #[cfg(test)]
 mod tests {
-    use super::{convert_messages, session_message_request};
+    use super::{convert_history, convert_messages, session_message_request};
     use crate::{
-        InputContentBlock, MessageRequest, RequestMetadata, SessionRequestFields, ToolDefinition,
+        InputContentBlock, InputMessage, MessageRequest, RequestMetadata, SessionRequestFields,
+        ToolDefinition,
     };
     use runtime::{
         ApiRequest, ContentBlock, ConversationMessage, MessageRole, SystemPrompt,
@@ -492,6 +519,70 @@ mod tests {
         assert!(frequency_penalty.is_none());
         assert!(presence_penalty.is_none());
         assert!(stop.is_none());
+    }
+
+    fn reasoning_turn(model: &str) -> ConversationMessage {
+        ConversationMessage {
+            model: Some(model.to_string()),
+            ..assistant(vec![
+                ContentBlock::Thinking {
+                    thinking: format!("{model} reasoning"),
+                    signature: Some(format!("{model}-sig")),
+                },
+                ContentBlock::RedactedThinking {
+                    data: "\"ciphertext\"".to_string(),
+                },
+                ContentBlock::Text {
+                    text: format!("{model} answer"),
+                },
+            ])
+        }
+    }
+
+    fn replayed_reasoning(converted: &[InputMessage]) -> Vec<String> {
+        converted
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                InputContentBlock::Thinking { thinking, .. } => Some(thinking.clone()),
+                InputContentBlock::RedactedThinking { .. } => Some("redacted".to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn reasoning_from_another_model_is_not_replayed_but_its_answer_is() {
+        let history = [
+            reasoning_turn("glm-5.3-flash"),
+            reasoning_turn("claude-opus-5-5"),
+        ];
+        let converted = convert_history(&history, false, Some("claude-opus-5-5"));
+
+        assert_eq!(
+            replayed_reasoning(&converted),
+            ["claude-opus-5-5 reasoning", "redacted"]
+        );
+        assert!(matches!(
+            &converted[0].content[..],
+            [InputContentBlock::Text { text }] if text == "glm-5.3-flash answer"
+        ));
+    }
+
+    #[test]
+    fn reasoning_without_a_recorded_model_or_target_still_replays() {
+        let legacy = assistant(vec![ContentBlock::Thinking {
+            thinking: "legacy".to_string(),
+            signature: Some("sig".to_string()),
+        }]);
+        let converted = convert_history(&[legacy], false, Some("claude-opus-5-5"));
+        assert_eq!(replayed_reasoning(&converted), ["legacy"]);
+
+        let converted = convert_messages(&[reasoning_turn("glm-5.3-flash")]);
+        assert_eq!(
+            replayed_reasoning(&converted),
+            ["glm-5.3-flash reasoning", "redacted"]
+        );
     }
 
     #[test]

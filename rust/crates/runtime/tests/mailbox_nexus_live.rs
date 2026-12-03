@@ -2589,6 +2589,7 @@ fn live_retry_diagnostics_distinguish_commit_lapse_from_register_io() {
                 "--nocapture",
             ])
             .env(CHILD_LOG, &log)
+            .env("SCODE_LOG_BODIES", "1")
             .env("SCODE_LOG_PATH", &log)
             .output()
             .unwrap();

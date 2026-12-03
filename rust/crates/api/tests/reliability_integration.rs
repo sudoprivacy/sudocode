@@ -157,7 +157,9 @@ async fn separate_http_retry_keeps_only_the_successful_response_snapshot() {
         .collect();
     assert_eq!(bodies.len(), 1, "the unchanged model body is recorded once");
     assert_eq!(bodies[0].0, starts[0].1);
-    assert!(bodies[0].1.get("messages").is_some());
+    // The full body is opt-in (`SCODE_LOG_BODIES`); either way the record is
+    // the model request: its messages, or their count.
+    assert!(bodies[0].1.get("messages").is_some() || bodies[0].1.get("messages_count").is_some());
 }
 
 #[tokio::test]

@@ -499,7 +499,10 @@ fn question_custom_input_defaults_and_explicit_opt_out_roundtrip() {
             "--allowedTools",
             "AskUserQuestion",
         ],
-        &[("SCODE_LOG_PATH", trace.to_str().unwrap())],
+        &[
+            ("SCODE_LOG_BODIES", "1"),
+            ("SCODE_LOG_PATH", trace.to_str().unwrap()),
+        ],
     );
     common::expect_input_line_cleared(&sess, env.timeout(), "initial prompt");
     let turn = common::turn_status_marker(&sess);

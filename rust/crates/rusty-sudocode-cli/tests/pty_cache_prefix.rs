@@ -1600,7 +1600,10 @@ fn spawn_with_env(env: &TestEnv, path: &std::path::Path, extra: &[(&str, &str)])
         })
         .filter(|turn| turn != "0");
     let log = env.workspace_root().join("cache-prefix-requests.jsonl");
-    let mut variables = vec![("SCODE_LOG_PATH", log.to_str().unwrap())];
+    let mut variables = vec![
+        ("SCODE_LOG_BODIES", "1"),
+        ("SCODE_LOG_PATH", log.to_str().unwrap()),
+    ];
     variables.extend_from_slice(extra);
     let cli = env.spawn_with_env(
         &[

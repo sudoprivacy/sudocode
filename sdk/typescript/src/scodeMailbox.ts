@@ -115,7 +115,7 @@ export function openScodeMailbox(connection: ScodeConnection, threadId: string, 
     committed(commits: ScodeMailboxOffer['commits']): void;
   }, maxTextBytes = mailboxTextBudget(encodedResultBytes)): ScodeMailbox {
   nonempty.parse(threadId);
-  const capability = (connection.initialized._meta?.sudocode as { peerInput?: { version?: number } } | undefined)?.peerInput;
+  const capability = (connection.initialized._meta?.sudocode as { peerInput?: { version?: number; peers?: unknown } } | undefined)?.peerInput;
   if (capability?.version !== 3 || connection.receiveHealth.inputOwner !== 'client') {
     throw new Error('Mailbox reception requires negotiated client-owned peerInput v3');
   }
@@ -123,6 +123,7 @@ export function openScodeMailbox(connection: ScodeConnection, threadId: string, 
     throw new Error('Mailbox text budget exceeds its qualified tool-result budget');
   }
   const maxBytes = maxTextBytes;
+  const allowed = capability.peers === undefined ? undefined : new Set(z.array(nonempty).parse(capability.peers));
   let chain: Promise<unknown> = Promise.resolve();
   let closed = false;
   let poisoned: ScodeMailboxError | undefined;
@@ -134,7 +135,9 @@ export function openScodeMailbox(connection: ScodeConnection, threadId: string, 
     const task = chain.then(async () => {
       if (closed || connection.closed) throw new Error('Mailbox owner is closed');
       if (poisoned) throw poisoned;
-      const pending = legacy?.pending();
+      const entries = legacy?.pending();
+      const pending = allowed ? entries?.filter(({message}) => message.sessionId === connection.sessionId
+        && allowed.has(message.sudocode.a2a.from)) : entries;
       const request = connection.request('_sudocode/session/peer_offer', {
         sessionId: connection.sessionId, threadId, maxBytes,
         ...(validated.ack ? { ack: validated.ack } : {}),

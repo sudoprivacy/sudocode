@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
@@ -144,7 +145,8 @@ def run(args, root):
     proof_path = f'{peer_prefix}/lifecycle-proof'
     native_env = env | {'NEXUS_DATA_DIR': str(data), 'NEXUS_IDENTITY_DIR': str(identity),
         'NEXUS_ADVERTISE_ADDR': endpoint, 'NEXUS_CLUSTER_INIT': 'sharedzone',
-        'NEXUS_CLUSTER_INIT_MOUNTS': f'{peer_prefix}=sharedzone', 'RUST_LOG': 'info'}
+        'NEXUS_CLUSTER_INIT_MOUNTS': f'{peer_prefix}=sharedzone',
+        'NEXUS_ACCEPT_ENROLLMENTS': 'true', 'RUST_LOG': 'info'}
     daemon_log = (root / 'bootstrap.log').open('wb')
     bootstrap = subprocess.Popen([str(args.daemon), '--bind-addr', bind_addr],
         env=native_env, stdout=daemon_log, stderr=subprocess.STDOUT)
@@ -269,19 +271,21 @@ def run(args, root):
 
         grpc('Write', {'path': proof_path, 'content': marker})
         wait_until(durable_body_is_readable)
-        profile = {'schemaVersion': 1, 'boxEndpoint': endpoint, 'binary': str(args.daemon),
+        approved_binary = root / args.daemon.name
+        shutil.copy2(args.daemon, approved_binary)
+        profile = {'schemaVersion': 1, 'boxEndpoint': endpoint, 'binary': str(approved_binary),
             'binarySha256': sha(args.daemon), 'dataDir': str(data), 'identityDir': str(identity),
             'nodeId': str(int.from_bytes((data / '.node_id').read_bytes(), 'big')), 'caSha256': sha(data / 'tls/ca.pem'),
             'certificateSha256': sha(data / 'tls/node.pem'), 'localEndpoint': endpoint,
             'advertiseAddr': endpoint, 'bindAddr': bind_addr, 'hostname': 'localhost',
             'serverName': 'nexus-node'}
         config = root / 'owner.json'
-        config.write_text(json.dumps(profile))
+        config.write_text(json.dumps({key: value for key, value in profile.items() if key != 'certificateSha256'}))
         record = Path(env['HOME']) / '.nexus/run/node.json'
         record.parent.mkdir(parents=True)
         original_record = json.dumps({'version': 1, 'endpoint': endpoint, 'agents_dir': str(data / 'agents')}).encode()
         record.write_bytes(original_record)
-        for field, bad_value in [('binarySha256', '0' * 64), ('nodeId', '1'),
+        for field, bad_value in [('binarySha256', '0' * 64), ('caSha256', '0' * 64), ('nodeId', '1'),
                 ('localEndpoint', f'192.0.2.1:{port}'), ('args', ['--force'])]:
             bad = root / 'bad.json'
             bad.write_text(json.dumps(profile | {field: bad_value}))
@@ -293,6 +297,25 @@ def run(args, root):
         assert registered['registered'] and registered['started'] is False
         assert not (services / 'run/service.json').exists()
         cli(['service', 'register-local-box', '--config', str(config), '--owner-root', str(services)], expected=False)
+        registration = services / 'run/local-box.json'
+        assert json.loads(registration.read_bytes())['certificateSha256'] == profile['certificateSha256']
+        old_record = registration.read_bytes()
+        renew = subprocess.run([str(args.daemon), 'renew-certificate'], env=native_env,
+            cwd=root, capture_output=True, timeout=30)
+        assert renew.returncode == 0, renew.stderr.decode(errors='replace')
+        assert sha(data / 'tls/node.pem') != profile['certificateSha256']
+        assert sha(data / 'tls/ca.pem') == profile['caSha256']
+        assert setup(owner_root=services)['service']['managed'] is False
+        assert bootstrap.poll() is None and registration.read_bytes() == old_record
+        peer = root / 'second-node'
+        invitation = (data / 'tls/join-token').read_text().strip()
+        enrolled = subprocess.run([str(args.daemon), 'enroll', endpoint, invitation],
+            env=env | {'NEXUS_DATA_DIR': str(peer), 'NEXUS_IDENTITY_DIR': str(root / 'peer-identity')},
+            cwd=root, capture_output=True, timeout=30)
+        assert enrolled.returncode == 0
+        assert (peer / '.node_id').read_bytes() != (data / '.node_id').read_bytes()
+        # Leave the running native process untouched while changing the file the owner could launch.
+        approved_binary.write_bytes(b'different executable contents')
         external = setup(owner_root=services)['service']
         preference = json.loads(Path(env['SCODE_GLOBAL_CONFIG_DIR']).joinpath('runtime-profile.json').read_bytes())
         assert preference['ownerRoot'] == str(services)
@@ -300,12 +323,30 @@ def run(args, root):
         assert not (services / 'run/service.json').exists()
         acp()
         assert bootstrap.poll() is None
+        assert registration.read_bytes() == old_record
         assert not (services / 'run/service.json').exists()
         print('PASS: explicit pins/refusals; registration and occupied-Box reuse start no replacement', flush=True)
 
         bootstrap.terminate()
         bootstrap.wait(timeout=15)
         daemon_log.close()
+        blocked_launch = cli(['service', 'daemon'], expected=False,
+            environment=env | {'SCODE_SERVICE_ROOT': str(services)})
+        assert b'Local Box pin does not match' in blocked_launch.stderr + blocked_launch.stdout
+        cli(['setup', '--mode', 'shared', '--output-format', 'json'], expected=False)
+        assert not (services / 'run/service.json').exists()
+        shutil.copy2(args.daemon, approved_binary)
+        leaf = data / 'tls/node.pem'
+        renewed = leaf.read_bytes()
+        try:
+            leaf.write_bytes((peer / 'tls/node.pem').read_bytes())
+            refusal = cli(['setup', '--mode', 'shared', '--output-format', 'json'], expected=False)
+            assert b'certificate names a different Node' in refusal.stderr + refusal.stdout
+            assert not (services / 'run/service.json').exists()
+        finally:
+            leaf.write_bytes(renewed)
+        receipt.update(sameNodeRenewal=True, otherNodeRefused=True,
+            externalUseWithoutExecutablePin=True, changedExecutableLaunchRefused=True)
         persisted = data / 'sharedzone/raft/raft.redb'
         missing = persisted.with_suffix('.test-missing')
         persisted.rename(missing)
@@ -432,7 +473,6 @@ if __name__ == '__main__':
             try:
                 run(case, root)
             finally:
-                import shutil
                 for name in ['bootstrap.log', 'cli.log', 'grpc-errors.log', 'grpc-calls.jsonl', 'receipt.json',
                              'socket-failure-observations.jsonl']:
                     if (root / name).is_file():

@@ -147,7 +147,7 @@ fn repl_attaches_the_clipboard_image_on_alt_v_ctrl_v_and_empty_paste() {
 /// and a text paste still inserts its text.
 #[test]
 fn repl_without_a_clipboard_image_keeps_the_draft() {
-    let env = TestEnv::new("image-paste-none");
+    let env = TestEnv::new_mock("image-paste-none");
     let not_an_image = env.workspace_root().join("clipboard.txt");
     fs::write(&not_an_image, "plain text").unwrap();
     let mut session = start(&env, &not_an_image);

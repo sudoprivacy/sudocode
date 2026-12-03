@@ -2249,6 +2249,13 @@ retain their existing assertions. `--tests` selects registered test targets;
 unknown targets are rejected. The full PTY suite requires its separately
 configured Azure profile and `SCODE_AZURE_MODEL`.
 
+No-API clipboard, resumed-style, onboarding and scripted capability-catalog
+checks pin their fixture backend even when `SCODE_TEST_BACKEND=live` is set.
+They retain the real CLI/PTY assertions without measuring provider compatibility.
+The compatibility sweep uses `SCODE_COMPAT_MODELS` when supplied; otherwise it
+checks `SCODE_LIVE_MODEL` (default `sonnet`) on the selected auth profile.
+This default checks one route, not the availability of other model families.
+
 When cloud execution is specifically needed, a maintainer can explicitly run
 the existing company-funded ACP/cohost and Linux/Windows PTY workflow on a
 chosen branch. Normal manual cache/preflight runs do not authorize it:

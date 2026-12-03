@@ -375,6 +375,18 @@ with its installed runtime configuration. The command verifies the completed
 operator records and saves the original actor, operation and ACP session as
 `ready`. Repeating it verifies the same binding.
 
+If Nexus has already issued the **original operation** after a Node operator
+change and the SDK has no completed result, pass `--original-grant FILE` to
+the same recovery command. Supply the absolute path to the SDK enrollment
+grant used when the operation started. Keep its original contents and state
+directory. The runtime's current grant must select the native
+`nexus-agent-enroll --grant FILE` command with `--receipt-only` support.
+With the shared owner stopped, the SDK verifies the original reservation,
+checks the issued credential offline, and creates or resumes that operation's
+ACP session under the current launch policy. If the issuer has no receipt,
+finish the original operation at the issuer first. Once the SDK result is
+saved, future readbacks use the saved records and need only the current grant.
+
 To qualify ordinary native startup after its one-time machine preparation, run
 the existing lifecycle test with `--autojoin --managed-package-root
 /absolute/path/to/@openai/codex` as well as `--codex`, `--output` and the selected
@@ -748,8 +760,8 @@ protocol does not restart a native server, change credentials, create threads
 or override approvals.
 
 The `CodexAutojoinConfig.mailbox` path uses negotiated scode `peerInput` v3
-offers and model acknowledgements. Runtime JSON `peerInputVersion: 3` (with
-`peerPolicy: "node-namespace"`) enables it with `codexMailboxAdmission()`, which
+offers and model acknowledgements. New autojoin configurations use `peerInputVersion: 3` with the configured
+peer policy. This enables `codexMailboxAdmission()`, which
 sets both bounds, `encodedSubmissionBytes` for native queue-add params and
 `encodedResultBytes` for an MCP tool result, to 8192 bytes and admits a thread
 once its actual server answers `thread/queue/list`, `thread/turns/list` and
@@ -761,7 +773,7 @@ With either a v3 runtime or a provider passed by an operator embedding the
 elected SDK owner as `runCodexMcpOwner(configFile, admission)`, which takes
 precedence, authenticated stdio clients discover `scode_inbox` on the existing
 owner connection. Each call resolves the native caller thread and uses that
-thread's admitted receiver. A runtime without `peerInputVersion` selects v2.
+thread's admitted receiver. An existing runtime without `peerInputVersion` selects v2.
 
 To adopt one previously bound session, supply its `threadId`, `actor` and
 `acpSessionId` in `admission.existingBinding`. Startup checks the ready binding
@@ -799,6 +811,12 @@ During v2 migration, a directory of completed callbacks needs only a read of
 the loaded thread's identity and status. Pending event IDs are reconciled with
 the native queue and history before the owner records who holds each message.
 The owner checks the callback files again after the native reads.
+
+After a v3 mailbox has acknowledged migrated messages, keep
+`peerInputVersion: 3` when reverting the SDK. Use a fallback SDK and scode
+that support the configured peer policy and the same migration journal.
+The original v2 inbox can still list those messages as pending. Restarting
+its callback can submit them again, even after the mailbox ACK.
 
 On threads with paginated history, the owner reads turn headers and pages the
 inputs of active turns. To choose a wake budget, it walks completed turns back

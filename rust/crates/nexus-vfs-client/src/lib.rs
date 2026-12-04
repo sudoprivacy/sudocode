@@ -1,3 +1,8 @@
+mod errors;
+
+use errors::{grpc_result, mutation_result, vfs_err};
+pub use errors::{metadata_visibility, MetadataVisibility, MutationOutcome};
+
 pub use kernel::kernel::conditional_content::{
     ConditionalContentError, ConditionalContentResult, VersionedContent,
 };
@@ -959,17 +964,15 @@ impl NexusVfsClient {
             })
             // The worker never took the request, so nothing was sent.
             .map_err(|_| {
-                mutation_failure(
+                MutationOutcome::NotCommitted.error(
                     io::ErrorKind::BrokenPipe,
-                    MutationOutcome::NotCommitted,
                     "vfs worker gone before the request was handed over",
                 )
             })?;
         // Past the handoff the request may be on the wire: a missing reply says
         // nothing about whether the node applied it.
-        wait_for_reply(&rx, OP_DEADLINE + HANDOFF_GRACE).map_err(|error| {
-            mutation_failure(error.kind(), MutationOutcome::Unknown, error.to_string())
-        })?
+        wait_for_reply(&rx, OP_DEADLINE + HANDOFF_GRACE)
+            .map_err(|error| MutationOutcome::Unknown.error(error.kind(), error.to_string()))?
     }
 
     /// Generic Call RPC — sends `method` + JSON `payload` through the
@@ -1087,151 +1090,6 @@ pub struct VfsDirEntry {
     pub name: String,
     pub is_directory: bool,
     pub entry_type: u32,
-}
-
-fn grpc_result<T, R, F>(result: Result<tonic::Response<T>, tonic::Status>, f: F) -> io::Result<R>
-where
-    F: FnOnce(T) -> io::Result<R>,
-{
-    match result {
-        Ok(resp) => f(resp.into_inner()),
-        Err(status) => {
-            let kind = match status.code() {
-                tonic::Code::NotFound => io::ErrorKind::NotFound,
-                tonic::Code::Unauthenticated | tonic::Code::PermissionDenied => {
-                    io::ErrorKind::PermissionDenied
-                }
-                tonic::Code::DeadlineExceeded => io::ErrorKind::TimedOut,
-                tonic::Code::Unimplemented => io::ErrorKind::Unsupported,
-                _ => io::ErrorKind::Other,
-            };
-            Err(io::Error::new(kind, status.to_string()))
-        }
-    }
-}
-
-/// What a failed mutation left behind, when that is known.
-///
-/// A replicated write has three outcomes, not two: applied, refused with nothing
-/// applied, or sent with no answer. The node names the last two on the wire, and a
-/// transport that loses the answer to a request it sent knows only that the write
-/// may have landed. A caller repeating an idempotent write acts on the difference:
-/// it retries [`Self::NotCommitted`] as is, and reads [`Self::Unknown`] back first.
-/// An error without one is a definite answer from the node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MutationOutcome {
-    /// Nothing was applied, so a retry is safe.
-    NotCommitted,
-    /// Sent without an answer: it may have committed.
-    Unknown,
-}
-
-impl MutationOutcome {
-    /// The outcome a mutation's error carries, if the failure leaves one open.
-    #[must_use]
-    pub fn of(error: &io::Error) -> Option<Self> {
-        error
-            .get_ref()?
-            .downcast_ref::<MutationFailure>()
-            .map(|failure| failure.outcome)
-    }
-
-    /// An error that carries this outcome — what [`Self::of`] reads back.
-    #[must_use]
-    pub fn error(self, kind: io::ErrorKind, message: impl Into<String>) -> io::Error {
-        io::Error::new(
-            kind,
-            MutationFailure {
-                outcome: self,
-                message: message.into(),
-            },
-        )
-    }
-}
-
-#[derive(Debug)]
-struct MutationFailure {
-    outcome: MutationOutcome,
-    message: String,
-}
-
-impl std::fmt::Display for MutationFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for MutationFailure {}
-
-fn mutation_failure(
-    kind: io::ErrorKind,
-    outcome: MutationOutcome,
-    message: impl Into<String>,
-) -> io::Error {
-    outcome.error(kind, message)
-}
-
-/// [`grpc_result`] for a mutation. A status the transport produced, not the node,
-/// can follow a request that was already sent — a connection lost mid-call, a
-/// deadline, a keep-alive timeout — so the write may have landed.
-fn mutation_result<T, R, F>(
-    result: Result<tonic::Response<T>, tonic::Status>,
-    f: F,
-) -> io::Result<R>
-where
-    F: FnOnce(T) -> io::Result<R>,
-{
-    match result {
-        Err(status)
-            if matches!(
-                status.code(),
-                tonic::Code::Unavailable
-                    | tonic::Code::Unknown
-                    | tonic::Code::Cancelled
-                    | tonic::Code::DeadlineExceeded
-            ) =>
-        {
-            let kind = if status.code() == tonic::Code::DeadlineExceeded {
-                io::ErrorKind::TimedOut
-            } else {
-                io::ErrorKind::Other
-            };
-            Err(mutation_failure(
-                kind,
-                MutationOutcome::Unknown,
-                status.to_string(),
-            ))
-        }
-        result => grpc_result(result, f),
-    }
-}
-
-/// Preserve missing-entry, admission and write-outcome errors from the VFS
-/// response envelope.
-fn vfs_err(payload: &[u8]) -> io::Error {
-    use contracts::RpcErrorCode;
-
-    let text = String::from_utf8_lossy(payload).into_owned();
-    let code = serde_json::from_str::<serde_json::Value>(&text)
-        .ok()
-        .and_then(|v| v.get("code").and_then(serde_json::Value::as_i64))
-        .and_then(RpcErrorCode::from_wire);
-    let outcome = match code {
-        Some(RpcErrorCode::OutcomeUnknown) => Some(MutationOutcome::Unknown),
-        Some(RpcErrorCode::NotCommitted) => Some(MutationOutcome::NotCommitted),
-        _ => None,
-    };
-    if let Some(outcome) = outcome {
-        return mutation_failure(io::ErrorKind::Other, outcome, text);
-    }
-    let kind = match code {
-        Some(RpcErrorCode::FileNotFound) => io::ErrorKind::NotFound,
-        Some(RpcErrorCode::PermissionError | RpcErrorCode::AccessDenied) => {
-            io::ErrorKind::PermissionDenied
-        }
-        _ => io::ErrorKind::Other,
-    };
-    io::Error::new(kind, text)
 }
 
 fn broken_pipe() -> io::Error {

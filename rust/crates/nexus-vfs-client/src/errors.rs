@@ -67,7 +67,7 @@ impl std::fmt::Display for VfsFailure {
 
 impl std::error::Error for VfsFailure {}
 
-fn status_error(status: tonic::Status, outcome: Option<MutationOutcome>) -> io::Error {
+fn status_error(status: &tonic::Status, outcome: Option<MutationOutcome>) -> io::Error {
     use tonic::Code;
     let kind = match status.code() {
         Code::NotFound => io::ErrorKind::NotFound,
@@ -105,7 +105,7 @@ where
     F: FnOnce(T) -> io::Result<R>,
 {
     f(result
-        .map_err(|status| status_error(status, None))?
+        .map_err(|status| status_error(&status, None))?
         .into_inner())
 }
 
@@ -123,7 +123,7 @@ where
             status.code(),
             Code::Unavailable | Code::Unknown | Code::Cancelled | Code::DeadlineExceeded
         );
-        status_error(status, uncertain.then_some(MutationOutcome::Unknown))
+        status_error(&status, uncertain.then_some(MutationOutcome::Unknown))
     })?;
     f(response.into_inner())
 }

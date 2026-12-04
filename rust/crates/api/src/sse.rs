@@ -13,6 +13,7 @@ pub struct SseParser {
     message_metadata: Option<MessageMetadata>,
     message_started: bool,
     pending_error: Option<ApiError>,
+    migration_milestone: Option<u64>,
 }
 
 /// Provider diagnostics do not belong in the shared response/event contract.
@@ -223,6 +224,27 @@ impl SseParser {
         if self.message_started && matches!(&event, Some(StreamEvent::MessageStart(_))) {
             return Ok(event);
         }
+        if let Some(StreamEvent::HistoryMigration {
+            completed,
+            total,
+            restored,
+        }) = &event
+        {
+            // Bound status notices to ten increments and a separate completion.
+            let milestone = if *restored {
+                11
+            } else {
+                u64::from(*completed) * 10 / u64::from(*total)
+            };
+            if self.message_started
+                || self
+                    .migration_milestone
+                    .is_some_and(|previous| previous >= milestone)
+            {
+                return Ok(None);
+            }
+            self.migration_milestone = Some(milestone);
+        }
         if let Some(metadata) = metadata {
             metadata.merge_into(&mut self.message_metadata);
         }
@@ -369,6 +391,41 @@ pub(crate) fn parse_frame_with_provider(
     parse_frame_with_metadata(frame, provider, model, None)
 }
 
+// Only recognized counters reach the UI. Ordinary keepalives stay silent.
+fn history_migration_ping(lines: &[&str]) -> Option<StreamEvent> {
+    #[derive(serde::Deserialize)]
+    struct Ping {
+        #[serde(rename = "type")]
+        kind: String,
+        sudoapi_history: Status,
+    }
+    #[derive(serde::Deserialize)]
+    struct Status {
+        phase: String,
+        completed_turns: u32,
+        total_turns: u32,
+    }
+    let ping: Ping = serde_json::from_str(&lines.join("\n")).ok()?;
+    let Status {
+        phase,
+        completed_turns: completed,
+        total_turns: total,
+    } = ping.sudoapi_history;
+    if ping.kind != "ping" || total == 0 || completed > total {
+        return None;
+    }
+    let restored = match phase.as_str() {
+        "replaying" => false,
+        "history_restored" if completed == total => true,
+        _ => return None,
+    };
+    Some(StreamEvent::HistoryMigration {
+        completed,
+        total,
+        restored,
+    })
+}
+
 fn parse_frame_with_metadata(
     frame: &str,
     provider: &str,
@@ -397,7 +454,7 @@ fn parse_frame_with_metadata(
     }
 
     if matches!(event_name, Some("ping")) {
-        return Ok(None);
+        return Ok(history_migration_ping(&data_lines));
     }
 
     if data_lines.is_empty() {

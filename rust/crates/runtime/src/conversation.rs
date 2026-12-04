@@ -263,6 +263,8 @@ pub struct TextCompletion {
 /// Streamed events emitted while processing a single assistant turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AssistantEvent {
+    /// Display-only request activity. Never enters the conversation transcript.
+    StatusNotice(String),
     /// Wire model ID from the API response (emitted on `message_start`).
     Model(String),
     /// A distinct provider thinking block, including an empty signed block.
@@ -2006,6 +2008,7 @@ where
                 AssistantEvent::ResponseBlockStart
                 | AssistantEvent::Model(_)
                 | AssistantEvent::Usage(_)
+                | AssistantEvent::StatusNotice(_)
                 | AssistantEvent::PromptCache(_)
                 | AssistantEvent::MessageStop => {}
             }
@@ -3623,7 +3626,7 @@ fn build_assistant_message(
 
     for event in events {
         match event {
-            AssistantEvent::ResponseBlockStart => {}
+            AssistantEvent::ResponseBlockStart | AssistantEvent::StatusNotice(_) => {}
             AssistantEvent::ThinkingStart => start_thinking_block(&mut text, &mut blocks),
             AssistantEvent::Model(model) => {
                 response_model = Some(model);

@@ -861,6 +861,20 @@ fn process_provider_event(
     usage: &mut Usage,
 ) {
     match event {
+        StreamEvent::HistoryMigration {
+            completed,
+            total,
+            restored,
+        } => {
+            let label = if restored {
+                "Conversation history restored"
+            } else {
+                "Migrating conversation history"
+            };
+            buffer.push_back(AssistantEvent::StatusNotice(format!(
+                "{label} ({completed}/{total} turns)"
+            )));
+        }
         StreamEvent::MessageStart(start) => {
             usage.merge_snapshot(start.message.usage);
             buffer.push_back(AssistantEvent::Usage(usage.token_usage()));

@@ -451,6 +451,8 @@ pub struct Mailbox {
     outbox: crate::send_outbox::SendOutbox,
     /// Held for one retry pass, so two passes never retry one send at once.
     outbox_pass: std::sync::Mutex<()>,
+    /// How often [`spawn_outbox_retrier`] retries what is queued.
+    outbox_retry_interval: std::time::Duration,
 }
 
 impl Mailbox {
@@ -472,6 +474,7 @@ impl Mailbox {
             provisioned: std::sync::Mutex::new(std::collections::HashSet::new()),
             authenticated_senders: false,
             outbox_pass: std::sync::Mutex::new(()),
+            outbox_retry_interval: OUTBOX_RETRY_INTERVAL,
         }
     }
 
@@ -480,6 +483,14 @@ impl Mailbox {
     #[must_use]
     pub fn with_outbox(mut self, outbox: crate::send_outbox::SendOutbox) -> Self {
         self.outbox = outbox;
+        self
+    }
+
+    /// Retry this mailbox's queued sends every `interval` instead of every
+    /// [`OUTBOX_RETRY_INTERVAL`].
+    #[must_use]
+    pub fn with_outbox_retry_interval(mut self, interval: std::time::Duration) -> Self {
+        self.outbox_retry_interval = interval;
         self
     }
 
@@ -1333,6 +1344,7 @@ impl Mailbox {
                 SendSearch::Found
             ) {
                 self.outbox.settle(&entry, SendOutcome::Delivered)?;
+                log_queued_send_delivered(&entry, now);
                 continue;
             }
             if entry.past_limits(now) {
@@ -1355,6 +1367,7 @@ impl Mailbox {
                     ..entry
                 };
                 self.outbox.settle(&attempted, SendOutcome::Delivered)?;
+                log_queued_send_delivered(&attempted, now);
             } else {
                 self.outbox.bump(&entry, now)?;
                 stalled.push(entry.envelope.to);
@@ -2632,6 +2645,7 @@ pub fn spawn_inbox_record_poller_with_notices(
             );
             let mut state =
                 ReceiverStateEntry::new(mailbox.self_id().to_string(), Arc::clone(&diagnostics));
+            let retrier = spawn_outbox_retrier(Arc::clone(&mailbox), abort.clone());
             while !abort.is_aborted() {
                 state.set(ReceiverState::Unavailable);
                 if !announced {
@@ -2666,8 +2680,47 @@ pub fn spawn_inbox_record_poller_with_notices(
                 state.set(ReceiverState::Receiving);
                 receive_while_seated(&mailbox, &seat, block_ms, &diagnostics, &abort, &sink);
             }
+            let _ = retrier.join();
         })
         .expect("spawn inbox receiver thread")
+}
+
+/// Retry `mailbox`'s queued sends until `abort`: at once, then every
+/// [`Mailbox::with_outbox_retry_interval`].
+///
+/// On a thread of its own, because nothing a receiver does can be relied on
+/// to come round: a tail waits for as long as its consumer holds a message, a
+/// receiver that has lost its seat waits for its tails, a standby tails
+/// nothing, and a session whose client reads its own offers has no receiver.
+pub fn spawn_outbox_retrier(
+    mailbox: Arc<Mailbox>,
+    abort: crate::HookAbortSignal,
+) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("outbox-retry".into())
+        .spawn(move || {
+            let interval_ms =
+                u64::try_from(mailbox.outbox_retry_interval.as_millis()).unwrap_or(u64::MAX);
+            while !abort.is_aborted() {
+                if let Err(error) = mailbox.retry_outbox(None) {
+                    tracing::warn!(%error, "mailbox retry of queued sends failed");
+                }
+                sleep_unless_aborted(&abort, interval_ms);
+            }
+        })
+        .expect("spawn outbox retry thread")
+}
+
+/// Record that a queued send got through, and how long it waited: a retry that
+/// succeeds is otherwise only known to its sender's next `send`.
+fn log_queued_send_delivered(entry: &crate::send_outbox::QueuedSend, now_secs: u64) {
+    tracing::info!(
+        to = %entry.envelope.to,
+        send_id = entry.send_id(),
+        attempts = entry.attempts,
+        waited_secs = now_secs.saturating_sub(entry.first_attempt_secs),
+        "queued mailbox send delivered"
+    );
 }
 
 /// Discover and tail this agent's conversations for as long as `seat` holds.
@@ -2686,16 +2739,7 @@ fn receive_while_seated(
     let tails_stop = crate::HookAbortSignal::new();
     let mut tailing: std::collections::HashMap<String, std::thread::JoinHandle<()>> =
         std::collections::HashMap::new();
-    let mut outbox_due = std::time::Instant::now();
     while !abort.is_aborted() && seat.is_valid() {
-        // A tail retries the sends queued to its own peer. A send queued to a
-        // peer with no conversation yet has no tail, so it is retried here.
-        if std::time::Instant::now() >= outbox_due {
-            if let Err(error) = mailbox.retry_outbox(None) {
-                tracing::warn!(%error, "mailbox retry of queued sends failed");
-            }
-            outbox_due = std::time::Instant::now() + OUTBOX_RETRY_INTERVAL;
-        }
         match mailbox.list_conversations() {
             Ok(peers) => {
                 diagnostics.succeeded("conversation discovery");
@@ -3050,7 +3094,6 @@ impl ConversationTail {
         // conversation since this one last held it.
         let mut seen = mailbox.load_seen_sends(peer);
         let mut poll_failed = false;
-        let mut outbox_due = std::time::Instant::now();
         while !abort.is_aborted() && reader.is_valid() {
             let (msgs, next) =
                 match mailbox.poll_conversation_records(peer, reader.offset, block_ms) {
@@ -3145,21 +3188,20 @@ impl ConversationTail {
                 sleep_unless_aborted(abort, retry_delay_ms);
                 retry_delay_ms = retry_delay_ms.saturating_mul(2).min(SEAT_RENEW_MS);
             }
-            // Sends to this peer queued during an outage go out once reading
-            // works again, and on an interval while any are queued.
-            if std::mem::take(&mut poll_failed) || std::time::Instant::now() >= outbox_due {
+            // Sends to this peer queued during an outage go out as soon as
+            // reading works again, ahead of the retry thread's next pass.
+            if std::mem::take(&mut poll_failed) {
                 if let Err(error) = mailbox.retry_outbox(Some(peer)) {
                     tracing::warn!(%peer, %error, "mailbox retry of queued sends failed");
                 }
-                outbox_due = std::time::Instant::now() + OUTBOX_RETRY_INTERVAL;
             }
             diagnostics.succeeded(scope);
         }
     }
 }
 
-/// How often a conversation tail retries the sends queued to its peer.
-const OUTBOX_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+/// How often queued sends are retried, unless a mailbox says otherwise.
+pub const OUTBOX_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How many delivered sends a conversation tail remembers.
 const SEEN_SENDS_CAP: usize = 512;

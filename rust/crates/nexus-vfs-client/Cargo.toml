@@ -14,6 +14,7 @@ tokio = { version = "1", features = ["rt", "net", "time"] }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+axum = { workspace = true }
 transport = { workspace = true }
 
 [lints]

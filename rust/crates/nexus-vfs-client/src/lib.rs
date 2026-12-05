@@ -517,7 +517,7 @@ impl NexusVfsClient {
                                             OP_DEADLINE,
                                         ))
                                         .await;
-                                    let _ = resp.send(grpc_result(r, |r| {
+                                    let _ = resp.send(mutation_result(r, |r| {
                                         if r.is_error {
                                             Err(vfs_err(&r.error_payload))
                                         } else {
@@ -837,16 +837,12 @@ impl NexusVfsClient {
     /// is one framed append to `/agents/<recipient>/chat-with-me` (the node
     /// stamps an unforgeable `from` under auth-on).
     pub fn stream_write(&self, path: &str, data: Vec<u8>, auth_token: &str) -> io::Result<u64> {
-        let (resp_tx, resp_rx) = mpsc::sync_channel(1);
-        self.tx
-            .send(VfsOp::StreamWrite {
-                path: path.to_owned(),
-                data,
-                auth_token: auth_token.to_owned(),
-                resp: resp_tx,
-            })
-            .map_err(|_| broken_pipe())?;
-        await_reply(&resp_rx, OP_DEADLINE + HANDOFF_GRACE)
+        self.submit_mutation(|resp| VfsOp::StreamWrite {
+            path: path.to_owned(),
+            data,
+            auth_token: auth_token.to_owned(),
+            resp,
+        })
     }
 
     /// Non-blocking read of a `DT_STREAM` at `offset`. Returns
@@ -956,12 +952,19 @@ impl NexusVfsClient {
     /// Apply a typed Setattr request, including operator-provisioned mounts.
     /// Authorization and backend construction are enforced by the daemon.
     pub fn setattr(&self, request: SetattrRequest) -> io::Result<bool> {
+        self.submit_mutation(|resp| VfsOp::EnsureEntry {
+            request: Box::new(request),
+            resp,
+        })
+    }
+
+    fn submit_mutation<T>(
+        &self,
+        op: impl FnOnce(mpsc::SyncSender<io::Result<T>>) -> VfsOp,
+    ) -> io::Result<T> {
         let (resp, rx) = mpsc::sync_channel(1);
         self.tx
-            .send(VfsOp::EnsureEntry {
-                request: Box::new(request),
-                resp,
-            })
+            .send(op(resp))
             // The worker never took the request, so nothing was sent.
             .map_err(|_| {
                 MutationOutcome::NotCommitted.error(

@@ -164,15 +164,25 @@ async fn separate_http_retry_keeps_only_the_successful_response_snapshot() {
 
 #[tokio::test]
 async fn stream_replay_links_its_attempt_to_the_initial_request_trace() {
+    let incomplete = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 256\r\nConnection: close\r\n\r\n: ping\n\n";
+    check_replay_trace(incomplete.to_owned()).await;
+    for body in [
+        "",
+        ": ping\n\n",
+        "event: ping\ndata: {\"type\":\"ping\"}\n\n",
+    ] {
+        check_replay_trace(http_response("200 OK", "text/event-stream", body)).await;
+    }
+}
+
+async fn check_replay_trace(first_response: String) {
     use telemetry::{MemoryTelemetrySink, SessionTracer, TelemetryEvent};
     let success = http_response(
         "200 OK",
         "text/event-stream",
         &native_event_body(&retry_usage_events()[1..]),
     );
-    let incomplete = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 256\r\nConnection: close\r\n\r\n: ping\n\n";
-    let (addr, hits) =
-        spawn_scripted_server(vec![incomplete.to_owned(), success.clone(), success]).await;
+    let (addr, hits) = spawn_scripted_server(vec![first_response, success.clone(), success]).await;
     let sink = Arc::new(MemoryTelemetrySink::default());
     let client = api::ProviderClient::Anthropic(
         AnthropicClient::new("test-key")

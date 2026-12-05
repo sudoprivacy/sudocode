@@ -1622,21 +1622,19 @@ fn check_liveness_with_provider(
         ResponseKind::NativePartial | ResponseKind::ChatPartial | ResponseKind::ResponsesPartial
     );
     let continues = always_drops || kind.drops_once();
-    let interactive = matches!(
-        kind,
-        ResponseKind::NativeHeartbeat
-            | ResponseKind::ChatHeartbeat
-            | ResponseKind::ChatAnnotations
-            | ResponseKind::ResponsesHeartbeat
-            | ResponseKind::HeartbeatAfterOverload
-            | ResponseKind::NativePartial
-            | ResponseKind::NativeHeartbeatEofAfterOverload
-            | ResponseKind::ChatPartial
-            | ResponseKind::ResponsesPartial
-            | ResponseKind::NativeDropThenContinue
-            | ResponseKind::ChatDropThenContinue
-            | ResponseKind::ResponsesDropThenContinue
-    );
+    let interactive = always_drops
+        || matches!(
+            kind,
+            ResponseKind::NativeHeartbeat
+                | ResponseKind::ChatHeartbeat
+                | ResponseKind::ChatAnnotations
+                | ResponseKind::ResponsesHeartbeat
+                | ResponseKind::HeartbeatAfterOverload
+                | ResponseKind::NativeHeartbeatEofAfterOverload
+                | ResponseKind::NativeDropThenContinue
+                | ResponseKind::ChatDropThenContinue
+                | ResponseKind::ResponsesDropThenContinue
+        );
     let mut args = vec![
         "--permission-mode",
         if is_tool {

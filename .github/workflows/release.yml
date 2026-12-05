@@ -153,6 +153,7 @@ jobs:
         with:
           name: scode-linux-x64
           path: rust/dist/scode-linux-x64.tar.gz
+          retention-days: 14
 
       - name: Upload symbols workflow artifact
         uses: actions/upload-artifact@v4
@@ -160,18 +161,21 @@ jobs:
           name: symbols-scode-linux-x64
           path: rust/dist/symbols-scode-linux-x64.tar.gz
           if-no-files-found: error
+          retention-days: 14
 
       - name: Upload deb workflow artifact
         uses: actions/upload-artifact@v4
         with:
           name: scode-linux-x64-deb
           path: rust/dist/scode_*_amd64.deb
+          retention-days: 14
 
       - name: Upload bundle workflow artifact
         uses: actions/upload-artifact@v4
         with:
           name: scode-linux-x64-bundle
           path: rust/dist/scode-linux-x64-bundle.tar.gz
+          retention-days: 14
 
   build:
     name: build-${{ matrix.name }}
@@ -275,6 +279,7 @@ jobs:
         with:
           name: ${{ matrix.package_dir }}
           path: rust/dist/${{ matrix.archive_name }}
+          retention-days: 14
 
       - name: Upload symbols workflow artifact
         uses: actions/upload-artifact@v4
@@ -282,6 +287,7 @@ jobs:
           name: symbols-${{ matrix.package_dir }}
           path: rust/dist/symbols-${{ matrix.package_dir }}.tar.gz
           if-no-files-found: error
+          retention-days: 14
 
       - name: Upload ARM64 installers
         if: matrix.name == 'linux-arm64'
@@ -292,6 +298,7 @@ jobs:
             rust/dist/scode-linux-arm64-bundle.tar.gz
             rust/dist/scode_*_arm64.deb
           if-no-files-found: error
+          retention-days: 14
 
   publish-release:
     name: publish-release

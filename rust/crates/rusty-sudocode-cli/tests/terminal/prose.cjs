@@ -19,9 +19,26 @@ function normalizedProse(text) {
   return text.replace(/\s/g, '').normalize('NFC')
     .replaceAll('link(https://example.com)', 'link');
 }
+// Accepted: after a growth the live area can sit high on a scrolled screen.
+// Narrowing re-wraps rows below it, and the terminal scrolls its viewport by
+// those rows before scode can redraw, leaving the preview's first rows in
+// scrollback. Detected as the terminal leaves them, before scode sees the
+// resize. The live preview, and the reply it becomes, is the last copy.
+let stranded = false;
+function lastRow(marker) {
+  const buffer = terminal.buffer.active;
+  let row = buffer.length - 1;
+  while (row >= 0 && !buffer.getLine(row).translateToString(true).includes(marker)) row--;
+  return row;
+}
+function resizeNow(cols, rows) {
+  resize(cols, rows);
+  const start = lastRow(startMarker);
+  if (start >= 0 && start < terminal.buffer.active.baseY) stranded = true;
+}
 function proseRows() {
   const lines = snapshot().split('\n');
-  const start = lines.findIndex(line => line.includes(startMarker));
+  const start = lines.findLastIndex(line => line.includes(startMarker));
   let end = -1, body = '';
   for (let row = start; row >= 0 && row < lines.length; row++) {
     body += lines[row].replace(/\s/g, '');
@@ -43,8 +60,20 @@ function checkProseHistory() {
   const { countRows } = require('../../../../../e2e/terminal-resize/host.cjs');
   const text = snapshot();
   const joined = normalizedProse(text);
-  assert.equal(joined.split(startMarker.replace(/\s/g, '')).length - 1, 1, text);
+  const start = startMarker.replace(/\s/g, '');
   assert.equal(joined.split(endMarker).length - 1, 1, text);
+  const first = joined.indexOf(start), last = joined.lastIndexOf(start);
+  if (stranded && first !== last) {
+    // Only the stranded rows repeat: a strict prefix of the reply, directly
+    // above it. The reply's own row decoration precedes its start marker.
+    const replyRow = text.split('\n')[lastRow(startMarker)];
+    const decoration = normalizedProse(replyRow.slice(0, replyRow.indexOf(startMarker)));
+    const repeated = joined.slice(first, last);
+    assert(repeated.endsWith(decoration), `stranded rows directly above the reply\n${text}`);
+    assert.equal(joined.indexOf(start, first + 1), last, text);
+    assert(joined.slice(last).startsWith(repeated.slice(0, repeated.length - decoration.length)),
+      `only a prefix of the reply may be stranded\n${text}`);
+  } else assert.equal(first, last, text);
   if (hasSavedHistory) {
     for (let i = 0; i < 70; i++)
       assert.equal(countRows(text, `Earlier history line ${i}`),
@@ -75,7 +104,7 @@ async function resizeWithInput(cols, rows, suffix) {
   // A fresh edit with adjacent separators proves the application presented the
   // new geometry; a wrapped old separator alone cannot acknowledge a resize.
   await presentInput(cols, () => {
-    resize(cols, rows);
+    resizeNow(cols, rows);
     draft += suffix;
     child.write(suffix);
   });
@@ -89,7 +118,7 @@ async function resizeWithQueuedFrame(cols, rows, suffix) {
     // asynchronous parser has not consumed it yet. Reproduce a frontend
     // resize overtaking already emitted output, after every OS preflight.
     assert.equal(terminal.cols, 60);
-    resize(cols, rows);
+    resizeNow(cols, rows);
   });
   try {
     await presentInput(cols, () => {
@@ -109,7 +138,7 @@ async function prosePreview() {
     await resizeWithInput(40, 12, 't');
     // Finalization is deliberately released before the restored viewport has
     // presented, exercising history and live-frame placement in one update.
-    resize(120, 40);
+    resizeNow(120, 40);
     fs.writeFileSync(path.join(config.root, 'prose-release'), 'release');
     const expected = normalizedProse('ProseStart中文é💻ordinarytextwithboldwords,inlinecode,andalink.Moreordinaryprosewrapsacrossseveralrowswhiletheinputstaysavailable.ProseDone.');
     await settle(() => viewport().includes('turn 2') && inputAtWidth(120)

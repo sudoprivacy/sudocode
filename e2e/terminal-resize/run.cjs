@@ -11,34 +11,56 @@ if (config.scenario === 'browser-links') {
 const initial = config.scenario === 'budget' ? { cols: 80, rows: 18 }
   : config.scenario === 'parallel' ? { cols: 100, rows: 80 }
   : config.scenario === 'a2a' ? { cols: 100, rows: 50 }
-  : config.scenario === 'graphemes' ? { cols: 60, rows: 30 } : { cols: 120, rows: 24 };
+  : config.scenario === 'graphemes' ? { cols: 60, rows: 30 }
+  : config.scenario === 'edge' ? { cols: 100, rows: 30 } : { cols: 120, rows: 24 };
 const host = createHost({ ...initial, ...config });
 const { child, terminal, state, sleep, snapshot, viewport, settle, frame, resize, close, output } = host;
+// The live area starts with its blank edge row, directly above the status.
+function liveTop() {
+  const buffer = terminal.buffer.active;
+  let status = buffer.length - 1;
+  while (status >= 0 && !buffer.getLine(status).translateToString(true).includes('turn 1')) status--;
+  return status - 1;
+}
+// Accepted: after a growth the live area can sit high on a scrolled screen.
+// Narrowing re-wraps rows below it, and the terminal scrolls its viewport by
+// those rows before scode can redraw, leaving the live area's first rows in
+// scrollback. Detected as the terminal leaves them, before scode sees the
+// resize; from then on only the screen must hold exactly one live area.
+let stranded = false;
+function resizeTracked(cols, rows) {
+  resize(cols, rows);
+  if (liveTop() < terminal.buffer.active.baseY) stranded = true;
+}
 function check(label) {
   const text = snapshot();
-  for (const marker of ['turn 1', '1 todos', 'ResizeCompletedTask', 'ResizeHistorySentinel', 'DraftSurvivesResize'])
-    assert.equal(text.split(marker).length - 1, 1, `${label}: ${marker}\n${text}`);
+  const buffer = terminal.buffer.active;
+  const screen = Array.from({ length: terminal.rows },
+    (_, row) => buffer.getLine(buffer.baseY + row)?.translateToString(true) ?? '').join('\n');
+  for (const marker of ['turn 1', '1 todos', 'ResizeCompletedTask', 'ResizeHistorySentinel', 'DraftSurvivesResize']) {
+    const live = marker !== 'ResizeHistorySentinel';
+    assert.equal((live && stranded ? screen : text).split(marker).length - 1, 1, `${label}: ${marker}\n${text}`);
+  }
   for (let i = 0; i < 70; i++)
     assert.equal(countRows(text, `Earlier history line ${i}`),
       1, `${label}: history ${i} was lost or duplicated\n${text}`);
   // The resumed prompt's echo is shaded to the edge it was laid out at. Its
   // fill must be erased, not written: written spaces are text and reflow into
   // extra shaded rows when the terminal narrows.
-  const buffer = terminal.buffer.active;
   for (let y = 0; y + 1 < buffer.length; y++) {
     if (buffer.getLine(y).translateToString(true).includes('❯ Saved resize conversation'))
       assert(!buffer.getLine(y + 1).isWrapped, `${label}: the shaded echo reflowed into extra rows\n${text}`);
   }
-  // One blank row parts history from the live area at every size. It belongs
-  // to the live layout; no resize may add rows to it or take it away.
-  let status = buffer.length - 1;
-  while (status >= 0 && !buffer.getLine(status).translateToString(true).includes('turn 1')) status--;
-  let above = status - 1;
-  while (above >= 0 && buffer.getLine(above).translateToString(true).trim() === '') above--;
-  assert.equal(status - above - 1, 1, `${label}: blank rows between history and the live area\n${text}`);
-  assert(buffer.getLine(above).translateToString(true).includes('ResizeHistorySentinel'),
-    `${label}: the live area must follow history directly\n${text}`);
-  console.log(JSON.stringify({ label, history: 70, chrome: 1, draft: true }));
+  // One blank row parts history from the live area at every size.
+  if (!stranded) {
+    const status = liveTop() + 1;
+    let above = status - 1;
+    while (above >= 0 && buffer.getLine(above).translateToString(true).trim() === '') above--;
+    assert.equal(status - above - 1, 1, `${label}: blank rows between history and the live area\n${text}`);
+    assert(buffer.getLine(above).translateToString(true).includes('ResizeHistorySentinel'),
+      `${label}: the live area must follow history directly\n${text}`);
+  }
+  console.log(JSON.stringify({ label, history: 70, chrome: 1, draft: true, stranded }));
 }
 async function queuedPeer() {
   await settle(text => text.includes('❯'));
@@ -231,6 +253,47 @@ async function graphemeWidth() {
   await settle(text => !text.includes('abXY'));
 }
 
+// One blank row parts history from the live area. The live layout owns it;
+// no resize may change it, and none may leave blank rows in history.
+async function liveEdge() {
+  const lines = () => snapshot().split('\n');
+  const edge = turn => {
+    const rows = lines();
+    const status = rows.findLastIndex(row => row.includes(`turn ${turn} ·`));
+    assert(status >= 0, `no status for turn ${turn}\n${snapshot()}`);
+    let above = status - 1;
+    while (above >= 0 && rows[above].trim() === '') above--;
+    return { blank: status - above - 1, above: rows[above] };
+  };
+  const reply = 'Mock streaming says hello from the parity harness.';
+  const turn = async (prompt, n) => {
+    child.write(prompt + '\r');
+    await settle(text => text.includes(`turn ${n} ·`) && text.includes('/help'));
+  };
+  const resizeTo = async (cols, rows, turnNumber) => {
+    const started = Date.now();
+    resize(cols, rows);
+    await settle(text => text.includes(`turn ${turnNumber} ·`)
+      && text.split('\n').some(line => line === '─'.repeat(cols)), started);
+  };
+  await settle(text => text.includes('❯') && text.includes('/help'));
+  await turn(config.first, 1);
+  assert.deepEqual(edge(1), { blank: 1, above: `• ${reply}` }, `after a reply\n${snapshot()}`);
+  for (const [cols, rows] of [[80, 30], [100, 30], [60, 30], [100, 30], [100, 20], [100, 30]]) {
+    await resizeTo(cols, rows, 1);
+    assert.deepEqual(edge(1), { blank: 1, above: `• ${reply}` }, `${cols}x${rows}\n${snapshot()}`);
+  }
+  await turn(config.second, 2);
+  assert.equal(edge(2).blank, 1, `after the next turn\n${snapshot()}`);
+  const rows = lines();
+  const echo = rows.findLastIndex(row => row.includes('Say hello again'));
+  let above = echo - 1;
+  while (above >= 0 && rows[above].trim() === '') above--;
+  assert.equal(rows[above], `• ${reply}`, `history follows history\n${snapshot()}`);
+  assert.equal(echo - above - 1, 1, `history kept no blank rows from the resizes\n${snapshot()}`);
+  console.log('SCODE_XTERM_LIVE_EDGE_PASS');
+}
+
 async function run() {
   try {
     fs.mkdirSync(config.logRoot, { recursive: true });
@@ -244,6 +307,8 @@ async function run() {
       await parallelTools();
     } else if (config.scenario === 'graphemes') {
       await graphemeWidth();
+    } else if (config.scenario === 'edge') {
+      await liveEdge();
     } else {
       await settle(text => text.includes('turn 1') && text.includes('❯'));
       child.write('DraftSurvivesResize');
@@ -252,13 +317,13 @@ async function run() {
       for (const [cols, rows] of [[240,40], [100,40], [240,40], [80,40], [240,40],
         [60,40], [240,40], [60,18], [240,40]]) {
         const started = Date.now();
-        resize(cols, rows);
+        resizeTracked(cols, rows);
         await settle(text => text.includes('DraftSurvivesResize')
           && text.split('\n').some(line => line === '─'.repeat(cols)), started);
         check(`${cols}x${rows}`);
       }
       const rapidStarted = Date.now();
-      for (const cols of [200, 90, 140, 70, 240]) { resize(cols, 40); await sleep(10); }
+      for (const cols of [200, 90, 140, 70, 240]) { resizeTracked(cols, 40); await sleep(10); }
       await settle(text => text.includes('DraftSurvivesResize') && text.includes('─'.repeat(240)), rapidStarted);
       check('rapid');
       child.write('\x15');

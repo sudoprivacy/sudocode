@@ -80,6 +80,10 @@ fn check_mailbox_operations(endpoint: &str) {
     );
     check(fs.read(path, "").unwrap_err(), BEHIND);
     check(fs.write(path, b"message".to_vec(), "").unwrap_err(), BEHIND);
+    check(
+        fs.stream_write(path, b"frame".to_vec(), "").unwrap_err(),
+        BEHIND,
+    );
     check(fs.ensure_dir("/shared/new-dir", "").unwrap_err(), COMMITTED);
 }
 
@@ -93,14 +97,21 @@ fn mailbox_setup_observes_the_replica_receipt_through_the_vfs_client() {
             MountOptions::new(&setup, "memory").with_metastore(Arc::new(DelayedReplica)),
         )
         .unwrap();
-    let routes = build_vfs_routes(
+    with_server(routes(kernel), check_mailbox_operations);
+}
+
+fn routes(kernel: Arc<Kernel>) -> tonic::service::Routes {
+    build_vfs_routes(
         kernel,
         Arc::new(Agent),
         Arc::default(),
         DataPlaneReady::open(),
         contracts::constants::MAX_GRPC_MESSAGE_BYTES,
         "test",
-    );
+    )
+}
+
+fn with_server(routes: tonic::service::Routes, check: impl FnOnce(&str) + Send + 'static) {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -118,10 +129,67 @@ fn mailbox_setup_observes_the_replica_receipt_through_the_vfs_client() {
                         let _ = done.await;
                     }),
             );
-            let client =
-                tokio::task::spawn_blocking(move || check_mailbox_operations(&endpoint)).await;
+            let client = tokio::task::spawn_blocking(move || check(&endpoint)).await;
             let _ = stop.send(());
             server.await.unwrap().unwrap();
             client.unwrap();
         });
+}
+
+#[test]
+fn a_lost_stream_append_reply_preserves_uncertainty_and_the_replica_receipt() {
+    use axum::{
+        extract::Request,
+        middleware::{self, Next},
+        response::Response,
+    };
+    use contracts::metadata_visibility::GRPC_TRAILER;
+    use tonic::metadata::MetadataValue;
+
+    // The real service appends the frame first. Replace only the reply so the
+    // client has the same evidence as a sender whose delivery is unresolved.
+    async fn lose_append_reply(request: Request, next: Next) -> Response {
+        let append = request.uri().path().ends_with("/StreamWriteNowait");
+        let reply = next.run(request).await;
+        if append {
+            let mut status = tonic::Status::unavailable("reply lost after append");
+            let encoded = serde_json::to_vec(&BEHIND.wire_data()).unwrap();
+            status
+                .metadata_mut()
+                .insert_bin(GRPC_TRAILER, MetadataValue::from_bytes(&encoded));
+            return status.into_http();
+        }
+        reply
+    }
+
+    let kernel = Arc::new(Kernel::new());
+    let setup = OperationContext::new("setup", "root", true, None, true);
+    kernel
+        .mount(
+            "/shared",
+            MountOptions::new(&setup, "memory").with_metastore(Arc::new(
+                kernel::meta_store::LocalMetaStore::in_memory().unwrap(),
+            )),
+        )
+        .unwrap();
+    let routes = routes(kernel)
+        .into_axum_router()
+        .layer(middleware::from_fn(lose_append_reply));
+    with_server(routes.into(), |endpoint| {
+        let client = NexusVfsClient::connect(endpoint).unwrap();
+        let path = "/shared/transcript";
+        let frame = b"original message ID and payload";
+        client.ensure_stream(path, "", 65_536, "").unwrap();
+        let error = client.stream_write(path, frame.to_vec(), "").unwrap_err();
+        let read = client.stream_read_at(path, 0, false, 0, "").unwrap();
+        assert_eq!(read.data, frame);
+        assert!(
+            client
+                .stream_read_at(path, read.next_offset, false, 0, "")
+                .unwrap()
+                .eof
+        );
+        assert_eq!(metadata_visibility(&error), Some(BEHIND));
+        assert_eq!(MutationOutcome::of(&error), Some(MutationOutcome::Unknown));
+    });
 }

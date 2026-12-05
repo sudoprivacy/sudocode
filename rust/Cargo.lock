@@ -3055,6 +3055,7 @@ dependencies = [
 name = "nexus-vfs-client"
 version = "0.2.45"
 dependencies = [
+ "axum",
  "contracts",
  "kernel",
  "lib",

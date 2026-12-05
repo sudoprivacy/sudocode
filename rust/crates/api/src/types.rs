@@ -534,6 +534,13 @@ pub struct MessageStopEvent {}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StreamEvent {
+    /// Optional gateway activity before the first model event.
+    #[serde(skip)]
+    HistoryMigration {
+        completed: u32,
+        total: u32,
+        restored: bool,
+    },
     MessageStart(MessageStartEvent),
     MessageDelta(MessageDeltaEvent),
     ContentBlockStart(ContentBlockStartEvent),

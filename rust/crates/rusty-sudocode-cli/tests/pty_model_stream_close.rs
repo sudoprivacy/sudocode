@@ -1586,7 +1586,8 @@ fn hold_stream_open(
         }
         if matches!(kind, ResponseKind::NativeHeartbeat) {
             // Progress is only meaningful after this HTTP attempt has accepted a message.
-            let notice = json!({"type":"ping", "sudoapi_sdk_progress": started.elapsed().as_millis() + 1});
+            let notice =
+                json!({"type":"ping", "sudoapi_sdk_progress": started.elapsed().as_millis() + 1});
             if write!(socket, "event: ping\ndata: {notice}\n\n").is_err() {
                 break;
             }

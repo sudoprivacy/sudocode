@@ -48,6 +48,7 @@ enum ResponseKind {
     HeartbeatAfterOverload,
     NativeHeartbeatEofAfterOverload,
     ToolThenHeartbeat,
+    ToolThenSlowStart,
     ToolThenEmptyThenComplete,
     NativePartial,
     ChatPartial,
@@ -1498,7 +1499,9 @@ fn liveness_response(
     }
     let tool_turn = matches!(
         kind,
-        ResponseKind::ToolThenHeartbeat | ResponseKind::ToolThenEmptyThenComplete
+        ResponseKind::ToolThenHeartbeat
+            | ResponseKind::ToolThenSlowStart
+            | ResponseKind::ToolThenEmptyThenComplete
     ) && index == 0;
     // These drop mid-response on the first request only; later requests are
     // the continuation and complete with different text.
@@ -1554,6 +1557,9 @@ fn liveness_response(
         body.len()
     };
     if write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n").is_err() { return true; }
+    if matches!(kind, ResponseKind::ToolThenSlowStart) && index == 1 {
+        thread::sleep(Duration::from_secs(12));
+    }
     if !heartbeat {
         let _ = socket.write_all(prefix.as_bytes());
         for delta in &deltas {
@@ -1657,6 +1663,7 @@ fn check_liveness_with_provider(
     let is_tool = matches!(
         kind,
         ResponseKind::ToolThenHeartbeat
+            | ResponseKind::ToolThenSlowStart
             | ResponseKind::ToolThenEmptyThenComplete
             | ResponseKind::ToolThenDrop
     );
@@ -1883,6 +1890,11 @@ fn active_provider_events_outlive_the_idle_timeout() {
 #[test]
 fn deferred_output_progress_keeps_one_request_alive_until_content_arrives() {
     check_liveness(ResponseKind::NativeDeferredOutput, "2", 1, true);
+}
+
+#[test]
+fn post_tool_continuation_uses_the_configured_stream_deadline() {
+    check_liveness(ResponseKind::ToolThenSlowStart, "30", 2, true);
 }
 
 #[test]
@@ -2613,6 +2625,7 @@ impl ResponseKind {
                 | ResponseKind::HeartbeatAfterOverload
                 | ResponseKind::NativeHeartbeatEofAfterOverload
                 | ResponseKind::ToolThenHeartbeat
+                | ResponseKind::ToolThenSlowStart
                 | ResponseKind::ToolThenEmptyThenComplete
                 | ResponseKind::NativePartial
                 | ResponseKind::ChatPartial

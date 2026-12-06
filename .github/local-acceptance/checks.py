@@ -1290,7 +1290,7 @@ def native_guard_files():
         ".github/workflows/release.yml": "cab35f221abe2bee92c9f05830005b48dea27121b98baf7f86436f90769ac127",
         "e2e/local-acceptance/release_artifact_acceptance.py": "88aec2bbaaf500d3acdbbd5a6edd28d85ad55a689e66dd1b9646831199b9d4dc",
         "rust/crates/rusty-sudocode-cli/build.rs": "d748605e29bf869ca9f09ecdc66a8913c243b4266b7ebfd4e6b2cf0ba28e2071",
-        ".github/scripts/ci_input_scope.py": "ea4f3ef26987f18b2e4052d4334c66ab42672196aceb09db8a607e13d039b44a",
+        ".github/scripts/ci_input_scope.py": "b5cd046e04f54c4c6f592a49d040fc90c2827303ef40964f787dd652b4f3d14c",
         ".github/workflows/rust-ci.yml": "80166c0219f6157d908643b3c431e432e18f7f7fc19e982782f573b977c5512d",
         "e2e/terminal-resize/setup_windows.py": "f10420a57c46d3c673c8120316a5a5dc4cc1a234cbbac94c96831fb85ee4bf4e",
         ".github/actions/vfs-search-cache/functional.toml": "b18466ab7343e44325977e3eb4cf49e8abb744a758aadd9bd1c91519ad871f42",
@@ -1306,7 +1306,7 @@ def native_guard_files():
         ".github/local-acceptance/parallel_guard.py": "c13f6bcd37333d6f09fe7076530764b5aa668e2ef95bc26fb26fd5adab32c1b2",
         ".github/local-acceptance/nextest_guard.py": "27a0b28c7e09a465f068d1e816fc5cbb5c9f8c9f915dd9065053cf64bdc72c61",
         ".github/local-acceptance/publish.py": "06c651969ec60373c026d82cc44d648964762b33a0f190bf93ebfe59ab8ca92f",
-        ".github/scripts/local_acceptance.py": "76de867ec676fbdf676f03fec6f77fdb35364c18cec5f789a286703d6423cf79",
+        ".github/scripts/local_acceptance.py": "46c8d14fcdc4f180d4cd7517055f1c9fac5d9095a09ca3395c8cfe739734caa3",
         ".github/scripts/vfs_search_publication.py": "70d4c329078b83d56d54fd16db25971c71f58f04774c2dccede882601f705c94",
         ".github/scripts/vfs_search_cache.py": "e7c69ed5afd1462892ba3f5472a480ca0d8917c94edfe0fe73a632aedff9aab5",
         ".github/workflows/ci-dependency-cache.yml": "5eaa704184461bbdc67a47bb43d24c457ce5d447019cb9d1bdefe24e0197799e",
@@ -1393,7 +1393,7 @@ def stage_profile_executor(root, policy_ref, name, policy_root):
     helper = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(helper)
     helper.ROOT = root
-    expected = {'native-release': 'e90ec06c9399d80f2e12b1eca8c06bd46ba8169401f5dcd3b9a3c493d22b9a1c', 'native-context': '2d23cbb5403b5f150f994cee1df36a4897ea4a58d5176bb518beae7196f9077e', 'native-services': '8c5889626bd07542997bd5723ebe45adb2c13eaddd6f722a1b16871216e8394c'}
+    expected = {'native-release': '525b5f6bd41e19fe0216793fc4df9c7310b99596bfec81b7db65b9fdf6044952', 'native-context': '8f2803f9496097d9e2d4cdbe781e29cb47abbd0d9304e9221686684aee4d6f19', 'native-services': '15513c1b9601646f2d7538336b0c28e9dc7d33a73daeeeb798be4a274b23c05f'}
     observed = helper.reachable_profile_commands_hashes(policy_ref, list(expected))
     for name, digest in expected.items():
         if observed[name] != digest:

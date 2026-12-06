@@ -12,6 +12,23 @@ pub fn metadata_visibility(error: &io::Error) -> Option<MetadataVisibility> {
     error.get_ref()?.downcast_ref::<VfsFailure>()?.visibility
 }
 
+/// An error that carries `receipt` — what [`metadata_visibility`] reads back.
+#[must_use]
+pub fn visibility_error(
+    receipt: MetadataVisibility,
+    kind: io::ErrorKind,
+    message: impl Into<String>,
+) -> io::Error {
+    io::Error::new(
+        kind,
+        VfsFailure {
+            outcome: None,
+            visibility: Some(receipt),
+            message: message.into(),
+        },
+    )
+}
+
 /// What a failed mutation left behind, when that is known.
 ///
 /// A replicated write has three outcomes, not two: applied, refused with nothing
@@ -36,6 +53,21 @@ impl MutationOutcome {
             .get_ref()?
             .downcast_ref::<VfsFailure>()
             .and_then(|failure| failure.outcome)
+    }
+
+    /// `error` as the failure of a mutation left with this outcome, keeping its
+    /// kind, text and receipt. For a caller that knows what the transport cannot:
+    /// one that failed before it sent the mutation knows nothing was applied.
+    #[must_use]
+    pub fn attach(self, error: &io::Error) -> io::Error {
+        io::Error::new(
+            error.kind(),
+            VfsFailure {
+                outcome: Some(self),
+                visibility: metadata_visibility(error),
+                message: error.to_string(),
+            },
+        )
     }
 
     /// An error that carries this outcome — what [`Self::of`] reads back.

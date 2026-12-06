@@ -446,6 +446,9 @@ pub struct Session {
     pending_tool_repairs: usize,
     persistence: Option<SessionPersistence>,
     restored_history_head: Option<String>,
+    /// Digest of the history as replayed from `restored_history_head`; see
+    /// [`Session::ensure_context_persisted`].
+    restored_digest: Option<[u8; 32]>,
     view_revision: u64,
 }
 
@@ -548,6 +551,7 @@ impl Session {
             pending_tool_repairs: 0,
             persistence: None,
             restored_history_head: None,
+            restored_digest: None,
             view_revision: 0,
         }
     }
@@ -1316,8 +1320,17 @@ impl Session {
         }
         let bytes = fs.read_snapshot(&path.to_string_lossy())?;
         let contents = crate::session_history::decode(&bytes)?;
-        let session =
+        let mut session =
             Self::from_persisted_contents(contents)?.with_persistence_path(path.to_path_buf());
+        if session.restored_history_head.is_some()
+            && session.pending_tool_repairs == 0
+            && session
+                .messages
+                .iter()
+                .all(|message| message.history.is_some())
+        {
+            session.restored_digest = Some(session.history_digest()?);
+        }
         Ok(session)
     }
 
@@ -1421,6 +1434,19 @@ impl Session {
         Ok(format!("{}\n", JsonValue::Object(checkpoint).render()))
     }
 
+    /// What a checkpoint of this history would record: metadata, view
+    /// revision and every message.
+    fn history_digest(&self) -> Result<[u8; 32], SessionError> {
+        let mut hash = Sha256::new();
+        hash.update(self.context_metadata()?.render().as_bytes());
+        hash.update(self.view_revision.to_le_bytes());
+        for message in &self.messages {
+            hash.update(message.to_json().render().as_bytes());
+            hash.update([0]);
+        }
+        Ok(hash.finalize().into())
+    }
+
     fn ensure_context_persisted(&self) -> Result<(), SessionError> {
         let Some(persistence) = &self.persistence else {
             return Ok(());
@@ -1431,6 +1457,14 @@ impl Session {
             .map_err(|_| SessionError::Format("checkpoint receipt poisoned".into()))?
             .is_some();
         if initialized {
+            return Ok(());
+        }
+        // A session replayed unchanged from its transcript is already durable
+        // at the head it was loaded from. Re-writing it here appended a full
+        // snapshot on every load, and failed loads are retried: one session
+        // reached 12,246 identical 73 KB checkpoints. Later saves keep their
+        // normal caches; only this redundant initial write is skipped.
+        if self.restored_digest.is_some() && self.restored_digest == Some(self.history_digest()?) {
             return Ok(());
         }
         let writer = self.writer_for(&persistence.path)?;
@@ -1673,6 +1707,7 @@ impl Session {
             pending_tool_repairs: 0,
             persistence: None,
             restored_history_head: None,
+            restored_digest: None,
             view_revision: 0,
         };
         crate::session_history::rebase(&mut fork.messages);
@@ -1818,6 +1853,7 @@ impl Session {
             pending_tool_repairs: 0,
             persistence: None,
             restored_history_head: None,
+            restored_digest: None,
             view_revision: 0,
         })
     }
@@ -2026,6 +2062,7 @@ impl Session {
             pending_tool_repairs: 0,
             persistence: None,
             restored_history_head: None,
+            restored_digest: None,
             view_revision: 0,
         })
     }
@@ -3513,6 +3550,32 @@ mod tests {
             Some(43_700)
         );
         assert_eq!(restored.session_id, session.session_id);
+    }
+
+    #[test]
+    fn loading_an_unchanged_session_does_not_rewrite_its_context() {
+        let path = temp_session_path("reload-context");
+        let mut session = Session::new().with_persistence_path(path.clone());
+        session.push_user_text("hello").expect("user append");
+        session.save_to_path(&path).expect("session should save");
+        session.close_persistence();
+        let before = fs::read_to_string(&path).expect("transcript readable");
+
+        // Opening a completion journal persists the context before any change;
+        // each retried load used to append another full checkpoint.
+        for _ in 0..3 {
+            let restored = Session::load_from_path(&path).expect("session should load");
+            restored
+                .ensure_context_persisted()
+                .expect("context persisted");
+            restored.close_persistence();
+        }
+
+        assert_eq!(
+            fs::read_to_string(&path).expect("transcript readable"),
+            before
+        );
+        fs::remove_file(&path).expect("temp file should be removable");
     }
 
     #[test]

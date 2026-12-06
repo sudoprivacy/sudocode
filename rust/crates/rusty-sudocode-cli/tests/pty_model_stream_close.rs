@@ -1,5 +1,7 @@
 //! Exercise real CLI failures from interrupted, empty, refused or rejected requests.
 mod common;
+#[path = "support/request_evidence.rs"]
+mod request_evidence;
 
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -43,6 +45,7 @@ enum ResponseKind {
     ResponsesHeartbeat,
     AlwaysHeartbeat,
     HeartbeatAfterOverload,
+    NativeHeartbeatEofAfterOverload,
     ToolThenHeartbeat,
     ToolThenEmptyThenComplete,
     NativePartial,
@@ -412,7 +415,10 @@ fn raw_stream_capture_preserves_signed_content_through_resume() {
     let provider = StreamProvider::new(ResponseKind::SignedCapture);
     configure_peer(&env, &provider, ResponseKind::SignedCapture);
     let log = env.workspace_root().join("capture-events.jsonl");
-    let variables = [("SCODE_LOG_PATH", log.to_str().unwrap())];
+    let variables = [
+        ("SCODE_LOG_BODIES", "1"),
+        ("SCODE_LOG_PATH", log.to_str().unwrap()),
+    ];
     let mut cli = env.spawn_with_env(&["--print", "Report the stream result"], &variables);
     assert_eq!(cli.expect_eof().unwrap(), 0);
     let screen = common::expect_screen(
@@ -1178,6 +1184,7 @@ fn check_response(kind: ResponseKind) {
     let mut cli = env.spawn_with_env(
         &args,
         &[
+            ("SCODE_LOG_BODIES", "1"),
             ("SCODE_LOG_PATH", log_path.to_str().unwrap()),
             ("SUDOCODE_API_READ_TIMEOUT", "2"),
         ],
@@ -1455,9 +1462,18 @@ fn liveness_response(
         // then a final answer, after the first request's real tool execution.
         return false;
     }
-    if matches!(kind, ResponseKind::HeartbeatAfterOverload) && index == 0 {
+    if matches!(
+        kind,
+        ResponseKind::HeartbeatAfterOverload | ResponseKind::NativeHeartbeatEofAfterOverload
+    ) && index == 0
+    {
         let body = r#"{"error":{"type":"overloaded_error","message":"temporarily overloaded"}}"#;
         let _ = write!(socket, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        return true;
+    }
+    if matches!(kind, ResponseKind::NativeHeartbeatEofAfterOverload) && index == 1 {
+        let body = ": heartbeat\n\n";
+        let _ = write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
         return true;
     }
     let tool_turn = matches!(
@@ -1606,20 +1622,19 @@ fn check_liveness_with_provider(
         ResponseKind::NativePartial | ResponseKind::ChatPartial | ResponseKind::ResponsesPartial
     );
     let continues = always_drops || kind.drops_once();
-    let interactive = matches!(
-        kind,
-        ResponseKind::NativeHeartbeat
-            | ResponseKind::ChatHeartbeat
-            | ResponseKind::ChatAnnotations
-            | ResponseKind::ResponsesHeartbeat
-            | ResponseKind::HeartbeatAfterOverload
-            | ResponseKind::NativePartial
-            | ResponseKind::ChatPartial
-            | ResponseKind::ResponsesPartial
-            | ResponseKind::NativeDropThenContinue
-            | ResponseKind::ChatDropThenContinue
-            | ResponseKind::ResponsesDropThenContinue
-    );
+    let interactive = always_drops
+        || matches!(
+            kind,
+            ResponseKind::NativeHeartbeat
+                | ResponseKind::ChatHeartbeat
+                | ResponseKind::ChatAnnotations
+                | ResponseKind::ResponsesHeartbeat
+                | ResponseKind::HeartbeatAfterOverload
+                | ResponseKind::NativeHeartbeatEofAfterOverload
+                | ResponseKind::NativeDropThenContinue
+                | ResponseKind::ChatDropThenContinue
+                | ResponseKind::ResponsesDropThenContinue
+        );
     let mut args = vec![
         "--permission-mode",
         if is_tool {
@@ -1636,6 +1651,7 @@ fn check_liveness_with_provider(
         &args,
         &[
             ("SUDOCODE_API_READ_TIMEOUT", read_timeout),
+            ("SCODE_LOG_BODIES", "1"),
             ("SCODE_LOG_PATH", log.to_str().unwrap()),
         ],
     );
@@ -1834,6 +1850,7 @@ fn empty_tool_continuation_reuses_history_and_finalizes_without_reexecuting_tool
 #[test]
 fn http_retries_and_stream_replay_share_one_attempt_sequence() {
     check_liveness(ResponseKind::HeartbeatAfterOverload, "2", 3, true);
+    check_liveness(ResponseKind::NativeHeartbeatEofAfterOverload, "2", 3, true);
 }
 
 #[test]
@@ -2500,6 +2517,7 @@ impl ResponseKind {
                 | ResponseKind::ResponsesHeartbeat
                 | ResponseKind::AlwaysHeartbeat
                 | ResponseKind::HeartbeatAfterOverload
+                | ResponseKind::NativeHeartbeatEofAfterOverload
                 | ResponseKind::ToolThenHeartbeat
                 | ResponseKind::ToolThenEmptyThenComplete
                 | ResponseKind::NativePartial
@@ -2702,6 +2720,12 @@ impl ResponseCheck<'_> {
                 bodies[first..].iter().all(|body| body == &bodies[first]),
                 "safe replay must preserve the request bytes"
             );
+            if matches!(kind, ResponseKind::NativeHeartbeat) {
+                assert_eq!(
+                    request_evidence::accepted_requests(self.log_path, &["/messages"]),
+                    bodies
+                );
+            }
         }
     }
     fn assert_liveness_completion(
@@ -2747,19 +2771,33 @@ impl ResponseCheck<'_> {
                 "partial output is not repeated: {screen}"
             );
         }
-        if matches!(kind, ResponseKind::HeartbeatAfterOverload) {
+        if matches!(
+            kind,
+            ResponseKind::HeartbeatAfterOverload | ResponseKind::NativeHeartbeatEofAfterOverload
+        ) {
             assert!(
                 common::screen_contains(screen, "retry 2/8"),
                 "one shared retry sequence: {screen}"
             );
-            let attempts: Vec<_> = std::fs::read_to_string(log_path)
+            let events: Vec<_> = std::fs::read_to_string(log_path)
                 .unwrap()
                 .lines()
                 .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .collect();
+            let attempts: Vec<_> = events
+                .iter()
                 .filter(|event| event["event"] == "request_started")
                 .map(|event| event["attributes"]["attempt"].as_u64().unwrap())
                 .collect();
             assert_eq!(attempts, [1, 2, 3]);
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event["event"] == "request_debug"
+                        && event["attributes"]["body"].is_object())
+                    .count(),
+                1
+            );
         }
     }
 }

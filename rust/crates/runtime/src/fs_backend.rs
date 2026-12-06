@@ -19,7 +19,7 @@ use kernel::kernel::conditional_content::{
 };
 use kernel::kernel::convenience::KernelConvenience;
 use kernel::kernel::syscall::ReaddirOpts;
-use kernel::kernel::{Kernel, KernelError, OperationContext};
+use kernel::kernel::{Kernel, KernelError, OperationContext, StatResult};
 use kernel::meta_store::{DT_LINK, DT_STREAM};
 use kernel::Permission;
 
@@ -1181,6 +1181,13 @@ pub struct KernelFsBackend<K: KernelConvenience> {
 /// Host operations needed by the in-process filesystem adapter.
 /// Implementations retain the caller's full identity and delegate to the kernel.
 pub trait KernelFsAccess {
+    /// List direct children under the caller's zone, preserving directory errors.
+    fn list_directory(
+        &self,
+        path: &str,
+        ctx: &OperationContext,
+    ) -> Result<Vec<(String, u8)>, KernelError>;
+
     fn read_versioned_content(
         &self,
         path: &str,
@@ -1220,6 +1227,14 @@ pub trait KernelFsAccess {
 }
 
 impl KernelFsAccess for Kernel {
+    fn list_directory(
+        &self,
+        path: &str,
+        ctx: &OperationContext,
+    ) -> Result<Vec<(String, u8)>, KernelError> {
+        self.sys_readdir_checked(path, &ctx.zone_id, false, ReaddirOpts::default())
+    }
+
     fn read_versioned_content(
         &self,
         path: &str,
@@ -1473,6 +1488,12 @@ impl<K: KernelConvenience + KernelFsAccess> KernelFsBackend<K> {
     fn authorize(&self, path: &str, permission: Permission) -> io::Result<()> {
         self.kernel
             .check_fs_permission(path, permission, &self.ctx)
+            .map_err(kernel_err)
+    }
+
+    fn stat_entry(&self, path: &str) -> io::Result<Option<StatResult>> {
+        self.kernel
+            .try_stat(path, &self.ctx.zone_id)
             .map_err(kernel_err)
     }
 
@@ -1760,7 +1781,7 @@ impl<K: KernelConvenience + KernelFsAccess + Send + Sync + 'static> FsBackend
         self.authorize(path, Permission::Write)?;
         // Idempotent: an existing entry (DT_STREAM to append to, or a DT_REG
         // from a prior degraded run) is left as-is.
-        if self.kernel.sys_stat(path, &self.ctx.zone_id).is_some() {
+        if self.stat_entry(path)?.is_some() {
             return Ok(());
         }
         if let Some(parent) = std::path::Path::new(path).parent() {
@@ -1909,8 +1930,7 @@ impl<K: KernelConvenience + KernelFsAccess + Send + Sync + 'static> FsBackend
         // path this alias points at. The host-FS `read_link` returns the same
         // target string, so a caller resolving a link is backend-agnostic.
         self.authorize(alias, Permission::Read)?;
-        self.kernel
-            .sys_stat(alias, &self.ctx.zone_id)
+        self.stat_entry(alias)?
             .and_then(|s| s.link_target)
             // The target was converted on the way in, so it comes back in VFS
             // spelling; a caller gets paths in the one spelling this backend
@@ -1937,8 +1957,7 @@ impl<K: KernelConvenience + KernelFsAccess + Send + Sync + 'static> FsBackend
         self.authorize_target(path, ResourceAccessKind::Read)?;
         let vfs = &self.to_kernel(path)?;
         self.authorize(vfs, Permission::Read)?;
-        self.kernel
-            .sys_stat(vfs, &self.ctx.zone_id)
+        self.stat_entry(vfs)?
             .ok_or_else(|| {
                 self.explain_not_found(
                     path,
@@ -1966,16 +1985,10 @@ impl<K: KernelConvenience + KernelFsAccess + Send + Sync + 'static> FsBackend
         self.authorize_target(path, ResourceAccessKind::Read)?;
         let path = &self.to_kernel(path)?;
         self.authorize(path, Permission::Read)?;
-        let zone = &self.ctx.zone_id;
-        // `sys_readdir` returns `Vec<(child_GLOBAL_path, entry_type)>` —
-        // full paths like `/ws/a.rs`, not basenames. The `FsBackend`
-        // contract (matching `StdFsBackend` / `NexusVfsFsBackend`) is the
-        // basename, so strip the leading directory. DT_DIR == 1.
-        // Single-level (default `ReaddirOpts`): the `FsBackend` contract is a
-        // basename listing of direct children, so no recursive descent here.
         let entries = self
             .kernel
-            .sys_readdir(path, zone, false, ReaddirOpts::default());
+            .list_directory(path, &self.ctx)
+            .map_err(kernel_err)?;
         let mut visible = Vec::with_capacity(entries.len());
         for (child, entry_type) in entries {
             match self.authorize(&child, Permission::Read) {
@@ -2011,11 +2024,7 @@ impl<K: KernelConvenience + KernelFsAccess + Send + Sync + 'static> FsBackend
             prefix.push('/');
             prefix.push_str(comp);
             // Skip if it already exists as a directory.
-            if self
-                .kernel
-                .sys_stat(&prefix, &self.ctx.zone_id)
-                .is_some_and(|s| s.is_directory)
-            {
+            if self.stat_entry(&prefix)?.is_some_and(|s| s.is_directory) {
                 continue;
             }
             self.authorize_target(&prefix, ResourceAccessKind::Write)?;

@@ -4,7 +4,7 @@
 //! send stopped before its append was never written, and is queued the same.
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use kernel::kernel::Kernel;
@@ -15,6 +15,13 @@ use runtime::send_outbox::{
     QueuedSend, SendOutbox, SendOutcome, SettledSend, MAX_AGE_SECS, MAX_ATTEMPTS,
 };
 use runtime::{FsBackend, KernelFsBackend};
+
+#[path = "common/lease_fault.rs"]
+#[expect(
+    dead_code,
+    reason = "Only the seat-renewal fault is used here; the rest is exercised by mailbox_nexus_live, receiver_retry_diagnostics and receiver_single_lease, which share this fixture."
+)]
+mod lease_fault;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Fault {
@@ -616,4 +623,135 @@ fn a_running_receiver_delivers_a_queued_first_message_on_its_own() {
         faulty.outbox("alice").list().unwrap().is_empty(),
         "a delivered send leaves the queue"
     );
+}
+
+/// Queued sends are retried on a thread of their own, so a session with no
+/// receiver at all still gets them out.
+#[test]
+fn the_retrier_delivers_a_queued_send_without_a_receiver() {
+    let (alice, bob, faulty) = pair();
+    let alice = Arc::new(alice.with_outbox_retry_interval(Duration::from_millis(50)));
+    let abort = runtime::HookAbortSignal::new();
+    let retrier = runtime::mailbox::spawn_outbox_retrier(Arc::clone(&alice), abort.clone());
+
+    // Queued after the retrier started, so only one of its later passes can
+    // send it.
+    faulty.fail_before_append(Some((Step::Provision, io::ErrorKind::Other)));
+    alice.send(message("first words", 0)).unwrap_err();
+    assert_eq!(faulty.outbox("alice").list().unwrap().len(), 1);
+    faulty.fail_before_append(None);
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while bodies(&bob) != ["first words"] {
+        assert!(
+            Instant::now() < deadline,
+            "the retrier never sent what was queued: {:?}",
+            faulty.outbox("alice").list().unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The record is removed after the append returns, so it can still be
+    // there for a moment after bob sees the message.
+    while !faulty.outbox("alice").list().unwrap().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "a delivered send leaves the queue"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    abort.abort();
+    let asked = Instant::now();
+    retrier.join().unwrap();
+    assert!(
+        asked.elapsed() < Duration::from_secs(2),
+        "the retrier stops when told to, not at its next pass"
+    );
+}
+
+/// A receiver that has lost its seat waits for its tails, and a tail waits for
+/// as long as the session holds a message: the one that started its turn is
+/// held until the turn ends. A send queued meanwhile must not wait with them.
+#[test]
+fn a_queued_send_leaves_while_the_receiver_waits_out_a_lost_seat() {
+    let (alice, bob, faulty) = pair();
+    bob.send(MailboxEnvelope {
+        from: "bob".into(),
+        to: "alice".into(),
+        ..message("hold this", 0)
+    })
+    .unwrap();
+
+    // The same agent as a receiver, over a backend whose seat can be lost.
+    let probe = lease_fault::Probe::new();
+    let receiving = Mailbox::new(
+        Arc::new(lease_fault::FaultyBackend::new(
+            Arc::clone(&faulty.inner),
+            Arc::clone(&probe),
+        )),
+        "alice".into(),
+        InboxConvention::new("/workspace/mail".to_string()),
+    )
+    .with_outbox(faulty.outbox("alice"))
+    .with_outbox_retry_interval(Duration::from_millis(100));
+    let (held_tx, held_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let (held_tx, release_rx) = (Mutex::new(held_tx), Mutex::new(release_rx));
+    let abort = runtime::HookAbortSignal::new();
+    let receiver = runtime::mailbox::spawn_inbox_record_poller(
+        Arc::new(receiving),
+        100,
+        "lost-seat-test",
+        abort.clone(),
+        move |_| {
+            let _ = held_tx.lock().unwrap().send(());
+            // Held until the test lets go.
+            let _ = release_rx.lock().unwrap().recv();
+            true
+        },
+    );
+    held_rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the receiver hands bob's message over");
+
+    let armed = Instant::now();
+    probe.set(lease_fault::Fault::SeatRenewFails(1));
+    while !probe
+        .renewals()
+        .iter()
+        .any(|r| r.requested >= armed && r.outcome == lease_fault::Outcome::Injected)
+    {
+        assert!(
+            armed.elapsed() < Duration::from_secs(40),
+            "the seat was never renewed"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // The receiver looks at its seat once a second. From here on it is
+    // waiting for the tail that holds bob's message.
+    std::thread::sleep(Duration::from_secs(2));
+
+    faulty.fail_before_append(Some((Step::Provision, io::ErrorKind::Other)));
+    alice
+        .send(message("after the seat was lost", 1))
+        .unwrap_err();
+    faulty.fail_before_append(None);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !bodies(&bob).contains(&"after the seat was lost".to_string()) {
+        assert!(
+            Instant::now() < deadline,
+            "the queued send waited for the held message: {:?}",
+            faulty.outbox("alice").list().unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        held_rx.try_recv().is_err(),
+        "bob's message is still held, handed over once"
+    );
+
+    drop(release_tx);
+    abort.abort();
+    receiver.join().unwrap();
 }

@@ -5,6 +5,8 @@
 mod common;
 #[path = "support/request_evidence.rs"]
 mod request_evidence;
+#[path = "support/wire_requests.rs"]
+mod wire_requests;
 
 use common::TestEnv;
 use pty_expect::PtySession;
@@ -40,7 +42,10 @@ fn question_requests(env: &TestEnv) -> Vec<Value> {
             .collect();
     }
     let log = env.workspace_root().join("question-requests.jsonl");
-    let requests = request_evidence::accepted_messages(&log);
+    let requests = request_evidence::accepted_requests(
+        &log,
+        &["/messages", "/chat/completions", "/responses"],
+    );
     assert!(
         !requests.is_empty(),
         "successful message requests missing from HTTP telemetry: {}",
@@ -53,10 +58,8 @@ fn tool_result(requests: &[Value], tool_id: &str) -> Value {
     requests
         .iter()
         .rev()
-        .flat_map(|request| request["messages"].as_array().into_iter().flatten())
-        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .flat_map(wire_requests::request_tool_blocks)
         .find(|block| block["type"] == "tool_result" && block["tool_use_id"] == tool_id)
-        .cloned()
         .expect("AskUserQuestion result")
 }
 
@@ -400,8 +403,7 @@ fn assert_contract_exchange(env: &TestEnv, input: &Value) {
     let call = requests
         .iter()
         .rev()
-        .flat_map(|request| request["messages"].as_array().into_iter().flatten())
-        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .flat_map(wire_requests::request_tool_blocks)
         .find(|block| block["type"] == "tool_use" && block["name"] == "AskUserQuestion")
         .unwrap_or_else(|| panic!("actual model question call in HTTP requests: {requests:#?}"));
     assert_eq!(
@@ -437,9 +439,17 @@ fn assert_contract_exchange(env: &TestEnv, input: &Value) {
     let spec = requests
         .iter()
         .flat_map(|request| request["tools"].as_array().into_iter().flatten())
-        .find(|tool| tool["name"] == "AskUserQuestion")
+        .find(|tool| {
+            tool["name"] == "AskUserQuestion" || tool["function"]["name"] == "AskUserQuestion"
+        })
         .expect("advertised question schema");
-    let schema = &spec["input_schema"];
+    let schema = if spec["function"].is_object() {
+        &spec["function"]["parameters"]
+    } else if spec["parameters"].is_object() {
+        &spec["parameters"]
+    } else {
+        &spec["input_schema"]
+    };
     assert_eq!(schema["required"], json!(["questions"]));
     assert_eq!(schema["properties"]["questions"]["minItems"], 1);
     assert!(
@@ -489,7 +499,10 @@ fn question_custom_input_defaults_and_explicit_opt_out_roundtrip() {
             "--allowedTools",
             "AskUserQuestion",
         ],
-        &[("SCODE_LOG_PATH", trace.to_str().unwrap())],
+        &[
+            ("SCODE_LOG_BODIES", "1"),
+            ("SCODE_LOG_PATH", trace.to_str().unwrap()),
+        ],
     );
     common::expect_input_line_cleared(&sess, env.timeout(), "initial prompt");
     let turn = common::turn_status_marker(&sess);

@@ -142,6 +142,10 @@ retries a refused commit.
 
 Calls run in sequence per session. A second call before the first call's
 frames are acknowledged offers the same frames, marked `redelivery: true`.
+If a Codex bridge read times out, it rejects subsequent calls until the outstanding
+read settles. A fresh call can then read the authoritative mailbox. A timeout on
+a request carrying ACK tokens keeps that connection blocked until the owner
+closes it. The bridge never resends either request on timeout.
 scode keeps the set of offered frames in memory, so the first offer after a
 scode restart shows `redelivery: false`; the token is the same either way.
 
@@ -253,6 +257,13 @@ scode echoes it and serves:
 |---|---|---|
 | `_sudocode/session/peer_unread` | notification, scode → client | `{"sessionId": string, "unread": integer}` when the unread set changes |
 | `_sudocode/session/peer_offer` | request, client → scode | below |
+
+The client can include a `peers` array alongside `version` to restrict this
+connection to those sender names. It must verify the echoed set before it
+opens or loads a session. Omitting the list selects every conversation. An
+empty list selects none. Unread notifications, offers, reads and ACKs all use
+the negotiated set. Legacy receipts outside that set stay pending for an
+owner that admits their sender.
 
 scode renders the exact text the model reads, tokens included, and enforces
 `maxBytes` on its UTF-8 bytes. The client returns `text` verbatim as the

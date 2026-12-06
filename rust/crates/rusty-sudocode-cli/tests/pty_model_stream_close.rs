@@ -2379,6 +2379,13 @@ fn stream_body_for(kind: ResponseKind, index: usize) -> String {
         for (phase, completed) in [
             ("replaying", 0),
             ("replaying", 1),
+            ("replaying", 2),
+            ("replaying", 3),
+            ("replaying", 4),
+            ("replaying", 5),
+            ("replaying", 6),
+            ("replaying", 7),
+            ("replaying", 8),
             ("replaying", 400),
             ("history_restored", 800),
         ] {
@@ -2499,6 +2506,18 @@ fn write_stream_response(
     stop: &AtomicBool,
     release: &AtomicUsize,
 ) {
+    if matches!(kind, ResponseKind::HistoryMigration) {
+        // The first visible 10% milestone takes longer than the two-second idle budget.
+        for frame in response.split_inclusive("\n\n") {
+            if socket.write_all(frame.as_bytes()).is_err() {
+                return;
+            }
+            if frame.contains("sudoapi_history") {
+                thread::sleep(Duration::from_millis(350));
+            }
+        }
+        return;
+    }
     if matches!(kind, ResponseKind::CaptureIdleGaps) {
         socket.set_nodelay(true).unwrap();
         let size = response.len().div_ceil(3);

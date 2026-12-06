@@ -1228,8 +1228,8 @@ impl MessageCompletion {
 }
 
 impl MessageStream {
-    pub(crate) fn last_output_progress(&self) -> Option<tokio::time::Instant> {
-        self.parser.last_output_progress()
+    pub(crate) fn last_provider_progress(&self) -> Option<tokio::time::Instant> {
+        self.parser.last_provider_progress()
     }
 
     #[must_use]

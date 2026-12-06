@@ -474,7 +474,7 @@ impl RawMessageStream {
             // A progress notice can arrive during the read without producing a public event.
             // Use its actual arrival time so a silent peer gets no additional grace period.
             let Some(budget) = stream
-                .last_output_progress()
+                .last_provider_progress()
                 .and_then(|at| idle_timeout.checked_sub(at.elapsed()))
             else {
                 break;

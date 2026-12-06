@@ -9,9 +9,7 @@
 //! arrives) — unlike `tools::stream_with_provider`, which collects the whole
 //! response before returning and drops thinking deltas (fine for subagents, but
 //! it would lose live token streaming and the "Reasoning…" cue for a human
-//! renderer). It keeps the post-tool stall timeout + empty-response retry +
-//! prompt-cache extraction, since those change *which events* are produced (core
-//! behavior), not how they look.
+//! renderer). Empty-response handling and prompt-cache extraction live here.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, OnceLock};
@@ -29,11 +27,6 @@ use runtime::{
 };
 use telemetry::{SessionTracer, SudoclawLogSink};
 use tools::GlobalToolRegistry;
-
-/// Post-tool-completion stall deadline: if the model does not respond within
-/// this window after a tool result, the stalled connection is dropped and the
-/// request re-sent once as a continuation nudge. Matches the CLI value.
-const POST_TOOL_STALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 const POST_TOOL_FINAL_SYNTHESIS_PROMPT: &str = "The previous tool execution is complete. Send a final ordinary assistant message to the user in the user's language. Do not call tools. Only describe actions explicitly confirmed by the tool results. Only list files whose paths are explicitly present in the tool results. If the tool result only created a draft/helper script, say that the final deliverables have not been generated yet and identify the draft script path.";
 
@@ -369,47 +362,21 @@ impl EngineApiClient {
             .map_or_else(Vec::new, <[_]>::to_vec)
     }
 
-    /// Start a streaming response, optionally applying a stall timeout on the
-    /// first event for post-tool continuations. Returns an incremental stream of
-    /// [`AssistantEvent`]s; dropping it cancels the underlying HTTP request.
-    async fn try_start_stream(
+    async fn start_stream(
         &self,
-        message_request: Arc<MessageRequest>,
-        apply_stall_timeout: bool,
+        message_request: MessageRequest,
         is_post_tool: bool,
     ) -> Result<AssistantEventStream, RuntimeError> {
-        let mut provider_stream = self
+        let provider_stream = self
             .client
             .stream_message(&message_request, None)
             .await
             .map_err(|error| self.runtime_error(&error))?;
 
-        let prefetched_next = if apply_stall_timeout {
-            match tokio::time::timeout(POST_TOOL_STALL_TIMEOUT, provider_stream.next_event()).await
-            {
-                Ok(inner) => match inner.map_err(|error| self.runtime_error(&error))? {
-                    Some(event) => Some(Some(event)),
-                    None => {
-                        return Err(RuntimeError::new(
-                            "post-tool stall: model stream ended before first event",
-                        ));
-                    }
-                },
-                Err(_elapsed) => {
-                    return Err(RuntimeError::new(
-                        "post-tool stall: model did not respond within timeout",
-                    ));
-                }
-            }
-        } else {
-            None
-        };
-
-        let state = StreamState {
+        let mut state = StreamState {
             provider_stream,
             pending_tool: None,
             buffer: VecDeque::new(),
-            prefetched_next,
             saw_stop: false,
             has_content: false,
             usage: Usage::default(),
@@ -423,6 +390,19 @@ impl EngineApiClient {
                 is_post_tool,
             }),
         };
+
+        // A provider rejection on the first event after a tool must reach the
+        // caller before it opens a new assistant response in the transcript.
+        if is_post_tool {
+            if let Some(event) = state
+                .provider_stream
+                .next_event()
+                .await
+                .map_err(|error| self.runtime_error(&error))?
+            {
+                state.accept(event);
+            }
+        }
 
         Ok(Box::pin(futures::stream::try_unfold(
             state,
@@ -646,28 +626,7 @@ impl EngineApiClient {
             );
             message_request.tool_choice =
                 (self.enable_tools && allow_tools).then_some(ToolChoice::Auto);
-            let message_request = Arc::new(message_request);
-
-            // Post-tool continuations get one stall-timeout retry (a nudge); other
-            // turns run a single attempt.
-            let max_attempts = if is_post_tool { 2 } else { 1 };
-            for attempt in 1..=max_attempts {
-                match self
-                    .try_start_stream(
-                        Arc::clone(&message_request),
-                        is_post_tool && attempt == 1,
-                        is_post_tool,
-                    )
-                    .await
-                {
-                    Ok(stream) => return Ok(stream),
-                    Err(error)
-                        if error.to_string().contains("post-tool stall")
-                            && attempt < max_attempts => {}
-                    Err(error) => return Err(error),
-                }
-            }
-            Err(RuntimeError::new("post-tool continuation nudge exhausted"))
+            self.start_stream(message_request, is_post_tool).await
         };
         if let Some(catalog) = catalog {
             catalog.refresh_if_missing().await;
@@ -729,11 +688,6 @@ struct StreamState {
     provider_stream: MessageStream,
     pending_tool: Option<(String, String, String, Option<String>)>,
     buffer: VecDeque<AssistantEvent>,
-    // Three states: `None` = no prefetch happened; `Some(None)` = prefetched and
-    // the stream had already ended; `Some(Some(ev))` = prefetched first event
-    // (used for the post-tool stall-timeout path).
-    #[allow(clippy::option_option)]
-    prefetched_next: Option<Option<StreamEvent>>,
     saw_stop: bool,
     has_content: bool,
     done: bool,
@@ -743,19 +697,33 @@ struct StreamState {
     /// way as failures raised before it — one wording, not two.
     account: Option<String>,
     model: String,
-    /// Share the original request with startup retries rather than eagerly
-    /// cloning the entire history and tool schemas for a rare empty response.
-    /// Released on usable content; consumed at most once on an empty EOF.
+    /// Retained until usable content arrives or a single empty-response retry consumes it.
     retry_request: Option<EmptyResponseRetry>,
 }
 
 /// The original request and its continuation policy live only until usable output.
 struct EmptyResponseRetry {
-    request: Arc<MessageRequest>,
+    request: MessageRequest,
     is_post_tool: bool,
 }
 
 impl StreamState {
+    fn accept(&mut self, event: StreamEvent) {
+        process_provider_event(
+            event,
+            &mut self.buffer,
+            &mut self.pending_tool,
+            &mut self.saw_stop,
+            &mut self.has_content,
+            &mut self.usage,
+        );
+        if self.has_content {
+            // Partial progress cannot be replayed. Release the
+            // original history/schema snapshot as soon as it is usable.
+            self.retry_request = None;
+        }
+    }
+
     /// Advance one stream while retaining ownership of its retry and usage state.
     async fn next_event(mut self) -> Result<Option<(AssistantEvent, Self)>, RuntimeError> {
         if let Some(event) = self.buffer.pop_front() {
@@ -766,18 +734,14 @@ impl StreamState {
         }
 
         loop {
-            let next = if let Some(prefetched_next) = self.prefetched_next.take() {
-                prefetched_next
-            } else {
-                self.provider_stream.next_event().await.map_err(|error| {
-                    runtime_error_from_api(
-                        &self.session_id,
-                        self.account.as_deref(),
-                        &self.model,
-                        &error,
-                    )
-                })?
-            };
+            let next = self.provider_stream.next_event().await.map_err(|error| {
+                runtime_error_from_api(
+                    &self.session_id,
+                    self.account.as_deref(),
+                    &self.model,
+                    &error,
+                )
+            })?;
 
             let Some(event) = next else {
                 // Provider stream ended — emit prompt cache + a synthetic
@@ -802,7 +766,7 @@ impl StreamState {
                 if !self.has_content {
                     if let Some(retry_request) = self.retry_request.take() {
                         let retry_request = build_empty_response_retry_request(
-                            Arc::unwrap_or_clone(retry_request.request),
+                            retry_request.request,
                             retry_request.is_post_tool,
                         );
                         let response = self
@@ -829,19 +793,7 @@ impl StreamState {
                 return Ok(self.buffer.pop_front().map(|evt| (evt, self)));
             };
 
-            process_provider_event(
-                event,
-                &mut self.buffer,
-                &mut self.pending_tool,
-                &mut self.saw_stop,
-                &mut self.has_content,
-                &mut self.usage,
-            );
-            if self.has_content {
-                // Partial progress cannot be replayed. Release the
-                // original history/schema snapshot as soon as it is usable.
-                self.retry_request = None;
-            }
+            self.accept(event);
 
             if let Some(event) = self.buffer.pop_front() {
                 return Ok(Some((event, self)));

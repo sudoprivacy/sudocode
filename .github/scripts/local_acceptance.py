@@ -583,7 +583,7 @@ except subprocess.TimeoutExpired:
         used = referenced_globals(symbols.lookup(name).get_namespace())
         pending.extend(used & definitions.keys() - consumers.keys())
     layout = sha(canonical({"mode": row[0], "context": profile_ast_value(contexts), "consumers": consumers}))
-    reviewed = "83c7116f8d7e143dda12e23ef9458b1b98a7dbc3b30c7230f73ce8351af533c9"
+    reviewed = "51eb48bc4fbd14b146c73ca4de66baf47088c70c874f269e0b55733225209391"
     if layout != reviewed:
         print("LOCAL_ACCEPTANCE_RESOURCE_LAYOUT_REFUSED=" + canonical({
             "ref": ref, "reviewed_layout": reviewed, "observed_layout": layout,
@@ -634,6 +634,7 @@ except subprocess.TimeoutExpired:
         "968aed4934bc9a4c0db73fe4387a38886204d4fe9a74ad5ad511eaedb7c4b13a",
         "6283722865444555127b62148aea36ae74b7e002d6cfe24540afd39fe61f2380",
         "e9be3603ef2402aa7ed98b62b2ad7729418d4f8ebacacafc01401e1aa542d825",
+        "f9e36f3eec4e5cd782b6672a39badc2f6a42b24b96efa33cd68926779f0e4237",
     }
     if source_layout not in reviewed_sources:
         print("LOCAL_ACCEPTANCE_RESOURCE_SOURCE_REFUSED=" + canonical({
@@ -1457,6 +1458,14 @@ def authorized_policy(head, base, trusted, api=github_api):
     return head
 
 
+def msvc_tools_folder(environment):
+    """The folder of the compiler and linker that `environment`'s MSVC setup selects."""
+    # VsDevCmd names the host and target it prepared. An ARM64 host also has
+    # the x64 folder, and its compiler cannot build ARM64 sources.
+    host, target = (environment.get(name, "x64") for name in ("VSCMD_ARG_HOST_ARCH", "VSCMD_ARG_TGT_ARCH"))
+    return Path(environment.get("VCTOOLSINSTALLDIR", "")) / f"bin/Host{host}/{target}"
+
+
 def run_command(command, cwd, log, env=None):
     """Keep tests Normal while lowering only this command's compiler children."""
     import psutil
@@ -1485,7 +1494,7 @@ def run_command(command, cwd, log, env=None):
             MSVC_ENV = {key.upper(): value for line in output.splitlines() if "=" in line and not line.startswith("=")
                         for key, value in [line.split("=", 1)]}
         environment.update(MSVC_ENV)
-    linker = Path(environment.get("VCTOOLSINSTALLDIR", "")) / "bin/Hostx64/x64"
+    linker = msvc_tools_folder(environment)
     if (os.name == "nt" and environment.get("VCTOOLSINSTALLDIR") and (linker / "link.exe").is_file()
             and Path(command[0]).stem.lower() in {"cargo", "cargo-nextest", "rustc"}):
         # With VCINSTALLDIR set, rustc takes link.exe from PATH, and Git for
@@ -3279,7 +3288,7 @@ def host_findings(names=None):
         configured = git("config", "localAcceptance.vsdevcmd", check=False).stdout.decode().strip()
         locator = Path(os.environ.get("ProgramFiles(x86)", "C:/Program Files (x86)")) / "Microsoft Visual Studio/Installer/vswhere.exe"
         if tools:
-            linker = Path(tools) / "bin/Hostx64/x64/link.exe"
+            linker = msvc_tools_folder(os.environ) / "link.exe"
             findings.append(("MSVC linker", linker.is_file(), f"{linker} goes first for compiler commands" if linker.is_file()
                              else f"{linker} is missing; repair the Visual Studio C++ build tools"))
         else:

@@ -248,6 +248,14 @@ enum SendSearch {
     Unreadable(String),
 }
 
+/// Whether a failed append is known to have written nothing, so the send can
+/// be repeated without first looking for it. Only the backend's own word
+/// counts: a receipt about a replica that is behind says nothing of this frame.
+fn append_wrote_nothing(error: &std::io::Error) -> bool {
+    nexus_vfs_client::MutationOutcome::of(error)
+        == Some(nexus_vfs_client::MutationOutcome::NotCommitted)
+}
+
 /// Why a send stopped before its append.
 struct Unsent {
     message: String,
@@ -1110,6 +1118,10 @@ impl Mailbox {
                 {
                     Err(format!("mailbox send to {path}: {error}"))
                 }
+                Err(error) if append_wrote_nothing(&error) => Err(self.queue_unsent(
+                    &envelope,
+                    Unsent::io(format_args!("append to {path}"), &error),
+                )),
                 Err(error) => self.reconcile_append(backend.as_ref(), &path, &envelope, &error),
             };
         }
@@ -1138,7 +1150,8 @@ impl Mailbox {
         self.classify(path)
     }
 
-    /// What `send` reports for a send that stopped before its append.
+    /// What `send` reports for a send that stopped before its append, or whose
+    /// append the backend says wrote nothing.
     ///
     /// The message was never written, so retrying it cannot deliver it twice,
     /// and it is queued like a send whose delivery could not be confirmed. Only
@@ -1353,6 +1366,13 @@ impl Mailbox {
             }
             let delivered = match backend.append(&path, &envelope.to_bytes()) {
                 Ok(()) => true,
+                // Nothing was appended, so this was not an attempt: as with a
+                // send that could not start, only its age can end it.
+                Err(error) if append_wrote_nothing(&error) => {
+                    tracing::info!(%path, %error, send_id = entry.send_id(), "queued mailbox send was not appended");
+                    stalled.push(entry.envelope.to);
+                    continue;
+                }
                 Err(error) => {
                     tracing::info!(%path, %error, send_id = entry.send_id(), "queued mailbox send failed again");
                     matches!(

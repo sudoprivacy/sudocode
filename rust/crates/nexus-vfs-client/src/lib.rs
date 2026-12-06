@@ -1,7 +1,7 @@
 mod errors;
 
 use errors::{grpc_result, mutation_result, vfs_err};
-pub use errors::{metadata_visibility, MetadataVisibility, MutationOutcome};
+pub use errors::{metadata_visibility, visibility_error, MetadataVisibility, MutationOutcome};
 
 pub use kernel::kernel::conditional_content::{
     ConditionalContentError, ConditionalContentResult, VersionedContent,
@@ -1272,6 +1272,33 @@ mod tests {
         let refused = mutation_result(refused, |()| Ok(())).unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(MutationOutcome::of(&refused), None);
+    }
+
+    /// A caller that knows its mutation's outcome adds it to the error it has,
+    /// and the error keeps what it already said.
+    #[test]
+    fn an_attached_outcome_keeps_the_errors_kind_text_and_receipt() {
+        let behind = MetadataVisibility::ReplicaBehind {
+            required: 9,
+            applied: 7,
+        };
+        let read = visibility_error(behind, io::ErrorKind::TimedOut, "replica is behind");
+        assert_eq!(metadata_visibility(&read), Some(behind));
+        assert_eq!(MutationOutcome::of(&read), None);
+
+        let unsent = MutationOutcome::NotCommitted.attach(&read);
+        assert_eq!(
+            MutationOutcome::of(&unsent),
+            Some(MutationOutcome::NotCommitted)
+        );
+        assert_eq!(metadata_visibility(&unsent), Some(behind));
+        assert_eq!(unsent.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(unsent.to_string(), "replica is behind");
+
+        let plain = MutationOutcome::Unknown.attach(&io::Error::from(io::ErrorKind::BrokenPipe));
+        assert_eq!(MutationOutcome::of(&plain), Some(MutationOutcome::Unknown));
+        assert_eq!(metadata_visibility(&plain), None);
+        assert_eq!(plain.kind(), io::ErrorKind::BrokenPipe);
     }
 
     #[test]

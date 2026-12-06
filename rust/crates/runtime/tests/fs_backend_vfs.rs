@@ -307,6 +307,13 @@ fn every_remote_backend_constructor_fails_before_rpc() {
     denied(backend.write_if_version("/agents/a/inbox", None, b"x"));
     denied(backend.write("/agents/a/inbox", b"x"));
     denied(backend.append("/agents/a/inbox", b"x"));
+    assert_eq!(
+        nexus_vfs_client::MutationOutcome::of(
+            &backend.append("/agents/a/inbox", b"x").unwrap_err()
+        ),
+        Some(nexus_vfs_client::MutationOutcome::NotCommitted),
+        "an append that stopped before its frame says nothing was written"
+    );
     denied(backend.stat("/agents/a/inbox"));
     denied(backend.readdir("/agents"));
     denied(backend.exists("/agents/a/inbox"));

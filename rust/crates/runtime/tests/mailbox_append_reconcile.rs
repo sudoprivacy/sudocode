@@ -32,6 +32,8 @@ enum Fault {
     TimeOut,
     /// The append is refused outright.
     Refuse,
+    /// Nothing is written, and the backend says so.
+    NotCommitted,
 }
 
 /// What a send does before its append.
@@ -104,6 +106,10 @@ impl FsBackend for Faulty {
             }
             Fault::TimeOut => Err(timed_out()),
             Fault::Refuse => Err(io::Error::new(io::ErrorKind::PermissionDenied, "refused")),
+            Fault::NotCommitted => Err(nexus_vfs_client::MutationOutcome::NotCommitted.error(
+                io::ErrorKind::Other,
+                "the append stopped before its frame was sent",
+            )),
         }
     }
     fn delete(&self, path: &str) -> io::Result<()> {
@@ -512,6 +518,47 @@ fn a_send_stopped_before_its_append_is_queued_and_delivered_once() {
         alice.retry_outbox(None).unwrap();
         assert_eq!(bodies(&bob), ["held"], "a settled send is not retried");
     }
+}
+
+/// An append the backend says wrote nothing is not looked for. It is queued as
+/// a send that has not left yet, costs no attempt while the backend keeps saying
+/// so, and reaches the peer once when the append goes through.
+#[test]
+fn an_append_that_wrote_nothing_is_queued_without_a_search_or_an_attempt() {
+    let (alice, bob, faulty) = pair();
+    faulty.set(Fault::NotCommitted);
+    let error = alice.send(message("held", 0)).unwrap_err();
+    assert!(error.starts_with("not sent yet: "), "{error}");
+    assert_eq!(
+        faulty.tail_reads.load(Ordering::SeqCst),
+        0,
+        "nothing was written, so there is nothing to look for"
+    );
+    let queued = faulty.outbox("alice").list().unwrap();
+    assert_eq!(queued.len(), 1, "{queued:?}");
+    let send_id = queued[0].send_id().to_string();
+
+    alice.retry_outbox(None).unwrap();
+    let waiting = faulty.outbox("alice").list().unwrap();
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert_eq!(
+        waiting[0].attempts, 1,
+        "an append that wrote nothing is not an attempt"
+    );
+    assert_eq!(bodies(&bob), Vec::<String>::new());
+
+    faulty.set(Fault::None);
+    alice.retry_outbox(None).unwrap();
+    assert_eq!(bodies(&bob), ["held"]);
+    assert_eq!(
+        alice.take_settled_outcomes(),
+        [SettledSend {
+            to: "bob".into(),
+            send_id,
+            outcome: SendOutcome::Delivered,
+            attempts: 2,
+        }]
+    );
 }
 
 /// The backend saying no is an answer, not an outage: nothing is queued.

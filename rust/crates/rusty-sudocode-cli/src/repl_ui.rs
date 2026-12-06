@@ -2706,6 +2706,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 height: Size::Length(row_height(preview_rows))) {
                 #(preview_text.map(|text| element! { RichText(content: text, wrap: TextWrap::NoWrap, width: slot_width) }))
             }
+            View(height: row_height(layout.gap), flex_shrink: 0.0)
             #(row_text("pending", layout.pending.content, layout.pending.rows))
             #(row_text("status", layout.status.content, layout.status.rows))
             // TodoSlot owns semantic spans; separator grey is not its

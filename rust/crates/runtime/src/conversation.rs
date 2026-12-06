@@ -7028,6 +7028,67 @@ mod tests {
         assert_eq!(error.to_string(), "upstream failed");
     }
 
+    #[tokio::test]
+    async fn provider_rejection_before_output_preserves_usage_and_leaves_the_user_turn_unanswered()
+    {
+        struct RejectedStream(Vec<AssistantEvent>);
+
+        #[async_trait]
+        impl ApiClient for RejectedStream {
+            async fn stream(
+                &mut self,
+                _: ApiRequest,
+            ) -> Result<AssistantEventStream, RuntimeError> {
+                let events = self
+                    .0
+                    .drain(..)
+                    .map(Ok)
+                    .chain([Err(RuntimeError::new("provider rate limit"))])
+                    .collect::<Vec<_>>();
+                Ok(Box::pin(futures::stream::iter(events)))
+            }
+        }
+
+        let usage = TokenUsage {
+            input_tokens: 17,
+            ..Default::default()
+        };
+        for (events, expected_usage) in [
+            (vec![], TokenUsage::default()),
+            (
+                vec![
+                    AssistantEvent::Model("test-model".into()),
+                    AssistantEvent::ResponseBlockStart,
+                    AssistantEvent::TextDelta(String::new()),
+                    AssistantEvent::ThinkingStart,
+                    AssistantEvent::Thinking {
+                        thinking: String::new(),
+                        signature: None,
+                    },
+                    AssistantEvent::Usage(TokenUsage {
+                        input_tokens: 5,
+                        ..Default::default()
+                    }),
+                    AssistantEvent::Usage(usage),
+                ],
+                usage,
+            ),
+        ] {
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                RejectedStream(events),
+                StaticToolExecutor::new(),
+                PermissionPolicy::new(PermissionMode::DangerFullAccess),
+                SystemPrompt::default(),
+            );
+            let error = runtime.run_turn("hello", None, None).await.unwrap_err();
+            assert_eq!(error.to_string(), "provider rate limit");
+            assert_eq!(runtime.session().messages.len(), 1);
+            assert_eq!(runtime.session().messages[0].role, MessageRole::User);
+            assert_eq!(runtime.usage_tracker.cumulative_usage(), expected_usage);
+        }
+    }
+
     /// Captures the [`ApiRequest`] sent on each turn so tests can assert on
     /// the messages and system prompt that the model would actually see.
     #[derive(Default)]

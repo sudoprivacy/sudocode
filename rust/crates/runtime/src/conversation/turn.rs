@@ -89,22 +89,17 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                     &mut prompter,
                 )
                 .await;
-            let events = std::mem::take(&mut response.events);
-            let assistant = match self.resolve_turn_assistant(
-                events,
-                response.yielded,
-                final_answer,
-                &mut state,
-            )? {
-                std::ops::ControlFlow::Continue(assistant) => assistant,
-                std::ops::ControlFlow::Break(TurnDisposition::Retry) => continue,
-                std::ops::ControlFlow::Break(TurnDisposition::EmptyPostTool) => {
-                    state.response_model = None;
-                    return self
-                        .finish_turn_state(&mut state, None, &mut observer)
-                        .await;
-                }
-            };
+            let assistant =
+                match self.resolve_turn_assistant(&mut response, final_answer, &mut state)? {
+                    std::ops::ControlFlow::Continue(assistant) => assistant,
+                    std::ops::ControlFlow::Break(TurnDisposition::Retry) => continue,
+                    std::ops::ControlFlow::Break(TurnDisposition::EmptyPostTool) => {
+                        state.response_model = None;
+                        return self
+                            .finish_turn_state(&mut state, None, &mut observer)
+                            .await;
+                    }
+                };
             let (exchange_start, pending_tool_count) =
                 self.checkpoint_turn_response(assistant, &mut response, &mut state)?;
             if let Some(error) = response.error.take() {
@@ -444,14 +439,44 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
 
     fn resolve_turn_assistant(
         &mut self,
-        events: Vec<AssistantEvent>,
-        yielded: bool,
+        response: &mut response::ExecutedResponse,
         final_answer: bool,
         state: &mut TurnProgress,
     ) -> Result<std::ops::ControlFlow<TurnDisposition, BuiltAssistantMessage>, RuntimeError> {
+        let events = std::mem::take(&mut response.events);
+        let failure = response.error.as_ref().filter(|_| !response.cancelled);
+        let usage_on_failure = failure.and_then(|_| {
+            events.iter().rev().find_map(|event| match event {
+                AssistantEvent::Usage(usage) => Some(*usage),
+                _ => None,
+            })
+        });
         match build_assistant_message(events) {
-            Ok(result) => Ok(std::ops::ControlFlow::Continue(result)),
-            Err(error) if yielded && error.message == "assistant stream produced no content" => {
+            Ok(mut result) => {
+                if failure.is_some() {
+                    let marker =
+                        "\n\n[Provider stream failed; unfinished tool calls were cancelled.]";
+                    match result.message.blocks.last_mut() {
+                        Some(ContentBlock::Text { text }) => text.push_str(marker),
+                        _ => result.message.blocks.push(ContentBlock::Text {
+                            text: marker.into(),
+                        }),
+                    }
+                }
+                Ok(std::ops::ControlFlow::Continue(result))
+            }
+            Err(_) if failure.is_some() => {
+                // The provider can account for input before producing any reply.
+                if let Some(usage) = usage_on_failure {
+                    self.usage_tracker.record(usage);
+                }
+                let error = response.error.take().expect("provider failure");
+                self.record_turn_failed(state.iterations, &error);
+                Err(error)
+            }
+            Err(error)
+                if response.yielded && error.message == "assistant stream produced no content" =>
+            {
                 Ok(std::ops::ControlFlow::Break(TurnDisposition::Retry))
             }
             Err(error) if final_answer => {

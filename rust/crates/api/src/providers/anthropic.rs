@@ -1219,6 +1219,10 @@ impl MessageCompletion {
 }
 
 impl MessageStream {
+    pub(crate) fn last_output_progress(&self) -> Option<tokio::time::Instant> {
+        self.parser.last_output_progress()
+    }
+
     #[must_use]
     pub fn request_id(&self) -> Option<&str> {
         self.request_id.as_deref()

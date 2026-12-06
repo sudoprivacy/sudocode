@@ -460,6 +460,38 @@ impl RawMessageStream {
         }
     }
 
+    async fn next_event_before_idle(
+        &mut self,
+        model: &str,
+        idle_timeout: std::time::Duration,
+    ) -> Result<Option<StreamEvent>, ApiError> {
+        let mut remaining = idle_timeout;
+        loop {
+            if let Ok(result) = tokio::time::timeout(remaining, self.next_event()).await {
+                return result;
+            }
+            let Self::Anthropic(stream) = self else { break };
+            // A progress notice can arrive during the read without producing a public event.
+            // Use its actual arrival time so a silent peer gets no additional grace period.
+            let Some(budget) = stream
+                .last_output_progress()
+                .and_then(|at| idle_timeout.checked_sub(at.elapsed()))
+            else {
+                break;
+            };
+            if budget.is_zero() {
+                break;
+            }
+            remaining = budget;
+        }
+        Err(ApiError::StreamStalled {
+            provider: self.provider_label().into(),
+            model: model.into(),
+            idle_timeout,
+            request_id: self.request_id().map(ToOwned::to_owned),
+        })
+    }
+
     /// Which provider this stream came from, for error messages only.
     #[must_use]
     pub const fn provider_label(&self) -> &'static str {
@@ -529,15 +561,9 @@ impl MessageStream {
             let timeout = self.scope.idle_timeout();
             let inner = self.inner.as_mut().expect("active provider stream");
             let result = if let Some(idle_timeout) = timeout {
-                match tokio::time::timeout(idle_timeout, inner.next_event()).await {
-                    Ok(result) => result,
-                    Err(_) => Err(ApiError::StreamStalled {
-                        provider: self.provider.into(),
-                        model: self.model.clone(),
-                        idle_timeout,
-                        request_id: self.request_id().map(ToOwned::to_owned),
-                    }),
-                }
+                inner
+                    .next_event_before_idle(&self.model, idle_timeout)
+                    .await
             } else {
                 inner.next_event().await
             };

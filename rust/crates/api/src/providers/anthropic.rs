@@ -619,7 +619,7 @@ impl AnthropicClient {
                 ),
             pending: VecDeque::new(),
             done: false,
-            completion: MessageCompletion::Streaming,
+            completion: MessageCompletion::AwaitingEvent,
             terminal_deadline: None,
             request: request.clone(),
             prompt_cache: self.prompt_cache.clone(),
@@ -1215,12 +1215,23 @@ pub struct MessageStream {
 /// A provider stop reason completes content before its terminal frame arrives.
 #[derive(Debug, PartialEq, Eq)]
 enum MessageCompletion {
+    AwaitingEvent,
     Streaming,
     LogicalStop,
     TerminalStop,
 }
 
+impl MessageCompletion {
+    fn has_stop(&self) -> bool {
+        matches!(self, Self::LogicalStop | Self::TerminalStop)
+    }
+}
+
 impl MessageStream {
+    pub(crate) fn last_output_progress(&self) -> Option<tokio::time::Instant> {
+        self.parser.last_output_progress()
+    }
+
     #[must_use]
     pub fn request_id(&self) -> Option<&str> {
         self.request_id.as_deref()
@@ -1263,7 +1274,7 @@ impl MessageStream {
                         return Err(self.record_refusal(error))
                     }
                     Err(error @ ApiError::InvalidSseFrame(_)) => return Err(error),
-                    Err(_) if self.completion != MessageCompletion::Streaming => Vec::new(),
+                    Err(_) if self.completion.has_stop() => Vec::new(),
                     Err(error) => return Err(error),
                 };
                 for event in &remaining {
@@ -1281,6 +1292,13 @@ impl MessageStream {
                     let event = StreamEvent::MessageStop(MessageStopEvent {});
                     self.observe_event(&event);
                     return Ok(Some(event));
+                }
+                if self.completion == MessageCompletion::AwaitingEvent {
+                    return Err(ApiError::incomplete_stream(
+                        "Anthropic",
+                        &self.request.model,
+                        "response ended before the first message event",
+                    ));
                 }
                 return Ok(None);
             }
@@ -1316,7 +1334,7 @@ impl MessageStream {
                 // stream, just like a partial SSE frame at clean HTTP EOF.
                 // Preserve that transport classification for recovery callers.
                 // A confirmed logical end may survive a broken terminal tail.
-                Err(_) if self.completion != MessageCompletion::Streaming => {
+                Err(_) if self.completion.has_stop() => {
                     self.done = true;
                 }
                 Err(error) => {
@@ -1372,6 +1390,9 @@ impl MessageStream {
     }
 
     fn observe_event(&mut self, event: &StreamEvent) {
+        if self.completion == MessageCompletion::AwaitingEvent {
+            self.completion = MessageCompletion::Streaming;
+        }
         self.progress.observe_event(event);
         match event {
             StreamEvent::MessageStart(start) => {
@@ -1435,7 +1456,7 @@ impl MessageStream {
         let mut observation = self.observation.clone();
         if let Some(observation) = &mut observation {
             observation.response_completed_ms = crate::cache_observation::now_ms();
-            observation.completed = self.completion != MessageCompletion::Streaming;
+            observation.completed = self.completion.has_stop();
         }
         if let Some(prompt_cache) = &self.prompt_cache {
             let record = prompt_cache.record_usage_observed(

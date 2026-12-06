@@ -1257,6 +1257,11 @@ fn spawn_peer_unread_watcher(
     std::thread::Builder::new()
         .name("acp-peer-unread".into())
         .spawn(move || {
+            // No receiver runs for this session, so nothing else would retry
+            // its queued sends. Stopped with the watcher, however it ends.
+            let retry_stop = HookAbortSignal::new();
+            let retrier =
+                runtime::mailbox::spawn_outbox_retrier(Arc::clone(&mailbox), retry_stop.clone());
             let mut bound = session_id;
             let mut reported: Option<(String, u64)> = None;
             while !stop.is_aborted() {
@@ -1281,6 +1286,8 @@ fn spawn_peer_unread_watcher(
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
             }
+            retry_stop.abort();
+            let _ = retrier.join();
         })
         .expect("spawn the peer unread watcher")
 }

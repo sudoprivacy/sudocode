@@ -13,5 +13,9 @@ tonic = { version = "0.14", features = ["transport", "tls-ring"] }
 tokio = { version = "1", features = ["rt", "net", "time"] }
 serde_json = { workspace = true }
 
+[dev-dependencies]
+axum = { workspace = true }
+transport = { workspace = true }
+
 [lints]
 workspace = true

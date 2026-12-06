@@ -12,8 +12,48 @@ pub struct SseParser {
     capture_message_metadata: bool,
     message_metadata: Option<MessageMetadata>,
     message_started: bool,
+    output_progress: OutputProgress,
     pending_error: Option<ApiError>,
     migration_milestone: Option<u64>,
+}
+
+/// Only a newer generation count on an accepted message renews its idle deadline.
+#[derive(Debug, Default)]
+struct OutputProgress {
+    sequence: u64,
+    observed_at: Option<tokio::time::Instant>,
+}
+
+impl OutputProgress {
+    fn observe_ping(&mut self, data: &[&str]) {
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Notice {
+            Ping {
+                #[serde(default)]
+                sudoapi_sdk_progress: u64,
+            },
+        }
+        let joined;
+        let payload = match data {
+            [] => return,
+            [line] => *line,
+            lines => {
+                joined = lines.join("\n");
+                &joined
+            }
+        };
+        let Ok(Notice::Ping {
+            sudoapi_sdk_progress,
+        }) = serde_json::from_str(payload)
+        else {
+            return;
+        };
+        if sudoapi_sdk_progress > self.sequence {
+            self.sequence = sudoapi_sdk_progress;
+            self.observed_at = Some(tokio::time::Instant::now());
+        }
+    }
 }
 
 /// Provider diagnostics do not belong in the shared response/event contract.
@@ -112,6 +152,10 @@ impl SseParser {
         }
 
         Ok(events)
+    }
+
+    pub(crate) fn last_output_progress(&self) -> Option<tokio::time::Instant> {
+        self.output_progress.observed_at
     }
 
     pub(crate) fn pending_bytes(&self) -> &[u8] {
@@ -218,6 +262,7 @@ impl SseParser {
             provider,
             model,
             self.capture_message_metadata.then_some(&mut metadata),
+            self.message_started.then_some(&mut self.output_progress),
         )?;
         // An invalid second start must not replace the accepted message's
         // diagnostic identity before the caller surfaces the protocol error.
@@ -388,7 +433,7 @@ pub(crate) fn parse_frame_with_provider(
     provider: &str,
     model: &str,
 ) -> Result<Option<StreamEvent>, ApiError> {
-    parse_frame_with_metadata(frame, provider, model, None)
+    parse_frame_with_metadata(frame, provider, model, None, None)
 }
 
 // Only recognized counters reach the UI. Ordinary keepalives stay silent.
@@ -431,6 +476,7 @@ fn parse_frame_with_metadata(
     provider: &str,
     model: &str,
     metadata: Option<&mut Option<MessageMetadata>>,
+    progress: Option<&mut OutputProgress>,
 ) -> Result<Option<StreamEvent>, ApiError> {
     let trimmed = frame.trim();
     if trimmed.is_empty() {
@@ -454,6 +500,10 @@ fn parse_frame_with_metadata(
     }
 
     if matches!(event_name, Some("ping")) {
+        if let Some(progress) = progress {
+            progress.observe_ping(&data_lines);
+            return Ok(None);
+        }
         return Ok(history_migration_ping(&data_lines));
     }
 
@@ -825,6 +875,37 @@ mod tests {
                 }
             )]
         );
+    }
+
+    #[test]
+    fn progress_pings_follow_the_message_start_boundary() {
+        let mut parser = SseParser::new();
+        let migration = br#"event: ping
+data: {"type":"ping","sudoapi_history":{"phase":"history_restored","completed_turns":2,"total_turns":2}}
+
+"#;
+        let generation = br#"event: ping
+data: {"type":"ping","sudoapi_sdk_progress":7}
+
+"#;
+        let start = br#"event: message_start
+data: {"type":"message_start","message":{"id":"m","type":"message","role":"assistant","content":[],"model":"test","stop_reason":null,"usage":{"input_tokens":1,"output_tokens":0}}}
+
+"#;
+        assert!(parser.push(generation).unwrap().is_empty());
+        assert!(parser.last_output_progress().is_none());
+        assert!(matches!(
+            parser.push(migration).unwrap().as_slice(),
+            [StreamEvent::HistoryMigration { restored: true, .. }]
+        ));
+        assert!(matches!(
+            parser.push(start).unwrap().as_slice(),
+            [StreamEvent::MessageStart(_)]
+        ));
+        assert!(parser.push(migration).unwrap().is_empty());
+        assert!(parser.last_output_progress().is_none());
+        assert!(parser.push(generation).unwrap().is_empty());
+        assert!(parser.last_output_progress().is_some());
     }
 
     #[test]

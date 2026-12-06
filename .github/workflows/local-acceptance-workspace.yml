@@ -12,10 +12,20 @@ on:
 permissions:
   contents: read
 
+# Superseded PR runs cancel; schedule/dispatch runs queue (cancel-in-progress
+# is false for them) so a weekly full-workspace run is never cut short.
+concurrency:
+  group: periodic-workspace-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   workspace:
     name: Full workspace (${{ matrix.os }})
-    if: (github.event_name == 'pull_request' && !github.event.pull_request.draft) || github.ref == 'refs/heads/main'
+    # Cost gate: the macOS leg bills at $0.062/min (10x Linux). Keep it on the
+    # weekly schedule and manual dispatch; PRs only trigger this workflow when
+    # the workflow file itself changes, and PR native coverage is owned by
+    # local-acceptance, so skipping the macOS leg on PRs loses no signal.
+    if: ((github.event_name == 'pull_request' && !github.event.pull_request.draft) || github.ref == 'refs/heads/main') && (matrix.os != 'macos-latest' || github.event_name != 'pull_request')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     defaults:
@@ -142,4 +152,4 @@ jobs:
           name: periodic-workspace-${{ matrix.os }}-${{ github.event.pull_request.head.sha || github.sha }}
           path: ${{ runner.temp }}/periodic-workspace
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 7

@@ -365,6 +365,7 @@ jobs:
             /tmp/scode-shared-records-*
             /tmp/scode-shared-runtime-*
           if-no-files-found: ignore
+          retention-days: 5
 
 
   cohost-live:
@@ -467,6 +468,7 @@ jobs:
             ${{ runner.temp }}/vfs-search-build
             ${{ runner.temp }}/vfs-search-journey
           if-no-files-found: error
+          retention-days: 5
 
       # The one feature combination nothing else builds. `driver-ai` forwards to
       # nexus-cluster so a co-host can carry `llm_mount` — the co-host has to be a

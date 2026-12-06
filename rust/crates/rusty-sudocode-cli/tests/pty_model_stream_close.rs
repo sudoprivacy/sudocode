@@ -56,6 +56,7 @@ enum ResponseKind {
     ResponsesDropThenContinue,
     ToolThenDrop,
     NativeSlow,
+    NativeDeferredOutput,
     ChatSlow,
     ResponsesSlow,
     FiniteHeartbeat,
@@ -1498,7 +1499,10 @@ fn liveness_response(
     };
     let slow = matches!(
         kind,
-        ResponseKind::NativeSlow | ResponseKind::ChatSlow | ResponseKind::ResponsesSlow
+        ResponseKind::NativeSlow
+            | ResponseKind::NativeDeferredOutput
+            | ResponseKind::ChatSlow
+            | ResponseKind::ResponsesSlow
     );
     let heartbeat = matches!(
         kind,
@@ -1514,7 +1518,16 @@ fn liveness_response(
                 | ResponseKind::ChatAnnotations
                 | ResponseKind::ResponsesHeartbeat
         ) && index == 0);
-    let (prefix, deltas, tail) = liveness_frames(kind, texts, tool_turn, tool_then_drop);
+    let (prefix, mut deltas, tail) = liveness_frames(kind, texts, tool_turn, tool_then_drop);
+    if matches!(kind, ResponseKind::NativeDeferredOutput) {
+        let notices = (1..=4).map(|sequence| {
+            format!(
+                "event: ping\ndata: {}\n\n",
+                json!({"type": "ping", "sudoapi_sdk_progress": sequence})
+            )
+        });
+        deltas.splice(..0, notices);
+    }
     let body = format!("{prefix}{}{tail}", deltas.join(""));
     let length = if heartbeat || partial {
         1_000_000
@@ -1571,7 +1584,17 @@ fn hold_stream_open(
             let _ = socket.write_all(body.as_bytes());
             break;
         }
-        let frame: &[u8] = if matches!(kind, ResponseKind::ChatAnnotations) {
+        if matches!(kind, ResponseKind::NativeHeartbeat) {
+            // Progress is only meaningful after this HTTP attempt has accepted a message.
+            let notice = json!({"type":"ping", "sudoapi_sdk_progress": started.elapsed().as_millis() + 1});
+            if write!(socket, "event: ping\ndata: {notice}\n\n").is_err() {
+                break;
+            }
+        }
+        let frame: &[u8] = if matches!(kind, ResponseKind::NativePartial) {
+            // A repeated notice cannot keep a stalled, already accepted turn alive.
+            b"event: ping\ndata: {\"type\":\"ping\",\"sudoapi_sdk_progress\":1}\n\n"
+        } else if matches!(kind, ResponseKind::ChatAnnotations) {
             b"data: {\"id\":\"\",\"model\":\"\",\"choices\":[{\"index\":0,\"finish_reason\":null,\"content_filter_results\":{}}]}\n\n"
         } else {
             b": ping\n\n"
@@ -1835,6 +1858,11 @@ fn active_provider_events_outlive_the_idle_timeout() {
     ] {
         check_liveness(kind, "2", 1, true);
     }
+}
+
+#[test]
+fn deferred_output_progress_keeps_one_request_alive_until_content_arrives() {
+    check_liveness(ResponseKind::NativeDeferredOutput, "2", 1, true);
 }
 
 #[test]
@@ -2528,6 +2556,7 @@ impl ResponseKind {
                 | ResponseKind::ResponsesDropThenContinue
                 | ResponseKind::ToolThenDrop
                 | ResponseKind::NativeSlow
+                | ResponseKind::NativeDeferredOutput
                 | ResponseKind::ChatSlow
                 | ResponseKind::ResponsesSlow
                 | ResponseKind::FiniteHeartbeat

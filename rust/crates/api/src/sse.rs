@@ -12,7 +12,47 @@ pub struct SseParser {
     capture_message_metadata: bool,
     message_metadata: Option<MessageMetadata>,
     message_started: bool,
+    output_progress: OutputProgress,
     pending_error: Option<ApiError>,
+}
+
+/// Only a newer generation count on an accepted message renews its idle deadline.
+#[derive(Debug, Default)]
+struct OutputProgress {
+    sequence: u64,
+    observed_at: Option<tokio::time::Instant>,
+}
+
+impl OutputProgress {
+    fn observe_ping(&mut self, data: &[&str]) {
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Notice {
+            Ping {
+                #[serde(default)]
+                sudoapi_sdk_progress: u64,
+            },
+        }
+        let joined;
+        let payload = match data {
+            [] => return,
+            [line] => *line,
+            lines => {
+                joined = lines.join("\n");
+                &joined
+            }
+        };
+        let Ok(Notice::Ping {
+            sudoapi_sdk_progress,
+        }) = serde_json::from_str(payload)
+        else {
+            return;
+        };
+        if sudoapi_sdk_progress > self.sequence {
+            self.sequence = sudoapi_sdk_progress;
+            self.observed_at = Some(tokio::time::Instant::now());
+        }
+    }
 }
 
 /// Provider diagnostics do not belong in the shared response/event contract.
@@ -111,6 +151,10 @@ impl SseParser {
         }
 
         Ok(events)
+    }
+
+    pub(crate) fn last_output_progress(&self) -> Option<tokio::time::Instant> {
+        self.output_progress.observed_at
     }
 
     pub(crate) fn pending_bytes(&self) -> &[u8] {
@@ -217,6 +261,7 @@ impl SseParser {
             provider,
             model,
             self.capture_message_metadata.then_some(&mut metadata),
+            self.message_started.then_some(&mut self.output_progress),
         )?;
         // An invalid second start must not replace the accepted message's
         // diagnostic identity before the caller surfaces the protocol error.
@@ -366,7 +411,7 @@ pub(crate) fn parse_frame_with_provider(
     provider: &str,
     model: &str,
 ) -> Result<Option<StreamEvent>, ApiError> {
-    parse_frame_with_metadata(frame, provider, model, None)
+    parse_frame_with_metadata(frame, provider, model, None, None)
 }
 
 fn parse_frame_with_metadata(
@@ -374,6 +419,7 @@ fn parse_frame_with_metadata(
     provider: &str,
     model: &str,
     metadata: Option<&mut Option<MessageMetadata>>,
+    progress: Option<&mut OutputProgress>,
 ) -> Result<Option<StreamEvent>, ApiError> {
     let trimmed = frame.trim();
     if trimmed.is_empty() {
@@ -397,6 +443,9 @@ fn parse_frame_with_metadata(
     }
 
     if matches!(event_name, Some("ping")) {
+        if let Some(progress) = progress {
+            progress.observe_ping(&data_lines);
+        }
         return Ok(None);
     }
 

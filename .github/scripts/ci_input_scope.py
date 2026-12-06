@@ -537,7 +537,7 @@ POLICY_FIXTURE_INPUTS = {
     ".github/scripts/probe_live_usage.test.cjs": [
         "100644",
         "blob",
-        "0518aea397e02ec1d28533e32064de9db9ead055"
+        "4ddf5a9de37d480a87a9e2a0bfa8a3eb2fd8e32d"
     ],
     ".github/scripts/probe_live_usage.cjs": [
         "100644",

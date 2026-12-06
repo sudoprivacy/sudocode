@@ -7802,6 +7802,7 @@ async fn stream_with_provider(
             ApiStreamEvent::MessageDelta(delta) => {
                 events.push(AssistantEvent::Usage(delta.usage.token_usage()));
             }
+            ApiStreamEvent::HistoryMigration { .. } => {}
             ApiStreamEvent::MessageStop(_) => {
                 saw_stop = true;
                 events.push(AssistantEvent::MessageStop);

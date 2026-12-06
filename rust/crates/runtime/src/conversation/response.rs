@@ -226,6 +226,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                     if let Err(failure) = self.persist_ready_results(&scheduler, &mut persisted_results) { error = Some(failure); break; }
                 }
                 next = async { stream.as_mut().expect("active provider stream").next().await }, if !ended => match next {
+                    Some(Ok(ref notice @ AssistantEvent::StatusNotice(_))) => observe_assistant_event(observer, notice),
                     Some(Ok(event)) => {
                         // Preserve the entire consecutive thinking sequence. A
                         // non-thinking start can yield before tool admission;
@@ -394,6 +395,7 @@ fn observe_assistant_event(
 ) {
     if let Some(obs) = observer.as_deref_mut() {
         match &event {
+            AssistantEvent::StatusNotice(text) => obs.on_notice(text),
             AssistantEvent::ThinkingStart | AssistantEvent::ResponseBlockStart => {}
             AssistantEvent::Thinking { thinking, .. } => {
                 // A signature-only event carries

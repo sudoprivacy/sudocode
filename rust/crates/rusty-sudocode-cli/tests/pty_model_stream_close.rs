@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 #[derive(Debug, Clone, Copy)]
 enum ResponseKind {
     Interrupted,
+    HistoryMigration,
     Complete,
     StopReasonOnly,
     DelayedTerminal,
@@ -1157,6 +1158,11 @@ fn spliced_attempts_preserve_partial_progress_without_mixing_cache_usage() {
 }
 
 #[test]
+fn history_migration_is_visible_and_stays_out_of_the_transcript() {
+    check_response(ResponseKind::HistoryMigration);
+}
+
+#[test]
 fn successful_start_with_zero_cache_creation_reaches_session_accounting() {
     check_response(ResponseKind::RetryUsageComplete);
 }
@@ -1172,7 +1178,10 @@ fn check_response(kind: ResponseKind) {
     configure_peer(&env, &provider, kind);
     let log_path = env.workspace_root().join("provider-events.jsonl");
     let mut args = vec!["--permission-mode", "read-only"];
-    if !matches!(kind, ResponseKind::OverloadedThenComplete) {
+    if !matches!(
+        kind,
+        ResponseKind::OverloadedThenComplete | ResponseKind::HistoryMigration
+    ) {
         args.push("--print");
     }
     args.push("Report the stream result");
@@ -1199,6 +1208,16 @@ fn check_response(kind: ResponseKind) {
     );
     if is_missing_model {
         cli.set_default_timeout(common::at_least(Duration::from_secs(15)));
+    }
+    if matches!(kind, ResponseKind::HistoryMigration) {
+        for status in [
+            r"Migrating conversation history \(0/800 turns\)",
+            r"Migrating conversation history \(400/800 turns\)",
+            r"Conversation history restored \(800/800 turns\)",
+        ] {
+            cli.expect(status)
+                .expect("migration visible in original conversation");
+        }
     }
     if matches!(kind, ResponseKind::OverloadedThenComplete) {
         cli.expect(r"retry 1/8 .* 503")
@@ -2198,6 +2217,14 @@ impl ResponseCheck<'_> {
         assert_eq!(provider.requests.load(Ordering::SeqCst), 2);
     }
     fn assert_completed_response(&self) {
+        if matches!(self.kind, ResponseKind::HistoryMigration) {
+            assert!(!self.screen.contains("do-not-render-provider-text"));
+            assert!(!self.screen.contains("(1/800 turns)"));
+            let (path, _) = capture_session_paths(self.env);
+            let saved = std::fs::read_to_string(path).unwrap();
+            assert!(saved.contains("STREAM_BODY_VERIFIED"));
+            assert!(!saved.contains("Migrating conversation history"));
+        }
         let kind = self.kind;
         let provider = self.provider;
         let screen = self.screen;
@@ -2243,6 +2270,7 @@ impl ResponseCheck<'_> {
         if matches!(
             kind,
             ResponseKind::Complete
+                | ResponseKind::HistoryMigration
                 | ResponseKind::StopReasonOnly
                 | ResponseKind::DelayedTerminal
                 | ResponseKind::StopReasonKeepAlive
@@ -2346,6 +2374,31 @@ fn stream_body_for(kind: ResponseKind, index: usize) -> String {
     let mut body = refusal_body(kind)
         .unwrap_or_else(|| response_body(!matches!(kind, ResponseKind::Interrupted), empty));
     body = adjust_stream_body(kind, index, body);
+    if matches!(kind, ResponseKind::HistoryMigration) {
+        let mut prefix = String::new();
+        for (phase, completed) in [
+            ("replaying", 0),
+            ("replaying", 1),
+            ("replaying", 2),
+            ("replaying", 3),
+            ("replaying", 4),
+            ("replaying", 5),
+            ("replaying", 6),
+            ("replaying", 7),
+            ("replaying", 8),
+            ("replaying", 400),
+            ("history_restored", 800),
+        ] {
+            mock_anthropic_service::append_sse(
+                &mut prefix,
+                "ping",
+                json!({"type":"ping","sudoapi_history":{
+                    "phase":phase,"completed_turns":completed,"total_turns":800,"extra":"do-not-render-provider-text"
+                }}),
+            );
+        }
+        body.insert_str(0, &prefix);
+    }
     if empty
         && matches!(
             kind,
@@ -2453,6 +2506,18 @@ fn write_stream_response(
     stop: &AtomicBool,
     release: &AtomicUsize,
 ) {
+    if matches!(kind, ResponseKind::HistoryMigration) {
+        // The first visible 10% milestone takes longer than the two-second idle budget.
+        for frame in response.split_inclusive("\n\n") {
+            if socket.write_all(frame.as_bytes()).is_err() {
+                return;
+            }
+            if frame.contains("sudoapi_history") {
+                thread::sleep(Duration::from_millis(350));
+            }
+        }
+        return;
+    }
     if matches!(kind, ResponseKind::CaptureIdleGaps) {
         socket.set_nodelay(true).unwrap();
         let size = response.len().div_ceil(3);

@@ -715,6 +715,15 @@ impl AnthropicClient {
             headers.push(("authorization".to_string(), format!("Bearer {token}")));
         }
         headers.extend(self.request_profile.header_pairs());
+        if request.stream
+            && request.messages.len() > 1
+            && reqwest::Url::parse(&url).is_ok_and(|url| {
+                url.host_str()
+                    .is_some_and(|host| host == "sudorouter.ai" || host.ends_with(".sudorouter.ai"))
+            })
+        {
+            headers.push(("x-sudoapi-history-progress".into(), "stream".into()));
+        }
         if diagnose_cache {
             // Merge into the existing opt-in list rather than adding a second
             // `anthropic-beta` header, which some proxies forward as only one.
@@ -1219,8 +1228,8 @@ impl MessageCompletion {
 }
 
 impl MessageStream {
-    pub(crate) fn last_output_progress(&self) -> Option<tokio::time::Instant> {
-        self.parser.last_output_progress()
+    pub(crate) fn last_provider_progress(&self) -> Option<tokio::time::Instant> {
+        self.parser.last_provider_progress()
     }
 
     #[must_use]

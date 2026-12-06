@@ -125,7 +125,9 @@ impl ResponseAccumulator {
             StreamEvent::ContentBlockDelta(event) => {
                 self.apply_delta(event.index, event.delta);
             }
-            StreamEvent::ContentBlockStop(_) | StreamEvent::MessageStop(_) => {}
+            StreamEvent::ContentBlockStop(_)
+            | StreamEvent::MessageStop(_)
+            | StreamEvent::HistoryMigration { .. } => {}
             StreamEvent::MessageDelta(event) => {
                 if event.delta.stop_reason.is_some() {
                     self.stop_reason = event.delta.stop_reason;

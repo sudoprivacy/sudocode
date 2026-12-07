@@ -30,10 +30,10 @@ impl Transcript {
         Ok(Self { reader, format })
     }
 
-    fn locate(reader: &mut impl BufRead) -> Result<(Format, u64), SessionError> {
+    fn locate(reader: &mut (impl BufRead + Seek)) -> Result<(Format, u64), SessionError> {
         let mut line = Vec::new();
         let mut offset = 0;
-        let mut nonempty = false;
+        let mut plain = Format::LegacyLines { nonempty: false };
         loop {
             line.clear();
             if reader.read_until(b'\n', &mut line)? == 0 {
@@ -51,18 +51,35 @@ impl Transcript {
                     )))
                 }
             };
-            let first = !nonempty && !text.trim().is_empty();
+            let first =
+                matches!(plain, Format::LegacyLines { nonempty: false }) && !text.trim().is_empty();
             let contains_checkpoint = text.contains("history_checkpoint");
             if first || contains_checkpoint {
-                nonempty = true;
+                if first {
+                    plain = Format::LegacyLines { nonempty: true };
+                }
                 match JsonValue::parse(text) {
                     Ok(value) if first && Session::is_snapshot(&value) => {
-                        return Ok((Format::Document, 0))
+                        // A legacy stream may have appended its migration
+                        // checkpoint after this complete JSON snapshot.
+                        plain = Format::Document;
                     }
                     // Pretty-printed single JSON documents may contain arbitrary
                     // strings or nested objects resembling transcript records.
                     Err(_) if first && text.trim_start().starts_with('{') => {
-                        return Ok((Format::Document, 0))
+                        plain = Format::Document;
+                        // Detect a standalone document without materializing its
+                        // contents. Otherwise the migration marker may follow
+                        // this legacy prefix and supersede it for replay.
+                        reader.seek(SeekFrom::Start(offset))?;
+                        let mut doc = serde_json::Deserializer::from_reader(&mut *reader);
+                        if <serde::de::IgnoredAny as serde::Deserialize>::deserialize(&mut doc)
+                            .is_ok()
+                            && doc.end().is_ok()
+                        {
+                            return Ok((Format::Document, 0));
+                        }
+                        reader.seek(SeekFrom::Start(offset + line.len() as u64))?;
                     }
                     Ok(value)
                         if contains_checkpoint
@@ -74,7 +91,11 @@ impl Transcript {
                     {
                         return Ok((Format::Shared, offset))
                     }
-                    Err(error) if contains_checkpoint && text.ends_with('\n') => {
+                    Err(error)
+                        if contains_checkpoint
+                            && text.ends_with('\n')
+                            && plain != Format::Document =>
+                    {
                         return Err(SessionError::Format(error.to_string()))
                     }
                     _ => {}
@@ -82,7 +103,7 @@ impl Transcript {
             }
             offset += line.len() as u64;
         }
-        Ok((Format::LegacyLines { nonempty }, 0))
+        Ok((plain, 0))
     }
 
     fn bytes(self) -> Result<Vec<u8>, SessionError> {

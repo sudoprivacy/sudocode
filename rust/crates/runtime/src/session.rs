@@ -1330,6 +1330,36 @@ impl Session {
         {
             return Err(SessionError::SourceChanged);
         }
+        drop(receipt);
+        self.remember_durable_checkpoint(path, writer, &durable)
+    }
+
+    // A checked replacement or maintenance commit has already replayed and
+    // validated its source under the write guard. Its head can advance for
+    // billing alone while its context revision remains the same.
+    fn remember_durable_checkpoint(
+        &self,
+        path: &Path,
+        writer: &crate::session_writer::SessionWriter,
+        durable: &Self,
+    ) -> Result<(), SessionError> {
+        let Some(binding) = self
+            .persistence
+            .as_ref()
+            .filter(|binding| binding.path == path && binding.fs.fenced_locks())
+        else {
+            return Ok(());
+        };
+        let Some(head) = durable.restored_history_head.as_ref() else {
+            return Ok(());
+        };
+        if writer.has_history().map_err(SessionError::Format)? {
+            return Ok(());
+        }
+        if self.session_id != durable.session_id {
+            return Err(SessionError::SourceChanged);
+        }
+        let metadata_hash = Sha256::digest(durable.context_metadata()?.render().as_bytes()).into();
         writer
             .observe_head(Some(head.clone()))
             .map_err(SessionError::Format)?;
@@ -1341,10 +1371,19 @@ impl Session {
             .iter()
             .filter_map(|message| message.history.as_ref().map(|identity| identity.id.clone()))
             .collect();
+        let mut receipt = binding
+            .checkpoint
+            .lock()
+            .map_err(|_| SessionError::Format("checkpoint receipt poisoned".into()))?;
+        // The view counter is local. Replaying our own head must not reset it.
+        let view_revision = receipt
+            .as_ref()
+            .filter(|known| known.head == *head)
+            .map_or(durable.view_revision, |known| known.view_revision);
         *receipt = Some(CheckpointReceipt {
             head: head.clone(),
-            view_revision: durable.view_revision,
-            metadata_hash: Sha256::digest(durable.context_metadata()?.render().as_bytes()).into(),
+            view_revision,
+            metadata_hash,
         });
         Ok(())
     }
@@ -1370,7 +1409,7 @@ impl Session {
         } else {
             None
         };
-        let frame = self.history_checkpoint(path)?;
+        let frame = self.history_checkpoint_with_writer(path, Some(writer))?;
         if self.checkpoint_unchanged(path, &frame)? {
             return Ok(());
         }
@@ -1433,8 +1472,24 @@ impl Session {
             Err(error) => return Err(error.into()),
         };
         if let Some(expected) = expected_revision {
-            if expected != original.revision_of_contents(durable.as_deref())? {
+            let source = match durable.as_deref() {
+                Some(bytes)
+                    if self.backend().fenced_locks()
+                        && !writer.has_history().map_err(SessionError::Format)? =>
+                {
+                    Some(original.replay_durable(crate::session_history::decode(bytes)?)?)
+                }
+                _ => None,
+            };
+            let revision = match source.as_ref() {
+                Some(source) => source.context_digest()?,
+                None => original.revision_of_contents(durable.as_deref())?,
+            };
+            if expected != revision {
                 return Err(SessionError::SourceChanged);
+            }
+            if let Some(source) = source {
+                self.remember_durable_checkpoint(path, &writer, &source)?;
             }
         }
         let archive = format!(
@@ -2263,6 +2318,14 @@ impl Session {
     }
 
     fn history_checkpoint(&self, path: &Path) -> Result<JsonValue, SessionError> {
+        self.history_checkpoint_with_writer(path, None)
+    }
+
+    fn history_checkpoint_with_writer(
+        &self,
+        path: &Path,
+        writer: Option<&crate::session_writer::SessionWriter>,
+    ) -> Result<JsonValue, SessionError> {
         let owned = self
             .messages
             .iter()
@@ -2301,11 +2364,7 @@ impl Session {
         let mut parent = persistence.and_then(|_| self.restored_history_head.clone());
         let mut needs_view = true;
         if let Some(persistence) = persistence {
-            if let SessionWriterState::Active(writer) = &*persistence
-                .writer
-                .lock()
-                .map_err(|_| SessionError::Format("session writer poisoned".into()))?
-            {
+            if let Some(writer) = writer {
                 parent = writer.history_head().map_err(SessionError::Format)?;
             }
             needs_view = persistence
@@ -2686,9 +2745,25 @@ impl Session {
                 return Err(SessionError::SourceChanged);
             }
         }
-        let (Some(path), Some((writer, _))) = (self.persistence_path(), writer.as_ref()) else {
+        let (Some(path), Some((writer, temporary))) = (self.persistence_path(), writer.as_ref())
+        else {
             return Ok(());
         };
+        if (expected_revision.is_some() || *temporary)
+            && self.backend().fenced_locks()
+            && !writer.has_history().map_err(SessionError::Format)?
+        {
+            // Both the history check and this read select the latest legacy
+            // projection under the same SID guard. A v3 context owns its head.
+            match Self::load_from_path_with(self.backend(), path) {
+                Ok(source) if source.pending_tool_repairs == 0 => {
+                    self.remember_durable_checkpoint(path, writer, &source)?;
+                }
+                Ok(_) => {}
+                Err(SessionError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
         self.save_snapshot(path, writer)
     }
 

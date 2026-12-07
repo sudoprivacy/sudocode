@@ -587,6 +587,10 @@ impl Session {
         {
             return self;
         }
+        if self.persistence.is_some() {
+            self.restored_digest = None;
+            self.restored_history_head = None;
+        }
         self.persistence = Some(SessionPersistence {
             path,
             store_root: None,
@@ -1190,6 +1194,69 @@ impl Session {
         self.save_snapshot(path, &writer)
     }
 
+    // Caller holds the operation guard. Loading is read-only and may precede
+    // admission by an arbitrary interval. A path, message ID or cached head
+    // alone does not prove that the target still contains these message bodies.
+    fn admit_replayed_checkpoint(
+        &self,
+        path: &Path,
+        writer: &crate::session_writer::SessionWriter,
+    ) -> Result<(), SessionError> {
+        let Some(binding) = self
+            .persistence
+            .as_ref()
+            .filter(|binding| binding.path == path)
+        else {
+            return Ok(());
+        };
+        let (Some(expected), Some(head)) =
+            (self.restored_digest, self.restored_history_head.as_ref())
+        else {
+            return Ok(());
+        };
+        if !binding.fs.fenced_locks() || writer.has_history().map_err(SessionError::Format)? {
+            return Ok(());
+        }
+        let mut receipt = binding
+            .checkpoint
+            .lock()
+            .map_err(|_| SessionError::Format("checkpoint receipt poisoned".into()))?;
+        if receipt.is_some() {
+            return Ok(());
+        }
+        match binding.fs.stat(&path.to_string_lossy()) {
+            Ok(meta) if meta.len != 0 => {}
+            Ok(_) => return writer.observe_head(None).map_err(SessionError::Format),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return writer.observe_head(None).map_err(SessionError::Format);
+            }
+            Err(error) => return Err(error.into()),
+        }
+        let durable = Self::load_from_path_with(binding.fs.as_ref(), path)?;
+        if durable.restored_history_head.as_ref() != Some(head)
+            || durable.restored_digest != Some(expected)
+        {
+            return Err(SessionError::SourceChanged);
+        }
+        writer
+            .observe_head(Some(head.clone()))
+            .map_err(SessionError::Format)?;
+        *binding
+            .committed_messages
+            .lock()
+            .map_err(|_| SessionError::Format("history commit cache poisoned".into()))? = durable
+            .messages
+            .iter()
+            .filter_map(|message| message.history.as_ref().map(|identity| identity.id.clone()))
+            .collect();
+        *receipt = Some(CheckpointReceipt {
+            head: head.clone(),
+            view_revision: durable.view_revision,
+            metadata_hash: Sha256::digest(durable.context_metadata()?.render().as_bytes()).into(),
+        });
+        Ok(())
+    }
+
     // Caller holds the writer operation guard, including bootstrap/compaction.
     fn save_snapshot(
         &self,
@@ -1202,6 +1269,7 @@ impl Session {
         {
             return Ok(());
         }
+        self.admit_replayed_checkpoint(path, writer)?;
         let frame = self.history_checkpoint(path)?;
         if self.checkpoint_unchanged(path, &frame)? {
             return Ok(());
@@ -1209,7 +1277,7 @@ impl Session {
         let backend = self.backend();
         let path_str = path.to_string_lossy();
         backend.create_append_log(&path_str, TRANSCRIPT_RETENTION_BYTES)?;
-        backend.append(&path_str, format!("{}\n", frame.render()).as_bytes())?;
+        writer.append_frame(format!("{}\n", frame.render()).as_bytes())?;
         self.remember_committed_messages(path)?;
         self.publish_checkpoint_cursor(path, &frame)?;
         Ok(())
@@ -1464,7 +1532,10 @@ impl Session {
         // snapshot on every load, and failed loads are retried: one session
         // reached 12,246 identical 73 KB checkpoints. Later saves keep their
         // normal caches; only this redundant initial write is skipped.
-        if self.restored_digest.is_some() && self.restored_digest == Some(self.history_digest()?) {
+        if !persistence.fs.fenced_locks()
+            && self.restored_digest.is_some()
+            && self.restored_digest == Some(self.history_digest()?)
+        {
             return Ok(());
         }
         let writer = self.writer_for(&persistence.path)?;
@@ -2338,13 +2409,6 @@ impl Session {
             }
         }
         self.append_persisted_record(&record)?;
-        if let (Some(persistence), Some(identity)) = (&self.persistence, &message.history) {
-            persistence
-                .committed_messages
-                .lock()
-                .map_err(|_| SessionError::Format("history commit cache poisoned".into()))?
-                .insert(identity.id.clone());
-        }
         Ok(())
     }
 
@@ -2354,6 +2418,7 @@ impl Session {
         };
         let writer = self.writer_for(path)?;
         let _write = writer.write().map_err(SessionError::Format)?;
+        self.admit_replayed_checkpoint(path, &writer)?;
         let path_str = path.to_string_lossy();
         let backend = self.backend();
         let needs_bootstrap =
@@ -2361,7 +2426,7 @@ impl Session {
         if needs_bootstrap {
             return self.save_snapshot(path, &writer);
         }
-        backend.append(&path_str, format!("{}\n", record.render()).as_bytes())?;
+        writer.append_frame(format!("{}\n", record.render()).as_bytes())?;
         if let Some(id) = record
             .as_object()
             .and_then(|record| record.get("message"))
@@ -2380,6 +2445,13 @@ impl Session {
                 writer
                     .observe_head(Some(id.to_owned()))
                     .map_err(SessionError::Format)?;
+                if let Some(binding) = &self.persistence {
+                    binding
+                        .committed_messages
+                        .lock()
+                        .map_err(|_| SessionError::Format("history commit cache poisoned".into()))?
+                        .insert(id.to_owned());
+                }
             }
         }
 

@@ -73,6 +73,13 @@ impl SessionDriver {
         self.attachment.completion_retirement()
     }
 
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_none()
+    }
+
     fn new(
         (mut handle, attachment): (EngineHandle, EngineAttachment),
         session_id: String,
@@ -460,6 +467,14 @@ impl SessionDriver {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = subagents.map(Arc::downgrade);
         Ok(driver)
+    }
+
+    pub(crate) fn confirm_loaded_session(
+        &self,
+        session: &mut runtime::Session,
+        cwd: &std::path::Path,
+    ) -> Result<(), String> {
+        self.attachment.confirm_loaded_session(session, cwd)
     }
 
     pub(crate) fn attach_session(

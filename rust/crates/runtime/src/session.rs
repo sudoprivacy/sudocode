@@ -163,6 +163,7 @@ impl SessionMode {
 struct SessionPersistence {
     path: PathBuf,
     store_root: Option<PathBuf>,
+    rebound: bool,
     fs: Arc<dyn FsBackend>,
     writer: Arc<std::sync::Mutex<SessionWriterState>>,
     committed_messages: Arc<std::sync::Mutex<BTreeSet<String>>>,
@@ -587,11 +588,9 @@ impl Session {
         {
             return self;
         }
-        if self.persistence.is_some() {
-            self.restored_digest = None;
-            self.restored_history_head = None;
-        }
+        self.capture_active_source();
         self.persistence = Some(SessionPersistence {
+            rebound: self.persistence.is_some(),
             path,
             store_root: None,
             fs: Arc::new(StdFsBackend),
@@ -612,30 +611,45 @@ impl Session {
     /// layer. When not called, persistence defaults to [`StdFsBackend`].
     #[must_use]
     pub fn with_fs_backend(mut self, fs: Arc<dyn FsBackend>) -> Self {
-        if let Some(binding) = self
-            .persistence
-            .as_mut()
-            .filter(|binding| !Arc::ptr_eq(&binding.fs, &fs))
+        let Some(binding) = &self.persistence else {
+            return self;
+        };
+        let host = std::any::TypeId::of::<StdFsBackend>();
+        if Arc::ptr_eq(&binding.fs, &fs)
+            || (binding.fs.as_ref().type_id() == host && fs.as_ref().type_id() == host)
         {
-            // A store attaches its backend immediately after a read. A later
-            // rebind cannot carry an admitted writer or its caches elsewhere.
-            let active = matches!(
-                *binding
-                    .writer
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-                SessionWriterState::Active(_)
-            );
-            if active {
-                binding.writer = Arc::default();
-                self.restored_history_head = None;
-                self.restored_digest = None;
-            }
-            binding.committed_messages = Arc::default();
-            binding.checkpoint = Arc::default();
-            binding.fs = fs;
+            return self;
         }
+        let active = self.capture_active_source();
+        let binding = self.persistence.as_mut().expect("bound above");
+        // A borrowed load initially carries the default host handle. Attaching
+        // its stream backend keeps the existing stream resume contract.
+        binding.rebound |= active || fs.fenced_locks() || binding.fs.as_ref().type_id() != host;
+        if active {
+            binding.writer = Arc::default();
+        }
+        binding.committed_messages = Arc::default();
+        binding.checkpoint = Arc::default();
+        binding.fs = fs;
         self
+    }
+
+    // A live writer may have advanced past the head originally read. Its
+    // proof can be used only after the destination has independently replayed it.
+    fn capture_active_source(&mut self) -> bool {
+        let Some(binding) = &self.persistence else {
+            return false;
+        };
+        let state = binding
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let SessionWriterState::Active(writer) = &*state else {
+            return false;
+        };
+        self.restored_history_head = writer.history_head().ok().flatten();
+        self.restored_digest = self.history_digest().ok();
+        true
     }
 
     /// Keep the resolving store's namespace when a host reattaches persistence.
@@ -812,14 +826,21 @@ impl Session {
                     return Err(SessionError::Format("session_closed".into()));
                 }
                 if matches!(*guard, SessionWriterState::Unopened) {
+                    let empty_stream = persistence.rebound
+                        && !persistence.fs.fenced_locks()
+                        && self.transcript_length(&path.to_string_lossy())? == 0;
                     let writer = self.acquire_writer(path)?;
                     writer
-                        .observe_head(self.restored_history_head.clone().or_else(|| {
-                            self.messages
-                                .last()
-                                .and_then(|message| message.history.as_ref())
-                                .map(|identity| identity.id.clone())
-                        }))
+                        .observe_head(if empty_stream {
+                            None
+                        } else {
+                            self.restored_history_head.clone().or_else(|| {
+                                self.messages
+                                    .last()
+                                    .and_then(|message| message.history.as_ref())
+                                    .map(|identity| identity.id.clone())
+                            })
+                        })
                         .map_err(SessionError::Format)?;
                     *guard = SessionWriterState::Active(writer);
                 }
@@ -838,6 +859,7 @@ impl Session {
         path: &Path,
     ) -> Result<Arc<crate::session_writer::SessionWriter>, SessionError> {
         let path_str = path.to_string_lossy();
+        self.check_rebound_target(path)?;
         let existing = self.backend().exists(&path_str)?;
         let record_history =
             existing && history::is_record_history(&self.backend().read_snapshot(&path_str)?);
@@ -894,6 +916,7 @@ impl Session {
                 false
             };
             if legacy {
+                self.check_rebound_target(path)?;
                 // Do not cache this as a runtime writer: a later message append
                 // must still obtain exclusive legacy admission.
                 return crate::session_writer::SessionWriter::acquire_maintenance(
@@ -1222,6 +1245,43 @@ impl Session {
         }
     }
 
+    // Acquisition may migrate a legacy file or open a v3 context, so reject a
+    // different transcript before either action. Exports have their own path.
+    fn check_rebound_target(&self, path: &Path) -> Result<(), SessionError> {
+        if let Some(binding) = self
+            .persistence
+            .as_ref()
+            .filter(|p| p.rebound && p.path == path)
+        {
+            if self.transcript_length(&path.to_string_lossy())? > 0 {
+                let durable = Self::load_from_path_with(binding.fs.as_ref(), path)?;
+                self.verify_rebound_source(&durable)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_rebound_source(&self, durable: &Self) -> Result<(), SessionError> {
+        if self.session_id != durable.session_id
+            || (self.restored_history_head.is_some()
+                && self.restored_history_head != durable.restored_history_head)
+        {
+            return Err(SessionError::SourceChanged);
+        }
+        let expected = match self.restored_digest {
+            Some(digest) => digest,
+            None => self.history_digest()?,
+        };
+        let actual = match durable.restored_digest {
+            Some(digest) => digest,
+            None => durable.history_digest()?,
+        };
+        if actual != expected {
+            return Err(SessionError::SourceChanged);
+        }
+        Ok(())
+    }
+
     // Caller holds the operation guard. Loading is read-only and may precede
     // admission by an arbitrary interval. A path, message ID or cached head
     // alone does not prove that the target still contains these message bodies.
@@ -1258,6 +1318,10 @@ impl Session {
         let (Some(expected), Some(head)) =
             (self.restored_digest, self.restored_history_head.as_ref())
         else {
+            if binding.rebound {
+                let durable = Self::load_from_path_with(binding.fs.as_ref(), path)?;
+                self.verify_rebound_source(&durable)?;
+            }
             return Ok(());
         };
         let durable = Self::load_from_path_with(binding.fs.as_ref(), path)?;
@@ -1543,7 +1607,15 @@ impl Session {
         hash.update(self.context_metadata()?.render().as_bytes());
         hash.update(self.view_revision.to_le_bytes());
         for message in &self.messages {
-            hash.update(message.to_json().render().as_bytes());
+            let mut value = message.to_json();
+            if self.pending_tool_repairs > 0 {
+                // Each repair projection rebases IDs. Only the message payload
+                // can identify that uncommitted projection across two reads.
+                if let JsonValue::Object(object) = &mut value {
+                    object.remove("history");
+                }
+            }
+            hash.update(value.render().as_bytes());
             hash.update([0]);
         }
         Ok(hash.finalize().into())
@@ -1564,6 +1636,8 @@ impl Session {
         // Stream contexts retain their load-time no-op. Native contexts admit
         // the complete checkpoint receipt against the target under the SID lock.
         if !persistence.fs.fenced_locks()
+            && (!persistence.rebound
+                || self.transcript_length(&persistence.path.to_string_lossy())? > 0)
             && self.restored_digest.is_some()
             && self.restored_digest == Some(self.history_digest()?)
         {

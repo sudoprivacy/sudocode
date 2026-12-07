@@ -184,7 +184,7 @@ fn managed_vfs_root(agent: Option<&str>, concern: ManagedRoot) -> Option<String>
 ///
 /// Every method mirrors a common `std::fs` operation. Implementations must be
 /// thread-safe so a single backend can be shared across the runtime.
-pub trait FsBackend: Send + Sync + 'static {
+pub trait FsBackend: Send + Sync + std::any::Any {
     /// Open complete durable records. Reopening a Nexus log requires a trusted
     /// initialization binding to a fresh WAL path with unlimited retention.
     fn record_log(&self, _path: &str, _mode: RecordLogMode) -> io::Result<Arc<dyn RecordLog>> {

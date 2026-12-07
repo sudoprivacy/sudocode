@@ -264,7 +264,7 @@ fn resume_and_export_preserves_context() {
     let snapshot_path = workspace.root.join("snapshot.json");
     let snapshot = serde_json::json!({
         "version":1, "session_id":"snapshot-session", "workspace_root":workspace.root,
-        "messages":[{"role":"user", "blocks":[{"type":"text","text":"snapshot marker"}]}]
+        "messages":[{"role":"user", "blocks":[{"type":"text","text":"快照标记🧭"}]}]
     });
     fs::write(
         &snapshot_path,
@@ -272,9 +272,31 @@ fn resume_and_export_preserves_context() {
     )
     .unwrap();
 
+    // A stream-backed session used to append the native checkpoint after its
+    // old snapshot. Both snapshot encodings must select the migrated history.
+    let checkpoint = serde_json::json!({
+        "type":"history_checkpoint", "history_version":1, "id":"migrated", "parent_id":null,
+        "meta":{"version":1,"session_id":"snapshot-session","workspace_root":workspace.root},
+        "messages":[{"role":"user", "history":{"id":"kept","parent_id":null},
+            "blocks":[{"type":"text","text":"迁移后的消息🧭"}]}], "view":["kept"]
+    });
+    let compact_prefix = workspace.root.join("compact-prefix.jsonl");
+    let pretty_prefix = workspace.root.join("pretty-prefix.jsonl");
+    for (path, prefix) in [
+        (&compact_prefix, snapshot.to_string()),
+        (
+            &pretty_prefix,
+            serde_json::to_string_pretty(&snapshot).unwrap(),
+        ),
+    ] {
+        fs::write(path, format!("{prefix}\n{checkpoint}\n")).unwrap();
+    }
+
     for (source, marker) in [
         (session_path, "quantum computing"),
-        (snapshot_path, "snapshot marker"),
+        (snapshot_path, "快照标记🧭"),
+        (compact_prefix, "迁移后的消息🧭"),
+        (pretty_prefix, "迁移后的消息🧭"),
     ] {
         let export_path = source.with_extension("txt");
         let mut sess = spawn_scode_in_dir_with_env(
@@ -300,6 +322,12 @@ fn resume_and_export_preserves_context() {
             exported.contains(marker),
             "missing {marker} in export: {exported}"
         );
+        if marker == "迁移后的消息🧭" {
+            assert!(
+                !exported.contains("快照标记"),
+                "obsolete snapshot leaked into export"
+            );
+        }
     }
 }
 

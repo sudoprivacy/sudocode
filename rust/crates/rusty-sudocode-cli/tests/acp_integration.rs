@@ -1703,6 +1703,7 @@ async fn acp_stdio_bang_prompt_runs_shell_without_model_turn() {
 #[tokio::test]
 async fn acp_stdio_resume_restores_history_across_reconnect() {
     const HISTORY_MARKER: &str = "resume-marker-7f3a91c2";
+    const FOLLOW_UP: &str = "resumed-follow-up-f1d2";
 
     let server = MockAnthropicService::spawn()
         .await
@@ -1755,7 +1756,6 @@ async fn acp_stdio_resume_restores_history_across_reconnect() {
     // A follow-up turn on the resumed session must carry process A's message
     // upstream — that only happens if history was restored from disk.
     let before = server.captured_requests().await.len();
-    const FOLLOW_UP: &str = "resumed-follow-up-f1d2";
     run_marked_turn(&mut client, &session_id, FOLLOW_UP).await;
 
     let requests = server.captured_requests().await;

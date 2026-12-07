@@ -1924,7 +1924,17 @@ async fn acp_cold_replay_and_load_of_repeated_full_checkpoints() {
                 response["result"]["_meta"]["sudocode"]["storageRef"],
                 storage
             );
-            run_marked_turn(&mut client, sid, "AFTER_RESTART").await;
+            let (_, turn) = client
+                .send_request(
+                    "session/prompt",
+                    json!({
+                        "sessionId": sid,
+                        "_meta": {"traceId": "cold-recovery"},
+                        "prompt": [{"type":"text","text":format!("{SCENARIO_PREFIX}streaming_text AFTER_RESTART")}]
+                    }),
+                )
+                .await;
+            assert!(turn["result"]["stopReason"].is_string(), "{turn}");
             let requests = server.captured_requests().await;
             let body = &requests.last().expect("resumed model request").raw_body;
             for marker in ["HISTORICAL_QUESTION", "HISTORICAL_ANSWER", "AFTER_RESTART"] {

@@ -185,14 +185,30 @@ impl<'a> Parser<'a> {
     fn parse_string(&mut self) -> Result<String, JsonError> {
         self.expect('"')?;
         let mut value = String::new();
-        while let Some(ch) = self.next() {
-            match ch {
-                '"' => return Ok(value),
-                '\\' => value.push(self.parse_escape()?),
-                plain => value.push(plain),
+        loop {
+            // Keep the candidate terminator while decoding escapes so long
+            // strings are copied in slices and each byte is scanned at most
+            // twice. An escaped quote advances past this candidate.
+            let quote = self.source[self.index..]
+                .find('"')
+                .map_or(self.source.len(), |at| self.index + at);
+            while self.index <= quote {
+                let plain = &self.source[self.index..quote];
+                if let Some(slash) = plain.find('\\') {
+                    value.push_str(&plain[..slash]);
+                    self.index += slash + 1;
+                    value.push(self.parse_escape()?);
+                } else {
+                    value.push_str(plain);
+                    self.index = quote;
+                    if self.is_eof() {
+                        return Err(JsonError::new("unterminated string"));
+                    }
+                    self.index += 1;
+                    return Ok(value);
+                }
             }
         }
-        Err(JsonError::new("unterminated string"))
     }
 
     fn parse_escape(&mut self) -> Result<char, JsonError> {

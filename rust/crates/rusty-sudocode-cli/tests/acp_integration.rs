@@ -1943,7 +1943,7 @@ async fn acp_cold_replay_and_load_of_repeated_full_checkpoints() {
         } else {
             assert_eq!(response["result"]["storageRef"], storage);
             assert_eq!(response["result"]["pending"], 0);
-            assert!(server.captured_requests().await.is_empty());
+            assert_eq!(server.captured_requests().await.len(), 0);
         }
         client.shutdown().await;
     }

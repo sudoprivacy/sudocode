@@ -211,12 +211,15 @@ fn native_rebinding_preserves_history_and_rejects_a_foreign_target() {
     let stale = Session::load_from_path(&source).unwrap();
     let mut active = original.with_fs_backend(Arc::new(StdFsBackend));
     active.push_user_text("after rebinding same path").unwrap();
-    let newer = std::fs::read(&source).unwrap();
-    assert!(stale.save_to_path(&source).is_err());
-    assert_eq!(std::fs::read(&source).unwrap(), newer);
-    drop(stale);
     let expected = active.messages().to_vec();
     drop(active);
+    let newer = std::fs::read(&source).unwrap();
+    assert!(matches!(
+        stale.save_to_path(&source),
+        Err(runtime::SessionError::SourceChanged)
+    ));
+    assert_eq!(std::fs::read(&source).unwrap(), newer);
+    drop(stale);
     assert_eq!(
         Session::load_from_path(&source).unwrap().messages(),
         expected

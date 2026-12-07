@@ -68,9 +68,14 @@ pub(super) struct NativeRecordLog {
 
 /// Match the writer's inode lock while retaining raw legacy and record bytes.
 /// Closing this read-only handle releases its shared OS lock.
-pub(super) fn read_native_snapshot(path: &str) -> io::Result<Vec<u8>> {
-    let mut file = File::open(path)?;
+pub(super) fn open_native_snapshot(path: &str) -> io::Result<File> {
+    let file = File::open(path)?;
     file.lock_shared()?;
+    Ok(file)
+}
+
+pub(super) fn read_native_snapshot(path: &str) -> io::Result<Vec<u8>> {
+    let mut file = open_native_snapshot(path)?;
     let length = usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(length).map_err(io::Error::other)?;

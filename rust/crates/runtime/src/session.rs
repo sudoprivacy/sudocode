@@ -14,6 +14,8 @@ use crate::prompt::SessionPromptSnapshot;
 use crate::usage::{parse_usage_cost_currency, TokenUsage};
 
 pub mod history;
+pub(crate) mod transcript;
+use transcript::{Format, Transcript};
 
 const SESSION_VERSION: u32 = 1;
 const UNANSWERED_TURN_TEXT: &str = "No response requested.";
@@ -816,7 +818,7 @@ impl Session {
         let path_str = path.to_string_lossy();
         let existing = self.backend().exists(&path_str)?;
         let record_history =
-            existing && history::is_record_history(&self.backend().read_snapshot(&path_str)?);
+            existing && Transcript::open(self.backend(), path)?.format == Format::Records;
         if record_history
             || ((!existing || self.backend().fenced_locks())
                 && crate::experiments::is_enabled(
@@ -861,10 +863,17 @@ impl Session {
                 SessionWriterState::Unopened => {}
             }
             let legacy = if self.backend().fenced_locks() {
-                match self.backend().read_snapshot(&path.to_string_lossy()) {
-                    Ok(bytes) => !bytes.is_empty() && !history::is_record_history(&bytes),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-                    Err(error) => return Err(error.into()),
+                match Transcript::open(self.backend(), path) {
+                    Ok(transcript) => !matches!(
+                        transcript.format,
+                        Format::Records | Format::LegacyLines { nonempty: false }
+                    ),
+                    Err(SessionError::Io(error))
+                        if error.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        false
+                    }
+                    Err(error) => return Err(error),
                 }
             } else {
                 false
@@ -890,12 +899,17 @@ impl Session {
         let Some(path) = self.persistence_path() else {
             return Ok(None);
         };
-        let bytes = match self.backend().read_snapshot(&path.to_string_lossy()) {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.into()),
-        };
-        Ok(Some(self.revision_of_contents(bytes.as_deref())?))
+        match Transcript::open(self.backend(), path) {
+            Ok(source) => Ok(Some(
+                source
+                    .selected(self.current_history_head()?.as_deref(), true)?
+                    .context_digest()?,
+            )),
+            Err(SessionError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(Some(durable_bytes_revision(None)))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Bind a source history to the revision of the same durable bytes.
@@ -926,15 +940,13 @@ impl Session {
         let Some(path) = self.persistence_path() else {
             return Ok((None, Vec::new()));
         };
-        let bytes = match self.backend().read_snapshot(&path.to_string_lossy()) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        let durable = match Transcript::open(self.backend(), path) {
+            Ok(source) => source.selected(self.current_history_head()?.as_deref(), true)?,
+            Err(SessionError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok((Some(durable_bytes_revision(None)), Vec::new()));
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(error),
         };
-        let contents = crate::session_history::decode(&bytes)?;
-        let durable = self.replay_durable(contents)?;
         // Tool input objects are stored canonically, while streamed input can
         // contain different whitespace. Compare the persisted message values;
         // the source revision below binds this context to its durable ancestry.
@@ -1318,10 +1330,9 @@ impl Session {
         if crate::subagent_completion::deleted_storage(fs, path).map_err(SessionError::Format)? {
             return Err(SessionError::Format("session_deleted".into()));
         }
-        let bytes = fs.read_snapshot(&path.to_string_lossy())?;
-        let contents = crate::session_history::decode(&bytes)?;
-        let mut session =
-            Self::from_persisted_contents(contents)?.with_persistence_path(path.to_path_buf());
+        let mut session = Transcript::open(fs, path)?
+            .load()?
+            .with_persistence_path(path.to_path_buf());
         if session.restored_history_head.is_some()
             && session.pending_tool_repairs == 0
             && session
@@ -1391,7 +1402,7 @@ impl Session {
     /// Replay either persisted format with the repairs used by every load.
     pub(crate) fn from_persisted_contents(contents: &str) -> Result<Self, SessionError> {
         let is_record_history = history::is_record_history(contents.as_bytes());
-        let mut session = if is_record_history {
+        let session = if is_record_history {
             history::HistoryGraph::decode(contents.as_bytes())?.completed_session(None)?
         } else {
             match JsonValue::parse(contents) {
@@ -1399,17 +1410,21 @@ impl Session {
                 Err(_) | Ok(_) => Self::from_jsonl(contents)?,
             }
         };
+        Ok(session.repair_loaded(is_record_history))
+    }
+
+    fn repair_loaded(mut self, is_record_history: bool) -> Self {
         // Recover interrupted calls without changing existing result records:
         // local consumers such as /undo still need their structured payloads.
-        session.pending_tool_repairs = session.sanitize_orphan_tool_uses();
-        if session.pending_tool_repairs > 0 && !is_record_history {
-            crate::session_history::rebase(&mut session.messages);
-            session.view_revision = session.view_revision.wrapping_add(1);
+        self.pending_tool_repairs = self.sanitize_orphan_tool_uses();
+        if self.pending_tool_repairs > 0 && !is_record_history {
+            crate::session_history::rebase(&mut self.messages);
+            self.view_revision = self.view_revision.wrapping_add(1);
         } else {
-            crate::session_history::identify_legacy(&session.session_id, &mut session.messages);
+            crate::session_history::identify_legacy(&self.session_id, &mut self.messages);
         }
 
-        Ok(session)
+        self
     }
 
     fn is_snapshot(value: &JsonValue) -> bool {
@@ -1422,12 +1437,16 @@ impl Session {
     /// Concurrent stream migrations retain any newer continuation already
     /// appended while another runtime was reading these source bytes.
     pub(crate) fn upgrade_legacy_transcript(contents: &str) -> Result<String, SessionError> {
-        let mut session = match JsonValue::parse(contents) {
+        let session = match JsonValue::parse(contents) {
             Ok(value) if Self::is_snapshot(&value) => Self::from_json(&value)?,
             _ => Self::from_legacy_jsonl(contents)?,
         };
-        crate::session_history::identify_legacy(&session.session_id, &mut session.messages);
-        let JsonValue::Object(mut checkpoint) = session.history_checkpoint(Path::new(""))? else {
+        session.legacy_checkpoint()
+    }
+
+    fn legacy_checkpoint(mut self) -> Result<String, SessionError> {
+        crate::session_history::identify_legacy(&self.session_id, &mut self.messages);
+        let JsonValue::Object(mut checkpoint) = self.history_checkpoint(Path::new(""))? else {
             unreachable!("history checkpoint is an object")
         };
         checkpoint.insert("replaces_context".into(), JsonValue::Bool(false));
@@ -1898,24 +1917,15 @@ impl Session {
         path: &Path,
         head: Option<&str>,
     ) -> Result<Self, SessionError> {
-        let bytes = fs.read_snapshot(&path.to_string_lossy())?;
-        if history::is_record_history(&bytes) {
-            let revision = head.ok_or_else(|| {
-                SessionError::Format("shared history context revision missing".into())
-            })?;
-            return history::HistoryGraph::decode(&bytes)?
-                .revision_session(revision)
-                .map_err(SessionError::Io);
-        }
-        let contents = crate::session_history::decode(&bytes)?;
-        let shared = Self::shared_history_suffix(contents)
-            .map_err(SessionError::Format)?
-            .ok_or_else(|| SessionError::Format("shared history missing".into()))?;
-        crate::session_history::replay(shared, crate::session_history::Selection::Head(head))
+        Transcript::open(fs, path)?.selected(head, false)
+    }
+
+    fn from_legacy_jsonl(contents: &str) -> Result<Self, SessionError> {
+        Self::legacy_records(contents.as_bytes(), !contents.trim().is_empty())
     }
 
     #[allow(clippy::too_many_lines, reason = "legacy JSONL compatibility replay")]
-    fn from_legacy_jsonl(contents: &str) -> Result<Self, SessionError> {
+    fn legacy_records(reader: impl std::io::BufRead, nonempty: bool) -> Result<Self, SessionError> {
         let mut version = SESSION_VERSION;
         let mut session_id = None;
         let mut created_at_ms = None;
@@ -1933,7 +1943,7 @@ impl Session {
         let mut prompt_snapshot = None;
         let mut prompt_history = Vec::new();
 
-        for record in crate::session_history::records(contents) {
+        for record in crate::session_history::records(reader) {
             let (line_number, value) = record?;
             let object = value.as_object().ok_or_else(|| {
                 SessionError::Format(format!(
@@ -2031,12 +2041,12 @@ impl Session {
                 other => {
                     return Err(SessionError::Format(format!(
                         "unsupported JSONL record type at line {line_number}: {other}"
-                    )))
+                    )));
                 }
             }
         }
 
-        if session_id.is_none() && !contents.trim().is_empty() {
+        if session_id.is_none() && nonempty {
             return Err(SessionError::Format("session metadata missing".into()));
         }
         let now = current_time_millis();

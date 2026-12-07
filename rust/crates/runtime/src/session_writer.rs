@@ -110,13 +110,10 @@ impl SessionWriter {
         if fs.exists(&path).map_err(|error| error.to_string())?
             && fs.stat(&path).map_err(|error| error.to_string())?.len > 0
         {
-            let bytes = fs.read_snapshot(&path).map_err(|error| error.to_string())?;
-            let contents =
-                crate::session_history::decode(&bytes).map_err(|error| error.to_string())?;
-            let shared = crate::Session::shared_history_suffix(contents)?.is_some();
-            if !shared {
-                let converted = crate::Session::upgrade_legacy_transcript(contents)
-                    .map_err(|error| error.to_string())?;
+            let source = crate::session::transcript::Transcript::open(fs.as_ref(), transcript)
+                .map_err(|error| error.to_string())?;
+            if source.format != crate::session::transcript::Format::Shared {
+                let converted = source.upgrade().map_err(|error| error.to_string())?;
                 fs.write_atomic(&path, converted.as_bytes())
                     .map_err(|error| error.to_string())?;
             }

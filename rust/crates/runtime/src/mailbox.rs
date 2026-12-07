@@ -461,6 +461,9 @@ pub struct Mailbox {
     outbox_pass: std::sync::Mutex<()>,
     /// How often [`spawn_outbox_retrier`] retries what is queued.
     outbox_retry_interval: std::time::Duration,
+    /// What this process's consumer is being offered or has accepted, and the
+    /// read position has not passed yet.
+    handovers: Handovers,
 }
 
 impl Mailbox {
@@ -483,6 +486,7 @@ impl Mailbox {
             authenticated_senders: false,
             outbox_pass: std::sync::Mutex::new(()),
             outbox_retry_interval: OUTBOX_RETRY_INTERVAL,
+            handovers: Handovers::default(),
         }
     }
 
@@ -1775,6 +1779,11 @@ const LEASE_SAFETY_MARGIN_MS: u64 = 10_000;
 /// second is cheaper than making an opening message wait.
 const CONVERSATION_DISCOVERY_MS: u64 = 1_000;
 
+/// How long past one read a receiver that lost its seat waits for its tails
+/// to end before it treats the rest as held by their consumer.
+const TAIL_STOP_GRACE_MS: u64 = 300;
+const TAIL_STOP_STEP_MS: u64 = 20;
+
 const LOCAL_POLL_BLOCK_MS: u64 = 1000;
 
 /// Refused inputs stay unread and retry with backoff, capped at the renewal
@@ -1967,10 +1976,11 @@ fn renewal_loss(
 /// next renewal is timed from the last successful request, and belief in the
 /// lease lapses on its own once that request is older than the grace allows.
 /// Once a renewal fails the lease stays invalid and the holder must stop acting
-/// on it. Dropping stops the renewal thread first and only then releases the
-/// lock.
+/// on it. Releasing, as dropping does, stops the renewal thread first and only
+/// then releases the lock.
 struct HeldLease {
-    lock: Arc<dyn crate::fs_backend::FsLock>,
+    /// The backend lock, until the lease is released.
+    lock: std::sync::Mutex<Option<Arc<dyn crate::fs_backend::FsLock>>>,
     stop: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     valid: Arc<std::sync::atomic::AtomicBool>,
     /// Whether the backend can expire this lock under its holder (a TTL lease)
@@ -1982,7 +1992,7 @@ struct HeldLease {
     last_renewed: Arc<std::sync::Mutex<std::time::Instant>>,
     /// The first reason this lease stopped being trusted, once it has.
     loss: Arc<std::sync::OnceLock<LeaseLoss>>,
-    renewer: Option<std::thread::JoinHandle<()>>,
+    renewer: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl HeldLease {
@@ -2055,13 +2065,13 @@ impl HeldLease {
             })
             .map_err(|e| format!("start lease renewal: {e}"))?;
         Ok(Some(Self {
-            lock,
+            lock: std::sync::Mutex::new(Some(lock)),
             stop,
             valid,
             expiring,
             last_renewed,
             loss,
-            renewer: Some(renewer),
+            renewer: std::sync::Mutex::new(Some(renewer)),
         }))
     }
 
@@ -2111,8 +2121,16 @@ impl HeldLease {
         if !self.is_valid() {
             return Ok(false);
         }
+        let lock = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(lock) = lock else {
+            return Ok(false);
+        };
         let requested = std::time::Instant::now();
-        let result = self.lock.renew();
+        let result = lock.renew();
         let lost = renewal_loss(LeaseSite::Confirm, &result, self.expiring, requested);
         if let Some(lost) = lost {
             let _ = self.loss.set(lost);
@@ -2126,19 +2144,37 @@ impl HeldLease {
         }
         Ok(held)
     }
-}
 
-impl Drop for HeldLease {
-    fn drop(&mut self) {
+    /// Stop renewing and give the lock back now. For a lease that is lost: a
+    /// tail whose consumer still holds a record keeps its handle on the lease
+    /// until the consumer answers, and the seat must not stay taken that long.
+    fn release(&self) {
         let (mutex, wake) = &*self.stop;
         *mutex
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
         wake.notify_all();
-        if let Some(renewer) = self.renewer.take() {
+        let renewer = self
+            .renewer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(renewer) = renewer {
             let _ = renewer.join();
         }
         // The lock is released only after the renewal worker has stopped.
+        let lock = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        drop(lock);
+    }
+}
+
+impl Drop for HeldLease {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -2666,7 +2702,10 @@ pub fn spawn_inbox_record_poller_with_notices(
             let mut state =
                 ReceiverStateEntry::new(mailbox.self_id().to_string(), Arc::clone(&diagnostics));
             let retrier = spawn_outbox_retrier(Arc::clone(&mailbox), abort.clone());
+            // Tails of a seat that was lost, each still inside its consumer.
+            let mut held: Vec<std::thread::JoinHandle<()>> = Vec::new();
             while !abort.is_aborted() {
+                held.retain(|tail| !tail.is_finished());
                 state.set(ReceiverState::Unavailable);
                 if !announced {
                     if let Err(e) = mailbox.ensure_presence() {
@@ -2698,7 +2737,20 @@ pub fn spawn_inbox_record_poller_with_notices(
                 };
                 diagnostics.succeeded("receiver seat");
                 state.set(ReceiverState::Receiving);
-                receive_while_seated(&mailbox, &seat, block_ms, &diagnostics, &abort, &sink);
+                held.extend(receive_while_seated(
+                    &mailbox,
+                    &seat,
+                    block_ms,
+                    &diagnostics,
+                    &abort,
+                    &sink,
+                ));
+            }
+            // Joining is what makes the receiver's handle mean "the receiver
+            // has stopped": no tail is still delivering into a sink the
+            // caller believes is finished with.
+            for tail in held {
+                let _ = tail.join();
             }
             let _ = retrier.join();
         })
@@ -2710,8 +2762,8 @@ pub fn spawn_inbox_record_poller_with_notices(
 ///
 /// On a thread of its own, because nothing a receiver does can be relied on
 /// to come round: a tail waits for as long as its consumer holds a message, a
-/// receiver that has lost its seat waits for its tails, a standby tails
-/// nothing, and a session whose client reads its own offers has no receiver.
+/// standby tails nothing, and a session whose client reads its own offers has
+/// no receiver.
 pub fn spawn_outbox_retrier(
     mailbox: Arc<Mailbox>,
     abort: crate::HookAbortSignal,
@@ -2745,9 +2797,13 @@ fn log_queued_send_delivered(entry: &crate::send_outbox::QueuedSend, now_secs: u
 
 /// Discover and tail this agent's conversations for as long as `seat` holds.
 ///
-/// Returns once the receiver is aborted or the seat is lost, after every tail
-/// it started has stopped: a tail outliving its seat would keep delivering for
-/// an agent this instance no longer receives for.
+/// Returns once the receiver is aborted, after every tail it started has
+/// stopped, or once the seat is lost. A lost seat is given back at once, and
+/// the tails that are still running are returned: each is inside its consumer,
+/// which can hold a record for a whole turn, and the agent must not go without
+/// a receiver that long. Such a tail hands over nothing more and cannot commit:
+/// its seat is invalid. What it is still offering reaches the consumer once,
+/// because the next seat's tail waits for that offer's answer ([`Handovers`]).
 fn receive_while_seated(
     mailbox: &Arc<Mailbox>,
     seat: &Arc<HeldLease>,
@@ -2755,7 +2811,7 @@ fn receive_while_seated(
     diagnostics: &Arc<telemetry::RetryDiagnostics>,
     abort: &crate::HookAbortSignal,
     sink: &Arc<RecordSink>,
-) {
+) -> Vec<std::thread::JoinHandle<()>> {
     let tails_stop = crate::HookAbortSignal::new();
     let mut tailing: std::collections::HashMap<String, std::thread::JoinHandle<()>> =
         std::collections::HashMap::new();
@@ -2790,13 +2846,24 @@ fn receive_while_seated(
             format!("receiver seat lost: {loss}"),
         );
     }
-    // Joining is what makes the receiver's handle mean "the receiver has
-    // stopped". Without it the caller's join returns while N tails are still
-    // delivering into a sink it believes is finished with.
     tails_stop.abort();
-    for (_, tail) in tailing {
-        let _ = tail.join();
+    let mut tails: Vec<_> = tailing.into_values().collect();
+    // A tail ends within one read of being told to. One that takes longer is
+    // inside its consumer.
+    let mut wait_ms = block_ms.saturating_add(TAIL_STOP_GRACE_MS);
+    while wait_ms > 0 && !abort.is_aborted() && tails.iter().any(|tail| !tail.is_finished()) {
+        std::thread::sleep(std::time::Duration::from_millis(TAIL_STOP_STEP_MS));
+        wait_ms = wait_ms.saturating_sub(TAIL_STOP_STEP_MS);
     }
+    if abort.is_aborted() {
+        for tail in tails {
+            let _ = tail.join();
+        }
+        return Vec::new();
+    }
+    seat.release();
+    tails.retain(|tail| !tail.is_finished());
+    tails
 }
 /// One conversation's tail: under the receiver seat, park on the transcript,
 /// deliver, commit.
@@ -2813,14 +2880,14 @@ fn receive_while_seated(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliveryStall {
     /// The consumer did not accept every message in the batch, so the whole
-    /// batch is re-read from the same offset. This is the DESIGNED
-    /// at-least-once boundary, not a fault — it is recorded so that a repeat
-    /// can be attributed instead of guessed at.
+    /// batch is re-read from the same offset and what it did not accept is
+    /// handed over again. This is the DESIGNED at-least-once boundary, not a
+    /// fault — it is recorded so that a repeat can be attributed instead of
+    /// guessed at.
     ///
     /// Recorded only when the lease was still valid, so this really is the
-    /// consumer's refusal. The batch test is
-    /// `msgs.iter().all(|m| reader.is_valid() && sink(m))`, which also goes
-    /// false when the lease lapses mid-batch; attributing that to the consumer
+    /// consumer's refusal. A batch also stops when the lease lapses before a
+    /// record is offered; attributing that to the consumer
     /// would blame the wrong cause for exactly the repeats this record exists
     /// to explain — and the "not a fault" note above would then be asserted
     /// about a fault. That case is [`DeliveryStall::LeaseLost`].
@@ -2831,7 +2898,8 @@ pub enum DeliveryStall {
     /// because a repeat caused by it has a different remedy.
     LeaseLost,
     /// The batch was accepted but `commit` refused to store the new offset, so
-    /// the accepted work will be handed over again.
+    /// the batch will be read again. This process's consumer is not handed it
+    /// a second time; a restarted process or another instance would be.
     CommitRefused,
     /// The reader could not be claimed at all.
     ClaimFailed,
@@ -3101,13 +3169,47 @@ impl ConversationTail {
             self.poll_reader(&mut reader, &scope);
         }
     }
+    /// Offer `records` in order, and say how that ended.
+    fn offer_batch(
+        &self,
+        reader: &OwnedReader,
+        seen: &SeenSends,
+        records: &[MailboxRecord],
+    ) -> BatchEnd {
+        for record in records {
+            loop {
+                // Record which step failed as it happens. Asking
+                // `is_valid()` again afterwards would be a second
+                // question with a window between: a sink that refused
+                // under a held lease, followed by the lease lapsing
+                // before the check, would be filed as `LeaseLost` when
+                // the consumer was the actual cause.
+                if !reader.is_valid() {
+                    return BatchEnd::LeaseLost;
+                }
+                match self
+                    .mailbox
+                    .handovers
+                    .offer(seen, record, self.sink.as_ref())
+                {
+                    Offered::Taken => break,
+                    Offered::Refused => return BatchEnd::Refused,
+                    // A tail of the seat before this one is still offering
+                    // the record: its consumer answers once, for both.
+                    Offered::Unanswered if self.abort.is_aborted() => return BatchEnd::Stopped,
+                    Offered::Unanswered => {}
+                }
+            }
+        }
+        BatchEnd::Taken
+    }
+
     fn poll_reader(&self, reader: &mut OwnedReader, scope: &str) {
         let mailbox = self.mailbox.as_ref();
         let peer = self.peer.as_str();
         let block_ms = self.block_ms;
         let diagnostics = self.diagnostics.as_ref();
         let abort = &self.abort;
-        let sink = self.sink.as_ref();
         let mut retry_delay_ms = DELIVERY_RETRY_INITIAL_MS;
         let mut stall_repeats = 0_u32;
         // Read on every claim: another instance may have delivered from this
@@ -3134,21 +3236,8 @@ impl ConversationTail {
                         continue;
                     }
                 };
-            let mut lease_lost = false;
-            let mut delivered = Vec::new();
-            if msgs.iter().all(|m| {
-                // Record which step failed as it happens. Asking
-                // `is_valid()` again afterwards would be a second
-                // question with a window between: a sink that refused
-                // under a held lease, followed by the lease lapsing
-                // before the check, would be filed as `LeaseLost` when
-                // the consumer was the actual cause.
-                if !reader.is_valid() {
-                    lease_lost = true;
-                    return false;
-                }
-                seen.offer(m, sink, &mut delivered)
-            }) {
+            let ended = self.offer_batch(reader, &seen, &msgs);
+            if ended == BatchEnd::Taken {
                 retry_delay_ms = DELIVERY_RETRY_INITIAL_MS;
                 stall_repeats = 0;
                 if next > reader.offset {
@@ -3171,25 +3260,22 @@ impl ConversationTail {
                         break;
                     }
                 }
-                // Remembered only once committed: a batch that is read again
-                // must be redelivered whole, not have its accepted sends
-                // dropped. Saved after the commit, a crash can only forget a
+                // Stored only once committed: a crash can then only forget a
                 // send, letting a repeat through, never lose one.
-                if !delivered.is_empty() {
-                    seen.extend(delivered);
+                if mailbox.handovers.committed(&msgs, &mut seen) {
                     mailbox.store_seen_sends(peer, &seen);
                 }
             } else {
-                // The batch is re-read from this same offset, so every
-                // message in it is handed over again. Recorded: this is
-                // the path that produces a byte-identical redelivery,
-                // and it used to leave no trace whatsoever.
-                if !msgs.is_empty() {
+                // The batch is re-read from this same offset, and what the
+                // consumer did not accept is handed over again. Recorded:
+                // this is the path that produces a byte-identical
+                // redelivery, and it used to leave no trace whatsoever.
+                if !msgs.is_empty() && ended != BatchEnd::Stopped {
                     stall_repeats = stall_repeats.saturating_add(1);
-                    // Which step actually failed, captured above rather
-                    // than re-derived here. Only a lost lease carries
+                    // Which step actually failed, captured as it happened
+                    // rather than re-derived here. Only a lost lease carries
                     // the lease's loss; see `DeliveryEvent::loss`.
-                    let (stall, loss) = if lease_lost {
+                    let (stall, loss) = if ended == BatchEnd::LeaseLost {
                         (DeliveryStall::LeaseLost, reader.lease.loss())
                     } else {
                         (DeliveryStall::ConsumerRefused, None)
@@ -3238,44 +3324,154 @@ struct SeenSends {
 }
 
 impl SeenSends {
-    /// Hand `record` to `sink`, unless it repeats a send delivered before or
-    /// earlier in this batch: that counts as taken without reaching `sink`. A
-    /// record taken is added to `batch` by its sender and send id; one without
-    /// a send id is never taken for a repeat.
-    fn offer(
-        &self,
-        record: &MailboxRecord,
-        sink: &RecordSink,
-        batch: &mut Vec<(String, String)>,
-    ) -> bool {
-        let envelope = record.envelope();
-        let key = envelope
-            .send_id
-            .as_deref()
-            .filter(|id| !id.is_empty())
-            .map(|id| (envelope.from.clone(), id.to_string()));
-        if let Some(key) = &key {
-            if self.ids.contains(key) || batch.contains(key) {
-                tracing::info!(from = %key.0, send_id = %key.1, "mailbox dropped a repeat of a delivered send");
-                return true;
+    /// Remember `sends`; whether any of them was new.
+    fn extend(&mut self, sends: impl IntoIterator<Item = (String, String)>) -> bool {
+        let before = self.ids.len();
+        for send in sends {
+            if !self.ids.contains(&send) {
+                self.ids.push_back(send);
             }
         }
-        let accepted = sink(record);
-        if let Some(key) = key.filter(|_| accepted) {
-            batch.push(key);
-        }
-        accepted
-    }
-
-    fn extend(&mut self, keys: Vec<(String, String)>) {
-        for key in keys {
-            if !self.ids.contains(&key) {
-                self.ids.push_back(key);
-            }
-        }
+        let grew = self.ids.len() > before;
         while self.ids.len() > SEEN_SENDS_CAP {
             self.ids.pop_front();
         }
+        grew
+    }
+}
+
+/// What one record delivers: its send when it names one, so that a retry at
+/// another position is the same delivery, else the record itself.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Delivery {
+    Send((String, String)),
+    Record(String),
+}
+
+impl Delivery {
+    fn of(record: &MailboxRecord) -> Self {
+        let envelope = record.envelope();
+        match envelope.send_id.as_deref().filter(|id| !id.is_empty()) {
+            Some(id) => Self::Send((envelope.from.clone(), id.to_string())),
+            None => Self::Record(record.delivery_id().to_string()),
+        }
+    }
+}
+
+/// How long one look at an unanswered offer waits for its answer.
+const UNANSWERED_OFFER_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// How offering one batch ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BatchEnd {
+    /// The consumer has every record.
+    Taken,
+    /// The lease was no longer valid before a record was offered.
+    LeaseLost,
+    /// The consumer refused a record.
+    Refused,
+    /// The tail was told to stop while another tail's offer was unanswered.
+    Stopped,
+}
+
+/// What became of offering a record to the consumer.
+enum Offered {
+    /// The consumer has it: accepted now or earlier, or its send was committed
+    /// before.
+    Taken,
+    Refused,
+    /// Another tail's offer of it has no answer yet.
+    Unanswered,
+}
+
+/// The deliveries this process's consumer is being offered or has accepted,
+/// and whose batch is not committed yet.
+///
+/// A batch can stay uncommitted after the consumer took a record of it: the
+/// consumer refused a later record, or the receiver seat was lost before the
+/// commit. The batch is then read again from the stored position, and what
+/// the consumer already has counts as taken instead of reaching it twice. A
+/// record it is still being offered, by a tail of a seat that was lost
+/// meanwhile, is waited for instead of offered a second time.
+///
+/// Kept in memory only. After a restart, and in another instance of the
+/// agent, a record that was never committed is delivered again.
+#[derive(Default)]
+struct Handovers {
+    /// Whether the consumer accepted each; `false` while its offer is
+    /// unanswered.
+    open: std::sync::Mutex<std::collections::HashMap<Delivery, bool>>,
+    answered: std::sync::Condvar,
+}
+
+impl Handovers {
+    fn open(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<Delivery, bool>> {
+        self.open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Hand `record` to `sink`, unless its send was committed before (`seen`)
+    /// or the consumer already accepted it: that counts as taken without
+    /// reaching `sink`. An offer of it that another tail has not had answered
+    /// is waited for a moment, and reported if it still has no answer.
+    fn offer(&self, seen: &SeenSends, record: &MailboxRecord, sink: &RecordSink) -> Offered {
+        let delivery = Delivery::of(record);
+        let envelope = record.envelope();
+        if matches!(&delivery, Delivery::Send(send) if seen.ids.contains(send)) {
+            tracing::info!(from = %envelope.from, send_id = ?envelope.send_id, "mailbox dropped a repeat of a delivered send");
+            return Offered::Taken;
+        }
+        {
+            let mut open = self.open();
+            match open.get(&delivery) {
+                Some(true) => {
+                    tracing::info!(from = %envelope.from, send_id = ?envelope.send_id, "mailbox did not hand over a record its consumer already accepted");
+                    return Offered::Taken;
+                }
+                Some(false) => {
+                    let _ = self.answered.wait_timeout(open, UNANSWERED_OFFER_WAIT);
+                    return Offered::Unanswered;
+                }
+                None => {
+                    open.insert(delivery.clone(), false);
+                }
+            }
+        }
+        // Not under the lock: a consumer can hold a record for a whole turn.
+        let accepted = sink(record);
+        let mut open = self.open();
+        if accepted {
+            open.insert(delivery, true);
+        } else {
+            open.remove(&delivery);
+        }
+        drop(open);
+        self.answered.notify_all();
+        if accepted {
+            Offered::Taken
+        } else {
+            Offered::Refused
+        }
+    }
+
+    /// The batch `records` is committed: its deliveries are settled, and its
+    /// sends are remembered in `seen`. Whether `seen` changed.
+    fn committed(&self, records: &[MailboxRecord], seen: &mut SeenSends) -> bool {
+        let deliveries: Vec<_> = records.iter().map(Delivery::of).collect();
+        let mut open = self.open();
+        for delivery in &deliveries {
+            open.remove(delivery);
+        }
+        drop(open);
+        seen.extend(
+            deliveries
+                .into_iter()
+                .filter_map(|delivery| match delivery {
+                    Delivery::Send(send) => Some(send),
+                    Delivery::Record(_) => None,
+                }),
+        )
     }
 }
 

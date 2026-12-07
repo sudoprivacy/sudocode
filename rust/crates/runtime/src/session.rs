@@ -491,7 +491,7 @@ impl Display for SessionError {
             Self::Io(error) => write!(f, "{error}"),
             Self::Json(error) => write!(f, "{error}"),
             Self::Format(error) => write!(f, "{error}"),
-            Self::SourceChanged => f.write_str("session transcript changed since it was read"),
+            Self::SourceChanged => f.write_str("session source changed since it was read"),
         }
     }
 }

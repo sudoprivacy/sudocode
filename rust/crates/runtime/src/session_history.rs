@@ -650,7 +650,7 @@ fn parse(reader: &mut (impl BufRead + Seek)) -> Result<HistoryReplay, crate::Ses
         })?;
         match object.get("type").and_then(JsonValue::as_str) {
             Some("history_checkpoint") => {
-                replay_checkpoint(&mut replay, base + input.start, object, &mut session_id)?
+                replay_checkpoint(&mut replay, base + input.start, object, &mut session_id)?;
             }
             Some("message") => {
                 let mut message = ConversationMessage::from_json(

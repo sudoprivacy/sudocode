@@ -461,6 +461,9 @@ pub struct Mailbox {
     outbox_pass: std::sync::Mutex<()>,
     /// How often [`spawn_outbox_retrier`] retries what is queued.
     outbox_retry_interval: std::time::Duration,
+    /// What this process's consumer accepted and the read position has not
+    /// passed yet.
+    handovers: Handovers,
 }
 
 impl Mailbox {
@@ -483,6 +486,7 @@ impl Mailbox {
             authenticated_senders: false,
             outbox_pass: std::sync::Mutex::new(()),
             outbox_retry_interval: OUTBOX_RETRY_INTERVAL,
+            handovers: Handovers::default(),
         }
     }
 
@@ -2813,9 +2817,10 @@ fn receive_while_seated(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliveryStall {
     /// The consumer did not accept every message in the batch, so the whole
-    /// batch is re-read from the same offset. This is the DESIGNED
-    /// at-least-once boundary, not a fault — it is recorded so that a repeat
-    /// can be attributed instead of guessed at.
+    /// batch is re-read from the same offset and what it did not accept is
+    /// handed over again. This is the DESIGNED at-least-once boundary, not a
+    /// fault — it is recorded so that a repeat can be attributed instead of
+    /// guessed at.
     ///
     /// Recorded only when the lease was still valid, so this really is the
     /// consumer's refusal. The batch test is
@@ -3135,7 +3140,6 @@ impl ConversationTail {
                     }
                 };
             let mut lease_lost = false;
-            let mut delivered = Vec::new();
             if msgs.iter().all(|m| {
                 // Record which step failed as it happens. Asking
                 // `is_valid()` again afterwards would be a second
@@ -3147,7 +3151,7 @@ impl ConversationTail {
                     lease_lost = true;
                     return false;
                 }
-                seen.offer(m, sink, &mut delivered)
+                mailbox.handovers.offer(&seen, m, sink)
             }) {
                 retry_delay_ms = DELIVERY_RETRY_INITIAL_MS;
                 stall_repeats = 0;
@@ -3171,19 +3175,16 @@ impl ConversationTail {
                         break;
                     }
                 }
-                // Remembered only once committed: a batch that is read again
-                // must be redelivered whole, not have its accepted sends
-                // dropped. Saved after the commit, a crash can only forget a
+                // Stored only once committed: a crash can then only forget a
                 // send, letting a repeat through, never lose one.
-                if !delivered.is_empty() {
-                    seen.extend(delivered);
+                if mailbox.handovers.committed(&msgs, &mut seen) {
                     mailbox.store_seen_sends(peer, &seen);
                 }
             } else {
-                // The batch is re-read from this same offset, so every
-                // message in it is handed over again. Recorded: this is
-                // the path that produces a byte-identical redelivery,
-                // and it used to leave no trace whatsoever.
+                // The batch is re-read from this same offset, and what the
+                // consumer did not accept is handed over again. Recorded:
+                // this is the path that produces a byte-identical
+                // redelivery, and it used to leave no trace whatsoever.
                 if !msgs.is_empty() {
                     stall_repeats = stall_repeats.saturating_add(1);
                     // Which step actually failed, captured above rather
@@ -3238,44 +3239,100 @@ struct SeenSends {
 }
 
 impl SeenSends {
-    /// Hand `record` to `sink`, unless it repeats a send delivered before or
-    /// earlier in this batch: that counts as taken without reaching `sink`. A
-    /// record taken is added to `batch` by its sender and send id; one without
-    /// a send id is never taken for a repeat.
-    fn offer(
-        &self,
-        record: &MailboxRecord,
-        sink: &RecordSink,
-        batch: &mut Vec<(String, String)>,
-    ) -> bool {
-        let envelope = record.envelope();
-        let key = envelope
-            .send_id
-            .as_deref()
-            .filter(|id| !id.is_empty())
-            .map(|id| (envelope.from.clone(), id.to_string()));
-        if let Some(key) = &key {
-            if self.ids.contains(key) || batch.contains(key) {
-                tracing::info!(from = %key.0, send_id = %key.1, "mailbox dropped a repeat of a delivered send");
-                return true;
+    /// Remember `sends`; whether any of them was new.
+    fn extend(&mut self, sends: impl IntoIterator<Item = (String, String)>) -> bool {
+        let before = self.ids.len();
+        for send in sends {
+            if !self.ids.contains(&send) {
+                self.ids.push_back(send);
             }
         }
+        let grew = self.ids.len() > before;
+        while self.ids.len() > SEEN_SENDS_CAP {
+            self.ids.pop_front();
+        }
+        grew
+    }
+}
+
+/// What one record delivers: its send when it names one, so that a retry at
+/// another position is the same delivery, else the record itself.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Delivery {
+    Send((String, String)),
+    Record(String),
+}
+
+impl Delivery {
+    fn of(record: &MailboxRecord) -> Self {
+        let envelope = record.envelope();
+        match envelope.send_id.as_deref().filter(|id| !id.is_empty()) {
+            Some(id) => Self::Send((envelope.from.clone(), id.to_string())),
+            None => Self::Record(record.delivery_id().to_string()),
+        }
+    }
+}
+
+/// The deliveries this process's consumer accepted and whose batch is not
+/// committed yet.
+///
+/// A batch can stay uncommitted after the consumer took a record of it: the
+/// consumer refused a later record, or the receiver seat was lost before the
+/// commit. The batch is then read again from the stored position, and what
+/// the consumer already has counts as taken instead of reaching it twice.
+///
+/// Kept in memory only. After a restart, and in another instance of the
+/// agent, a record that was never committed is delivered again.
+#[derive(Default)]
+struct Handovers {
+    accepted: std::sync::Mutex<std::collections::HashSet<Delivery>>,
+}
+
+impl Handovers {
+    fn accepted(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<Delivery>> {
+        self.accepted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Hand `record` to `sink`, unless its send was committed before (`seen`)
+    /// or the consumer already accepted it: that counts as taken without
+    /// reaching `sink`.
+    fn offer(&self, seen: &SeenSends, record: &MailboxRecord, sink: &RecordSink) -> bool {
+        let delivery = Delivery::of(record);
+        let envelope = record.envelope();
+        if matches!(&delivery, Delivery::Send(send) if seen.ids.contains(send)) {
+            tracing::info!(from = %envelope.from, send_id = ?envelope.send_id, "mailbox dropped a repeat of a delivered send");
+            return true;
+        }
+        if self.accepted().contains(&delivery) {
+            tracing::info!(from = %envelope.from, send_id = ?envelope.send_id, "mailbox did not hand over a record its consumer already accepted");
+            return true;
+        }
         let accepted = sink(record);
-        if let Some(key) = key.filter(|_| accepted) {
-            batch.push(key);
+        if accepted {
+            self.accepted().insert(delivery);
         }
         accepted
     }
 
-    fn extend(&mut self, keys: Vec<(String, String)>) {
-        for key in keys {
-            if !self.ids.contains(&key) {
-                self.ids.push_back(key);
-            }
+    /// The batch `records` is committed: its deliveries are settled, and its
+    /// sends are remembered in `seen`. Whether `seen` changed.
+    fn committed(&self, records: &[MailboxRecord], seen: &mut SeenSends) -> bool {
+        let deliveries: Vec<_> = records.iter().map(Delivery::of).collect();
+        let mut accepted = self.accepted();
+        for delivery in &deliveries {
+            accepted.remove(delivery);
         }
-        while self.ids.len() > SEEN_SENDS_CAP {
-            self.ids.pop_front();
-        }
+        drop(accepted);
+        seen.extend(
+            deliveries
+                .into_iter()
+                .filter_map(|delivery| match delivery {
+                    Delivery::Send(send) => Some(send),
+                    Delivery::Record(_) => None,
+                }),
+        )
     }
 }
 

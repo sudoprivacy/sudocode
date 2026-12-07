@@ -797,10 +797,35 @@ impl HeldReceiver {
         }
     }
 
+    /// Lose the seat, and return once the receiver has claimed it again.
+    fn lose_and_reclaim_seat(&self) {
+        let claims = self.probe.acquisitions().len();
+        self.lose_seat();
+        let lost = Instant::now();
+        while self.probe.acquisitions().len() == claims {
+            assert!(
+                lost.elapsed() < Duration::from_secs(10),
+                "the seat was not claimed again while the consumer held {:?}",
+                self.offered()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Stop the receiver. A held record nobody answered is refused, so that a
+    /// receiver that offered one too many ends instead of hanging the test.
     fn stop(self) -> Vec<String> {
-        self.abort.abort();
-        self.thread.join().unwrap();
-        let offered = self.offered.lock().unwrap().clone();
+        let Self {
+            offered,
+            answer,
+            abort,
+            thread,
+            ..
+        } = self;
+        abort.abort();
+        drop(answer);
+        thread.join().unwrap();
+        let offered = offered.lock().unwrap().clone();
         offered
     }
 }
@@ -835,11 +860,109 @@ fn a_message_accepted_after_the_seat_was_lost_is_handed_over_once() {
     assert_eq!(next.stop(), ["for the next receiver"]);
 }
 
-/// A receiver that has lost its seat waits for its tails, and a tail waits for
-/// as long as the session holds a message: the one that started its turn is
-/// held until the turn ends. A send queued meanwhile must not wait with them.
+/// A receiver that lost its seat while its consumer holds a message claims the
+/// seat again without waiting for the answer. Another peer's message is
+/// delivered meanwhile; the held one reaches the consumer once, and what
+/// follows it in its conversation comes after it.
 #[test]
-fn a_queued_send_leaves_while_the_receiver_waits_out_a_lost_seat() {
+fn a_receiver_goes_on_receiving_while_a_message_is_held_past_a_lost_seat() {
+    let (_alice, bob, faulty) = pair();
+    let carol = Mailbox::new(
+        Arc::clone(&faulty.inner),
+        "carol".into(),
+        InboxConvention::new("/workspace/mail".to_string()),
+    )
+    .with_outbox(faulty.outbox("carol"));
+    bob.send(from_bob("held past the lost seat")).unwrap();
+    let receiver = HeldReceiver::start(&faulty);
+    receiver.wait_for(|offered| offered.len() == 1);
+    receiver.lose_and_reclaim_seat();
+
+    carol
+        .send(MailboxEnvelope {
+            from: "carol".into(),
+            to: "alice".into(),
+            ..message("from another peer", 0)
+        })
+        .unwrap();
+    receiver.wait_for(|offered| {
+        offered
+            .last()
+            .is_some_and(|body| body == "from another peer")
+    });
+    bob.send(from_bob("after the held one")).unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(
+        receiver.offered(),
+        ["held past the lost seat", "from another peer"],
+        "the held message is offered once, and its conversation waits for the answer"
+    );
+
+    receiver.answer.send(true).unwrap();
+    receiver.wait_for(|offered| {
+        offered
+            .last()
+            .is_some_and(|body| body == "after the held one")
+    });
+    assert_eq!(
+        receiver.stop(),
+        [
+            "held past the lost seat",
+            "from another peer",
+            "after the held one"
+        ]
+    );
+}
+
+/// A message the consumer refuses after the seat was lost is not taken for
+/// accepted: the next seat's tail offers it again.
+#[test]
+fn a_message_refused_after_the_seat_was_lost_is_offered_again() {
+    let (_alice, bob, faulty) = pair();
+    bob.send(from_bob("held, then refused once")).unwrap();
+    let receiver = HeldReceiver::start(&faulty);
+    receiver.wait_for(|offered| offered.len() == 1);
+    receiver.lose_and_reclaim_seat();
+    receiver.answer.send(false).unwrap();
+    receiver.wait_for(|offered| offered.len() == 2);
+    receiver.answer.send(true).unwrap();
+    bob.send(from_bob("after")).unwrap();
+    receiver.wait_for(|offered| offered.last().is_some_and(|body| body == "after"));
+    assert_eq!(
+        receiver.stop(),
+        [
+            "held, then refused once",
+            "held, then refused once",
+            "after"
+        ]
+    );
+}
+
+/// Stopping a receiver still means it has stopped: it does not return while a
+/// tail of a seat it lost is inside the consumer.
+#[test]
+fn stopping_a_receiver_waits_for_a_message_held_past_a_lost_seat() {
+    let (_alice, bob, faulty) = pair();
+    bob.send(from_bob("held while stopping")).unwrap();
+    let receiver = HeldReceiver::start(&faulty);
+    receiver.wait_for(|offered| offered.len() == 1);
+    receiver.lose_and_reclaim_seat();
+
+    receiver.abort.abort();
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(
+        !receiver.thread.is_finished(),
+        "the receiver ended while its consumer still held a message"
+    );
+    receiver.answer.send(false).unwrap();
+    assert_eq!(receiver.stop(), ["held while stopping"]);
+}
+
+/// A tail waits for as long as the session holds a message: the one that
+/// started its turn is held until the turn ends, also when the seat is lost
+/// meanwhile. A send queued meanwhile must not wait with it.
+#[test]
+fn a_queued_send_leaves_while_a_message_is_held_past_a_lost_seat() {
     let (alice, bob, faulty) = pair();
     bob.send(MailboxEnvelope {
         from: "bob".into(),
@@ -893,8 +1016,8 @@ fn a_queued_send_leaves_while_the_receiver_waits_out_a_lost_seat() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-    // The receiver looks at its seat once a second. From here on it is
-    // waiting for the tail that holds bob's message.
+    // The receiver looks at its seat once a second. From here on the tail
+    // that holds bob's message belongs to a seat that is lost.
     std::thread::sleep(Duration::from_secs(2));
 
     faulty.fail_before_append(Some((Step::Provision, io::ErrorKind::Other)));

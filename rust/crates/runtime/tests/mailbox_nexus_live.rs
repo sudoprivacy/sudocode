@@ -1958,8 +1958,8 @@ fn live_reader_receipts_keep_unprocessed_messages_and_renew_while_blocked() {
 ///   delivered, and the commit is refused with that renewal as its recorded
 ///   loss: the durable read position stays put;
 /// - the receiver lets the seat go, releasing it on the node, claims it again
-///   on a new grant, and reloads the position from the register, so the message
-///   is delivered once more (at-least-once) and then committed;
+///   on a new grant, and reloads the position from the register. Its consumer
+///   already has the message, so it is recorded without a second hand-over;
 /// - nothing writes the position except the receiver's own commit (this test
 ///   only reads it).
 #[test]
@@ -2051,12 +2051,9 @@ fn live_reader_commit_refused_on_renew_error_then_reacquired_from_durable_offset
     let delivered = deliveries(body);
     assert_eq!(
         delivered.len(),
-        2,
-        "m1 must be delivered once, refused at commit, and redelivered exactly once: {delivered:?}"
+        1,
+        "m1 must reach the consumer once: the new grant records it without handing it over again: {delivered:?}"
     );
-    // With m1 delivered exactly twice, m0 delivered exactly once pins where the
-    // receiver resumed on its new grant: at the durable offset, neither before
-    // it (m0 again) nor after it (no second m1).
     assert_eq!(
         deliveries("m0 warm-up").len(),
         1,
@@ -2065,7 +2062,7 @@ fn live_reader_commit_refused_on_renew_error_then_reacquired_from_durable_offset
     assert_refused_commit_recorded(peer);
     assert_refused_commit_evidence(
         &probe,
-        &delivered,
+        delivered[0],
         acquired_before,
         armed,
         (p0, p1),
@@ -2095,8 +2092,9 @@ fn live_reader_commit_refused_on_renew_error_then_reacquired_from_durable_offset
 ///   refused it, so the stall must be `ConsumerRefused`, never `LeaseLost`, even
 ///   though the lease is gone by the time the batch is abandoned.
 ///
-/// Either way the receiver lets the seat go, claims it again and hands the
-/// batch over again from the durable offset.
+/// Either way the receiver lets the seat go, claims it again and reads the
+/// batch again from the durable offset. What its consumer accepted is recorded
+/// without a second hand-over; what it refused, and the rest, is handed over.
 #[test]
 #[ignore = "requires the harness's real mTLS Nexus daemon"]
 fn live_stall_from_lease_lost_mid_batch_is_recorded_as_lease_lost() {
@@ -2355,15 +2353,22 @@ fn stall_cause_mid_batch(consumer_accepts: bool) {
         failed.requested >= armed && failed.returned <= decided,
         "the failed renewal is the worker's, made while the consumer held m1"
     );
-    let (released, reached_node, reacquired) = assert_redelivered_once(&rig, GATE, M1, M2, decided);
+    let (released, reached_node, reacquired) = assert_batch_finished_on_a_new_grant(
+        &rig,
+        [GATE, M1, M2],
+        consumer_accepts,
+        armed,
+        decided,
+    );
 
     println!(
-        "STALL CAUSE OK: m1 and m2 arrived as one batch at offset {p_gate}; ONE INJECTED seat renewal, by the worker, {:?} after the consumer took m1; the consumer {} m1 {:?} after that; recorded {expected:?} at offset {p_gate} and no {wrong:?}; seat released {:?} after the decision (reached node: {reached_node}) and claimed again {:?} later; m1 delivered twice, m2 once, position {p_gate} -> {p_end}",
+        "STALL CAUSE OK: m1 and m2 arrived as one batch at offset {p_gate}; ONE INJECTED seat renewal, by the worker, {:?} after the consumer took m1; the consumer {} m1 {:?} after that; recorded {expected:?} at offset {p_gate} and no {wrong:?}; seat released {:?} after the decision (reached node: {reached_node}) and claimed again {:?} later; m1 delivered {}, m2 once, position {p_gate} -> {p_end}",
         failed.requested.saturating_duration_since(armed),
         if consumer_accepts { "accepted" } else { "refused" },
         decided.saturating_duration_since(failed.returned),
         released.saturating_duration_since(decided),
         reacquired.saturating_duration_since(released),
+        if consumer_accepts { "once" } else { "twice" },
     );
 }
 
@@ -2394,15 +2399,18 @@ fn assert_one_batch_stall(
     );
 }
 
-/// After a stall decided at `decided`: the gate was delivered once, `m1` twice
-/// and `m2` once, after the stall; the receiver let the seat go, claimed it
-/// again and handed the batch over again on that grant. Returns when the seat
-/// was released, whether that reached the node, and when it was claimed again.
-fn assert_redelivered_once(
+/// After a stall on `m1`, which the consumer took at `armed` and answered at
+/// `decided` (`accepted` or not), in a batch `[m1, m2]` behind `gate`: the gate
+/// was delivered once; `m1` once if the consumer accepted it and once more if
+/// it refused it; `m2` once, after the stall. The receiver let the seat go,
+/// claimed it again and handed over on that grant what the consumer did not
+/// have. Returns when the seat was released, whether that reached the node,
+/// and when it was claimed again.
+fn assert_batch_finished_on_a_new_grant(
     rig: &StallRig,
-    gate: &str,
-    m1: &str,
-    m2: &str,
+    [gate, m1, m2]: [&str; 3],
+    accepted: bool,
+    armed: Instant,
     decided: Instant,
 ) -> (Instant, bool, Instant) {
     let m1 = rig.deliveries(m1);
@@ -2410,20 +2418,25 @@ fn assert_redelivered_once(
     assert_eq!(rig.deliveries(gate).len(), 1, "the gate is delivered once");
     assert_eq!(
         m1.len(),
-        2,
-        "m1 is handed over, stalled, and handed over once more: {m1:?}"
+        if accepted { 1 } else { 2 },
+        "m1 is handed over again only if the consumer refused it: {m1:?}"
     );
     assert_eq!(
         m2.len(),
         1,
         "m2 is never handed over before the stall, and once after it: {m2:?}"
     );
-    assert!(m2[0] > decided, "m2 only comes with the redelivered batch");
+    assert!(
+        m2[0] > decided,
+        "m2 only comes when the batch is read again"
+    );
+    // From `armed`, not `decided`: a lost seat is given back without waiting
+    // for the consumer's answer.
     let let_go: Vec<_> = rig
         .probe
         .releases()
         .into_iter()
-        .filter(|release| release.requested >= decided)
+        .filter(|release| release.requested >= armed)
         .collect();
     assert_eq!(
         let_go.len(),
@@ -2438,9 +2451,10 @@ fn assert_redelivered_once(
         .into_iter()
         .find(|at| *at >= released)
         .expect("the receiver claimed the seat again");
+    let handed_over = if accepted { m2[0] } else { m1[1] };
     assert!(
-        reacquired <= m1[1],
-        "the batch is handed over again on the new grant"
+        reacquired <= handed_over,
+        "what the consumer did not have is handed over on the new grant"
     );
     (released, reached_node, reacquired)
 }
@@ -2551,7 +2565,8 @@ fn live_stall_from_a_lapsed_lease_is_recorded_as_lease_lost_with_its_age() {
         held.requested < decided && held.returned > decided,
         "the renewal was still in flight when the batch was abandoned: {held:?}"
     );
-    let (released, reached_node, reacquired) = assert_redelivered_once(&rig, GATE, M1, M2, decided);
+    let (released, reached_node, reacquired) =
+        assert_batch_finished_on_a_new_grant(&rig, [GATE, M1, M2], true, armed, decided);
 
     println!(
         "LAPSE OK: m1 and m2 arrived as one batch at offset {p_gate}; the seat's renewal was held {:?} after the consumer took m1 and answered {:?} only after release, {:?} after it was requested; recorded LeaseLost with Lapsed {{ since_ms: {since_ms} }} at offset {p_gate}; seat released {:?} after the decision (reached node: {reached_node}) and claimed again {:?} later; position {p_gate} -> {p_end}",
@@ -2626,12 +2641,13 @@ fn live_retry_diagnostics_distinguish_commit_lapse_from_register_io() {
     assert_eq!(first[0].stall, DeliveryStall::CommitRefused);
     assert!(matches!(first[0].loss, Some(LeaseLoss::Lapsed { .. })));
     rig.probe.release_seat_renewal();
-    wait_until(
-        "natural redelivery and commit",
-        Duration::from_mins(1),
-        &|| {
-            rig.deliveries(LAPSE).len() == 2 && rig.position().is_some_and(|offset| offset > before)
-        },
+    wait_until("the commit on a new grant", Duration::from_mins(1), &|| {
+        rig.position().is_some_and(|offset| offset > before)
+    });
+    assert_eq!(
+        rig.deliveries(LAPSE).len(),
+        1,
+        "the consumer accepted it: the new grant records it without a second hand-over"
     );
     let commit_records = || -> Vec<serde_json::Value> {
         std::fs::read_to_string(&log)
@@ -2711,7 +2727,8 @@ fn hold_seat_renewal_past(probe: &lease_fault::Probe, armed: Instant, past: Dura
 /// write is what refused the commit, so the stall is `CommitRefused` with no
 /// loss: reading the seat afterwards would find the worker's loss and give the
 /// commit a cause it did not have. The seat is lost all the same, so the
-/// receiver lets it go and redelivers on a new grant.
+/// receiver lets it go and records the message on a new grant, without handing
+/// it to its consumer again.
 #[test]
 #[ignore = "requires the harness's real mTLS Nexus daemon"]
 fn live_commit_refused_by_its_register_write_records_no_lease_loss() {
@@ -2734,10 +2751,11 @@ fn live_commit_refused_by_its_register_write_records_no_lease_loss() {
         !rig.stalls().is_empty()
     });
     wait_until(
-        "m1 to be handed over again and committed",
+        "m1 to be recorded on a new grant",
         Duration::from_secs(45),
-        &|| rig.deliveries(M1).len() == 2 && rig.position().is_some_and(|p| p > p_before),
+        &|| rig.position().is_some_and(|p| p > p_before),
     );
+    let recorded_by = Instant::now();
 
     let recorded = rig.stalls();
     assert_eq!(
@@ -2781,7 +2799,11 @@ fn live_commit_refused_by_its_register_write_records_no_lease_loss() {
         "the lease was lost after the commit's renewal held and before its write failed"
     );
     let m1 = rig.deliveries(M1);
-    assert_eq!(m1.len(), 2, "m1 is redelivered once");
+    assert_eq!(
+        m1.len(),
+        1,
+        "the consumer has m1: it is not handed over again"
+    );
     let releases: Vec<_> = rig
         .probe
         .releases()
@@ -2803,10 +2825,10 @@ fn live_commit_refused_by_its_register_write_records_no_lease_loss() {
         .into_iter()
         .find(|at| *at >= releases[0].requested)
         .expect("the receiver claimed the seat again");
-    assert!(reacquired <= m1[1], "m1 is redelivered on the new grant");
+    assert!(reacquired <= recorded_by, "m1 is recorded on the new grant");
 
     println!(
-        "COMMIT WRITE OK: the commit's renewal held; the worker's renewal was INJECTED to fail {:?} later and the register write failed {:?} after that; recorded CommitRefused with no lease loss; seat released {:?} after the failed write and claimed again {:?} later; m1 redelivered once and committed past {p_before}",
+        "COMMIT WRITE OK: the commit's renewal held; the worker's renewal was INJECTED to fail {:?} later and the register write failed {:?} after that; recorded CommitRefused with no lease loss; seat released {:?} after the failed write and claimed again {:?} later; m1 delivered once and recorded past {p_before}",
         injected[0].requested.saturating_duration_since(confirmed),
         failed_write.saturating_duration_since(injected[0].returned),
         releases[0].requested.saturating_duration_since(failed_write),
@@ -3760,7 +3782,7 @@ fn assert_refused_commit_recorded(peer: &str) {
 
 fn assert_refused_commit_evidence(
     probe: &lease_fault::Probe,
-    delivered: &[Instant],
+    delivered: Instant,
     acquired_before: usize,
     armed: Instant,
     positions: (u64, u64),
@@ -3781,8 +3803,8 @@ fn assert_refused_commit_evidence(
     );
     let failed = injected[0];
     assert!(
-        failed.requested >= delivered[0] && failed.returned <= delivered[1],
-        "the failed renewal must be the commit's confirm(), between the two deliveries"
+        failed.requested >= delivered,
+        "the failed renewal must be the commit's confirm(), after the delivery"
     );
     let let_go: Vec<_> = probe
         .releases()
@@ -3807,10 +3829,6 @@ fn assert_refused_commit_evidence(
         .find(|at| *at >= released)
         .expect("the receiver claimed the seat again");
     assert!(
-        reacquired <= delivered[1],
-        "m1 must be redelivered on the new grant"
-    );
-    assert!(
         reacquired.saturating_duration_since(released) >= claim_delay,
         "the INJECTED claim delay must have held the window open"
     );
@@ -3827,22 +3845,23 @@ fn assert_refused_commit_evidence(
     // it rather than in one lucky read.
     assert!(
         held.len() >= 3,
-        "too few position samples between the refused commit and the redelivery: {}",
+        "too few position samples between the refused commit and the new grant: {}",
         held.len()
     );
     assert!(
         held.iter().all(|(_, _, p)| *p == Some(p0)),
         "the refused commit must leave the durable position at {p0}: {held:?}"
     );
-    assert!(p1 > p0, "the redelivered batch was committed");
+    // The position stayed at p0 up to the new grant and is past m1 now, so
+    // the new grant is what recorded m1.
+    assert!(p1 > p0, "the new grant recorded m1");
 
     println!(
-        "COMMIT RENEWAL OK: m1 delivered; ONE INJECTED seat renewal requested {:?} after that delivery and failed (the commit's confirm); commit refused, position held at {p0} in {} read-only samples; seat released {:?} and claimed again {:?} after the failure (reached node: {reached_node}); m1 redelivered {:?} after the first delivery and committed, position {p0} -> {p1}; m1 delivered exactly twice and m0 once (resumed at the durable offset)",
-        failed.requested.saturating_duration_since(delivered[0]),
+        "COMMIT RENEWAL OK: m1 delivered; ONE INJECTED seat renewal requested {:?} after that delivery and failed (the commit's confirm); commit refused, position held at {p0} in {} read-only samples; seat released {:?} and claimed again {:?} after the failure (reached node: {reached_node}); the new grant recorded m1 without handing it over again, position {p0} -> {p1}; m1 and m0 delivered once each (resumed at the durable offset)",
+        failed.requested.saturating_duration_since(delivered),
         held.len(),
         released.saturating_duration_since(failed.returned),
         reacquired.saturating_duration_since(failed.returned),
-        delivered[1].saturating_duration_since(delivered[0]),
         reached_node = release.reached_node,
     );
 }

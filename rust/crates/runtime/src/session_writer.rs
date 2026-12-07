@@ -488,16 +488,21 @@ impl SessionWriter {
     /// The caller holds the native commit lock. A backend error may follow
     /// the write. Look only at the bytes beyond this attempt's original end:
     /// assistant updates can legitimately reuse the same message ID and body.
-    pub(crate) fn append_frame(&self, data: &[u8]) -> std::io::Result<()> {
+    pub(crate) fn append_frame(
+        &self,
+        data: &[u8],
+        known_length: Option<u64>,
+    ) -> std::io::Result<()> {
         let path = self.transcript.to_string_lossy();
         let fs = match &self.backend {
             CommitBackend::Native(fs) => fs,
             CommitBackend::Stream(fs) => return fs.append(&path, data),
         };
-        let start = fs.stat(&path)?.len;
+        let start = match known_length {
+            Some(length) => length,
+            None => fs.stat(&path)?.len,
+        };
         if let Err(error) = fs.append(&path, data) {
-            // One native SID commit guard excludes intervening writers. An ID
-            // alone is not evidence: assistant updates reuse their message ID.
             if start.checked_add(data.len() as u64).is_some_and(|end| {
                 fs.stat(&path).is_ok_and(|stat| stat.len == end)
                     && fs

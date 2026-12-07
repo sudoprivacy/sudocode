@@ -490,7 +490,7 @@ impl Display for SessionError {
             Self::Io(error) => write!(f, "{error}"),
             Self::Json(error) => write!(f, "{error}"),
             Self::Format(error) => write!(f, "{error}"),
-            Self::SourceChanged => f.write_str("session source changed during compaction"),
+            Self::SourceChanged => f.write_str("session transcript changed since it was read"),
         }
     }
 }
@@ -612,8 +612,28 @@ impl Session {
     /// layer. When not called, persistence defaults to [`StdFsBackend`].
     #[must_use]
     pub fn with_fs_backend(mut self, fs: Arc<dyn FsBackend>) -> Self {
-        if let Some(persistence) = self.persistence.as_mut() {
-            persistence.fs = fs;
+        if let Some(binding) = self
+            .persistence
+            .as_mut()
+            .filter(|binding| !Arc::ptr_eq(&binding.fs, &fs))
+        {
+            // A store attaches its backend immediately after a read. A later
+            // rebind cannot carry an admitted writer or its caches elsewhere.
+            let active = matches!(
+                *binding
+                    .writer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                SessionWriterState::Active(_)
+            );
+            if active {
+                binding.writer = Arc::default();
+                self.restored_history_head = None;
+                self.restored_digest = None;
+            }
+            binding.committed_messages = Arc::default();
+            binding.checkpoint = Arc::default();
+            binding.fs = fs;
         }
         self
     }
@@ -1194,6 +1214,14 @@ impl Session {
         self.save_snapshot(path, &writer)
     }
 
+    fn transcript_length(&self, path: &str) -> std::io::Result<u64> {
+        match self.backend().stat(path) {
+            Ok(stat) => Ok(stat.len),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(error) => Err(error),
+        }
+    }
+
     // Caller holds the operation guard. Loading is read-only and may precede
     // admission by an arbitrary interval. A path, message ID or cached head
     // alone does not prove that the target still contains these message bodies.
@@ -1201,6 +1229,7 @@ impl Session {
         &self,
         path: &Path,
         writer: &crate::session_writer::SessionWriter,
+        length: u64,
     ) -> Result<(), SessionError> {
         let Some(binding) = self
             .persistence
@@ -1209,29 +1238,28 @@ impl Session {
         else {
             return Ok(());
         };
+        let mut receipt = binding
+            .checkpoint
+            .lock()
+            .map_err(|_| SessionError::Format("checkpoint receipt poisoned".into()))?;
+        if length == 0 {
+            // Even a previously bound path can now need a standalone bootstrap.
+            *receipt = None;
+            binding
+                .committed_messages
+                .lock()
+                .map_err(|_| SessionError::Format("history commit cache poisoned".into()))?
+                .clear();
+            return writer.observe_head(None).map_err(SessionError::Format);
+        }
+        if receipt.is_some() {
+            return Ok(());
+        }
         let (Some(expected), Some(head)) =
             (self.restored_digest, self.restored_history_head.as_ref())
         else {
             return Ok(());
         };
-        if !binding.fs.fenced_locks() || writer.has_history().map_err(SessionError::Format)? {
-            return Ok(());
-        }
-        let mut receipt = binding
-            .checkpoint
-            .lock()
-            .map_err(|_| SessionError::Format("checkpoint receipt poisoned".into()))?;
-        if receipt.is_some() {
-            return Ok(());
-        }
-        match binding.fs.stat(&path.to_string_lossy()) {
-            Ok(meta) if meta.len != 0 => {}
-            Ok(_) => return writer.observe_head(None).map_err(SessionError::Format),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return writer.observe_head(None).map_err(SessionError::Format);
-            }
-            Err(error) => return Err(error.into()),
-        }
         let durable = Self::load_from_path_with(binding.fs.as_ref(), path)?;
         if durable.restored_history_head.as_ref() != Some(head)
             || durable.restored_digest != Some(expected)
@@ -1269,15 +1297,21 @@ impl Session {
         {
             return Ok(());
         }
-        self.admit_replayed_checkpoint(path, writer)?;
+        let backend = self.backend();
+        let path_str = path.to_string_lossy();
+        let native_length = if backend.fenced_locks() {
+            let length = self.transcript_length(&path_str)?;
+            self.admit_replayed_checkpoint(path, writer, length)?;
+            Some(length)
+        } else {
+            None
+        };
         let frame = self.history_checkpoint(path)?;
         if self.checkpoint_unchanged(path, &frame)? {
             return Ok(());
         }
-        let backend = self.backend();
-        let path_str = path.to_string_lossy();
         backend.create_append_log(&path_str, TRANSCRIPT_RETENTION_BYTES)?;
-        writer.append_frame(format!("{}\n", frame.render()).as_bytes())?;
+        writer.append_frame(format!("{}\n", frame.render()).as_bytes(), native_length)?;
         self.remember_committed_messages(path)?;
         self.publish_checkpoint_cursor(path, &frame)?;
         Ok(())
@@ -1527,11 +1561,8 @@ impl Session {
         if initialized {
             return Ok(());
         }
-        // A session replayed unchanged from its transcript is already durable
-        // at the head it was loaded from. Re-writing it here appended a full
-        // snapshot on every load, and failed loads are retried: one session
-        // reached 12,246 identical 73 KB checkpoints. Later saves keep their
-        // normal caches; only this redundant initial write is skipped.
+        // Stream contexts retain their load-time no-op. Native contexts admit
+        // the complete checkpoint receipt against the target under the SID lock.
         if !persistence.fs.fenced_locks()
             && self.restored_digest.is_some()
             && self.restored_digest == Some(self.history_digest()?)
@@ -2408,8 +2439,7 @@ impl Session {
                 object.insert("prompt_snapshot".into(), snapshot.to_json());
             }
         }
-        self.append_persisted_record(&record)?;
-        Ok(())
+        self.append_persisted_record(&record)
     }
 
     fn append_persisted_record(&self, record: &JsonValue) -> Result<(), SessionError> {
@@ -2418,15 +2448,14 @@ impl Session {
         };
         let writer = self.writer_for(path)?;
         let _write = writer.write().map_err(SessionError::Format)?;
-        self.admit_replayed_checkpoint(path, &writer)?;
-        let path_str = path.to_string_lossy();
-        let backend = self.backend();
-        let needs_bootstrap =
-            !backend.exists(&path_str)? || backend.stat(&path_str).map_or(true, |m| m.len == 0);
-        if needs_bootstrap {
+        let length = self.transcript_length(&path.to_string_lossy())?;
+        if length == 0 {
             return self.save_snapshot(path, &writer);
         }
-        writer.append_frame(format!("{}\n", record.render()).as_bytes())?;
+        if self.backend().fenced_locks() {
+            self.admit_replayed_checkpoint(path, &writer, length)?;
+        }
+        writer.append_frame(format!("{}\n", record.render()).as_bytes(), Some(length))?;
         if let Some(id) = record
             .as_object()
             .and_then(|record| record.get("message"))

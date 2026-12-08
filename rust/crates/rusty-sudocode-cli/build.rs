@@ -207,6 +207,7 @@ fn main() {
     // Cargo executes here in the nested package, not the repository root.
     // Let Git resolve worktree/common-dir metadata and watch existing inputs.
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=SCODE_BUILD_WORKSPACE");
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
     println!("cargo:rerun-if-env-changed=BUILD_DATE");
     if let Some(vars) = local_vars {

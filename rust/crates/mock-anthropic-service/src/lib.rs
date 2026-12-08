@@ -682,11 +682,21 @@ async fn stream_gated_concurrency(
             calls
                 .iter()
                 .find(|call| !call.stream_text_chunks.is_empty())
-        } else if event_type == Some("content_block_stop") && index == Some(0) && thinking_count > 0
+        } else if index == Some(0)
+            && thinking_count > 0
+            && matches!(
+                event_type,
+                Some("content_block_start" | "content_block_stop")
+            )
         {
+            let boundary = if event_type == Some("content_block_start") {
+                "thinking_start"
+            } else {
+                "thinking"
+            };
             calls
                 .first()
-                .filter(|call| call.stream_pause_at == "thinking")
+                .filter(|call| call.stream_pause_at == boundary)
         } else if event_type == Some("content_block_delta")
             && delta_type == Some("input_json_delta")
         {

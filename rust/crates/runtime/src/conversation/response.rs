@@ -396,7 +396,8 @@ fn observe_assistant_event(
     if let Some(obs) = observer.as_deref_mut() {
         match &event {
             AssistantEvent::StatusNotice(text) => obs.on_notice(text),
-            AssistantEvent::ThinkingStart | AssistantEvent::ResponseBlockStart => {}
+            AssistantEvent::ThinkingStart => obs.on_response_block_start(true),
+            AssistantEvent::ResponseBlockStart => obs.on_response_block_start(false),
             AssistantEvent::Thinking { thinking, .. } => {
                 // A signature-only event carries
                 // no text; forwarding it would

@@ -304,6 +304,7 @@ async function main() {
   const frontendPid=transport.pid;
   const firstAgent=snapshot.agents.find((row:{threadId:string})=>row.threadId===ids[0]);
   assert.ok(firstAgent?.actor && firstAgent.receiver?.sessionId);
+  assert.deepEqual(firstAgent.receiver.build, {version:'1.2.3',gitSha:'abc123def'});
   // Only the handle of this test's own foreground owner is signalled. Retire
   // the fixture receiver first, then reload its original binding on recovery.
   loaded=[];

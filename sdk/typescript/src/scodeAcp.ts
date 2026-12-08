@@ -141,6 +141,15 @@ export interface ScodeConnection {
   close(): Promise<void>;
 }
 
+/** Build reported by the current receiver during ACP initialize. */
+export function connectedScodeBuild(connection?: ScodeConnection): {version: string; gitSha?: string} | undefined {
+  const info = connection?.initialized.agentInfo;
+  if (!connection || connection.closed || info?.name !== 'scode' || !info.version) return undefined;
+  const meta = info._meta?.sudocode;
+  const sha = meta && typeof meta === 'object' && 'gitSha' in meta ? meta.gitSha : undefined;
+  return {version: info.version, ...(typeof sha === 'string' && /^[0-9a-f]{4,64}$/.test(sha) ? {gitSha: sha} : {})};
+}
+
 /** Never start a replacement while the previous owned child may still exist. */
 export class ScodeCleanupUnknownError extends Error {}
 

@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
-import type { ScodeConnection } from './scodeAcp';
+import { connectedScodeBuild, type ScodeConnection } from './scodeAcp';
 import { listScodeAgents, sendScodeMessage, scodeNativeA2aAudit, supportsScodeDirectA2a, ScodeA2aError, type ScodeA2aResult } from './scodeA2a';
 import { scodeInboxInput, ScodeMailboxError, type ScodeInboxInput, type ScodeMailbox } from './scodeMailbox';
 
@@ -93,6 +93,7 @@ export function registerScodeMcpTools(server: McpServer,
   },async (_,extra) => status ? {content:[{type:'text',text:JSON.stringify(status())}]}
     : await withBinding(extra,async ({connection})=>({content:[{type:'text',text:JSON.stringify({
       pid:connection.pid,acpSessionId:connection.sessionId,closed:connection.closed,
+      build:connectedScodeBuild(connection),
       directA2a:supportsScodeDirectA2a(connection)?{version:1}:null,notifications:'connection-lifetime',
     })}]})));
 }

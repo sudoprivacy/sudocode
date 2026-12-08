@@ -28,6 +28,7 @@ async function checkMcp(scenario: string): Promise<void> {
   const config = path.join(directory, `${scenario}.json`);
   const log = path.join(directory, `${scenario}-fixture.jsonl`);
   const auditLog = path.join(directory, `${scenario}-audit.jsonl`);
+  if (scenario === 'loss') fs.writeFileSync(`${log}.revision`, 'abc123def');
   fs.writeFileSync(config, JSON.stringify({ version: 1, scodeArgv: [process.execPath, fixture, scenario],
     workspace: directory, acpSessionId: 'same-native-session', auditLog, closeTimeoutMs: 200,
     env: { HYDRA_DIRECT_FIXTURE_JOURNAL: log },
@@ -71,6 +72,13 @@ async function checkMcp(scenario: string): Promise<void> {
       return;
     }
     if (scenario !== 'cold-recovery') await ready(client);
+    if (['normal', 'legacy', 'legacy-delivery', 'loss'].includes(scenario)) {
+      if (scenario === 'loss') fs.writeFileSync(`${log}.revision`, '987fedcba');
+      const status = JSON.parse(toolText(await client.callTool({ name: 'scode_status', arguments: {} })));
+      const expected = scenario === 'legacy' ? undefined : scenario === 'legacy-delivery'
+        ? { version: '1.2.3' } : { version: '1.2.3', gitSha: 'abc123def' };
+      assert.deepEqual(status.build, expected);
+    }
     if (scenario === 'task') {
       const task = await client.callTool({ name: 'scode_prompt', arguments: { text: 'Do a task' } });
       assert.ok(!task.isError);
@@ -156,6 +164,7 @@ async function checkMcp(scenario: string): Promise<void> {
         const status = await client.callTool({ name: 'scode_status', arguments: {} });
         assert.equal(JSON.parse((status.content as Array<{text: string}>)[0].text).closed, true,
           'a dead ACP child preserves its pending Unknown response during backoff');
+        assert.equal(JSON.parse(toolText(status)).build, undefined);
         const unavailable = await client.callTool({ name: 'scode_send', arguments: { to: 'fixture-peer', message: 'not sent', summary: 'offline' } });
         assert.match(JSON.stringify(unavailable), /not_submitted/);
         // The child journals session/load before its reply reaches the MCP
@@ -163,6 +172,7 @@ async function checkMcp(scenario: string): Promise<void> {
         await ready(client);
         const recovered = await client.callTool({ name: 'scode_status', arguments: {} });
         assert.equal(JSON.parse((recovered.content as Array<{text: string}>)[0].text).closed, false);
+        assert.deepEqual(JSON.parse(toolText(recovered)).build, { version: '1.2.3', gitSha: '987fedcba' });
         assert.equal(journal(log).filter(row => row.method === '_sudocode/a2a/send').length, 1, 'recovery never retries the ambiguous send');
         assert.equal(journal(log).filter(row => row.method === 'session/new').length, 0);
       }

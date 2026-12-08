@@ -302,6 +302,10 @@ pub enum EngineEvent {
     ModelResolved {
         wire_model: String,
     },
+    /// A public content block opened. A thinking block can have an empty summary.
+    ResponseBlockStarted {
+        thinking: bool,
+    },
     /// Incremental thinking/reasoning text (was
     /// `RuntimeObserver::on_thinking_delta`).
     ThinkingDelta {

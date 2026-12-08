@@ -6,6 +6,8 @@ import { appendFileSync, readFileSync, mkdirSync, statSync, writeFileSync } from
 import { connect, createServer, type Server, type Socket } from 'node:net';
 import * as path from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { z } from 'zod';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { codexMailboxAdmission } from './codexMailboxAdmission';
 import { connectCodexAutojoin, type CodexAgentClaim, type CodexAgentProfile, type CodexAutojoin } from './codexAutojoin';
@@ -414,6 +416,11 @@ async function connectMcpOwner(config: CodexMcpConfig, sha256: string, file: str
       }
     }
   }
+  return authenticateOwner(socket, config, sha256, registrationId);
+}
+
+async function authenticateOwner(socket: Socket, config: CodexMcpConfig, sha256: string,
+  registrationId?: string): Promise<Socket> {
   socket.on('error',()=>{});
   try {
     const welcome=readHeader(socket);
@@ -422,6 +429,47 @@ async function connectMcpOwner(config: CodexMcpConfig, sha256: string, file: str
     if(reply?.ready!==true || reply.registrationId!==registrationId)throw new Error('Invalid local MCP owner or registration');
     return socket;
   } catch (error) { socket.destroy(); throw error; }
+}
+
+const ownerObservation = z.object({
+  mode: z.literal('codex-autojoin'), state: z.string().min(1),
+  agents: z.array(z.object({
+    actor: z.string(), threadId: z.string().min(1), state: z.string().min(1),
+    receiverAttached: z.boolean().optional(),
+    receiver: z.object({
+      input: z.object({inputOwner: z.enum(['client', 'session']).optional()}).optional(),
+      build: z.object({version: z.string().min(1), gitSha: z.string().optional()}).optional(),
+    }).optional(),
+  })),
+});
+
+/** Read the existing owner without entering its election or enrollment path. */
+export async function observeCodexOwner(file: string) {
+  const {config, sha256} = readConfig(file);
+  const socket = await dial(config.endpoint.port, AbortSignal.timeout(3000));
+  const client = new Client({name: 'scode-owner-observer', version: '1'});
+  try {
+    await authenticateOwner(socket, config, sha256);
+    const transport = new StdioServerTransport(socket, socket);
+    const ready = client.connect(transport);
+    socket.resume();
+    await timeout(ready, 5000, 'Owner initialization');
+    const reply = await client.callTool({name: 'scode_status', arguments: {}}, undefined, {timeout: 5000});
+    const content = reply.content;
+    if (reply.isError || !Array.isArray(content) || content.length !== 1 || content[0]?.type !== 'text') {
+      throw new Error('Owner status unavailable');
+    }
+    const status = ownerObservation.parse(JSON.parse(content[0].text));
+    return {observedAt: new Date().toISOString(), state: status.state, agents: status.agents.map(row => {
+      const attached = row.receiverAttached ?? (row.state === 'connected' && row.receiver ? true : null);
+      return {actor: row.actor, threadId: row.threadId, state: row.state, receiverAttached: attached,
+        inputOwner: row.receiver?.input?.inputOwner ?? null,
+        build: attached === true ? row.receiver?.build ?? null : null};
+    })};
+  } finally {
+    socket.destroy();
+    await client.close();
+  }
 }
 
 /** A global Codex MCP entry. Startup performs no inference and never infers a

@@ -296,6 +296,13 @@ status distinguish attachment from directory visibility; an unavailable native
 inventory prevents tool admission. Callback errors remain pending/Unknown and
 are not automatically replayed.
 
+Operators can sample an already listening owner with
+`scode-acp-bridge --observe-codex-owner --config FILE`. The command authenticates
+with the registered configuration and reads `scode_status` once. Its JSON names
+each actor, thread, delivery state, verified receiver attachment, input owner and
+running build when available. A stopped owner causes the command to exit with an
+error. A receiver on an older owner can have unknown attachment or build.
+
 After the configured enrollment operator completes the original claim, run
 `--recover-codex-binding THREAD_ID --config GLOBAL_FILE` with the shared
 owner stopped. Recovery holds the owner's exclusive endpoint while it checks

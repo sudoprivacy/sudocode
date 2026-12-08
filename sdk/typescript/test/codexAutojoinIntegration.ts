@@ -225,6 +225,11 @@ async function main() {
     windowsOwnerTask=prepared;
   }
   const entry=path.join(root,'dist/server.cjs');
+  const observeOwner = () => JSON.parse(execFileSync(process.execPath,
+    [entry, '--observe-codex-owner', '--config', mcpConfig],
+    {encoding: 'utf8', timeout: 12000, stdio: ['ignore','pipe','pipe']}));
+  assert.throws(observeOwner, /ECONNREFUSED/);
+  assert.equal(fs.existsSync(path.join(directory,'mcp-audit.jsonl')), false);
   firstMcpOwner=spawn(process.execPath,[entry,'--codex-owner','--config',mcpConfig],{stdio:'ignore'});
   const firstExit=once(firstMcpOwner,'exit');
   const auditPath=path.join(directory,'mcp-audit.jsonl');
@@ -246,6 +251,7 @@ async function main() {
     await new Promise(resolve=>setTimeout(resolve,25));
   }
   assert.ok(!(await mcp.listTools()).tools.some(tool=>tool.name==='scode_inbox'),'the v2 callback presents no mailbox tool');
+  assert.deepEqual(observeOwner().agents, []);
   if(process.platform!=='win32') {
     for(const client of server.clients)client.terminate();
     const deadline=Date.now()+15000;
@@ -281,6 +287,11 @@ async function main() {
   assert.equal(rows().filter(row=>row.method==='_sudocode/a2a/send').length,2,'nothing appended while attachment was held');
   holdReads=false;for(const reply of pendingReads.splice(0))reply();
   assert.equal((await sending).isError,false);
+  const observedReceivers = observeOwner().agents;
+  assert.equal(observedReceivers.length, 1);
+  assert.equal(observedReceivers[0].threadId, ids[0]);
+  assert.equal(observedReceivers[0].receiverAttached, true);
+  assert.ok(!('executable' in observedReceivers[0]) && !('error' in observedReceivers[0]));
   assert.equal(rows().filter(row=>row.method==='_sudocode/a2a/send').length,3,'resumed command appends exactly once');
   assert.ok(!rows().some(row=>['session/new','session/prompt'].includes(row.method)));
   const legacyId=randomUUID();

@@ -3,7 +3,7 @@ import * as path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { connectScode, ScodeCleanupUnknownError, type ScodeAcpConfig, type ScodeConnection, type ScodePeerMessage, type ScodePeerUnread } from './scodeAcp';
+import { connectedScodeBuild, connectScode, ScodeCleanupUnknownError, type ScodeAcpConfig, type ScodeConnection, type ScodePeerMessage, type ScodePeerUnread } from './scodeAcp';
 import type { ScodeMailbox } from './scodeMailbox';
 import { listScodeAgents, requireScodeNodeIdentity, ScodeA2aError } from './scodeA2a';
 import { registerScodeMcpTools } from './mcpTools';
@@ -228,6 +228,7 @@ export async function serveScodeMcp(frame: ScodeMcpFrame, resolve: () => Promise
     }, () => {
       claude?.called();
       return { pid: scode?.pid, acpSessionId: config?.acpSessionId, closed: !scode || scode.closed,
+        build: connectedScodeBuild(scode),
         ...(!config ? { outcome: 'not_submitted', error: `Not attached to the agent network yet (${ownerError ?? 'attaching'})` }
           : { error: ownerError }), notifications: 'recovering-same-session', automaticCommandRetry: false,
         ...(claude ? { delivery: claude.status() } : {}) };

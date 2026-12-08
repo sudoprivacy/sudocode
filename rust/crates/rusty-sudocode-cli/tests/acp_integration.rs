@@ -9151,6 +9151,14 @@ async fn direct_a2a_send_reaches_the_peer_without_a_model_turn() {
     let (_, init) = client
         .send_request("initialize", json!({ "protocolVersion": 1 }))
         .await;
+    let implementation = &init["result"]["agentInfo"];
+    assert_eq!(implementation["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        implementation
+            .pointer("/_meta/sudocode/gitSha")
+            .and_then(Value::as_str),
+        option_env!("GIT_SHA").filter(|revision| *revision != "unknown"),
+    );
     assert_eq!(
         init["result"]["_meta"]["sudocode"]["directA2a"],
         json!({ "version": 1, "errorOutcomes": 1, "hostAudit": 1, "delivery": 1 }),

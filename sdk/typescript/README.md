@@ -558,6 +558,12 @@ state/revision/count, and retained last error. An unobserved queue is `unknown`.
 Foreign-session, stale and malformed updates cannot clear a failure. These
 observations never flush a queue, resume a user interruption, or replay input.
 
+The connected receiver reports its version during the ACP handshake. Read it
+from `receiver.build.version` on an autojoin row or `build.version` on a direct
+connection. Builds with a compiled Git revision can also report `gitSha`.
+The observation belongs to that connection even if its launcher changes.
+A closed connection or a receiver without implementation information omits `build`.
+
 If the shared owner restarts, the existing stdio client reconnects and repeats
 its MCP handshake. Submitted calls with a lost reply return `unknown`. New
 requests can use the recovered connection when it negotiates the same settings.

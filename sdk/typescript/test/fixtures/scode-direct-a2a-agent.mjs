@@ -60,7 +60,10 @@ const app = acp.agent({ name: 'hydra-direct-fixture', version: '1' })
       : Math.min(scenario === 'mailbox' ? 3 : 2, ctx.params.clientCapabilities?._meta?.sudocode?.peerInput?.version ?? 0);
     const peers = ctx.params.clientCapabilities?._meta?.sudocode?.peerInput?.peers;
     log({ method: 'initialize', peerOwned, peers, attachment: JSON.parse(process.env.SUDOCODE_CODEX_PEER_ATTACHMENT ?? 'null') });
+    const revision = scenario === 'loss' ? readFileSync(`${journal}.revision`, 'utf8') : 'abc123def';
     return { protocolVersion: 1, agentCapabilities: { loadSession: true },
+      ...(scenario === 'legacy' ? {} : { agentInfo: { name: 'scode', version: '1.2.3',
+        ...(scenario === 'legacy-delivery' ? {} : { _meta: { sudocode: { gitSha: revision, privateField: 'omit' } } }) } }),
       ...(scenario === 'legacy' ? {} : { _meta: { sudocode: { directA2a: {
         version: 1, hostAudit: 1, ...(scenario === 'legacy-delivery' ? {} : { delivery: 1 }), ...(scenario === 'unadvertised-refusal' ? {} : { errorOutcomes: 1 }),
       }, ...(peerOwned ? { peerInput: { version: peerOwned, ...(peerOwned === 3 && peers !== undefined ? {peers} : {}) } } : {}) } } }),

@@ -3172,7 +3172,13 @@ pub(crate) async fn run_acp_on_transport(
     registry: SharedSessionRegistry,
     transport: impl ConnectTo<Agent>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let agent_version = config.agent_version.clone();
+    let mut implementation = Implementation::new("scode", &config.agent_version);
+    if let Some(revision) = config.git_sha.as_deref().filter(|sha| *sha != "unknown") {
+        implementation = implementation.meta(Map::from_iter([(
+            "sudocode".into(),
+            json!({ "gitSha": revision }),
+        )]));
+    }
     let hosted = registry.hosted_factory.is_some();
     // Per connection: whether this client opted into sub-agent events at
     // `initialize`. Sessions it creates or loads get a sub-agent route.
@@ -3188,7 +3194,6 @@ pub(crate) async fn run_acp_on_transport(
         // --- initialize ---
         .on_receive_request(
             {
-                let version = agent_version.clone();
                 let subagent_events = Arc::clone(&subagent_events);
                 let subagent_completions = Arc::clone(&subagent_completions);
                 let task_completions = Arc::clone(&task_completions);
@@ -3249,7 +3254,7 @@ pub(crate) async fn run_acp_on_transport(
                         meta.get_mut("sudocode").unwrap()["sessionFork"] = json!(false);
                     }
                     let resp = InitializeResponse::new(req.protocol_version)
-                        .agent_info(Implementation::new("scode", &version))
+                        .agent_info(implementation.clone())
                         .agent_capabilities(
                             AgentCapabilities::new()
                                 .load_session(true)

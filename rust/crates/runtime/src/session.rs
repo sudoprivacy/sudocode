@@ -163,6 +163,7 @@ impl SessionMode {
 struct SessionPersistence {
     path: PathBuf,
     store_root: Option<PathBuf>,
+    rebound: bool,
     fs: Arc<dyn FsBackend>,
     writer: Arc<std::sync::Mutex<SessionWriterState>>,
     committed_messages: Arc<std::sync::Mutex<BTreeSet<String>>>,
@@ -490,7 +491,7 @@ impl Display for SessionError {
             Self::Io(error) => write!(f, "{error}"),
             Self::Json(error) => write!(f, "{error}"),
             Self::Format(error) => write!(f, "{error}"),
-            Self::SourceChanged => f.write_str("session source changed during compaction"),
+            Self::SourceChanged => f.write_str("session source changed since it was read"),
         }
     }
 }
@@ -587,7 +588,9 @@ impl Session {
         {
             return self;
         }
+        self.capture_active_source();
         self.persistence = Some(SessionPersistence {
+            rebound: self.persistence.is_some(),
             path,
             store_root: None,
             fs: Arc::new(StdFsBackend),
@@ -608,10 +611,45 @@ impl Session {
     /// layer. When not called, persistence defaults to [`StdFsBackend`].
     #[must_use]
     pub fn with_fs_backend(mut self, fs: Arc<dyn FsBackend>) -> Self {
-        if let Some(persistence) = self.persistence.as_mut() {
-            persistence.fs = fs;
+        let Some(binding) = &self.persistence else {
+            return self;
+        };
+        let host = std::any::TypeId::of::<StdFsBackend>();
+        if Arc::ptr_eq(&binding.fs, &fs)
+            || (binding.fs.as_ref().type_id() == host && fs.as_ref().type_id() == host)
+        {
+            return self;
         }
+        let active = self.capture_active_source();
+        let binding = self.persistence.as_mut().expect("bound above");
+        // A borrowed load initially carries the default host handle. Attaching
+        // its stream backend keeps the existing stream resume contract.
+        binding.rebound |= active || fs.fenced_locks() || binding.fs.as_ref().type_id() != host;
+        if active {
+            binding.writer = Arc::default();
+        }
+        binding.committed_messages = Arc::default();
+        binding.checkpoint = Arc::default();
+        binding.fs = fs;
         self
+    }
+
+    // A live writer may have advanced past the head originally read. Its
+    // proof can be used only after the destination has independently replayed it.
+    fn capture_active_source(&mut self) -> bool {
+        let Some(binding) = &self.persistence else {
+            return false;
+        };
+        let state = binding
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let SessionWriterState::Active(writer) = &*state else {
+            return false;
+        };
+        self.restored_history_head = writer.history_head().ok().flatten();
+        self.restored_digest = self.history_digest().ok();
+        true
     }
 
     /// Keep the resolving store's namespace when a host reattaches persistence.
@@ -788,14 +826,21 @@ impl Session {
                     return Err(SessionError::Format("session_closed".into()));
                 }
                 if matches!(*guard, SessionWriterState::Unopened) {
+                    let empty_stream = persistence.rebound
+                        && !persistence.fs.fenced_locks()
+                        && self.transcript_length(&path.to_string_lossy())? == 0;
                     let writer = self.acquire_writer(path)?;
                     writer
-                        .observe_head(self.restored_history_head.clone().or_else(|| {
-                            self.messages
-                                .last()
-                                .and_then(|message| message.history.as_ref())
-                                .map(|identity| identity.id.clone())
-                        }))
+                        .observe_head(if empty_stream {
+                            None
+                        } else {
+                            self.restored_history_head.clone().or_else(|| {
+                                self.messages
+                                    .last()
+                                    .and_then(|message| message.history.as_ref())
+                                    .map(|identity| identity.id.clone())
+                            })
+                        })
                         .map_err(SessionError::Format)?;
                     *guard = SessionWriterState::Active(writer);
                 }
@@ -814,6 +859,7 @@ impl Session {
         path: &Path,
     ) -> Result<Arc<crate::session_writer::SessionWriter>, SessionError> {
         let path_str = path.to_string_lossy();
+        self.check_rebound_target(path)?;
         let existing = self.backend().exists(&path_str)?;
         let record_history =
             existing && history::is_record_history(&self.backend().read_snapshot(&path_str)?);
@@ -870,6 +916,7 @@ impl Session {
                 false
             };
             if legacy {
+                self.check_rebound_target(path)?;
                 // Do not cache this as a runtime writer: a later message append
                 // must still obtain exclusive legacy admission.
                 return crate::session_writer::SessionWriter::acquire_maintenance(
@@ -1190,6 +1237,157 @@ impl Session {
         self.save_snapshot(path, &writer)
     }
 
+    fn transcript_length(&self, path: &str) -> std::io::Result<u64> {
+        match self.backend().stat(path) {
+            Ok(stat) => Ok(stat.len),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(error) => Err(error),
+        }
+    }
+
+    // Acquisition may migrate a legacy file or open a v3 context, so reject a
+    // different transcript before either action. Exports have their own path.
+    fn check_rebound_target(&self, path: &Path) -> Result<(), SessionError> {
+        if let Some(binding) = self
+            .persistence
+            .as_ref()
+            .filter(|p| p.rebound && p.path == path)
+        {
+            if self.transcript_length(&path.to_string_lossy())? > 0 {
+                let durable = Self::load_from_path_with(binding.fs.as_ref(), path)?;
+                self.verify_rebound_source(&durable)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_rebound_source(&self, durable: &Self) -> Result<(), SessionError> {
+        if self.session_id != durable.session_id
+            || (self.restored_history_head.is_some()
+                && self.restored_history_head != durable.restored_history_head)
+        {
+            return Err(SessionError::SourceChanged);
+        }
+        let expected = match self.restored_digest {
+            Some(digest) => digest,
+            None => self.history_digest()?,
+        };
+        let actual = match durable.restored_digest {
+            Some(digest) => digest,
+            None => durable.history_digest()?,
+        };
+        if actual != expected {
+            return Err(SessionError::SourceChanged);
+        }
+        Ok(())
+    }
+
+    // Caller holds the operation guard. Loading is read-only and may precede
+    // admission by an arbitrary interval. A path, message ID or cached head
+    // alone does not prove that the target still contains these message bodies.
+    fn admit_replayed_checkpoint(
+        &self,
+        path: &Path,
+        writer: &crate::session_writer::SessionWriter,
+        length: u64,
+    ) -> Result<(), SessionError> {
+        let Some(binding) = self
+            .persistence
+            .as_ref()
+            .filter(|binding| binding.path == path)
+        else {
+            return Ok(());
+        };
+        let mut receipt = binding
+            .checkpoint
+            .lock()
+            .map_err(|_| SessionError::Format("checkpoint receipt poisoned".into()))?;
+        if length == 0 {
+            // Even a previously bound path can now need a standalone bootstrap.
+            *receipt = None;
+            binding
+                .committed_messages
+                .lock()
+                .map_err(|_| SessionError::Format("history commit cache poisoned".into()))?
+                .clear();
+            return writer.observe_head(None).map_err(SessionError::Format);
+        }
+        if receipt.is_some() {
+            return Ok(());
+        }
+        let (Some(expected), Some(head)) =
+            (self.restored_digest, self.restored_history_head.as_ref())
+        else {
+            if binding.rebound {
+                let durable = Self::load_from_path_with(binding.fs.as_ref(), path)?;
+                self.verify_rebound_source(&durable)?;
+            }
+            return Ok(());
+        };
+        let durable = Self::load_from_path_with(binding.fs.as_ref(), path)?;
+        if durable.restored_history_head.as_ref() != Some(head)
+            || durable.restored_digest != Some(expected)
+        {
+            return Err(SessionError::SourceChanged);
+        }
+        drop(receipt);
+        self.remember_durable_checkpoint(path, writer, &durable)
+    }
+
+    // A checked replacement or maintenance commit has already replayed and
+    // validated its source under the write guard. Its head can advance for
+    // billing alone while its context revision remains the same.
+    fn remember_durable_checkpoint(
+        &self,
+        path: &Path,
+        writer: &crate::session_writer::SessionWriter,
+        durable: &Self,
+    ) -> Result<(), SessionError> {
+        let Some(binding) = self
+            .persistence
+            .as_ref()
+            .filter(|binding| binding.path == path && binding.fs.fenced_locks())
+        else {
+            return Ok(());
+        };
+        let Some(head) = durable.restored_history_head.as_ref() else {
+            return Ok(());
+        };
+        if writer.has_history().map_err(SessionError::Format)? {
+            return Ok(());
+        }
+        if self.session_id != durable.session_id {
+            return Err(SessionError::SourceChanged);
+        }
+        let metadata_hash = Sha256::digest(durable.context_metadata()?.render().as_bytes()).into();
+        writer
+            .observe_head(Some(head.clone()))
+            .map_err(SessionError::Format)?;
+        *binding
+            .committed_messages
+            .lock()
+            .map_err(|_| SessionError::Format("history commit cache poisoned".into()))? = durable
+            .messages
+            .iter()
+            .filter_map(|message| message.history.as_ref().map(|identity| identity.id.clone()))
+            .collect();
+        let mut receipt = binding
+            .checkpoint
+            .lock()
+            .map_err(|_| SessionError::Format("checkpoint receipt poisoned".into()))?;
+        // The view counter is local. Replaying our own head must not reset it.
+        let view_revision = receipt
+            .as_ref()
+            .filter(|known| known.head == *head)
+            .map_or(durable.view_revision, |known| known.view_revision);
+        *receipt = Some(CheckpointReceipt {
+            head: head.clone(),
+            view_revision,
+            metadata_hash,
+        });
+        Ok(())
+    }
+
     // Caller holds the writer operation guard, including bootstrap/compaction.
     fn save_snapshot(
         &self,
@@ -1202,14 +1400,21 @@ impl Session {
         {
             return Ok(());
         }
-        let frame = self.history_checkpoint(path)?;
+        let backend = self.backend();
+        let path_str = path.to_string_lossy();
+        let native_length = if backend.fenced_locks() {
+            let length = self.transcript_length(&path_str)?;
+            self.admit_replayed_checkpoint(path, writer, length)?;
+            Some(length)
+        } else {
+            None
+        };
+        let frame = self.history_checkpoint_with_writer(path, Some(writer))?;
         if self.checkpoint_unchanged(path, &frame)? {
             return Ok(());
         }
-        let backend = self.backend();
-        let path_str = path.to_string_lossy();
         backend.create_append_log(&path_str, TRANSCRIPT_RETENTION_BYTES)?;
-        backend.append(&path_str, format!("{}\n", frame.render()).as_bytes())?;
+        writer.append_frame(format!("{}\n", frame.render()).as_bytes(), native_length)?;
         self.remember_committed_messages(path)?;
         self.publish_checkpoint_cursor(path, &frame)?;
         Ok(())
@@ -1267,8 +1472,24 @@ impl Session {
             Err(error) => return Err(error.into()),
         };
         if let Some(expected) = expected_revision {
-            if expected != original.revision_of_contents(durable.as_deref())? {
+            let source = match durable.as_deref() {
+                Some(bytes)
+                    if self.backend().fenced_locks()
+                        && !writer.has_history().map_err(SessionError::Format)? =>
+                {
+                    Some(original.replay_durable(crate::session_history::decode(bytes)?)?)
+                }
+                _ => None,
+            };
+            let revision = match source.as_ref() {
+                Some(source) => source.context_digest()?,
+                None => original.revision_of_contents(durable.as_deref())?,
+            };
+            if expected != revision {
                 return Err(SessionError::SourceChanged);
+            }
+            if let Some(source) = source {
+                self.remember_durable_checkpoint(path, &writer, &source)?;
             }
         }
         let archive = format!(
@@ -1441,7 +1662,15 @@ impl Session {
         hash.update(self.context_metadata()?.render().as_bytes());
         hash.update(self.view_revision.to_le_bytes());
         for message in &self.messages {
-            hash.update(message.to_json().render().as_bytes());
+            let mut value = message.to_json();
+            if self.pending_tool_repairs > 0 {
+                // Each repair projection rebases IDs. Only the message payload
+                // can identify that uncommitted projection across two reads.
+                if let JsonValue::Object(object) = &mut value {
+                    object.remove("history");
+                }
+            }
+            hash.update(value.render().as_bytes());
             hash.update([0]);
         }
         Ok(hash.finalize().into())
@@ -1459,12 +1688,14 @@ impl Session {
         if initialized {
             return Ok(());
         }
-        // A session replayed unchanged from its transcript is already durable
-        // at the head it was loaded from. Re-writing it here appended a full
-        // snapshot on every load, and failed loads are retried: one session
-        // reached 12,246 identical 73 KB checkpoints. Later saves keep their
-        // normal caches; only this redundant initial write is skipped.
-        if self.restored_digest.is_some() && self.restored_digest == Some(self.history_digest()?) {
+        // Stream contexts retain their load-time no-op. Native contexts admit
+        // the complete checkpoint receipt against the target under the SID lock.
+        if !persistence.fs.fenced_locks()
+            && (!persistence.rebound
+                || self.transcript_length(&persistence.path.to_string_lossy())? > 0)
+            && self.restored_digest.is_some()
+            && self.restored_digest == Some(self.history_digest()?)
+        {
             return Ok(());
         }
         let writer = self.writer_for(&persistence.path)?;
@@ -2087,6 +2318,14 @@ impl Session {
     }
 
     fn history_checkpoint(&self, path: &Path) -> Result<JsonValue, SessionError> {
+        self.history_checkpoint_with_writer(path, None)
+    }
+
+    fn history_checkpoint_with_writer(
+        &self,
+        path: &Path,
+        writer: Option<&crate::session_writer::SessionWriter>,
+    ) -> Result<JsonValue, SessionError> {
         let owned = self
             .messages
             .iter()
@@ -2125,11 +2364,7 @@ impl Session {
         let mut parent = persistence.and_then(|_| self.restored_history_head.clone());
         let mut needs_view = true;
         if let Some(persistence) = persistence {
-            if let SessionWriterState::Active(writer) = &*persistence
-                .writer
-                .lock()
-                .map_err(|_| SessionError::Format("session writer poisoned".into()))?
-            {
+            if let Some(writer) = writer {
                 parent = writer.history_head().map_err(SessionError::Format)?;
             }
             needs_view = persistence
@@ -2337,15 +2572,7 @@ impl Session {
                 object.insert("prompt_snapshot".into(), snapshot.to_json());
             }
         }
-        self.append_persisted_record(&record)?;
-        if let (Some(persistence), Some(identity)) = (&self.persistence, &message.history) {
-            persistence
-                .committed_messages
-                .lock()
-                .map_err(|_| SessionError::Format("history commit cache poisoned".into()))?
-                .insert(identity.id.clone());
-        }
-        Ok(())
+        self.append_persisted_record(&record)
     }
 
     fn append_persisted_record(&self, record: &JsonValue) -> Result<(), SessionError> {
@@ -2354,14 +2581,14 @@ impl Session {
         };
         let writer = self.writer_for(path)?;
         let _write = writer.write().map_err(SessionError::Format)?;
-        let path_str = path.to_string_lossy();
-        let backend = self.backend();
-        let needs_bootstrap =
-            !backend.exists(&path_str)? || backend.stat(&path_str).map_or(true, |m| m.len == 0);
-        if needs_bootstrap {
+        let length = self.transcript_length(&path.to_string_lossy())?;
+        if length == 0 {
             return self.save_snapshot(path, &writer);
         }
-        backend.append(&path_str, format!("{}\n", record.render()).as_bytes())?;
+        if self.backend().fenced_locks() {
+            self.admit_replayed_checkpoint(path, &writer, length)?;
+        }
+        writer.append_frame(format!("{}\n", record.render()).as_bytes(), Some(length))?;
         if let Some(id) = record
             .as_object()
             .and_then(|record| record.get("message"))
@@ -2380,6 +2607,13 @@ impl Session {
                 writer
                     .observe_head(Some(id.to_owned()))
                     .map_err(SessionError::Format)?;
+                if let Some(binding) = &self.persistence {
+                    binding
+                        .committed_messages
+                        .lock()
+                        .map_err(|_| SessionError::Format("history commit cache poisoned".into()))?
+                        .insert(id.to_owned());
+                }
             }
         }
 
@@ -2511,9 +2745,25 @@ impl Session {
                 return Err(SessionError::SourceChanged);
             }
         }
-        let (Some(path), Some((writer, _))) = (self.persistence_path(), writer.as_ref()) else {
+        let (Some(path), Some((writer, temporary))) = (self.persistence_path(), writer.as_ref())
+        else {
             return Ok(());
         };
+        if (expected_revision.is_some() || *temporary)
+            && self.backend().fenced_locks()
+            && !writer.has_history().map_err(SessionError::Format)?
+        {
+            // Both the history check and this read select the latest legacy
+            // projection under the same SID guard. A v3 context owns its head.
+            match Self::load_from_path_with(self.backend(), path) {
+                Ok(source) if source.pending_tool_repairs == 0 => {
+                    self.remember_durable_checkpoint(path, writer, &source)?;
+                }
+                Ok(_) => {}
+                Err(SessionError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
         self.save_snapshot(path, writer)
     }
 

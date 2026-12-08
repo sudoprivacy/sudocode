@@ -1703,6 +1703,7 @@ async fn acp_stdio_bang_prompt_runs_shell_without_model_turn() {
 #[tokio::test]
 async fn acp_stdio_resume_restores_history_across_reconnect() {
     const HISTORY_MARKER: &str = "resume-marker-7f3a91c2";
+    const FOLLOW_UP: &str = "resumed-follow-up-f1d2";
 
     let server = MockAnthropicService::spawn()
         .await
@@ -1717,26 +1718,13 @@ async fn acp_stdio_resume_restores_history_across_reconnect() {
         scenario_initialize(&mut client).await;
         let session_id = scenario_session_new(&mut client, &workspace.root).await;
 
-        // The marker is a separate whitespace token, so detect_scenario still
-        // resolves `streaming_text`; the marker rides along into the persisted
-        // user message.
-        let first_prompt = format!("{SCENARIO_PREFIX}streaming_text {HISTORY_MARKER}");
-        let (_notifs, resp) = client
-            .send_request(
-                "session/prompt",
-                json!({
-                    "sessionId": session_id,
-                    "prompt": [{ "type": "text", "text": first_prompt }]
-                }),
-            )
-            .await;
-        assert!(
-            resp["result"].get("stopReason").is_some(),
-            "first turn should complete: {resp}"
-        );
+        run_marked_turn(&mut client, &session_id, HISTORY_MARKER).await;
         client.shutdown().await;
         session_id
     };
+
+    let prefix = read_session_transcript(&workspace.root, &session_id);
+    assert!(prefix.contains(HISTORY_MARKER));
 
     // --- Process B: a brand-new server process over the same workspace ---
     let mut client = spawn_stdio_client(&workspace);
@@ -1768,22 +1756,7 @@ async fn acp_stdio_resume_restores_history_across_reconnect() {
     // A follow-up turn on the resumed session must carry process A's message
     // upstream — that only happens if history was restored from disk.
     let before = server.captured_requests().await.len();
-    let (_n, follow_resp) = client
-        .send_request(
-            "session/prompt",
-            json!({
-                "sessionId": session_id,
-                "prompt": [{
-                    "type": "text",
-                    "text": format!("{SCENARIO_PREFIX}streaming_text follow-up")
-                }]
-            }),
-        )
-        .await;
-    assert!(
-        follow_resp["result"].get("stopReason").is_some(),
-        "resumed turn should complete: {follow_resp}"
-    );
+    run_marked_turn(&mut client, &session_id, FOLLOW_UP).await;
 
     let requests = server.captured_requests().await;
     assert!(
@@ -1809,7 +1782,37 @@ async fn acp_stdio_resume_restores_history_across_reconnect() {
     scenario_session_list(&mut client, &session_id).await;
     scenario_session_load_rejects_other_cwd(&mut client, &workspace, &session_id).await;
 
+    let (_, closed) = client
+        .send_request("session/close", json!({"sessionId":session_id}))
+        .await;
+    assert!(closed.get("result").is_some(), "{closed}");
     client.shutdown().await;
+
+    let saved = read_session_transcript(&workspace.root, &session_id);
+    let appended = saved
+        .strip_prefix(&prefix)
+        .expect("existing history retained");
+    assert!(appended.contains(FOLLOW_UP), "new turn was not persisted");
+    assert!(
+        !appended.contains(HISTORY_MARKER),
+        "resuming, appending and closing duplicated the earlier user message"
+    );
+
+    let mut readonly = spawn_stdio_client(&workspace);
+    scenario_initialize(&mut readonly).await;
+    let (_, loaded) = readonly
+        .send_request(
+            "session/load",
+            json!({"sessionId":session_id, "cwd":workspace.root, "mcpServers":[]}),
+        )
+        .await;
+    assert!(loaded.get("result").is_some(), "{loaded}");
+    let (_, closed) = readonly
+        .send_request("session/close", json!({"sessionId":session_id}))
+        .await;
+    assert!(closed.get("result").is_some(), "{closed}");
+    readonly.shutdown().await;
+    assert_eq!(read_session_transcript(&workspace.root, &session_id), saved);
     workspace.cleanup();
 }
 

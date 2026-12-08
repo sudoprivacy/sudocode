@@ -146,6 +146,27 @@ def main() -> None:
         linked.build(4, sha)
         report["checks"].append("detached HEAD refreshes SHA and reuses unchanged build")
 
+        # Build the linked source from a hook carrying a different HEAD, index
+        # and object database. Only the source commit should invalidate Cargo.
+        foreign = Fixture(evidence / "invoking repository", source, env)
+        foreign.git("init")
+        foreign.git("commit", "--allow-empty", "-m", "Unrelated hook source")
+        source_sha = linked.commit()
+        gitdir = foreign.root / ".git"
+        linked.env.update(GIT_DIR=str(gitdir), GIT_WORK_TREE=str(foreign.root),
+                          GIT_INDEX_FILE=str(gitdir / "index"), GIT_OBJECT_DIRECTORY=str(gitdir / "objects"))
+        linked.build(5, source_sha)
+        foreign.commit()
+        linked.build(5, source_sha)
+        report["checks"].append("a foreign hook cannot select the revision or Cargo's watched references")
+
+        extracted = Fixture(normal.root / "extracted archive", source, env)
+        extracted.build(1, "unknown")
+        extracted.git("add", "Cargo.toml", "nested/cli")
+        adopted_sha = extracted.commit()
+        extracted.build(2, adopted_sha)
+        report["checks"].append("an enclosing repository supplies a revision only after committing the package")
+
         archive = Fixture(evidence / "source archive", source, env)
         archive.build(1, "unknown")
         archive.build(1, "unknown")

@@ -57,7 +57,7 @@ fn write(path: &Path, contents: &str) {
 #[test]
 fn a_session_reads_and_writes_the_real_files_in_its_workspace() {
     let dir = sandbox("workspace");
-    let workspace = dir.path().join("project");
+    let workspace = dir.path().join("Project files 资料");
     write(&workspace.join("notes.txt"), "on disk\n");
 
     let host = HostContext::for_cli_session(&workspace).expect("boot the session host");
@@ -79,14 +79,20 @@ fn a_session_reads_and_writes_the_real_files_in_its_workspace() {
     assert_eq!(read, "on disk\n");
 
     fs.write(
-        &fs.normalize_allow_missing("written.txt")
+        &fs.normalize_allow_missing("written 50%.txt")
             .expect("normalize"),
         b"through the kernel\n",
     )
     .expect("write through the kernel");
-    let on_disk = std::fs::read_to_string(workspace.join("written.txt"))
+    let on_disk = std::fs::read_to_string(workspace.join("written 50%.txt"))
         .expect("the write landed in the real file");
     assert_eq!(on_disk, "through the kernel\n");
+    for reserved in ["/__sys__", "/__sys__/observer"] {
+        assert_eq!(
+            fs.read(reserved).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
 }
 
 /// A session reaches a sibling path outside its workspace.

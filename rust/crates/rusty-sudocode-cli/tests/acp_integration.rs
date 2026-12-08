@@ -9165,7 +9165,7 @@ async fn direct_a2a_send_reaches_the_peer_without_a_model_turn() {
     let server = MockAnthropicService::spawn()
         .await
         .expect("mock service should start");
-    let workspace = TestWorkspace::new("direct-a2a-send");
+    let workspace = TestWorkspace::new("direct A2A 资料 50%");
     workspace.create();
     workspace.write_sudocode_json(&server.base_url());
     pin_agent_name(&workspace.root, AGENT);
@@ -9834,7 +9834,7 @@ async fn direct_a2a_through_a_node_appends_once_as_the_session() {
     let server = MockAnthropicService::spawn()
         .await
         .expect("mock service should start");
-    let workspace = TestWorkspace::new("direct-a2a-node");
+    let workspace = TestWorkspace::new("direct node 资料");
     workspace.create();
     workspace.write_sudocode_json(&server.base_url());
     // Once armed, the post-tool hook holds a call after its append, so a

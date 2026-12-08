@@ -89,6 +89,9 @@ workspace folder name plus a short hash of its path. For a long-lived role, set
 a readable `agentName` when the agent is first created. Renaming an existing
 agent gives it a new identity and leaves its conversations under the old name.
 
+Standalone workspaces can have spaces, Unicode characters, and percent signs in
+their names. Local file tools and peer messaging use the same workspace spelling.
+
 Liveness is separate from these stored descriptions. Each `agent_list` row
 carries one `active` bit: a peer seen online in the zone, or a running subagent
 task. `active_only` keeps those rows. `active: false` means not seen online.

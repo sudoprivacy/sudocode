@@ -128,8 +128,8 @@ pub struct QuestionPromptView {
     /// An earlier answer to restore when the user comes back to this
     /// question: the option the cursor starts on, or typed text to refill.
     pub initial_value: Option<String>,
-    /// Several options may be chosen: Space or a digit toggles one, and Enter
-    /// sends every chosen option, or the highlighted one when none is chosen.
+    /// Several options may be chosen: Enter, Space or a digit toggles one, and
+    /// Enter on the Submit row below them sends every chosen option.
     pub multi_select: bool,
 }
 
@@ -199,32 +199,74 @@ impl QuestionPromptView {
             .collect()
     }
 
-    /// What a multi-select Enter sends: the chosen options, else `fallback`,
-    /// plus any typed answer. `None` when that is nothing at all.
-    fn multi_answer(
+    /// The row below the options that takes a typed answer, when the question
+    /// takes one.
+    fn custom_row(&self) -> Option<usize> {
+        self.allow_custom_input.then_some(self.options.len())
+    }
+
+    /// The last row of a short multi-select question. Enter sends the answer
+    /// only from there: on an option it chooses, so the key that picks an
+    /// option never sends the answer with it.
+    fn submit_row(&self) -> Option<usize> {
+        self.multi_select
+            .then(|| self.options.len() + usize::from(self.allow_custom_input))
+    }
+
+    /// The last row the cursor can rest on.
+    fn last_row(&self) -> usize {
+        self.submit_row()
+            .or(self.custom_row())
+            .unwrap_or(self.options.len().saturating_sub(1))
+    }
+
+    /// What Enter does on `row` of a short multi-select question.
+    fn multi_select_enter(
         &self,
+        row: usize,
         checked: &BTreeSet<usize>,
-        fallback: Option<usize>,
         typed: &str,
-    ) -> Option<String> {
+    ) -> MultiSelectEnter {
+        if row < self.options.len() {
+            return MultiSelectEnter::Toggle(row);
+        }
+        if Some(row) == self.custom_row() {
+            return match self.submit_row() {
+                Some(submit) if !typed.trim().is_empty() => MultiSelectEnter::GoTo(submit),
+                _ => MultiSelectEnter::Stay,
+            };
+        }
+        self.multi_answer(checked, typed)
+            .map_or(MultiSelectEnter::Stay, MultiSelectEnter::Send)
+    }
+
+    /// What a multi-select question sends: the chosen options plus any typed
+    /// answer. `None` when that is nothing at all.
+    fn multi_answer(&self, checked: &BTreeSet<usize>, typed: &str) -> Option<String> {
         let mut values: Vec<String> = checked
             .iter()
             .filter_map(|&index| self.options.get(index))
             .map(|option| option.value.clone())
             .collect();
-        if values.is_empty() {
-            values.extend(
-                fallback
-                    .and_then(|index| self.options.get(index))
-                    .map(|option| option.value.clone()),
-            );
-        }
         let typed = typed.trim();
         if !typed.is_empty() {
             values.push(typed.to_string());
         }
         (!values.is_empty()).then(|| multi_select_answer(&values))
     }
+}
+
+/// What Enter does on a row of a short multi-select question.
+#[derive(Debug, PartialEq, Eq)]
+enum MultiSelectEnter {
+    /// Choose this option, or take it out again.
+    Toggle(usize),
+    /// Move to this row: a typed answer is finished, not sent.
+    GoTo(usize),
+    /// Send this answer.
+    Send(String),
+    /// Nothing is chosen or typed yet.
+    Stay,
 }
 
 /// Add `index` to the chosen options, or take it out again.
@@ -237,9 +279,9 @@ fn toggle_choice(checked: &mut BTreeSet<usize>, index: usize) {
 /// A multi-select row's mark: filled when chosen.
 fn choice_mark(chosen: bool) -> &'static str {
     if chosen {
-        "\u{25c9} "
+        "\u{2611} "
     } else {
-        "\u{25cb} "
+        "\u{2610} "
     }
 }
 
@@ -318,11 +360,19 @@ impl FuzzySelectState {
 
     fn move_down(&mut self) {
         if !self.filtered.is_empty() {
-            self.cursor = (self.cursor + 1).min(self.filtered.len() - 1);
-            if self.cursor >= self.scroll + FUZZY_WINDOW_SIZE {
+            // A multi-select list has its Submit row below the last option.
+            let last = self.filtered.len() - usize::from(!self.question.multi_select);
+            self.cursor = (self.cursor + 1).min(last);
+            if self.cursor < self.filtered.len() && self.cursor >= self.scroll + FUZZY_WINDOW_SIZE {
                 self.scroll = self.cursor + 1 - FUZZY_WINDOW_SIZE;
             }
         }
+    }
+
+    /// Whether the cursor is on a multi-select list's Submit row. With no
+    /// option left to choose, Enter can only mean sending.
+    fn on_submit_row(&self) -> bool {
+        self.question.multi_select && self.cursor >= self.filtered.len()
     }
 
     fn selected_value(&self) -> Option<String> {
@@ -336,10 +386,16 @@ impl FuzzySelectState {
         }
     }
 
-    /// What Enter sends: the highlighted option, or the typed filter when it
-    /// matches nothing and the question takes typed answers. A multi-select
-    /// question sends its chosen options instead, when it has any.
-    fn answer(&self) -> Option<String> {
+    /// What Enter does; `Some` is an answer to send. A single-choice question
+    /// sends the highlighted option, or the typed filter when it matches
+    /// nothing and the question takes typed answers. A multi-select question
+    /// chooses the highlighted option instead, and sends its chosen options
+    /// (with such a typed answer) from the Submit row.
+    fn enter(&mut self) -> Option<String> {
+        if self.question.multi_select && !self.on_submit_row() {
+            self.toggle();
+            return None;
+        }
         let typed = self.filter.trim();
         let typed = if self.question.allow_custom_input && self.filtered.is_empty() {
             typed
@@ -347,10 +403,7 @@ impl FuzzySelectState {
             ""
         };
         if self.question.multi_select {
-            let highlighted = self.filtered.get(self.cursor).copied();
-            return self
-                .question
-                .multi_answer(&self.checked, highlighted, typed);
+            return self.question.multi_answer(&self.checked, typed);
         }
         self.selected_value()
             .or_else(|| (!typed.is_empty()).then(|| typed.to_string()))
@@ -410,10 +463,12 @@ impl FuzzySelectState {
             lines.push(caption.muted(&format!("  … {} more", self.filtered.len() - end)));
         }
         if self.question.multi_select {
-            lines.push(caption.muted(&format!(
-                "  Space choose \u{00b7} Enter confirm ({} chosen)",
-                self.checked.len()
-            )));
+            lines.push(submit_row_line(
+                support,
+                self.on_submit_row(),
+                self.checked.len(),
+            ));
+            lines.push(caption.muted("  Enter/Space choose \u{00b7} [Submit] sends"));
         }
         if self.question.allow_custom_input && !self.filter.is_empty() && self.filtered.is_empty() {
             let hint = self
@@ -913,6 +968,13 @@ fn format_question_panel(
             choice.prefix(&format!("{selector} [+] "))
         ));
     }
+    if let Some(row) = question.submit_row() {
+        lines.push(submit_row_line(
+            support,
+            selected_index == row,
+            checked.len(),
+        ));
+    }
     let arrow_hint = if question.back_value.is_none() {
         ""
     } else if question.options.iter().any(|o| o.is_navigable) {
@@ -931,21 +993,33 @@ fn format_question_panel(
         } else {
             String::new()
         };
-        format!(" \u{00b7} Space{digits} choose")
+        format!(" \u{00b7} Enter/Space{digits} choose")
     } else if max_digit >= 2 {
         format!(" \u{00b7} 1-{max_digit} quick select")
     } else {
         String::new()
     };
-    let chosen = if question.multi_select {
-        format!(" ({} chosen)", checked.len())
+    let enter_hint = if question.multi_select {
+        "[Submit] sends"
     } else {
-        String::new()
+        "Enter confirm"
     };
     lines.push(caption.muted(&format!(
-        "  {arrow_hint}\u{2191}\u{2193} navigate{digit_hint}{custom_hint} \u{00b7} Enter confirm{chosen}",
+        "  {arrow_hint}\u{2191}\u{2193} navigate{digit_hint}{custom_hint} \u{00b7} {enter_hint}",
     )));
     lines.join("\n")
+}
+
+/// The row that sends a multi-select answer, with how many options it holds.
+fn submit_row_line(support: crate::render::ColorSupport, on_row: bool, chosen: usize) -> String {
+    let choice = ChoiceText::new(crate::render::theme(), support, on_row);
+    let selector = if on_row { ">" } else { " " };
+    format!(
+        "{}{}{}",
+        choice.prefix(&format!("{selector} ")),
+        choice.body("[Submit]"),
+        choice.muted(&format!(" ({chosen} chosen)")),
+    )
 }
 
 /// Message type for the output channel: distinguishes complete lines
@@ -1582,24 +1656,39 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         match &current_slot {
                             InputSlot::DialPad(question) => {
                                 let selected = dialpad_cursor.get();
-                                let on_custom_row =
-                                    question.allow_custom_input && selected == question.options.len();
-                                if on_custom_row {
-                                    // On the `[+]` row: submit the typed buffer
-                                    // as the free-text answer. Empty buffer does
-                                    // nothing (stay on the row so the user can
-                                    // type), matching an input field. Expand any
-                                    // paste placeholders so a collapsed paste is
-                                    // sent in full (same as TextInput submit).
-                                    let raw = dialpad_input.read().clone();
-                                    let store_snap = paste_store.read().clone();
-                                    let typed =
-                                        expand_paste_placeholders(&raw, &store_snap).0.trim().to_string();
+                                // Expand any paste placeholders so a collapsed
+                                // paste is sent in full (same as TextInput
+                                // submit).
+                                let raw = dialpad_input.read().clone();
+                                let store_snap = paste_store.read().clone();
+                                let typed =
+                                    expand_paste_placeholders(&raw, &store_snap).0.trim().to_string();
+                                if question.multi_select || Some(selected) == question.custom_row() {
                                     let answer = if question.multi_select {
-                                        question
-                                            .multi_answer(&dialpad_checked.read(), None, &typed)
-                                            .unwrap_or_default()
+                                        // Enter chooses; only the Submit row
+                                        // sends.
+                                        let enter = question.multi_select_enter(
+                                            selected,
+                                            &dialpad_checked.read(),
+                                            &typed,
+                                        );
+                                        match enter {
+                                            MultiSelectEnter::Toggle(index) => {
+                                                toggle_choice(&mut dialpad_checked.write(), index);
+                                                String::new()
+                                            }
+                                            MultiSelectEnter::GoTo(row) => {
+                                                dialpad_cursor.set(row);
+                                                String::new()
+                                            }
+                                            MultiSelectEnter::Send(answer) => answer,
+                                            MultiSelectEnter::Stay => String::new(),
+                                        }
                                     } else {
+                                        // On the `[+]` row: the typed buffer is
+                                        // the answer. An empty buffer does
+                                        // nothing (stay on the row so the user
+                                        // can type), matching an input field.
                                         typed
                                     };
                                     if !answer.is_empty() {
@@ -1615,17 +1704,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                         input_slot.set(InputSlot::TextInput);
                                     }
                                 } else {
-                                    if question.multi_select {
-                                        let raw = dialpad_input.read().clone();
-                                        let typed = expand_paste_placeholders(&raw, &paste_store.read()).0;
-                                        if let Some(answer) =
-                                            question.multi_answer(&dialpad_checked.read(), Some(selected), &typed)
-                                        {
-                                            let _ = input_tx_for_events.send(InputEvent::QuestionAnswer(answer));
-                                        }
-                                    } else {
-                                        submit_dialpad_selection(question, selected, &input_tx_for_events);
-                                    }
+                                    submit_dialpad_selection(question, selected, &input_tx_for_events);
                                     if !*has_submitted.read() { has_submitted.set(true); }
                                     input_value.set(String::new());
                                     input_slot.set(InputSlot::TextInput);
@@ -1637,10 +1716,12 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                 // custom input, submit the raw filter text as a
                                 // free-form answer (e.g. a model name not in the
                                 // list) instead of silently doing nothing.
+                                // A multi-select list chooses the highlighted
+                                // option instead, and sends from its Submit row.
                                 let answer = {
-                                    let slot = input_slot.read();
-                                    if let InputSlot::FuzzySelect(fs) = &*slot {
-                                        fs.answer()
+                                    let mut slot = input_slot.write();
+                                    if let InputSlot::FuzzySelect(fs) = &mut *slot {
+                                        fs.enter()
                                     } else {
                                         None
                                     }
@@ -1665,10 +1746,10 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     KeyCode::Down if matches!(current_slot, InputSlot::DialPad(ref q) if !q.options.is_empty()) => {
                         let cur = dialpad_cursor.get();
                         let max = match &current_slot {
-                            // With custom input, options.len() is the extra
-                            // `[+]` row, so the cursor may reach it.
-                            InputSlot::DialPad(q) if q.allow_custom_input => q.options.len(),
-                            InputSlot::DialPad(q) => q.options.len().saturating_sub(1),
+                            // Below the options: the `[+]` row of a question
+                            // that takes typed answers, then the Submit row of
+                            // a multi-select one.
+                            InputSlot::DialPad(q) => q.last_row(),
                             _ => 0,
                         };
                         dialpad_cursor.set((cur + 1).min(max));
@@ -1741,7 +1822,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         if matches!(current_slot, InputSlot::DialPad(ref q)
                             if q.options.len() >= 2
                                 && dialpad_input.read().is_empty()
-                                && dialpad_cursor.get() != q.options.len())
+                                && Some(dialpad_cursor.get()) != q.custom_row())
                             && ch.is_ascii_digit()
                             && !modifiers.contains(KeyModifiers::CONTROL)
                             && !modifiers.contains(KeyModifiers::ALT) =>
@@ -3226,11 +3307,16 @@ mod tests {
         let question = multi_select_question();
         let chosen = BTreeSet::from([1]);
         let panel = StyledText::from_ansi(&format_question_panel(&question, 0, "", &chosen)).text;
-        assert!(panel.contains("> [1] \u{25cb} Project"), "{panel}");
-        assert!(panel.contains("  [2] \u{25c9} User"), "{panel}");
-        assert!(panel.contains("Space/1-2 choose"), "{panel}");
-        assert!(panel.contains("Enter confirm (1 chosen)"), "{panel}");
+        assert!(panel.contains("> [1] \u{2610} Project"), "{panel}");
+        assert!(panel.contains("  [2] \u{2611} User"), "{panel}");
+        assert!(panel.contains("  [Submit] (1 chosen)"), "{panel}");
+        assert!(panel.contains("Enter/Space/1-2 choose"), "{panel}");
+        assert!(panel.contains("[Submit] sends"), "{panel}");
         assert!(!panel.contains("quick select"), "{panel}");
+        assert!(!panel.contains("Enter confirm"), "{panel}");
+        let on_submit =
+            StyledText::from_ansi(&format_question_panel(&question, 2, "", &chosen)).text;
+        assert!(on_submit.contains("> [Submit] (1 chosen)"), "{on_submit}");
         // A single-choice question keeps its rows and hints unchanged.
         let single = StyledText::from_ansi(&format_question_panel(
             &question_with_options(),
@@ -3245,24 +3331,103 @@ mod tests {
         );
     }
 
+    /// Enter on an option chooses it and sends nothing: a key that picks an
+    /// option must not also send the answer. Only the Submit row sends.
     #[test]
-    fn multi_select_sends_the_chosen_options_or_else_the_highlighted_one() {
+    fn multi_select_enter_chooses_and_only_the_submit_row_sends() {
+        let sent = |enter: MultiSelectEnter| match enter {
+            MultiSelectEnter::Send(answer) => multi_select_values(&answer),
+            other => panic!("expected an answer, got {other:?}"),
+        };
         let question = multi_select_question();
-        let values =
-            |answer: Option<String>| answer.and_then(|answer| multi_select_values(&answer));
+        assert_eq!(question.last_row(), 2, "the Submit row follows the options");
         assert_eq!(
-            values(question.multi_answer(&BTreeSet::from([1, 0]), Some(1), "")),
+            question.multi_select_enter(0, &BTreeSet::new(), ""),
+            MultiSelectEnter::Toggle(0)
+        );
+        assert_eq!(
+            question.multi_select_enter(1, &BTreeSet::from([1]), ""),
+            MultiSelectEnter::Toggle(1)
+        );
+        assert_eq!(
+            question.multi_select_enter(2, &BTreeSet::new(), ""),
+            MultiSelectEnter::Stay,
+            "nothing chosen, nothing sent"
+        );
+        assert_eq!(
+            sent(question.multi_select_enter(2, &BTreeSet::from([1, 0]), "")),
             Some(vec!["project".to_string(), "user".to_string()])
         );
+
+        let mut typed = multi_select_question();
+        typed.allow_custom_input = true;
+        assert_eq!(typed.last_row(), 3, "the typed row, then Submit");
         assert_eq!(
-            values(question.multi_answer(&BTreeSet::new(), Some(1), "")),
-            Some(vec!["user".to_string()])
+            typed.multi_select_enter(2, &BTreeSet::from([0]), " typed "),
+            MultiSelectEnter::GoTo(3),
+            "Enter finishes a typed answer without sending it"
         );
         assert_eq!(
-            values(question.multi_answer(&BTreeSet::from([0]), None, " typed ")),
+            typed.multi_select_enter(2, &BTreeSet::from([0]), "  "),
+            MultiSelectEnter::Stay
+        );
+        assert_eq!(
+            sent(typed.multi_select_enter(3, &BTreeSet::from([0]), " typed ")),
             Some(vec!["project".to_string(), "typed".to_string()])
         );
-        assert_eq!(question.multi_answer(&BTreeSet::new(), None, "  "), None);
+        assert_eq!(
+            sent(typed.multi_select_enter(3, &BTreeSet::new(), "only typed")),
+            Some(vec!["only typed".to_string()])
+        );
+
+        // A single-choice question has no Submit row.
+        let mut single = question_with_options();
+        assert_eq!(single.last_row(), 1);
+        single.allow_custom_input = true;
+        assert_eq!(single.last_row(), 2);
+    }
+
+    /// The filterable list behaves the same: Enter chooses, the Submit row
+    /// below the last option sends, and a filter that matches nothing is a
+    /// typed answer sent with the chosen options.
+    #[test]
+    fn multi_select_list_enter_chooses_and_submit_sends() {
+        let mut fuzzy = FuzzySelectState::new(multi_select_question());
+        assert_eq!(fuzzy.enter(), None, "Enter on an option sends nothing");
+        assert_eq!(fuzzy.checked, BTreeSet::from([0]));
+        fuzzy.move_down();
+        fuzzy.move_down();
+        assert!(fuzzy.on_submit_row());
+        fuzzy.move_down();
+        assert!(fuzzy.on_submit_row(), "Submit is the last row");
+        let panel = StyledText::from_ansi(&fuzzy.format_panel()).text;
+        assert!(panel.contains("> [Submit] (1 chosen)"), "{panel}");
+        assert_eq!(
+            fuzzy
+                .enter()
+                .and_then(|answer| multi_select_values(&answer)),
+            Some(vec!["project".to_string()])
+        );
+
+        let mut question = multi_select_question();
+        question.allow_custom_input = true;
+        let mut fuzzy = FuzzySelectState::new(question);
+        fuzzy.toggle();
+        fuzzy.filter = "zz top".to_string();
+        fuzzy.apply_filter();
+        assert!(fuzzy.on_submit_row(), "no option is left to choose");
+        assert_eq!(
+            fuzzy
+                .enter()
+                .and_then(|answer| multi_select_values(&answer)),
+            Some(vec!["project".to_string(), "zz top".to_string()])
+        );
+
+        // A single-choice list still sends the highlighted option at once.
+        let mut single = FuzzySelectState::new(question_with_options());
+        single.move_down();
+        single.move_down();
+        assert_eq!(single.enter().as_deref(), Some("user"));
     }
 
     #[test]
@@ -3304,16 +3469,17 @@ mod tests {
         fuzzy.move_down();
         fuzzy.toggle();
         assert_eq!(fuzzy.checked, BTreeSet::from([0]));
-        assert_eq!(
-            fuzzy
-                .answer()
-                .and_then(|answer| multi_select_values(&answer)),
-            Some(vec!["project".to_string()])
-        );
         let panel = StyledText::from_ansi(&fuzzy.format_panel()).text;
         assert!(
-            panel.contains("\u{25c9} Project") && panel.contains("(1 chosen)"),
+            panel.contains("\u{2611} Project") && panel.contains("(1 chosen)"),
             "{panel}"
+        );
+        fuzzy.move_down();
+        assert_eq!(
+            fuzzy
+                .enter()
+                .and_then(|answer| multi_select_values(&answer)),
+            Some(vec!["project".to_string()])
         );
     }
 

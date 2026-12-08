@@ -557,6 +557,9 @@ pub trait RuntimeObserver {
     /// Context maintenance lifecycle, including failures before a model request.
     fn on_compaction(&mut self, _event: &CompactionProgress) {}
 
+    /// A provider block opened, before its content is available.
+    fn on_response_block_start(&mut self, _thinking: bool) {}
+
     fn on_thinking_delta(&mut self, _delta: &str) {}
 
     fn on_text_delta(&mut self, _delta: &str) {}

@@ -327,6 +327,16 @@ impl EngineEventRenderer {
         }
     }
 
+    fn begin_thinking(&mut self) {
+        if !self.thinking_active {
+            self.flush_markdown();
+            self.thinking_active = true;
+            if let Some(s) = &self.spinner {
+                s.set_thinking(true);
+            }
+        }
+    }
+
     /// Leave the thinking state (lower the "Reasoning…" cue) when real content
     /// resumes after a thinking block.
     fn end_thinking(&mut self) {
@@ -412,6 +422,14 @@ impl EngineEventRenderer {
 
     fn render_event(&mut self, event: EngineEvent) -> RenderOutcome {
         match event {
+            EngineEvent::ResponseBlockStarted { thinking } => {
+                if thinking {
+                    self.begin_thinking();
+                } else {
+                    self.end_thinking();
+                }
+                RenderOutcome::Continue
+            }
             EngineEvent::TextDelta { text } => {
                 self.end_thinking();
                 if !text.is_empty() {
@@ -429,13 +447,7 @@ impl EngineEventRenderer {
                 if let Some(s) = &self.spinner {
                     s.add_response_bytes(u32::try_from(text.len()).unwrap_or(u32::MAX));
                 }
-                if !self.thinking_active {
-                    self.flush_markdown();
-                    self.thinking_active = true;
-                    if let Some(s) = &self.spinner {
-                        s.set_thinking(true);
-                    }
-                }
+                self.begin_thinking();
                 // Surface the reasoning instead of dropping it. Extended
                 // thinking is billed either way, and these deltas only arrive
                 // when the `thinking` setting is on (with it off the request

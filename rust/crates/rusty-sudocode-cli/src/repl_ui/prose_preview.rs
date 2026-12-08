@@ -156,12 +156,8 @@ impl ProsePreview {
                 None
             } else {
                 self.code.render(&self.source, &self.renderer).or_else(|| {
-                    is_prose(&self.source).then(|| {
-                        self.renderer.render_markdown_styled_with_width(
-                            &self.source,
-                            width.saturating_sub(2),
-                        )
-                    })
+                    self.renderer
+                        .render_prose_preview(&self.source, width.saturating_sub(2))
                 })
             };
             if let (Some(position), Some(markdown)) = (self.position, markdown) {
@@ -193,32 +189,6 @@ impl ProsePreview {
         }
         self.visible.clone()
     }
-}
-
-fn is_prose(source: &str) -> bool {
-    has_prose_structure(source) && !has_ambiguous_width(source)
-}
-
-/// Conservative shape gate for live prose; the stream parser owns final blocks.
-#[inline]
-fn has_prose_structure(source: &str) -> bool {
-    !source.trim().is_empty() && !source.contains('|') && has_prose_lines(source)
-}
-
-fn has_prose_lines(source: &str) -> bool {
-    source.lines().all(|line| {
-        if line.is_empty() {
-            return true;
-        }
-        if line.starts_with([' ', '\t', '>', '#', '`', '~', '<'])
-            || line.starts_with(['-', '*', '+'])
-        {
-            return false;
-        }
-        !line.split_once(". ").is_some_and(|(number, _)| {
-            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
-        })
-    })
 }
 
 /// The live canvas and history measure clusters by one rule, the one

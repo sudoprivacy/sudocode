@@ -623,6 +623,12 @@ impl Default for TerminalRenderer {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MarkdownView {
+    Complete,
+    LiveProse,
+}
+
 impl TerminalRenderer {
     #[must_use]
     pub fn new() -> Self {
@@ -715,11 +721,24 @@ impl TerminalRenderer {
         output
     }
 
+    pub(crate) fn render_prose_preview(&self, markdown: &str, width: usize) -> Option<StyledText> {
+        // A header row can arrive before its table separator.
+        if markdown.trim().is_empty() || markdown.contains('|') {
+            return None;
+        }
+        let rendered = self.render_markdown(markdown, width, MarkdownView::LiveProse);
+        (!rendered.text.is_empty()).then_some(rendered)
+    }
+
     pub(crate) fn render_markdown_styled_with_width(
         &self,
         markdown: &str,
         width: usize,
     ) -> StyledText {
+        self.render_markdown(markdown, width, MarkdownView::Complete)
+    }
+
+    fn render_markdown(&self, markdown: &str, width: usize, view: MarkdownView) -> StyledText {
         let normalized = normalize_nested_fences(markdown);
         let normalized = markdown_source(&normalized);
         let mut output = StyledText::default();
@@ -738,6 +757,16 @@ impl TerminalRenderer {
 
         for (event, range) in Parser::new_ext(&normalized, Options::all()).into_offset_iter() {
             match &event {
+                Event::Start(
+                    Tag::CodeBlock(_) | Tag::Table(_) | Tag::HtmlBlock | Tag::MetadataBlock(_),
+                )
+                | Event::Html(_)
+                    if view == MarkdownView::LiveProse =>
+                {
+                    // Fenced previews have their own highlighter. Compound blocks
+                    // and raw markup wait for the complete source.
+                    return StyledText::default();
+                }
                 Event::Start(Tag::CodeBlock(_)) => {
                     code_range = range.clone();
                     code_content_end = range.start;
@@ -1737,6 +1766,37 @@ pub(crate) fn query_terminal_width() -> usize {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn live_prose_uses_the_final_markdown_layout() {
+        let renderer = TerminalRenderer::default();
+        for source in [
+            " visible",
+            "   **bold** and `inline code`",
+            "# heading",
+            "> a quote",
+            "**Status**\n- first item\n- second item",
+            "1. numbered item",
+        ] {
+            let preview = renderer.render_prose_preview(source, 40).expect(source);
+            assert_eq!(
+                preview.text,
+                renderer.render_markdown_styled_with_width(source, 40).text
+            );
+        }
+        for deferred in [
+            "    indented code",
+            "  ```rust\nfn main() {}",
+            "> ```mermaid\n> graph TD",
+            "| Header |",
+            "<div>raw HTML</div>",
+        ] {
+            assert!(
+                renderer.render_prose_preview(deferred, 40).is_none(),
+                "{deferred}"
+            );
+        }
+    }
 
     fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let map: HashMap<String, String> = pairs

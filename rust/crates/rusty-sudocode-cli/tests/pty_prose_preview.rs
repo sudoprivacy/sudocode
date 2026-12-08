@@ -203,13 +203,14 @@ fn handoff_preserves_body_rows_and_draft_at_wide_and_narrow_widths() {
 }
 
 #[test]
-fn preview_continues_after_a_stable_paragraph() {
+fn formatted_prose_and_list_items_preview_after_a_stable_paragraph() {
     let env = TestEnv::new_mock("prose-after-block");
     let mut session = start(&env, 120);
     let marker = common::turn_status_marker(&session);
-    let document = format!("Stable paragraph.\n\n{}", streamable_document());
+    let document =
+        "Stable paragraph.\n\n  **ProseStart** with ordinary text\n- first item\n- ProseDone.";
     session
-        .send(&format!("{}\r", gated_prompt(&env, &document)))
+        .send(&format!("{}\r", gated_prompt(&env, document)))
         .unwrap();
     common::expect_screen(
         &session,

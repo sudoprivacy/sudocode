@@ -27,6 +27,25 @@ mod conditional_content;
 mod record_log;
 pub use record_log::{RecordLog, RecordLogMode};
 
+/// A stable transcript view that can be rewound for format detection.
+pub trait SnapshotReader: io::Read + io::Seek {
+    /// Formats that need the complete object can consume an already materialized snapshot.
+    fn into_bytes(mut self: Box<Self>) -> io::Result<Vec<u8>> {
+        self.rewind()?;
+        let mut bytes = Vec::new();
+        self.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+}
+
+impl SnapshotReader for std::fs::File {}
+
+impl SnapshotReader for io::Cursor<Vec<u8>> {
+    fn into_bytes(self: Box<Self>) -> io::Result<Vec<u8>> {
+        Ok((*self).into_inner())
+    }
+}
+
 /// An exclusive backend lock. Dropping the handle releases ownership.
 /// Renewal returning false means ownership was lost and writes must stop.
 pub trait FsLock: Send + Sync {
@@ -246,6 +265,9 @@ pub trait FsBackend: Send + Sync + std::any::Any {
     /// Atomic object and framed-stream backends use their ordinary read.
     fn read_snapshot(&self, path: &str) -> io::Result<Vec<u8>> {
         self.read(path)
+    }
+    fn open_snapshot(&self, path: &str) -> io::Result<Box<dyn SnapshotReader>> {
+        Ok(Box::new(io::Cursor::new(self.read_snapshot(path)?)))
     }
     fn write(&self, path: &str, data: &[u8]) -> io::Result<()>;
     fn append(&self, path: &str, data: &[u8]) -> io::Result<()>;
@@ -604,6 +626,9 @@ impl FsBackend for Arc<dyn FsBackend> {
     fn read_snapshot(&self, path: &str) -> io::Result<Vec<u8>> {
         (**self).read_snapshot(path)
     }
+    fn open_snapshot(&self, path: &str) -> io::Result<Box<dyn SnapshotReader>> {
+        (**self).open_snapshot(path)
+    }
     fn write(&self, path: &str, data: &[u8]) -> io::Result<()> {
         (**self).write(path, data)
     }
@@ -915,6 +940,9 @@ impl FsBackend for StdFsBackend {
     }
     fn read_snapshot(&self, path: &str) -> io::Result<Vec<u8>> {
         record_log::read_native_snapshot(path)
+    }
+    fn open_snapshot(&self, path: &str) -> io::Result<Box<dyn SnapshotReader>> {
+        Ok(Box::new(record_log::open_native_snapshot(path)?))
     }
 
     /// A real OS link where the platform gives one without privilege, else a small

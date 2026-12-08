@@ -1816,6 +1816,143 @@ async fn acp_stdio_resume_restores_history_across_reconnect() {
     workspace.cleanup();
 }
 
+/// Older writers copied the same messages and system prompt into every checkpoint.
+fn append_full_checkpoints(path: &Path) -> u64 {
+    use std::io::{BufWriter, Write};
+
+    // A genuine session/new supplies the original storage identity and journal.
+    let seed = fs::read_to_string(path).unwrap();
+    let mut record: Value = seed
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .rfind(|row| row["type"] == "history_checkpoint")
+        .expect("native session/new checkpoint");
+    let parent = record["id"].clone();
+    record["messages"] = json!([
+        {"role":"user","blocks":[{"type":"text","text":"HISTORICAL_QUESTION"}],
+         "history":{"id":"question","parent_id":parent}},
+        {"role":"assistant","blocks":[{"type":"text","text":"HISTORICAL_ANSWER"}],
+         "history":{"id":"answer","parent_id":"question"}}
+    ]);
+    record["view"] = json!(["question", "answer"]);
+    record["replaces_context"] = json!(true);
+    record["meta"]["prompt_snapshot"] = json!({
+        "prompt":{"static":["s".repeat(256 * 1024)], "dynamic":[], "builtin_count":0, "explicit_override":true},
+        "workspace_root":record["meta"]["workspace_root"], "agent_name":"scode", "memory_enabled":true
+    });
+    let mut file = BufWriter::new(fs::OpenOptions::new().append(true).open(path).unwrap());
+    for index in 0..128 {
+        record["parent_id"] = record["id"].clone();
+        record["id"] = json!(format!("old-checkpoint-{index}"));
+        record["meta"]["updated_at_ms"] = json!(1_700_000_000_000_u64 + index);
+        serde_json::to_writer(&mut file, &record).unwrap();
+        writeln!(file).unwrap();
+    }
+    file.flush().unwrap();
+    fs::metadata(path).unwrap().len()
+}
+
+#[cfg(target_os = "linux")]
+fn acp_peak_rss_bytes(client: &AcpTestClient) -> u64 {
+    let Transport::Stdio { child, .. } = &client.transport else {
+        unreachable!("cold recovery test uses stdio");
+    };
+    let pid = child.id().expect("live scode process");
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let line = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .unwrap();
+    line.split_whitespace()
+        .next()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap()
+        * 1024
+}
+
+#[tokio::test]
+async fn acp_cold_replay_and_load_of_repeated_full_checkpoints() {
+    let server = MockAnthropicService::spawn().await.unwrap();
+    let workspace = TestWorkspace::new("cold-full-checkpoints");
+    workspace.create();
+    workspace.write_sudocode_json(&server.base_url());
+    let spawn = || {
+        spawn_stdio_client_with_args_and_env(
+            &workspace,
+            &[],
+            &[("SUDOCODE_EXPERIMENT_SHARED_SESSION_HISTORY", "0")],
+        )
+    };
+    let mut creator = spawn();
+    initialize_task_completions(&mut creator).await;
+    let (_, created) = creator
+        .send_request(
+            "session/new",
+            json!({"cwd":workspace.root, "mcpServers":[]}),
+        )
+        .await;
+    let sid = created["result"]["sessionId"]
+        .as_str()
+        .expect("created session");
+    let storage = created["result"]["_meta"]["sudocode"]["storageRef"]
+        .as_str()
+        .expect("storage identity");
+    creator.shutdown().await;
+    let bytes = append_full_checkpoints(&find_session_transcript(&workspace.root, sid));
+    assert!(bytes >= 32 * 1024 * 1024);
+
+    // Each route starts in its own process. A warmed journal or loaded engine
+    // would hide both the prior memory peak and missing durable state.
+    for method in ["_sudocode/task/replay", "session/load"] {
+        let mut client = spawn();
+        initialize_task_completions(&mut client).await;
+        #[cfg(target_os = "linux")]
+        let initial_peak = acp_peak_rss_bytes(&client);
+        let mut params = json!({"sessionId":sid, "cwd":workspace.root});
+        if method == "session/load" {
+            params["mcpServers"] = json!([]);
+        } else {
+            params["storageRef"] = json!(storage);
+        }
+        let (_, response) = client.send_request(method, params).await;
+        assert!(response["result"].is_object(), "{method}: {response}");
+        #[cfg(target_os = "linux")]
+        {
+            let growth = acp_peak_rss_bytes(&client).saturating_sub(initial_peak);
+            assert!(growth < bytes, "{method}: peak RSS grew by {growth} bytes to recover {bytes} bytes of repeated history");
+        }
+        if method == "session/load" {
+            assert_eq!(
+                response["result"]["_meta"]["sudocode"]["storageRef"],
+                storage
+            );
+            let (_, turn) = client
+                .send_request(
+                    "session/prompt",
+                    json!({
+                        "sessionId": sid,
+                        "_meta": {"traceId": "cold-recovery"},
+                        "prompt": [{"type":"text","text":format!("{SCENARIO_PREFIX}streaming_text AFTER_RESTART")}]
+                    }),
+                )
+                .await;
+            assert!(turn["result"]["stopReason"].is_string(), "{turn}");
+            let requests = server.captured_requests().await;
+            let body = &requests.last().expect("resumed model request").raw_body;
+            for marker in ["HISTORICAL_QUESTION", "HISTORICAL_ANSWER", "AFTER_RESTART"] {
+                assert_eq!(body.matches(marker).count(), 1, "restored {marker}");
+            }
+        } else {
+            assert_eq!(response["result"]["storageRef"], storage);
+            assert_eq!(response["result"]["pending"], 0);
+            assert_eq!(server.captured_requests().await.len(), 0);
+        }
+        client.shutdown().await;
+    }
+    workspace.cleanup();
+}
+
 /// Boundary of `session/load`: sessions are stored per workspace
 /// (`<cwd>/.scode/sessions/<fingerprint(cwd)>/<id>.jsonl`) and a load
 /// validates the persisted `workspace_root`, so loading the same id from a

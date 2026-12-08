@@ -247,13 +247,8 @@ fn concurrent_processes_save_uuid_sessions_without_replacing_each_other() {
 // 2. resume restores context
 // ──────────────────────────────────────────────────────────────────────
 
-/// Human creates a session, saves it, then resumes and runs /export.
-/// Verifies the exported file contains the original message.
-///
-/// Steps:
-/// 1. Write a fixture session JSONL with a user message.
-/// 2. Spawn scode --resume <path> /export notes.txt
-/// 3. Verify notes.txt contains the original user message.
+/// Resume both a legacy JSONL session and a multiline JSON snapshot, then
+/// check each exported conversation for its original user message.
 #[test]
 fn resume_and_export_preserves_context() {
     let workspace = HarnessWorkspace::new("resume-export");
@@ -264,34 +259,76 @@ fn resume_and_export_preserves_context() {
             ("assistant", "Quantum computing uses qubits...", ""),
         ],
     );
-    let export_path = workspace.root.join("notes.txt");
-
-    let session_str = session_path.to_str().expect("utf8");
-    let export_str = export_path.to_str().expect("utf8");
-
-    let mut sess = spawn_scode_in_dir_with_env(
-        &workspace.root,
-        &["--resume", session_str, "/export", export_str],
-        DEFAULT_TIMEOUT,
-        &[
-            ("SUDO_CODE_CONFIG_HOME", &workspace.config_home),
-            ("HOME", &workspace.home),
-        ],
+    // Older clients also exported a single, indented session object. Its
+    // internal newlines belong to one snapshot, not to separate JSONL records.
+    let snapshot_path = workspace.root.join("snapshot.json");
+    let snapshot = serde_json::json!({
+        "version":1, "session_id":"snapshot-session", "workspace_root":workspace.root,
+        "messages":[{"role":"user", "blocks":[{"type":"text","text":"快照标记🧭"}]}]
+    });
+    fs::write(
+        &snapshot_path,
+        serde_json::to_vec_pretty(&snapshot).unwrap(),
     )
-    .expect("spawn scode --resume");
+    .unwrap();
 
-    sess.expect("(?i)(export|wrote|transcript)")
-        .expect("should see export confirmation");
+    // A stream-backed session used to append the native checkpoint after its
+    // old snapshot. Both snapshot encodings must select the migrated history.
+    let checkpoint = serde_json::json!({
+        "type":"history_checkpoint", "history_version":1, "id":"migrated", "parent_id":null,
+        "meta":{"version":1,"session_id":"snapshot-session","workspace_root":workspace.root},
+        "messages":[{"role":"user", "history":{"id":"kept","parent_id":null},
+            "blocks":[{"type":"text","text":"迁移后的消息🧭"}]}], "view":["kept"]
+    });
+    let compact_prefix = workspace.root.join("compact-prefix.jsonl");
+    let pretty_prefix = workspace.root.join("pretty-prefix.jsonl");
+    for (path, prefix) in [
+        (&compact_prefix, snapshot.to_string()),
+        (
+            &pretty_prefix,
+            serde_json::to_string_pretty(&snapshot).unwrap(),
+        ),
+    ] {
+        fs::write(path, format!("{prefix}\n{checkpoint}\n")).unwrap();
+    }
 
-    let exit = sess.expect_eof().expect("should exit");
-    assert_eq!(exit, 0);
-
-    // Verify exported file contains the original message.
-    let export_content = fs::read_to_string(&export_path).expect("notes.txt should exist");
-    assert!(
-        export_content.contains("quantum computing"),
-        "export should contain original user message, got:\n{export_content}"
-    );
+    for (source, marker) in [
+        (session_path, "quantum computing"),
+        (snapshot_path, "快照标记🧭"),
+        (compact_prefix, "迁移后的消息🧭"),
+        (pretty_prefix, "迁移后的消息🧭"),
+    ] {
+        let export_path = source.with_extension("txt");
+        let mut sess = spawn_scode_in_dir_with_env(
+            &workspace.root,
+            &[
+                "--resume",
+                source.to_str().unwrap(),
+                "/export",
+                export_path.to_str().unwrap(),
+            ],
+            DEFAULT_TIMEOUT,
+            &[
+                ("SUDO_CODE_CONFIG_HOME", &workspace.config_home),
+                ("HOME", &workspace.home),
+            ],
+        )
+        .expect("spawn scode --resume");
+        sess.expect("(?i)(export|wrote|transcript)")
+            .expect("should see export confirmation");
+        assert_eq!(sess.expect_eof().expect("should exit"), 0);
+        let exported = fs::read_to_string(export_path).expect("exported session");
+        assert!(
+            exported.contains(marker),
+            "missing {marker} in export: {exported}"
+        );
+        if marker == "迁移后的消息🧭" {
+            assert!(
+                !exported.contains("快照标记"),
+                "obsolete snapshot leaked into export"
+            );
+        }
+    }
 }
 
 // ──────────────────────────────────────────────────────────────────────

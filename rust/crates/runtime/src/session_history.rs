@@ -1,6 +1,7 @@
 //! Durable message identity and branch replay shared by every model adapter.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, Cursor, Seek, SeekFrom};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -45,31 +46,67 @@ pub(super) fn decode(contents: &[u8]) -> Result<&str, crate::SessionError> {
     }
 }
 
-pub(super) fn records(
-    contents: &str,
-) -> impl Iterator<Item = Result<(usize, JsonValue), crate::SessionError>> + '_ {
-    contents
-        .split_inclusive('\n')
-        .enumerate()
-        .filter_map(|(index, line)| {
-            if line.trim().is_empty() {
-                return None;
+pub(super) struct Records<R> {
+    reader: R,
+    bytes: Vec<u8>,
+    line: usize,
+    start: u64,
+    end: u64,
+}
+
+pub(super) fn records<R: BufRead>(reader: R) -> Records<R> {
+    Records {
+        reader,
+        bytes: Vec::new(),
+        line: 0,
+        start: 0,
+        end: 0,
+    }
+}
+
+impl<R: BufRead> Iterator for Records<R> {
+    type Item = Result<(usize, JsonValue), crate::SessionError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            self.start = self.end;
+            self.bytes.clear();
+            match self.reader.read_until(b'\n', &mut self.bytes) {
+                Ok(0) => return None,
+                Err(error) => return Some(Err(error.into())),
+                Ok(count) => self.end += count as u64,
             }
-            match JsonValue::parse(line) {
-                Ok(value) => Some(Ok((index + 1, value))),
-                Err(_) if !line.ends_with('\n') => {
+            self.line += 1;
+            let text = match std::str::from_utf8(&self.bytes) {
+                Ok(text) => text,
+                Err(_) if self.line > 1 && !self.bytes.ends_with(b"\n") => return None,
+                Err(error) => {
+                    return Some(Err(crate::SessionError::Format(format!(
+                        "invalid session UTF-8: {error}"
+                    ))))
+                }
+            };
+            if text.trim().is_empty() {
+                continue;
+            }
+            match JsonValue::parse(text) {
+                Ok(value) => return Some(Ok((self.line, value))),
+                Err(_) if !text.ends_with('\n') => {
                     tracing::warn!(
-                        line = index + 1,
+                        line = self.line,
                         "incomplete trailing session append awaiting recovery"
                     );
-                    None
+                    return None;
                 }
-                Err(error) => Some(Err(crate::SessionError::Format(format!(
-                    "invalid JSONL record at line {}: {error}",
-                    index + 1
-                )))),
+                Err(error) => {
+                    return Some(Err(crate::SessionError::Format(format!(
+                        "invalid JSONL record at line {}: {error}",
+                        self.line
+                    ))))
+                }
             }
-        })
+        }
+    }
 }
 
 /// The provider's tool-call ID is scoped to its originating assistant message.
@@ -273,8 +310,8 @@ enum HistoryNode {
     },
     Checkpoint {
         parent: Option<String>,
-        metadata: JsonValue,
-        view: Option<Vec<String>>,
+        offset: u64,
+        has_view: bool,
     },
 }
 
@@ -289,6 +326,7 @@ pub(super) struct HistoryReplay {
 impl HistoryReplay {
     fn legacy_append(
         &self,
+        reader: &mut (impl BufRead + Seek),
         session_id: &str,
         line_number: usize,
         message: ConversationMessage,
@@ -302,7 +340,7 @@ impl HistoryReplay {
         digest.update((line_number as u64).to_be_bytes());
         digest.update(message.to_json().render().as_bytes());
         let id = format!("legacy-tail-{:x}", digest.finalize());
-        let mut messages = self.project(self.head.as_deref())?.messages;
+        let mut messages = self.project(reader, self.head.as_deref())?.messages;
         messages.push(message);
         // Reuse the legacy interpreter's tool-origin association. This cold
         // compatibility path does not run for identified or v3 records.
@@ -341,17 +379,11 @@ impl HistoryReplay {
         &mut self,
         id: String,
         parent: Option<String>,
-        metadata: JsonValue,
+        offset: u64,
         messages: Vec<ConversationMessage>,
-        view: Option<Vec<String>>,
+        view: Option<&[JsonValue]>,
         replaces_context: bool,
     ) -> Result<(), String> {
-        let receipt_source = metadata
-            .as_object()
-            .ok_or("checkpoint metadata must be an object")?;
-        let receipts = crate::session::maintenance_usage_from_json(receipt_source)
-            .map_err(|error| error.to_string())?;
-        crate::session::merge_maintenance_receipts(&mut self.receipts, &receipts);
         let previous_head = self.head.clone();
         for message in messages {
             let identity = message
@@ -376,9 +408,12 @@ impl HistoryReplay {
         if id.is_empty() || self.nodes.contains_key(&id) || parent.as_deref() == Some(&id) {
             return Err("invalid checkpoint identity".into());
         }
-        if let Some(view) = &view {
+        if let Some(view) = view {
             let mut selected = BTreeSet::new();
-            for id in view {
+            for entry in view {
+                let id = entry
+                    .as_str()
+                    .ok_or("checkpoint message reference must be a string")?;
                 if !selected.insert(id)
                     || !matches!(self.nodes.get(id), Some(HistoryNode::Message { .. }))
                 {
@@ -391,13 +426,16 @@ impl HistoryReplay {
         } else {
             previous_head
         };
+        // The snapshot remains immutable throughout replay. Keep only the
+        // location of metadata and the optional view; historical views can
+        // repeat a growing message prefix in every checkpoint.
         self.genesis.get_or_insert_with(|| id.clone());
         self.nodes.insert(
             id,
             HistoryNode::Checkpoint {
                 parent,
-                metadata,
-                view,
+                offset,
+                has_view: view.is_some(),
             },
         );
         Ok(())
@@ -421,7 +459,11 @@ impl HistoryReplay {
         Ok(())
     }
 
-    fn project(&self, head: Option<&str>) -> Result<crate::Session, String> {
+    fn project(
+        &self,
+        reader: &mut (impl BufRead + Seek),
+        head: Option<&str>,
+    ) -> Result<crate::Session, String> {
         let mut chain = Vec::new();
         let mut visited = BTreeSet::new();
         let mut cursor = head;
@@ -447,21 +489,27 @@ impl HistoryReplay {
                 }
                 HistoryNode::Checkpoint {
                     parent,
-                    metadata: checkpoint,
-                    view,
+                    offset,
+                    has_view,
                 } => {
-                    if metadata.is_none() {
-                        metadata = Some(checkpoint.clone());
-                    }
-                    if let Some(view) = view {
-                        for id in view.iter().rev() {
-                            let Some(HistoryNode::Message { message, .. }) = self.nodes.get(id)
-                            else {
-                                return Err("checkpoint view message missing".into());
-                            };
-                            chain.push(message.clone());
+                    if metadata.is_none() || *has_view {
+                        let mut checkpoint = checkpoint_at(reader, *offset)?;
+                        if metadata.is_none() {
+                            metadata = checkpoint.remove("meta");
                         }
-                        break;
+                        if let Some(JsonValue::Array(view)) = checkpoint.remove("view") {
+                            for entry in view.iter().rev() {
+                                let id = entry
+                                    .as_str()
+                                    .ok_or("checkpoint view message reference must be a string")?;
+                                let Some(HistoryNode::Message { message, .. }) = self.nodes.get(id)
+                                else {
+                                    return Err("checkpoint view message missing".into());
+                                };
+                                chain.push(message.clone());
+                            }
+                            break;
+                        }
                     }
                     cursor = parent.as_deref();
                 }
@@ -470,14 +518,13 @@ impl HistoryReplay {
         chain.reverse();
         // Legacy readers can select an ancestor that predates the first
         // checkpoint. That immutable prefix inherits the genesis metadata.
-        let metadata = metadata.or_else(|| {
-            self.genesis
-                .as_ref()
-                .and_then(|id| match self.nodes.get(id) {
-                    Some(HistoryNode::Checkpoint { metadata, .. }) => Some(metadata.clone()),
-                    _ => None,
-                })
-        });
+        if metadata.is_none() {
+            if let Some(HistoryNode::Checkpoint { offset, .. }) =
+                self.genesis.as_ref().and_then(|id| self.nodes.get(id))
+            {
+                metadata = checkpoint_at(reader, *offset)?.remove("meta");
+            }
+        }
         let Some(JsonValue::Object(mut metadata)) = metadata else {
             return Err("session metadata missing".into());
         };
@@ -495,8 +542,24 @@ impl HistoryReplay {
     }
 }
 
+fn checkpoint_at(
+    reader: &mut (impl BufRead + Seek),
+    offset: u64,
+) -> Result<BTreeMap<String, JsonValue>, String> {
+    reader
+        .seek(SeekFrom::Start(offset))
+        .map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    reader.read_line(&mut line).map_err(|e| e.to_string())?;
+    match JsonValue::parse(&line).map_err(|e| e.to_string())? {
+        JsonValue::Object(checkpoint) => Ok(checkpoint),
+        _ => Err("checkpoint record missing".into()),
+    }
+}
+
 fn replay_checkpoint(
     replay: &mut HistoryReplay,
+    offset: u64,
     object: &BTreeMap<String, JsonValue>,
     session_id: &mut Option<String>,
 ) -> Result<(), crate::SessionError> {
@@ -508,11 +571,12 @@ fn replay_checkpoint(
     }
     let metadata = object
         .get("meta")
-        .cloned()
         .ok_or_else(|| SessionError::Format("history checkpoint metadata missing".into()))?;
-    let id = metadata
+    let metadata = metadata
         .as_object()
-        .and_then(|metadata| metadata.get("session_id"))
+        .ok_or_else(|| SessionError::Format("checkpoint metadata must be an object".into()))?;
+    let id = metadata
+        .get("session_id")
         .and_then(JsonValue::as_str)
         .ok_or_else(|| SessionError::Format("history checkpoint session ID missing".into()))?;
     if session_id.as_ref().is_some_and(|previous| previous != id) {
@@ -521,6 +585,8 @@ fn replay_checkpoint(
         ));
     }
     *session_id = Some(id.to_owned());
+    let receipts = crate::session::maintenance_usage_from_json(metadata)?;
+    crate::session::merge_maintenance_receipts(&mut replay.receipts, &receipts);
     let messages = object
         .get("messages")
         .and_then(JsonValue::as_array)
@@ -546,21 +612,14 @@ fn replay_checkpoint(
         .map(|value| {
             value
                 .as_array()
-                .ok_or_else(|| SessionError::Format("checkpoint view must be an array".into()))?
-                .iter()
-                .map(|value| {
-                    value.as_str().map(str::to_owned).ok_or_else(|| {
-                        SessionError::Format("checkpoint message reference must be a string".into())
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()
+                .ok_or_else(|| SessionError::Format("checkpoint view must be an array".into()))
         })
         .transpose()?;
     replay
         .checkpoint(
             id.to_owned(),
             parent,
-            metadata,
+            offset,
             messages,
             view,
             object
@@ -578,17 +637,21 @@ pub(super) enum Selection<'a> {
     Head(Option<&'a str>),
 }
 
-fn parse(contents: &str) -> Result<HistoryReplay, crate::SessionError> {
+fn parse(reader: &mut (impl BufRead + Seek)) -> Result<HistoryReplay, crate::SessionError> {
     use crate::SessionError;
     let mut replay = HistoryReplay::default();
     let mut session_id = None;
-    for record in records(contents) {
+    let base = reader.stream_position()?;
+    let mut input = records(reader);
+    while let Some(record) = input.next() {
         let (line_number, record) = record?;
         let object = record.as_object().ok_or_else(|| {
             SessionError::Format(format!("history record {line_number} must be an object"))
         })?;
         match object.get("type").and_then(JsonValue::as_str) {
-            Some("history_checkpoint") => replay_checkpoint(&mut replay, object, &mut session_id)?,
+            Some("history_checkpoint") => {
+                replay_checkpoint(&mut replay, base + input.start, object, &mut session_id)?;
+            }
             Some("message") => {
                 let mut message = ConversationMessage::from_json(
                     object
@@ -598,6 +661,7 @@ fn parse(contents: &str) -> Result<HistoryReplay, crate::SessionError> {
                 if message.history.is_none() {
                     message = replay
                         .legacy_append(
+                            input.reader,
                             session_id.as_deref().ok_or_else(|| {
                                 SessionError::Format(
                                     "legacy append session identity missing".into(),
@@ -607,6 +671,8 @@ fn parse(contents: &str) -> Result<HistoryReplay, crate::SessionError> {
                             message,
                         )
                         .map_err(SessionError::Format)?;
+                    // Projection can seek backward to a prior checkpoint.
+                    input.reader.seek(SeekFrom::Start(base + input.end))?;
                 }
                 replay
                     .insert(message, object.get("prompt_snapshot").cloned())
@@ -650,21 +716,30 @@ pub(super) fn replay(
     contents: &str,
     selected: Selection<'_>,
 ) -> Result<crate::Session, crate::SessionError> {
-    let replay = parse(contents)?;
+    replay_from(Cursor::new(contents.as_bytes()), selected)
+}
+
+pub(super) fn replay_from(
+    mut reader: impl BufRead + Seek,
+    selected: Selection<'_>,
+) -> Result<crate::Session, crate::SessionError> {
+    let replay = parse(&mut reader)?;
     let head = match selected {
         Selection::Latest => replay.head.as_deref(),
         Selection::Head(head) => head,
     };
-    replay.project(head).map_err(crate::SessionError::Format)
+    replay
+        .project(&mut reader, head)
+        .map_err(crate::SessionError::Format)
 }
 
 /// Nearest-first physical ancestry also crosses context-replacement checkpoints.
 /// Completion ownership follows this chain while projection follows each view.
 pub(super) fn ancestry(
-    contents: &str,
+    mut reader: impl BufRead + Seek,
     head: Option<&str>,
 ) -> Result<Vec<String>, crate::SessionError> {
-    let replay = parse(contents)?;
+    let replay = parse(&mut reader)?;
     let mut ancestors = Vec::new();
     let mut seen = BTreeSet::new();
     let mut cursor = head;

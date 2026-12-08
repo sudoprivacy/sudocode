@@ -147,18 +147,13 @@ fn push_unicode_escape(rendered: &mut String, control: char) {
 }
 
 struct Parser<'a> {
-    chars: Vec<char>,
+    source: &'a str,
     index: usize,
-    _source: &'a str,
 }
 
 impl<'a> Parser<'a> {
     fn new(source: &'a str) -> Self {
-        Self {
-            chars: source.chars().collect(),
-            index: 0,
-            _source: source,
-        }
+        Self { source, index: 0 }
     }
 
     fn parse_value(&mut self) -> Result<JsonValue, JsonError> {
@@ -190,14 +185,30 @@ impl<'a> Parser<'a> {
     fn parse_string(&mut self) -> Result<String, JsonError> {
         self.expect('"')?;
         let mut value = String::new();
-        while let Some(ch) = self.next() {
-            match ch {
-                '"' => return Ok(value),
-                '\\' => value.push(self.parse_escape()?),
-                plain => value.push(plain),
+        loop {
+            // Keep the candidate terminator while decoding escapes so long
+            // strings are copied in slices and each byte is scanned at most
+            // twice. An escaped quote advances past this candidate.
+            let quote = self.source[self.index..]
+                .find('"')
+                .map_or(self.source.len(), |at| self.index + at);
+            while self.index <= quote {
+                let plain = &self.source[self.index..quote];
+                if let Some(slash) = plain.find('\\') {
+                    value.push_str(&plain[..slash]);
+                    self.index += slash + 1;
+                    value.push(self.parse_escape()?);
+                } else {
+                    value.push_str(plain);
+                    self.index = quote;
+                    if self.is_eof() {
+                        return Err(JsonError::new("unterminated string"));
+                    }
+                    self.index += 1;
+                    return Ok(value);
+                }
             }
         }
-        Err(JsonError::new("unterminated string"))
     }
 
     fn parse_escape(&mut self) -> Result<char, JsonError> {
@@ -285,22 +296,17 @@ impl<'a> Parser<'a> {
 
     fn parse_number(&mut self) -> Result<JsonValue, JsonError> {
         let start = self.index;
-        let mut value = String::new();
-        if self.try_consume('-') {
-            value.push('-');
-        }
-
-        while let Some(ch @ '0'..='9') = self.peek() {
-            value.push(ch);
+        self.try_consume('-');
+        let digits = self.index;
+        while matches!(self.peek(), Some('0'..='9')) {
             self.index += 1;
         }
-
-        if value.is_empty() || value == "-" {
+        if self.index == digits {
             return Err(JsonError::new("invalid number"));
         }
 
         self.skip_number_tail();
-        let literal: String = self.chars[start..self.index].iter().collect();
+        let literal = &self.source[start..self.index];
         let number: serde_json::Number = literal
             .parse()
             .map_err(|_| JsonError::new("invalid JSON number"))?;
@@ -342,7 +348,7 @@ impl<'a> Parser<'a> {
 
     fn try_consume(&mut self, expected: char) -> bool {
         if self.peek() == Some(expected) {
-            self.index += 1;
+            self.index += expected.len_utf8();
             true
         } else {
             false
@@ -356,17 +362,17 @@ impl<'a> Parser<'a> {
     }
 
     fn peek(&self) -> Option<char> {
-        self.chars.get(self.index).copied()
+        self.source[self.index..].chars().next()
     }
 
     fn next(&mut self) -> Option<char> {
         let ch = self.peek()?;
-        self.index += 1;
+        self.index += ch.len_utf8();
         Some(ch)
     }
 
     fn is_eof(&self) -> bool {
-        self.index >= self.chars.len()
+        self.index == self.source.len()
     }
 }
 

@@ -1376,16 +1376,9 @@ impl<K: KernelConvenience + KernelFsAccess> KernelFsBackend<K> {
     /// the kernel's permission gates and any audit row attribute the
     /// session's writes to the agent it names.
     ///
-    /// The zone context is trusted-local by construction: a standalone
-    /// session acts for itself on a host the user booted. A standalone-local
-    /// (root, unscoped) exception applies only when hosted metadata is
-    /// genuinely absent. When the host injected a zone (the subprocess
-    /// runner env), that env shapes authorization instead: elevated to
-    /// trusted-local for the in-process kernel (the env's injector is this
-    /// process's parent — the position the `ManagedAgentService` is in for a
-    /// planted descriptor), enforced to its scope when one is present, and a
-    /// partial or invalid hosted env keeps its fail-closed shape rather than
-    /// widening into root.
+    /// With no hosted metadata, file tools address native mounts in the
+    /// local root zone. A runner-supplied context applies its resource
+    /// admission policy before the kernel call, including when incomplete.
     ///
     /// Two zones on purpose when env is present: `zone_context.zone_id`
     /// (the env zone) governs the zone contract (ResourceRef/scope
@@ -1399,20 +1392,11 @@ impl<K: KernelConvenience + KernelFsAccess> KernelFsBackend<K> {
     ) -> Self {
         let ctx = crate::agent_operation_context(agent_name, "root", agent_name);
         let env_ctx = crate::zone_context::host_zone_once().trusted_for_in_process_kernel();
-        let zone_context = if matches!(env_ctx.source(), ContextSource::Absent) {
-            HostZoneContext::from_trusted_parts(
-                &ctx.zone_id,
-                None,
-                None,
-                ContextSource::TrustedLocal,
-            )
-        } else {
-            env_ctx
-        };
+        let zone_context = (env_ctx.source() != &ContextSource::Absent).then_some(env_ctx);
         Self {
             kernel,
             ctx,
-            zone_context: Some(zone_context),
+            zone_context,
             workspace_root: workspace_root.into(),
             path_view: KernelPathView::Virtual,
         }
@@ -1438,10 +1422,21 @@ impl<K: KernelConvenience + KernelFsAccess> KernelFsBackend<K> {
     /// Admit the caller spelling and the kernel-resolved I/O target.
     /// Resolution includes ancestor directory aliases and missing creation targets.
     fn authorize_target(&self, path: &str, access_kind: ResourceAccessKind) -> io::Result<()> {
-        let Some(zone_context) = &self.zone_context else {
-            return Ok(());
-        };
         let path = self.to_kernel(path)?;
+        let Some(zone_context) = &self.zone_context else {
+            // An unhosted session operates on mounted local files. The kernel
+            // still authorizes each operation as the session's agent.
+            if path == contracts::SYSTEM_PATH_PREFIX.trim_end_matches('/')
+                || contracts::is_system_path(&path)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "kernel-owned filesystem namespace",
+                ));
+            }
+            return contracts::zone_path::validate_zone_path(&path)
+                .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error));
+        };
         admit_scope(zone_context, &path, access_kind)?;
         if zone_context.has_resource_restriction() {
             let target = self

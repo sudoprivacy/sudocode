@@ -4,16 +4,20 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn git_output(args: &[&str]) -> Option<String> {
-    let output = Command::new("git").args(args).output().ok()?;
+fn git_output(local_vars: &str, args: &[&str]) -> Option<String> {
+    let mut git = Command::new("git");
+    for name in local_vars.lines() {
+        git.env_remove(name);
+    }
+    let output = git.args(args).output().ok()?;
     if !output.status.success() {
         return None;
     }
     Some(String::from_utf8(output.stdout).ok()?.trim().to_owned())
 }
 
-fn git_path(name: &str) -> Option<PathBuf> {
-    let path = PathBuf::from(git_output(&["rev-parse", "--git-path", name])?);
+fn git_path(local_vars: &str, name: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(git_output(local_vars, &["rev-parse", "--git-path", name])?);
     Some(if path.is_absolute() {
         path
     } else {
@@ -21,15 +25,15 @@ fn git_path(name: &str) -> Option<PathBuf> {
     })
 }
 
-fn git_inputs() -> BTreeSet<PathBuf> {
+fn git_inputs(local_vars: &str) -> BTreeSet<PathBuf> {
     let mut paths = BTreeSet::new();
     for name in ["HEAD", "packed-refs"] {
-        if let Some(path) = git_path(name).filter(|path| path.exists()) {
+        if let Some(path) = git_path(local_vars, name).filter(|path| path.exists()) {
             paths.insert(path);
         }
     }
-    if let Some(reference) = git_output(&["symbolic-ref", "--quiet", "HEAD"]) {
-        if let Some(mut path) = git_path(&reference) {
+    if let Some(reference) = git_output(local_vars, &["symbolic-ref", "--quiet", "HEAD"]) {
+        if let Some(mut path) = git_path(local_vars, &reference) {
             // A packed/unborn branch has no loose ref yet. Watch its nearest
             // existing parent for creation, never a permanently missing path.
             while !path.exists() && path.pop() {}
@@ -38,7 +42,7 @@ fn git_inputs() -> BTreeSet<PathBuf> {
             }
         }
     }
-    if let Some(root) = git_output(&["rev-parse", "--show-toplevel"]) {
+    if let Some(root) = git_output(local_vars, &["rev-parse", "--show-toplevel"]) {
         let pointer = Path::new(&root).join(".git");
         if pointer.is_file() {
             paths.insert(pointer);
@@ -135,21 +139,29 @@ fn bundle_a2a_sdk() {
 
 fn main() {
     bundle_a2a_sdk();
-    // Get git SHA (short hash)
-    let git_sha = Command::new("git")
-        .args(["rev-parse", "--short", "HEAD"])
-        .output()
-        .ok()
-        .and_then(|output| {
-            if output.status.success() {
-                String::from_utf8(output.stdout).ok()
-            } else {
-                None
-            }
-        })
-        .map_or_else(|| "unknown".to_string(), |s| s.trim().to_string());
-
-    println!("cargo:rustc-env=GIT_SHA={git_sha}");
+    // Hooks can export the invoking repository's gitdir, index and object store.
+    let local_vars = git_output("", &["rev-parse", "--local-env-vars"]);
+    let revision = local_vars.as_deref().and_then(|vars| {
+        let sha = git_output(vars, &["rev-parse", "--short", "HEAD"])?;
+        // An unpacked crate can be inside an unrelated repository. The commit
+        // must contain this package at the path from which Cargo is building.
+        let files = git_output(
+            vars,
+            &[
+                "ls-tree",
+                "--name-only",
+                &sha,
+                "--",
+                "Cargo.toml",
+                "build.rs",
+            ],
+        )?;
+        files.lines().eq(["Cargo.toml", "build.rs"]).then_some(sha)
+    });
+    println!(
+        "cargo:rustc-env=GIT_SHA={}",
+        revision.as_deref().unwrap_or("unknown")
+    );
 
     // TARGET is always set by Cargo during build
     let target = env::var("TARGET").unwrap_or_else(|_| "unknown".to_string());
@@ -195,9 +207,12 @@ fn main() {
     // Cargo executes here in the nested package, not the repository root.
     // Let Git resolve worktree/common-dir metadata and watch existing inputs.
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=SCODE_BUILD_WORKSPACE");
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
     println!("cargo:rerun-if-env-changed=BUILD_DATE");
-    for path in git_inputs() {
-        println!("cargo:rerun-if-changed={}", path.display());
+    if let Some(vars) = local_vars {
+        for path in git_inputs(&vars) {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
     }
 }

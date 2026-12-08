@@ -6,3 +6,7 @@ rustflags = ["-C", "target-feature=+crt-static"]
 
 [target.aarch64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# Give Cargo a source-dependent build-script input even when workspaces share a target.
+[env]
+SCODE_BUILD_WORKSPACE = { value = ".", relative = true, force = true }

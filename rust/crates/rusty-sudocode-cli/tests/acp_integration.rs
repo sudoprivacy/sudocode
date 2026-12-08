@@ -4001,6 +4001,12 @@ async fn acp_subagent_events_off_matches_pre_contract_output() {
         .expect("mock service should start");
     let fixtures =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp_subagent_events_off");
+    let version = env!("CARGO_PKG_VERSION");
+    let implementation = match option_env!("GIT_SHA").filter(|sha| *sha != "unknown") {
+        Some(sha) => json!({"_meta":{"sudocode":{"gitSha":sha}},"name":"scode","version":version}),
+        None => json!({"name":"scode","version":version}),
+    };
+    let build_field = format!(r#""agentInfo":{implementation}"#);
     for scenario in [
         "subagent_delegation_parent",
         "subagent_events_sync",
@@ -4010,7 +4016,12 @@ async fn acp_subagent_events_off_matches_pre_contract_output() {
         let workspace = subagent_events_workspace("subagent-events-off", &server.base_url());
         let mut client = spawn_stdio_client_danger(&workspace);
         scenario_initialize(&mut client).await;
-        let initialize = client.raw_lines.last().cloned().expect("initialize line");
+        let initialize = client.raw_lines.last().expect("initialize line");
+        assert!(initialize.contains(&build_field), "{initialize}");
+        let initialize = initialize.replace(
+            &build_field,
+            r#""agentInfo":{"_meta":{"sudocode":{"gitSha":"<GIT_SHA>"}},"name":"scode","version":"<VERSION>"}"#,
+        );
         let session_id = scenario_session_new(&mut client, &workspace.root).await;
         client.raw_lines.clear();
         prompt_scenario(&mut client, &session_id, scenario).await;
@@ -4024,14 +4035,7 @@ async fn acp_subagent_events_off_matches_pre_contract_output() {
                 // while checking every other field in the pre-contract wire.
                 .replace(&session_id, "session-<N>-0")
                 .replace(canonical.to_string_lossy().as_ref(), "<WS>")
-                .replace(workspace.root.to_string_lossy().as_ref(), "<WS>")
-                .replace(
-                    &format!(
-                        r#""name":"scode","version":"{}""#,
-                        env!("CARGO_PKG_VERSION")
-                    ),
-                    r#""name":"scode","version":"<VERSION>""#,
-                );
+                .replace(workspace.root.to_string_lossy().as_ref(), "<WS>");
             for color in runtime::agent_color::AGENT_COLOR_PALETTE {
                 line = line
                     .replace(&format!(r#""color":"{color}""#), r#""color":"<COLOR>""#)

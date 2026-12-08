@@ -87,7 +87,7 @@ export interface CodexAutojoin {
   /** Host-supplied MCP metadata selects an already loaded root, never arguments. */
   connectionFor(threadId: unknown): ScodeConnection;
   mailboxFor(threadId: unknown): ScodeMailbox | undefined;
-  status(): Array<{threadId: string; actor: string; state: string; error?: string;
+  status(): Array<{threadId: string; actor: string; state: string; receiverAttached: boolean; error?: string;
     receiver?: {pid:number; executable:string; sessionId:string; input:ScodeReceiveHealth; build?:ReturnType<typeof connectedScodeBuild>}; delivery?:CodexDeliveryStatus;
     mailbox?:CodexMailboxWakeStatus}>;
   refresh(): Promise<void>;
@@ -349,6 +349,7 @@ export async function connectCodexAutojoin(config: CodexAutojoinConfig): Promise
     status: () => [...owners.values()].map(owner => {
       const input=owner.connection?.receiveHealth, delivery=owner.callback?.status(), mailbox=owner.mailbox?.status();
       return {threadId:owner.binding.threadId,actor:owner.binding.actor,
+        receiverAttached:!!owner.verified && !!owner.connection && !owner.connection.closed,
         state:owner.error?.includes('native_unqualified:') || mailbox?.state==='native_unqualified' ? 'native_unqualified'
           : owner.error ? owner.binding.state === 'pending' ? 'waiting_for_identity'
           : owner.binding.state === 'recovery_required' ? 'recovery_required' : 'disconnected'

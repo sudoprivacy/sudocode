@@ -4,7 +4,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { parseArgs } from 'node:util';
 import { runScodeMcp } from './mcp';
-import { runCodexMcp, runCodexMcpOwner, prepareCodexMcp, prepareExistingCodexBinding, prepareWindowsCodexOwner, launchCodexFromConfig, recoverCompletedCodexBinding } from './codexMcp';
+import { runCodexMcp, runCodexMcpOwner, observeCodexOwner, prepareCodexMcp, prepareExistingCodexBinding, prepareWindowsCodexOwner, launchCodexFromConfig, recoverCompletedCodexBinding } from './codexMcp';
 import { installCommandShutdownSignals } from './lifecycle';
 import { runCodexEnrollment, prepareCodexEnrollment, refreshCodexProfiles } from './codexEnrollment';
 import { installCodexMcp, checkCodexNative } from './codexSetup';
@@ -50,6 +50,7 @@ async function main(): Promise<void> {
     codex: { type: 'boolean' }, 'codex-owner': { type: 'boolean' },
     'registration-id': { type: 'string' },
     'prepare-codex-owner': { type: 'boolean' },
+    'observe-codex-owner': { type: 'boolean' },
     'launch-codex': {type:'boolean'},
     'install-codex': {type:'boolean'}, 'command-entry': {type:'string'},
     'check-codex-native': {type:'boolean'},
@@ -95,6 +96,7 @@ async function main(): Promise<void> {
       + 'scode-acp-bridge --bind-codex --config FILE --binding EXISTING_MAPPING_FILE  (prepare only, while bridge is stopped)\n'
       + 'scode-acp-bridge --recover-codex-binding THREAD_ID --config FILE [--original-grant FILE]  (verify a completed enrollment or finish SDK setup from an issued receipt while the owner is stopped)\n'
       + 'scode-acp-bridge --codex --config FILE  (global Codex MCP entry)\n'
+      + 'scode-acp-bridge --observe-codex-owner --config FILE  (read receiver status from an existing owner)\n'
       + 'scode-acp-bridge --claude --config FILE  (Claude Code MCP entry: one Agent per session, no launch flag)\n'
       + 'scode-acp-bridge --claude-watch --config FILE  (Claude Code SessionStart and CwdChanged hook: watch the session\'s delivery spool)\n'
       + 'scode-acp-bridge --claude-deliver --config FILE  (Claude Code FileChanged asyncRewake hook: exit 2 with new deliveries)\n'
@@ -149,6 +151,13 @@ async function main(): Promise<void> {
     return;
   }
   if (!values.config || !path.isAbsolute(values.config)) throw new Error('--config must be an absolute path');
+  if (values['observe-codex-owner']) {
+    if (positionals.length || Object.keys(values).some(key => !['config','observe-codex-owner'].includes(key))) {
+      throw new Error('--observe-codex-owner takes only --config');
+    }
+    console.log(JSON.stringify(await observeCodexOwner(values.config)));
+    return;
+  }
   if(values['check-codex-native']){
     if(Object.entries(values).some(([key,value])=>value!==undefined&&!['config','check-codex-native'].includes(key)))throw new Error('Native preflight takes only --config');
     console.log(JSON.stringify(await checkCodexNative(values.config,__filename)));return;

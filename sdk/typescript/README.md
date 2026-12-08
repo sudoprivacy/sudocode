@@ -552,6 +552,8 @@ visibility/addressability, not online proof. The host binds actual actor and
 namespace; the wrapper does not accept a caller-selected sender.
 
 `scode_status` separates transport attachment from input and delivery progress.
+Use `scode-acp-bridge --observe-codex-owner --config FILE` to print a JSON
+observation from an existing owner. A stopped owner returns a nonzero exit.
 Each attached autojoin row includes the actual receiver PID, executable path,
 ACP SID, and `receiver.input`: the negotiated input owner, last observed queue
 state/revision/count, and retained last error. An unobserved queue is `unknown`.

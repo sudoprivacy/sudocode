@@ -9,6 +9,7 @@ import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { WebSocketServer } from 'ws';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { codexOwnerObservation } from '../src/codexOwnerObservation';
 import type { CodexAutojoin, CodexAgentClaim } from '../src/codexAutojoin';
 const root = path.resolve(__dirname,'../..');
 const {connectCodexAutojoin,sendScodeMessage,CodexEnrollmentError} = require(process.env.SCODE_AUTOJOIN_TEST_LIBRARY
@@ -106,6 +107,13 @@ async function main() {
   const originalReceiver = owner.connectionFor(ids[0]);
   process.kill(originalReceiver.pid, 'SIGTERM');
   await originalReceiver.exited;
+  const disconnected = codexOwnerObservation({
+    mode: 'codex-autojoin', state: 'observing', agents: owner.status(),
+  }).agents.find(row => row.threadId === ids[0]);
+  assert.ok(disconnected);
+  assert.equal(disconnected.receiverAttached, false);
+  assert.equal(disconnected.build, null);
+  assert.equal(disconnected.inputOwner, null, 'a closed receiver cannot claim current input ownership');
   await new Promise(resolve=>setTimeout(resolve,5100)); await owner.refresh();
   assert.notEqual(owner.connectionFor(ids[0]).pid, originalReceiver.pid);
   assert.equal(owner.connectionFor(ids[0]).sessionId, originalSession);
@@ -291,6 +299,7 @@ async function main() {
   assert.equal(observedReceivers.length, 1);
   assert.equal(observedReceivers[0].threadId, ids[0]);
   assert.equal(observedReceivers[0].receiverAttached, true);
+  assert.equal(observedReceivers[0].inputOwner, 'client');
   assert.ok(!('executable' in observedReceivers[0]) && !('error' in observedReceivers[0]));
   assert.equal(rows().filter(row=>row.method==='_sudocode/a2a/send').length,3,'resumed command appends exactly once');
   assert.ok(!rows().some(row=>['session/new','session/prompt'].includes(row.method)));

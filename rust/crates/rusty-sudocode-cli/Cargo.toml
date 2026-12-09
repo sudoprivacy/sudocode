@@ -27,7 +27,7 @@ engine-host = { path = "../engine-host" }
 crossterm = "0.28"
 futures = "0.3"
 indicatif = "0.17"
-iocraft = { git = "https://github.com/sudoprivacy/iocraft.git", rev = "3a08e603e86d969c5e6150c2f320fd7cfe2bec19" }
+iocraft = { git = "https://github.com/sudoprivacy/iocraft.git", rev = "9c53fca117e278db1bf5fe0bc56bf18a4457468e" }
 dialoguer = { version = "0.11", features = ["fuzzy-select"] }
 pulldown-cmark = "0.13"
 # v19 fixes buffered-input stalls when the external printer is enabled (#977).

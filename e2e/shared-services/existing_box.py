@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import random
 import shutil
 import socket
 import subprocess
@@ -38,6 +39,26 @@ class VfsRpcError(AssertionError):
 
 class GrpcurlProcessError(RuntimeError):
     """Retain process diagnostics and stop retrying a failed client process."""
+
+
+def node_port(host):
+    """A free data-plane port whose enrollment port (always data + 1) is free
+    too. Both lie below every OS's ephemeral range (Linux starts at 32768,
+    Windows and macOS at 49152), so an outbound connection cannot take the
+    enrollment port while the Node starts."""
+    for _ in range(200):
+        port = random.randrange(20000, 32000)
+        sockets = [socket.socket(), socket.socket()]
+        try:
+            for listener, candidate in zip(sockets, (port, port + 1)):
+                listener.bind((host, candidate))
+            return port
+        except OSError:
+            continue
+        finally:
+            for listener in sockets:
+                listener.close()
+    raise RuntimeError(f'no free port pair on {host} below the ephemeral range')
 
 
 def checked_grpcurl_response(result, method, payload, root):
@@ -136,9 +157,7 @@ def run(args, root):
     sentinel.parent.mkdir(parents=True)
     sentinel.write_bytes(b'keep-existing-frontend-state')
     env['SCODE_SERVICE_ROOT'] = str(frontend)
-    with socket.socket() as listener:
-        listener.bind(('127.0.0.1', 0))
-        port = listener.getsockname()[1]
+    port = node_port(args.bind_host)
     endpoint = f'127.0.0.1:{port}'
     bind_addr = f'{args.bind_host}:{port}'
     peer_prefix = '/agents'
@@ -312,7 +331,7 @@ def run(args, root):
         enrolled = subprocess.run([str(args.daemon), 'enroll', endpoint, invitation],
             env=env | {'NEXUS_DATA_DIR': str(peer), 'NEXUS_IDENTITY_DIR': str(root / 'peer-identity')},
             cwd=root, capture_output=True, timeout=30)
-        assert enrolled.returncode == 0
+        assert enrolled.returncode == 0, (enrolled.stdout + enrolled.stderr).decode(errors='replace')
         assert (peer / '.node_id').read_bytes() != (data / '.node_id').read_bytes()
         # Leave the running native process untouched while changing the file the owner could launch.
         approved_binary.write_bytes(b'different executable contents')

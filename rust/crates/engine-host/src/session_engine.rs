@@ -1563,6 +1563,12 @@ pub fn billing_account_for_model(model: &str, auth_override: Option<AuthMode>) -
     }
 }
 
+/// Resolves a model name to its provider model id and the effort levels that
+/// model accepts. It holds no session state, so it stays usable while a turn
+/// holds the session.
+pub type EffortResolver =
+    std::sync::Arc<dyn Fn(&str) -> Result<(String, Vec<String>), String> + Send + Sync>;
+
 /// The non-turn session-lifecycle contract the composition root (`LiveCli`) uses
 /// to manage a live engine session **without being able to drive turns** — turns
 /// go only through `EngineHandle`. Split from [`engine_core::EngineDelegate`]
@@ -1656,7 +1662,11 @@ pub trait SessionLifecycle: Send + Sync + 'static {
     /// User preference and model-specific effective value for the effort picker.
     fn current_effort(&self) -> (Option<String>, Option<String>);
     /// Resolve aliases through the active provider before offering model levels.
-    fn effort_options(&self, model: &str) -> Result<(String, Vec<String>), String>;
+    fn effort_resolver(&self) -> EffortResolver;
+    /// [`Self::effort_resolver`] for one model.
+    fn effort_options(&self, model: &str) -> Result<(String, Vec<String>), String> {
+        (self.effort_resolver())(model)
+    }
     /// Apply effort without rebuilding the prompt or changing signed history.
     fn set_effort(&self, level: &str) -> Result<(), String>;
     /// Persist `autoCompactEnabled` and apply it from the next request.
@@ -1872,19 +1882,22 @@ impl SessionLifecycle for SessionEngine {
         (preference, effective)
     }
 
-    fn effort_options(&self, model: &str) -> Result<(String, Vec<String>), String> {
+    fn effort_resolver(&self) -> EffortResolver {
         let cwd = self.session_cwd();
-        let _scope = runtime::WorkspaceRootScope::enter(&cwd);
-        let config = load_sudocode_config_for_current_dir();
-        let model = resolve_model_alias_with_config(model);
-        let mode = resolve_model_switch_auth_mode(&model, self.auth_override(), &config)?;
-        let resolved = engine_core::resolve_provider_from_config(&model, Some(mode), &config)
-            .map_err(|error| error.to_string())?;
-        let levels = runtime::effort::claude_levels(&resolved.model_id)
-            .iter()
-            .map(|level| (*level).to_string())
-            .collect();
-        Ok((resolved.model_id, levels))
+        let auth_override = self.auth_override();
+        std::sync::Arc::new(move |model| {
+            let _scope = runtime::WorkspaceRootScope::enter(&cwd);
+            let config = load_sudocode_config_for_current_dir();
+            let model = resolve_model_alias_with_config(model);
+            let mode = resolve_model_switch_auth_mode(&model, auth_override, &config)?;
+            let resolved = engine_core::resolve_provider_from_config(&model, Some(mode), &config)
+                .map_err(|error| error.to_string())?;
+            let levels = runtime::effort::claude_levels(&resolved.model_id)
+                .iter()
+                .map(|level| (*level).to_string())
+                .collect();
+            Ok((resolved.model_id, levels))
+        })
     }
 
     fn set_effort(&self, level: &str) -> Result<(), String> {

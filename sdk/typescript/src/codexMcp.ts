@@ -8,6 +8,7 @@ import * as path from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { z } from 'zod';
+import { codexOwnerObservation } from './codexOwnerObservation';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { codexMailboxAdmission } from './codexMailboxAdmission';
 import { connectCodexAutojoin, type CodexAgentClaim, type CodexAgentProfile, type CodexAutojoin } from './codexAutojoin';
@@ -431,18 +432,6 @@ async function authenticateOwner(socket: Socket, config: CodexMcpConfig, sha256:
   } catch (error) { socket.destroy(); throw error; }
 }
 
-const ownerObservation = z.object({
-  mode: z.literal('codex-autojoin'), state: z.string().min(1),
-  agents: z.array(z.object({
-    actor: z.string(), threadId: z.string().min(1), state: z.string().min(1),
-    receiverAttached: z.boolean().optional(),
-    receiver: z.object({
-      input: z.object({inputOwner: z.enum(['client', 'session']).optional()}).optional(),
-      build: z.object({version: z.string().min(1), gitSha: z.string().optional()}).optional(),
-    }).optional(),
-  })),
-});
-
 /** Read the existing owner without entering its election or enrollment path. */
 export async function observeCodexOwner(file: string) {
   const {config, sha256} = readConfig(file);
@@ -459,13 +448,7 @@ export async function observeCodexOwner(file: string) {
     if (reply.isError || !Array.isArray(content) || content.length !== 1 || content[0]?.type !== 'text') {
       throw new Error('Owner status unavailable');
     }
-    const status = ownerObservation.parse(JSON.parse(content[0].text));
-    return {observedAt: new Date().toISOString(), state: status.state, agents: status.agents.map(row => {
-      const attached = row.receiverAttached ?? (row.state === 'connected' && row.receiver ? true : null);
-      return {actor: row.actor, threadId: row.threadId, state: row.state, receiverAttached: attached,
-        inputOwner: row.receiver?.input?.inputOwner ?? null,
-        build: attached === true ? row.receiver?.build ?? null : null};
-    })};
+    return codexOwnerObservation(JSON.parse(content[0].text));
   } finally {
     socket.destroy();
     await client.close();

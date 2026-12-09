@@ -1289,7 +1289,7 @@ def native_guard_files():
         ".github/scripts/release_artifact_acceptance.py": "aab9028c35ebed14bcddc18cadb7385e328395617ff478ed4ccd53f810ac01e0",
         ".github/workflows/release.yml": "cab35f221abe2bee92c9f05830005b48dea27121b98baf7f86436f90769ac127",
         "e2e/local-acceptance/release_artifact_acceptance.py": "88aec2bbaaf500d3acdbbd5a6edd28d85ad55a689e66dd1b9646831199b9d4dc",
-        "rust/crates/rusty-sudocode-cli/build.rs": "d748605e29bf869ca9f09ecdc66a8913c243b4266b7ebfd4e6b2cf0ba28e2071",
+        "rust/crates/rusty-sudocode-cli/build.rs": "0a9aaa8ba5a8a72c802b8df16f9b8a017f2ff5641167078983517794221f916b",
         ".github/scripts/ci_input_scope.py": "b5cd046e04f54c4c6f592a49d040fc90c2827303ef40964f787dd652b4f3d14c",
         ".github/workflows/rust-ci.yml": "80166c0219f6157d908643b3c431e432e18f7f7fc19e982782f573b977c5512d",
         "e2e/terminal-resize/setup_windows.py": "f10420a57c46d3c673c8120316a5a5dc4cc1a234cbbac94c96831fb85ee4bf4e",

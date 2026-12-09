@@ -3441,15 +3441,12 @@ fn run_repl_iocraft_dispatch(
                 if mid_turn_selection.is_some() || pending_slash_selection.is_some() {
                     continue;
                 }
-                pending_slash_selection = cli::turn_settings::apply_pending(
+                cli::turn_settings::apply_pending(
                     &pending_settings,
                     &cli_shared,
                     &repl_ui_cmd,
                     &repl_output,
                 );
-                if pending_slash_selection.is_some() {
-                    continue;
-                }
                 // A command queued during the turn runs once the messages queued
                 // before it have; then the queue goes on.
                 let command = coord.lock().unwrap().take_command();

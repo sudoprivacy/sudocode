@@ -1402,18 +1402,22 @@ async fn serve_peer_offer(
     registry: &SharedSessionRegistry,
     offers: &Arc<PeerOffers>,
     request: crate::peer_offer::PeerOfferRequest,
-) -> Result<crate::peer_offer::PeerOfferResponse, crate::peer_offer::PeerOfferError> {
+) -> Result<crate::peer_offer::PeerOfferResponse, Error> {
     use crate::peer_offer::PeerOfferError;
-    request.validate()?;
+    let prepare = |e| peer_offer_error(&e, Some(OfferPhase::Prepare), &[]);
+    request.validate().map_err(prepare)?;
     let offered = offers
         .offered(&request.session_id)
-        .ok_or(PeerOfferError::BindingMismatch)?;
+        .ok_or_else(|| prepare(PeerOfferError::BindingMismatch))?;
     let agent = registry
         .agent_of(&request.session_id)
-        .ok_or(PeerOfferError::BindingMismatch)?;
-    let mailbox = agent_mailbox(registry, &agent)
-        .ok_or_else(|| PeerOfferError::MailboxUnavailable("no mailbox for this agent".into()))?;
-    let key = agent_ack_key(&agent).map_err(PeerOfferError::MailboxUnavailable)?;
+        .ok_or_else(|| prepare(PeerOfferError::BindingMismatch))?;
+    let mailbox = agent_mailbox(registry, &agent).ok_or_else(|| {
+        prepare(PeerOfferError::MailboxUnavailable(
+            "no mailbox for this agent".into(),
+        ))
+    })?;
+    let key = agent_ack_key(&agent).map_err(|e| prepare(PeerOfferError::MailboxUnavailable(e)))?;
     let binding = crate::peer_offer::AckBinding {
         actor: agent,
         session: request.session_id.clone(),
@@ -1425,11 +1429,17 @@ async fn serve_peer_offer(
         let input = connection
             .input
             .get()
-            .ok_or(PeerOfferError::BindingMismatch)?;
+            .ok_or_else(|| prepare(PeerOfferError::BindingMismatch))?;
         offer_from_mailbox(&mailbox, &key, &binding, &request, &offered, input)
     })
     .await
-    .map_err(|e| PeerOfferError::MailboxUnavailable(e.to_string()))??;
+    .map_err(|e| {
+        peer_offer_error(
+            &PeerOfferError::MailboxUnavailable(e.to_string()),
+            None,
+            &[],
+        )
+    })??;
     offers.record(
         &session_id,
         response.frames.iter().map(|frame| frame.frame_id.clone()),
@@ -1482,7 +1492,7 @@ fn commit_acknowledged(
     binding: &crate::peer_offer::AckBinding,
     conversations: &[(String, u64, Vec<crate::peer_offer::OfferFrame>)],
     acks: &std::collections::HashSet<String>,
-) -> Result<Vec<crate::peer_offer::CommitReport>, crate::peer_offer::PeerOfferError> {
+) -> Result<Vec<crate::peer_offer::CommitReport>, Error> {
     use crate::peer_offer::{
         CommitReason, CommitReport, CommitStatus, ConversationCommit, PeerOfferError,
     };
@@ -1497,10 +1507,13 @@ fn commit_acknowledged(
         else {
             continue;
         };
-        let (status, reason) = match mailbox
-            .commit_through(peer, from, to)
-            .map_err(PeerOfferError::MailboxUnavailable)?
-        {
+        let (status, reason) = match mailbox.commit_through(peer, from, to).map_err(|e| {
+            peer_offer_error(
+                &PeerOfferError::MailboxUnavailable(e),
+                Some(OfferPhase::Commit),
+                &commits,
+            )
+        })? {
             CommitOutcome::Committed => (CommitStatus::Committed, None),
             CommitOutcome::Already => (CommitStatus::Already, None),
             CommitOutcome::Refused(CommitRefusalReason::LeaseLost) => {
@@ -1528,22 +1541,22 @@ fn offer_from_mailbox(
     request: &crate::peer_offer::PeerOfferRequest,
     offered: &std::collections::HashSet<String>,
     input: &PeerInput,
-) -> Result<crate::peer_offer::PeerOfferResponse, crate::peer_offer::PeerOfferError> {
+) -> Result<crate::peer_offer::PeerOfferResponse, Error> {
     use crate::peer_offer::{CommitReport, CommitStatus, LegacyCommit, PeerOfferError, ReadTarget};
-    let unavailable = PeerOfferError::MailboxUnavailable;
     let acks: std::collections::HashSet<String> = request.ack.iter().cloned().collect();
-    input.check_legacy(&request.legacy, &binding.session)?;
-    let before = unread_offer_frames(mailbox, offered, input).map_err(unavailable)?;
+    input
+        .check_legacy(&request.legacy, &binding.session)
+        .map_err(|e| peer_offer_error(&e, Some(OfferPhase::Prepare), &[]))?;
+    let before = unread_offer_frames(mailbox, offered, input).map_err(|e| {
+        peer_offer_error(
+            &PeerOfferError::MailboxUnavailable(e),
+            Some(OfferPhase::Read),
+            &[],
+        )
+    })?;
     let mut commits = commit_acknowledged(mailbox, key, binding, &before, &acks)?;
     let committed_legacy =
         crate::peer_offer::acknowledged_legacy(key, binding, &request.legacy, &acks);
-    commits.extend(committed_legacy.iter().map(|event_id| {
-        CommitReport::Legacy(LegacyCommit {
-            legacy_event_id: event_id.clone(),
-            status: CommitStatus::Committed,
-            reason: None,
-        })
-    }));
     let all_before: Vec<&crate::peer_offer::OfferFrame> = before
         .iter()
         .flat_map(|(_, _, frames)| frames.iter())
@@ -1554,7 +1567,13 @@ fn offer_from_mailbox(
     let after = if acks.is_empty() {
         before
     } else {
-        unread_offer_frames(mailbox, offered, input).map_err(unavailable)?
+        unread_offer_frames(mailbox, offered, input).map_err(|e| {
+            peer_offer_error(
+                &PeerOfferError::MailboxUnavailable(e),
+                Some(OfferPhase::Refresh),
+                &commits,
+            )
+        })?
     };
     let frames: Vec<crate::peer_offer::OfferFrame> = after
         .into_iter()
@@ -1567,6 +1586,7 @@ fn offer_from_mailbox(
         .filter(|entry| !committed_legacy.contains(&entry.event_id))
         .cloned()
         .collect();
+    let present = |e| peer_offer_error(&e, Some(OfferPhase::Present), &commits);
     let presentation = match &request.read {
         Some(read) => {
             let target = frames
@@ -1579,7 +1599,7 @@ fn offer_from_mailbox(
                         .and_then(|event_id| legacy.iter().find(|entry| entry.event_id == event_id))
                         .map(ReadTarget::Legacy)
                 })
-                .ok_or(PeerOfferError::UnknownFrame)?;
+                .ok_or_else(|| present(PeerOfferError::UnknownFrame))?;
             crate::peer_offer::read_window(
                 key,
                 binding,
@@ -1588,7 +1608,7 @@ fn offer_from_mailbox(
                 read.after.as_deref(),
                 unread,
                 request.max_bytes,
-            )?
+            )
         }
         None => crate::peer_offer::build_offer(
             key,
@@ -1597,14 +1617,22 @@ fn offer_from_mailbox(
             &frames,
             unread,
             request.max_bytes,
-        )?,
-    };
+        ),
+    }
+    .map_err(present)?;
     let presentation = crate::peer_offer::with_unmatched_notice(
         presentation,
         &unmatched,
         unread,
         request.max_bytes,
     );
+    commits.extend(committed_legacy.iter().map(|event_id| {
+        CommitReport::Legacy(LegacyCommit {
+            legacy_event_id: event_id.clone(),
+            status: CommitStatus::Committed,
+            reason: None,
+        })
+    }));
     Ok(crate::peer_offer::PeerOfferResponse {
         text: presentation.text,
         commits,
@@ -1613,11 +1641,34 @@ fn offer_from_mailbox(
     })
 }
 
-fn peer_offer_error(error: &crate::peer_offer::PeerOfferError) -> Error {
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum OfferPhase {
+    Prepare,
+    Read,
+    Commit,
+    Refresh,
+    Present,
+}
+
+/// Only a returned conversation receipt establishes a register outcome.
+/// The client owns legacy receipts and settles them on a successful offer.
+fn peer_offer_error(
+    error: &crate::peer_offer::PeerOfferError,
+    phase: Option<OfferPhase>,
+    commits: &[crate::peer_offer::CommitReport],
+) -> Error {
+    let mut data = error.data();
+    if let Some(phase) = phase {
+        data["phase"] = json!(phase);
+    }
+    if !commits.is_empty() {
+        data["commits"] = json!(commits);
+    }
     if error.code() == -32603 {
-        Error::internal_error().data(error.data())
+        Error::internal_error().data(data)
     } else {
-        Error::invalid_params().data(error.data())
+        Error::invalid_params().data(data)
     }
 }
 
@@ -4171,7 +4222,7 @@ pub(crate) async fn run_acp_on_transport(
                     cx.spawn(async move {
                         match serve_peer_offer(&registry, &peer_offers, req).await {
                             Ok(response) => responder.respond(response)?,
-                            Err(error) => responder.respond_with_error(peer_offer_error(&error))?,
+                            Err(error) => responder.respond_with_error(error)?,
                         }
                         Ok(())
                     })?;

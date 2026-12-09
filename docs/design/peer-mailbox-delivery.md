@@ -343,6 +343,17 @@ Errors are JSON-RPC errors with `data.reason`:
 | -32602 | `max_bytes_too_small` | `maxBytes` cannot hold one window; `data.minimum` is the smallest that can |
 | -32603 | `mailbox_unavailable` | the reader cannot reach the mailbox now; retry later |
 
+An error observed at a known point includes `data.phase`. The values are
+`prepare` (request and binding setup), `read` (initial unread scan), `commit`
+(register advancement), `refresh` (unread scan after ACK processing), and
+`present` (rendering the requested offer or window). An interrupted worker or
+transport may have no phase.
+
+If the mailbox already returned conversation outcomes, `data.commits` contains
+those reports in successful-response format. Each report applies to its named
+conversation and range. A missing report leaves that range unconfirmed. Legacy
+entries remain pending in the client until it receives a successful offer.
+
 Two mailbox operations back it:
 
 - `offer_frames(peer, max_bytes)` reads whole frames after the register

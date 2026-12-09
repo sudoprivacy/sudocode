@@ -8735,6 +8735,80 @@ async fn acp_peer_offers_commit_only_what_the_model_acknowledged() {
     workspace.cleanup();
 }
 
+/// The ACP error identifies the failed operation and carries only the
+/// conversation outcomes the mailbox already returned.
+#[tokio::test]
+async fn acp_peer_offer_preserves_confirmed_ranges_on_error() {
+    const AGENT: &str = "receipt-reader";
+    const PEERS: [&str; 2] = ["receipt-first", "receipt-second"];
+    const METHOD: &str = "_sudocode/session/peer_offer";
+    let server = MockAnthropicService::spawn().await.unwrap();
+    let workspace = TestWorkspace::new("stdio-peer-offer-error");
+    workspace.create();
+    workspace.write_sudocode_json(&server.base_url());
+    let (mut client, session) = open_offer_session(&workspace, AGENT).await;
+    let root = runtime::mailbox::local_pair_root_in(&workspace.config_home);
+    let reader = runtime::mailbox::Mailbox::workspace_local(&root, AGENT.into());
+    for peer in PEERS {
+        runtime::mailbox::Mailbox::workspace_local(&root, peer.into())
+            .send(peer_envelope(peer, AGENT, peer))
+            .unwrap();
+    }
+    let params = json!({"sessionId": session, "threadId": "reader", "maxBytes": 8000});
+    let (_, first) = client.send_request(METHOD, params.clone()).await;
+    let first = &first["result"];
+    assert_eq!(first["unread"], 2);
+    let tokens = offer_tokens(first["text"].as_str().unwrap(), "ack");
+    assert_eq!(tokens.len(), 2);
+    let mut ack = params.clone();
+    ack["ack"] = json!(tokens);
+
+    // An unavailable directory index stops the initial scan before any commit.
+    let index = root.join("agents").join(AGENT).join("conversations");
+    let saved = workspace.root.join("saved-peer-index");
+    fs::rename(&index, &saved).unwrap();
+    fs::write(&index, b"unavailable").unwrap();
+    let (_, failure) = client.send_request(METHOD, ack.clone()).await;
+    fs::remove_file(&index).unwrap();
+    fs::rename(&saved, &index).unwrap();
+    assert_eq!(
+        failure["error"]["data"],
+        json!({"reason":"mailbox_unavailable","phase":"read"})
+    );
+
+    // Make only the unused seat path unavailable in this private mailbox.
+    let seat = root.join("agents").join(AGENT).join("receiver.lock");
+    fs::create_dir(&seat).unwrap();
+    let (_, failure) = client.send_request(METHOD, ack.clone()).await;
+    fs::remove_dir(&seat).unwrap();
+    assert_eq!(
+        failure["error"]["data"],
+        json!({"reason":"mailbox_unavailable","phase":"commit"})
+    );
+    for peer in PEERS {
+        assert_eq!(reader.read_position(peer).unwrap().unwrap_or(0), 0);
+    }
+
+    // Both registers advance before the requested read of a retired frame.
+    ack["read"] = json!({"frameId":first["frames"][0]["frameId"]});
+    let (_, reply) = client.send_request(METHOD, ack).await;
+    let (_, remaining) = client.send_request(METHOD, params).await;
+    assert_eq!(remaining["result"]["unread"], 0);
+    let mut expected = Vec::new();
+    for peer in PEERS {
+        let end = reader.read_position(peer).unwrap().unwrap();
+        assert!(end > 0);
+        expected.push(json!({"conversation":peer,"from":0,"to":end,"status":"committed"}));
+    }
+    assert_eq!(
+        reply["error"]["data"],
+        json!({"reason":"unknown_frame","phase":"present","commits":expected})
+    );
+    assert_eq!(server.captured_requests().await.len(), 0);
+    client.shutdown().await;
+    workspace.cleanup();
+}
+
 /// A peerInput version 3 session runs no receiver, so it retries its queued
 /// sends itself: one that is past its age is settled without any tool call.
 #[tokio::test]

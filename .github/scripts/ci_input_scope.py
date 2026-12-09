@@ -613,7 +613,7 @@ POLICY_FIXTURE_INPUTS = {
     ".github/workflows/ci-dependency-cache.yml": [
         "100644",
         "blob",
-        "f49ca6dab500ebe0d8f7a34f9dd44aa4ec6200ff"
+        "f59429f771e84f2e1c9b55eec5d35851aeb51575"
     ],
     ".gitignore": [
         "100644",

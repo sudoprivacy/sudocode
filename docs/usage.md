@@ -703,8 +703,9 @@ Slash commands typed while a turn runs never reach the model:
 
 - `/help` and `/tasks` run at once.
 - `/model` and `/effort` (with or without an argument) choose the setting now.
-  The running turn keeps its model and effort; the choice applies when it
-  ends, before any queued message is sent.
+  `/model` without an argument asks for the model and then its effort, as it
+  does between turns. The running turn keeps its model and effort; the choices
+  apply when it ends, before any queued message is sent.
 - Every other command waits in the staging area as `queued: /compact` and runs
   as a command when the turn ends, in order with queued messages. Esc steers
   queued messages into the turn but leaves queued commands for its end; ↑

@@ -6,6 +6,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use commands::SlashCommand;
+use engine_host::EffortResolver;
 
 use crate::render::{theme, TextRole, RESET};
 use crate::repl_ui::{OutputSender, QuestionOptionView, QuestionPromptView, UiCommandSender};
@@ -13,35 +14,36 @@ use crate::{show_slash_selection, LiveCli, SlashSelectionHandler};
 
 /// What the settings pickers show during a turn, taken by the runner when the
 /// turn starts. Settings change only between turns, so it stays accurate.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct SettingsView {
     model: String,
     models: Vec<String>,
     effort_preference: Option<String>,
     effort_effective: Option<String>,
-    /// The resolved model the effort levels belong to.
-    effort_model: String,
-    /// Effort levels the current model accepts; empty when it has none.
-    effort_levels: Vec<String>,
+    /// Effort levels for any model, without the session the turn holds.
+    effort_resolver: Option<EffortResolver>,
 }
 
 impl SettingsView {
     /// Taken under the session, before a turn starts.
     pub(crate) fn capture(cli: &LiveCli) -> Self {
-        let model = cli.lifecycle.current_model();
         let (effort_preference, effort_effective) = cli.lifecycle.current_effort();
-        let (effort_model, effort_levels) = cli
-            .lifecycle
-            .effort_options(&model)
-            .unwrap_or_else(|_| (model.clone(), Vec::new()));
         Self {
+            model: cli.lifecycle.current_model(),
             models: cli.lifecycle.known_models(),
-            model,
             effort_preference,
             effort_effective,
-            effort_model,
-            effort_levels,
+            effort_resolver: Some(cli.lifecycle.effort_resolver()),
         }
+    }
+
+    /// The resolved model and the effort levels it accepts; none when the
+    /// model has no levels or cannot be resolved.
+    fn effort_options(&self, model: &str) -> (String, Vec<String>) {
+        self.effort_resolver
+            .as_ref()
+            .and_then(|resolve| resolve(model).ok())
+            .unwrap_or_else(|| (model.to_string(), Vec::new()))
     }
 }
 
@@ -49,9 +51,6 @@ impl SettingsView {
 #[derive(Debug, Default)]
 pub(crate) struct PendingSettings {
     model: Option<String>,
-    /// Picked from the list rather than typed, so its effort is asked when it
-    /// applies, as the idle picker asks.
-    is_model_picked: bool,
     effort: Option<String>,
 }
 
@@ -67,26 +66,57 @@ pub(crate) fn handle_during_turn(
     ui: &UiCommandSender,
     out: &OutputSender,
 ) -> Option<SlashSelectionHandler> {
+    // A choice already made during this turn is what applies next.
+    let (next_model, next_effort) = {
+        let pending = pending.lock().unwrap_or_else(PoisonError::into_inner);
+        (
+            pending.model.clone().unwrap_or_else(|| view.model.clone()),
+            pending
+                .effort
+                .clone()
+                .or_else(|| view.effort_preference.clone()),
+        )
+    };
     match command {
         SlashCommand::Model { model: Some(model) } => {
-            record_model(pending, out, model.clone(), false);
+            record_model(pending, out, model.clone());
             None
         }
         SlashCommand::Model { model: None } => {
-            // A choice already made during this turn is what applies next.
-            let current = pending
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .model
-                .clone()
-                .unwrap_or_else(|| view.model.clone());
+            let view = view.clone();
             let pending = Arc::clone(pending);
+            let effort_ui = ui.clone();
             Some(show_slash_selection(
                 ui,
-                model_question(&view.models, &current),
+                model_question(&view.models, &next_model),
                 move |model, _, out| {
-                    record_model(&pending, out, model, true);
-                    None
+                    let (resolved, levels) = view.effort_options(&model);
+                    if levels.is_empty() {
+                        record_model(&pending, out, model);
+                        return None;
+                    }
+                    // As when idle, the model is staged until its effort is
+                    // confirmed, so Escape here leaves both as they were.
+                    Some(show_slash_selection(
+                        &effort_ui,
+                        effort_question(
+                            &resolved,
+                            view.effort_effective.as_deref(),
+                            next_effort.as_deref(),
+                            &levels,
+                            true,
+                        ),
+                        move |level, _, out| {
+                            out.println(&note(&format!(
+                                "Model switches to {model} and effort to {level} after this turn."
+                            )));
+                            let mut pending =
+                                pending.lock().unwrap_or_else(PoisonError::into_inner);
+                            pending.model = Some(model);
+                            pending.effort = Some(level);
+                            None
+                        },
+                    ))
                 },
             ))
         }
@@ -94,15 +124,23 @@ pub(crate) fn handle_during_turn(
             record_effort(pending, out, level.clone());
             None
         }
-        SlashCommand::Effort { level: None } if !view.effort_levels.is_empty() => {
+        SlashCommand::Effort { level: None } => {
+            let (resolved, levels) = view.effort_options(&next_model);
+            if levels.is_empty() {
+                out.println(&format_effort_line(
+                    view.effort_preference.as_deref(),
+                    view.effort_effective.as_deref(),
+                ));
+                return None;
+            }
             let pending = Arc::clone(pending);
             Some(show_slash_selection(
                 ui,
                 effort_question(
-                    &view.effort_model,
+                    &resolved,
                     view.effort_effective.as_deref(),
-                    view.effort_preference.as_deref(),
-                    &view.effort_levels,
+                    next_effort.as_deref(),
+                    &levels,
                     false,
                 ),
                 move |level, _, out| {
@@ -111,52 +149,33 @@ pub(crate) fn handle_during_turn(
                 },
             ))
         }
-        SlashCommand::Effort { level: None } => {
-            out.println(&format_effort_line(
-                view.effort_preference.as_deref(),
-                view.effort_effective.as_deref(),
-            ));
-            None
-        }
         _ => None,
     }
 }
 
 /// Apply the settings chosen during the turn that just ended, through the same
-/// paths as `/model <name>` and `/effort <level>` typed when idle. Returns the
-/// effort picker when a model picked from the list asks for one.
+/// paths as `/model <name>` and `/effort <level>` typed when idle.
 pub(crate) fn apply_pending(
     pending: &SharedPendingSettings,
     cli: &Arc<Mutex<LiveCli>>,
     ui: &UiCommandSender,
     out: &OutputSender,
-) -> Option<SlashSelectionHandler> {
-    let PendingSettings {
-        model,
-        is_model_picked,
-        effort,
-    } = std::mem::take(&mut *pending.lock().unwrap_or_else(PoisonError::into_inner));
+) {
+    let PendingSettings { model, effort } =
+        std::mem::take(&mut *pending.lock().unwrap_or_else(PoisonError::into_inner));
     if let Some(model) = model {
-        if is_model_picked && effort.is_none() {
-            if let Some(picker) = crate::show_effort_selection(ui, cli, Some(model.clone())) {
-                return Some(picker);
-            }
-        }
         crate::run_session_command(cli, SlashCommand::Model { model: Some(model) }, ui, out);
     }
     if let Some(level) = effort {
         crate::run_session_command(cli, SlashCommand::Effort { level: Some(level) }, ui, out);
     }
-    None
 }
 
-fn record_model(pending: &SharedPendingSettings, out: &OutputSender, model: String, picked: bool) {
+fn record_model(pending: &SharedPendingSettings, out: &OutputSender, model: String) {
     out.println(&note(&format!(
         "Model switches to {model} after this turn."
     )));
-    let mut pending = pending.lock().unwrap_or_else(PoisonError::into_inner);
-    pending.model = Some(model);
-    pending.is_model_picked = picked;
+    pending.lock().unwrap_or_else(PoisonError::into_inner).model = Some(model);
 }
 
 fn record_effort(pending: &SharedPendingSettings, out: &OutputSender, level: String) {

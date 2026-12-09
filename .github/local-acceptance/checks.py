@@ -1268,7 +1268,7 @@ def native_guard_files():
     """Bind external tool bytes through the existing executable fingerprint format."""
     return {
         **preflight_guard_files(),
-        "e2e/shared-services/existing_box.py": "17581a1ce75b13e7baff085b91b4212c7d4932ff1a914ce4fcc8198fd5ceef41",
+        "e2e/shared-services/existing_box.py": "41bfa20050a20b211ccee6ffab26efb7b1ad5d6985ac21d6c02f670ad91fc6b6",
         "e2e/shared-services/grpcurl_process_acceptance.py": "cf981be3f4fe49dd81aa79fea387b3f01f78a91aa66ff9fe40e5f4af2e1e72a2",
         "e2e/shared-services/run.py": "861aedd1b69edfd764929f6631289e79d14debe2aaadae6a63936dded224fb66",
         "e2e/local-acceptance/compiler_storage_acceptance.py": "98e5f5b223ae900da913ed6d1a3f6306ed509def067f26d226dab6d9e7038a1f",

@@ -182,7 +182,12 @@ def workflow_scope(output, environment):
     assert "        if: steps.preinstalled_lookup.outcome != 'success' || steps.preinstalled_lookup.outputs.cache-hit != 'true'" in publisher
     assert "        if: steps.rust_toolchain.outcome == 'success'\n        id: lookup" in publisher
     missing_key = "steps.lookup.outcome == 'success' && steps.lookup.outputs.cache-hit != 'true'"
-    assert publisher.count(missing_key) == 3
+    assert publisher.count(missing_key) == 4
+    # A cold key compiles raft-proto, whose build script needs protoc.
+    protoc, following = publisher.split("      - name: Install the protobuf compiler for a missing key\n", 1)[1].split(
+        "      - name: ", 1)
+    assert protoc == f"        if: {missing_key}\n        uses: ./.github/actions/setup-protoc\n", protoc
+    assert following.startswith("Compile workspace dependencies without running tests\n"), following
     preinstalled_cache_probe(output / "preinstalled-cache-probe")
     cache_test = lines.index("      - name: Exercise the pinned dependency cache command")
     assert lines[cache_test + 1] == "        if: github.event_name == 'pull_request' && steps.scope.outputs.policy_fixtures_required == 'true'"

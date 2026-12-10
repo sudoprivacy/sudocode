@@ -88,15 +88,21 @@ export class ScodeMailboxError extends Error {
   }
 }
 
-/** Bound the encoded MCP result even if every text byte needs a JSON escape.
- * peer_offer itself bounds UTF-8 text. The smaller request preserves both
- * bounds without truncating or rewriting scode's tokens or presentation. */
+/** JSON-encoded bytes of `text` inside a JSON string, quotes excluded: the
+ * unit scode's `maxBytes` bounds (peerInput `textBytes: "json"`). */
+function encodedTextBytes(text: string): number {
+  return Buffer.byteLength(JSON.stringify(text)) - 2;
+}
+
+/** The text budget of one encoded MCP result. scode bounds `text` by its
+ * JSON-encoded size, so the text and the result's empty envelope add up to
+ * the encoded result exactly, without truncating or rewriting scode's tokens
+ * or presentation. */
 export function mailboxTextBudget(encodedResultBytes: number): number {
   if (!Number.isSafeInteger(encodedResultBytes) || encodedResultBytes < 4096 || encodedResultBytes > 65536) {
     throw new Error('Mailbox result budget must be a qualified value from 4096 to 65536 bytes');
   }
-  const envelope = Buffer.byteLength(JSON.stringify({ content: [{ type: 'text', text: '' }] }));
-  return Math.floor((encodedResultBytes - envelope) / 6);
+  return encodedResultBytes - Buffer.byteLength(JSON.stringify({ content: [{ type: 'text', text: '' }] }));
 }
 
 export interface ScodeMailbox {
@@ -115,9 +121,13 @@ export function openScodeMailbox(connection: ScodeConnection, threadId: string, 
     committed(commits: ScodeMailboxOffer['commits']): void;
   }, maxTextBytes = mailboxTextBudget(encodedResultBytes)): ScodeMailbox {
   nonempty.parse(threadId);
-  const capability = (connection.initialized._meta?.sudocode as { peerInput?: { version?: number; peers?: unknown } } | undefined)?.peerInput;
+  const capability = (connection.initialized._meta?.sudocode as
+    { peerInput?: { version?: number; peers?: unknown; textBytes?: unknown } } | undefined)?.peerInput;
   if (capability?.version !== 3 || connection.receiveHealth.inputOwner !== 'client') {
     throw new Error('Mailbox reception requires negotiated client-owned peerInput v3');
+  }
+  if (capability.textBytes !== 'json') {
+    throw new Error('Mailbox reception requires a scode that bounds offer text by its JSON-encoded size; update scode');
   }
   if (!Number.isSafeInteger(maxTextBytes) || maxTextBytes < 1 || maxTextBytes > mailboxTextBudget(encodedResultBytes)) {
     throw new Error('Mailbox text budget exceeds its qualified tool-result budget');
@@ -167,9 +177,7 @@ export function openScodeMailbox(connection: ScodeConnection, threadId: string, 
         });
       });
       const response = offer.parse(raw);
-      if (Buffer.byteLength(response.text) > maxBytes) throw new Error('scode mailbox text exceeded its requested budget');
-      const result = { content: [{ type: 'text', text: response.text }] };
-      if (Buffer.byteLength(JSON.stringify(result)) > encodedResultBytes) throw new Error('Encoded mailbox result exceeded its qualified budget');
+      if (encodedTextBytes(response.text) > maxBytes) throw new Error('scode mailbox text exceeded its requested budget');
       // Only scode's verified commit result may close a legacy ledger row.
       legacy?.committed(response.commits);
       const first = !validated.read && !validated.ack?.length ? pending?.[0] : undefined;

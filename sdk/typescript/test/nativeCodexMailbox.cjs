@@ -99,9 +99,11 @@ const wait = async (predicate, ms, label) => {
   throw new Error(label+' timeout');
 };
 const stage = name => { receipt.stages.push(name); save(); console.log(name); };
+const encoded = value => Buffer.byteLength(JSON.stringify(value))-2;
 const fillBudget = (prefix, suffix, bytes) => {
   const content = prefix+'\n正文🙂"\\\t\n';
-  return content+'\u0001'.repeat(bytes-Buffer.byteLength(content+suffix))+suffix;
+  const room = bytes-encoded(content+suffix);
+  return content+'\u0001'.repeat(Math.floor(room/6))+'x'.repeat(room%6)+suffix;
 };
 let phase = 'seed', expectedDelivery, expectedWindow, callIssued = false, server, serverExit, tui, tuiExit, client, wake, realMailbox;
 let sdkOwner, sdkStartupError;
@@ -236,8 +238,8 @@ const endpoint = http.createServer((req, res) => {
     // Deliberately includes escaping, multibyte text and sentinels at both ends.
     expectedWindow = 'WINDOW-BEGIN-'+crypto.randomUUID()+'\n'+('窗🙂"\\\t\n'.repeat(50))+'WINDOW-END';
     // The actual native thread ID below must have this measured UUID width.
-    // This fills the same conservative text budget the composed owner uses,
-    // with six-byte JSON escapes rather than a small ASCII smoke payload.
+    // This fills the composed owner's exact text budget, counted as JSON-encoded
+    // bytes, with six-byte escapes rather than a small ASCII smoke payload.
     const initialBudget = mailboxSubmissionTextBudget('fixture-actor', '0'.repeat(36), 4096);
     if (wholeBudget) expectedWindow = fillBudget('WINDOW-BEGIN', 'WINDOW-END', initialBudget);
     if (settingsProbe) expectedWindow = 'SETTINGS-WINDOW-BEGIN\n'+'x'.repeat(2048)
@@ -518,13 +520,13 @@ const endpoint = http.createServer((req, res) => {
     }
     const budget = mailboxSubmissionTextBudget('fixture-actor', thread.id, encodedBound);
     let text = 'OFFER-BEGIN-'+crypto.randomUUID()+'\n'+(sdkSample ? sdkSample.read+'\n' : '');
-    while (Buffer.byteLength(text+'正文🙂"\\\n'+'OFFER-END') <= budget) text += '正文🙂"\\\n';
+    while (encoded(text+'正文🙂"\\\n'+'OFFER-END') <= budget) text += '正文🙂"\\\n';
     text += 'OFFER-END'; expectedDelivery = CODEX_MAILBOX_DELIVERY_PROVENANCE+'\n'+text;
     if (wholeBudget) {
       assert.equal(budget, initialBudget);
       text = fillBudget('OFFER-BEGIN', 'OFFER-END', budget);
       expectedDelivery = CODEX_MAILBOX_DELIVERY_PROVENANCE+'\n'+text;
-      assert.equal(Buffer.byteLength(text), budget); assert.equal(Buffer.byteLength(expectedWindow), budget);
+      assert.equal(encoded(text), budget); assert.equal(encoded(expectedWindow), budget);
     }
     receipt.presentation = { submissionBound: encodedBound, resultBound: encodedBound, offerTextBytes: Buffer.byteLength(text),
       windowTextBytes: Buffer.byteLength(expectedWindow), maxTextBytes: budget,

@@ -66,7 +66,8 @@ const app = acp.agent({ name: 'hydra-direct-fixture', version: '1' })
         ...(scenario === 'legacy-delivery' ? {} : { _meta: { sudocode: { gitSha: revision, privateField: 'omit' } } }) } }),
       ...(scenario === 'legacy' ? {} : { _meta: { sudocode: { directA2a: {
         version: 1, hostAudit: 1, ...(scenario === 'legacy-delivery' ? {} : { delivery: 1 }), ...(scenario === 'unadvertised-refusal' ? {} : { errorOutcomes: 1 }),
-      }, ...(peerOwned ? { peerInput: { version: peerOwned, ...(peerOwned === 3 && peers !== undefined ? {peers} : {}) } } : {}) } } }),
+      }, ...(peerOwned ? { peerInput: { version: peerOwned, ...(peerOwned === 3 ? { textBytes: 'json' } : {}),
+        ...(peerOwned === 3 && peers !== undefined ? {peers} : {}) } } : {}) } } }),
     };
   })
   .onRequest(acp.methods.agent.session.new, () => {

@@ -187,6 +187,12 @@ async function main(): Promise<void> {
     await assert.rejects(connectScode({ scodeArgv: [process.execPath, fixture, oldLog, 'older'], workspace: directory,
       acpSessionId: 'acp-session', peerInputVersion: 3, onPeerUnread() {} }), /peer input|peerInput/i);
     assert.equal(rows(oldLog).filter(row => row.method === 'session/load').length, 0, 'refuse before loading a v2 peer');
+    const unmeasured = await connectScode({ scodeArgv: [process.execPath, fixture, path.join(directory, 'unmeasured.jsonl'), 'unmeasured'],
+      workspace: directory, acpSessionId: 'acp-session', peerInputVersion: 3, onPeerUnread() {} });
+    try {
+      assert.throws(() => openScodeMailbox(unmeasured, 'root-thread', 8192), /JSON-encoded size; update scode/,
+        'a scode that bounds UTF-8 text could exceed the encoded budget, so no mailbox opens on it');
+    } finally { await unmeasured.close(); }
     for (const [scenario, peers] of [['unscoped', []], ['different-peers', ['peer']]] as const) {
       const log = path.join(directory, scenario + '.jsonl');
       await assert.rejects(connectScode({ scodeArgv: [process.execPath, fixture, log, scenario], workspace: directory,
@@ -254,6 +260,14 @@ async function main(): Promise<void> {
       assert.deepEqual(diagnostic.rpcError, { code: -32602, data: { reason: 'max_bytes_too_small', minimum: 12345 } });
       assert.equal(diagnostic.automaticRetry, false);
       assert.equal((await call(client, { read: 'oversize' })).isError, true, 'oversize presentation is refused, never cut');
+      assert.equal((await call(client, { read: 'escaped-oversize' })).isError, true,
+        'text within maxBytes as UTF-8 but over it once JSON-encoded is refused');
+      const full = await call(client, { read: 'full' });
+      const fullText = (full.content as any[])[0].text;
+      assert.equal(full.isError, undefined);
+      assert.equal(Buffer.byteLength(JSON.stringify(fullText)) - 2, mailboxTextBudget(8192));
+      assert.equal(Buffer.byteLength(JSON.stringify({ content: [{ type: 'text', text: fullText }] })), 8192,
+        'escape-heavy text at the budget fills the encoded result exactly and passes MCP unchanged');
       await call(client, { ack: ['refuse'] });
       await call(client, { ack: [`legacy-ack:${legacyClean}`] });
       assert.deepEqual(rows(path.join(directory, 'migration.jsonl')).map(row => [row.value.eventId, row.value.state]),

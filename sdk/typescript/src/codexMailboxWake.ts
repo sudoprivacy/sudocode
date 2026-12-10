@@ -24,16 +24,17 @@ function submission(threadId: string, clientUserMessageId: string, text: string)
     input: [{ type: 'text', text: CODEX_MAILBOX_DELIVERY_PROVENANCE + '\n' + text }] };
 }
 
-/** A separate bound for encoded queue-add params, including the provenance,
- * identity and JSON escaping. The tool-result bound alone does not cover the
- * model-facing input the native queue carries. */
+/** A separate bound for encoded queue-add params: the provenance and identity
+ * are measured here, and scode bounds the offer text by its JSON-encoded size.
+ * The tool-result bound alone does not cover the model-facing input the native
+ * queue carries. */
 export function mailboxSubmissionTextBudget(actor: string, threadId: string, encodedSubmissionBytes: number): number {
   nonempty.parse(actor); nonempty.parse(threadId);
   if (!Number.isSafeInteger(encodedSubmissionBytes) || encodedSubmissionBytes < 4096 || encodedSubmissionBytes > 65536) {
     throw new Error('Mailbox submission budget must be qualified from 4096 to 65536 bytes');
   }
   const overhead = Buffer.byteLength(JSON.stringify(submission(threadId, `scode-wake:${actor}:${'0'.repeat(64)}:3`, '')));
-  const budget = Math.floor((encodedSubmissionBytes - overhead) / 6);
+  const budget = encodedSubmissionBytes - overhead;
   if (budget < 1) throw new Error('Mailbox submission identity and provenance exceed the qualified budget');
   return budget;
 }

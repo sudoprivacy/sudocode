@@ -251,7 +251,7 @@ when it attaches to its scode session, and every 60 s.
 ## scode `peerInput` version 3
 
 A client sets `clientCapabilities._meta.sudocode.peerInput.version = 3`;
-scode echoes it and serves:
+scode echoes it with `textBytes: "json"` and serves:
 
 | Message | Direction | Shape |
 |---|---|---|
@@ -266,7 +266,12 @@ the negotiated set. Legacy receipts outside that set stay pending for an
 owner that admits their sender.
 
 scode renders the exact text the model reads, tokens included, and enforces
-`maxBytes` on its UTF-8 bytes. The client returns `text` verbatim as the
+`maxBytes` on its JSON-encoded size: the bytes `text` takes inside a JSON
+string, every escape counted and the quotes not, as `textBytes: "json"` says.
+Every hop that carries the text (the ACP response, an MCP tool result, a
+native queue submission) is JSON, so a client sizes `maxBytes` as its own
+encoded bound less its envelope, and refuses a scode whose echo lacks
+`textBytes: "json"`. The client returns `text` verbatim as the
 `scode_inbox` result and uses the structured fields for its own state and
 audit. One renderer and one acknowledgement key serve every frame.
 

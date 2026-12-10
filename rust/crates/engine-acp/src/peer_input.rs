@@ -8,12 +8,15 @@ use std::collections::BTreeSet;
 /// ACP metadata key for client-owned peer input.
 pub const PEER_INPUT_META_KEY: &str = "peerInput";
 
-/// The connection's negotiated peer input protocol and optional v3 sender set.
+/// The connection's negotiated peer input protocol, its optional v3 sender set,
+/// and for v3 how an offer's `maxBytes` counts its text.
 #[derive(Default, PartialEq, Eq, Serialize)]
 pub(crate) struct PeerInput {
     pub(crate) version: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     peers: Option<BTreeSet<String>>,
+    #[serde(rename = "textBytes", skip_serializing_if = "Option::is_none")]
+    text_bytes: Option<&'static str>,
 }
 
 impl PeerInput {
@@ -41,7 +44,12 @@ impl PeerInput {
                 Ok(peers)
             })
             .transpose()?;
-        Ok(Self { version, peers })
+        let text_bytes = (version == PEER_INPUT_OFFERS).then_some(crate::peer_offer::TEXT_BYTES);
+        Ok(Self {
+            version,
+            peers,
+            text_bytes,
+        })
     }
 
     fn admits(&self, peer: &str) -> bool {

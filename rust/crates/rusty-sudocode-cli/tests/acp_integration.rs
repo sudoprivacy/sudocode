@@ -8550,6 +8550,11 @@ fn peer_envelope(from: &str, to: &str, body: &str) -> runtime::agent_mailbox::Ma
     }
 }
 
+/// `text`'s size inside a JSON string, quotes excluded: what `maxBytes` bounds.
+fn json_text_len(text: &str) -> u64 {
+    u64::try_from(serde_json::to_string(text).unwrap().len() - 2).unwrap()
+}
+
 /// `⟦<label> <token>⟧` values in an offer's text, in order.
 fn offer_tokens(text: &str, label: &str) -> Vec<String> {
     let marker = format!("⟦{label} ");
@@ -8582,9 +8587,12 @@ async fn open_offer_session_with(
             }),
         )
         .await;
+    let mut confirmed = input;
+    confirmed["textBytes"] = json!("json");
     assert_eq!(
-        initialized["result"]["_meta"]["sudocode"]["peerInput"], input,
-        "scode confirms the negotiated input policy before opening the session"
+        initialized["result"]["_meta"]["sudocode"]["peerInput"], confirmed,
+        "scode confirms the negotiated input policy, and that maxBytes counts \
+         JSON-encoded text, before opening the session"
     );
     let session = open_direct_session(&mut client, &workspace.root).await;
     (client, session)
@@ -8950,6 +8958,99 @@ async fn acp_peer_offers_preserve_unlisted_conversations_across_restart() {
 
 /// A frame larger than `maxBytes` is read window by window, each unlocked by
 /// the previous window's token; only the last window carries the ack token.
+/// At the budget a Codex peer reads with (its 8192-byte tool result less the
+/// result's envelope), a 6 KB message of text, Chinese and line breaks comes
+/// back whole in one offer, and one full of quotation marks and control
+/// characters, whose UTF-8 fits but whose JSON-encoded text would not, comes
+/// back in windows that each fit once encoded.
+#[tokio::test]
+async fn acp_peer_offer_bounds_the_json_encoded_text() {
+    const AGENT: &str = "acp-encoded-receiver";
+    const PEER: &str = "acp-encoded-peer";
+    const METHOD: &str = "_sudocode/session/peer_offer";
+    let server = MockAnthropicService::spawn().await.expect("model fixture");
+    let workspace = TestWorkspace::new("stdio-peer-encoded");
+    workspace.create();
+    workspace.write_sudocode_json(&server.base_url());
+    let (mut client, session) = open_offer_session(&workspace, AGENT).await;
+    let pair_root = runtime::mailbox::local_pair_root_in(&workspace.config_home);
+    let sender = runtime::mailbox::Mailbox::workspace_local(&pair_root, PEER.to_string());
+    let envelope = serde_json::to_string(&json!({"content": [{"type": "text", "text": ""}]}));
+    let max_bytes = 8192 - u64::try_from(envelope.unwrap().len()).unwrap();
+    let params = |read: Value| {
+        let mut params =
+            json!({"sessionId": session, "threadId": "thread-e", "maxBytes": max_bytes});
+        if !read.is_null() {
+            params["read"] = read;
+        }
+        params
+    };
+    let mut prose = String::new();
+    for i in 0..170 {
+        use std::fmt::Write as _;
+        let _ = writeln!(prose, "第{i}行: a peer update, 进度正常");
+    }
+    assert!(prose.len() > 6000, "{}", prose.len());
+    sender
+        .send(peer_envelope(PEER, AGENT, &prose))
+        .expect("send");
+    await_unread(&mut client, &session).await;
+    let (_, whole) = client.send_request(METHOD, params(Value::Null)).await;
+    let whole = &whole["result"];
+    assert!(whole["frames"][0]["window"].is_null(), "{whole}");
+    assert_eq!(whole["frames"][0]["complete"], true);
+    let text = whole["text"].as_str().unwrap();
+    assert!(text.contains(prose.trim_end()));
+    assert!(json_text_len(text) <= max_bytes);
+    let mut ack = params(Value::Null);
+    ack["ack"] = json!(offer_tokens(text, "ack"));
+    let (early, acked) = client.send_request(METHOD, ack).await;
+    assert_eq!(acked["result"]["unread"], 0, "{acked}");
+    // The unread report is a change: let it fall to 0 before the next message,
+    // or the next one leaves the reported count at 1 and nothing is sent.
+    let none_unread = |message: &Value| {
+        message["method"] == "_sudocode/session/peer_unread" && message["params"]["unread"] == 0
+    };
+    if !early.iter().any(none_unread) {
+        client
+            .recv_until(Duration::from_secs(30), none_unread)
+            .await
+            .expect("the unread count falls to 0");
+    }
+
+    let escaped = "\"\u{1}\n".repeat(1500);
+    assert!(u64::try_from(escaped.len()).unwrap() < max_bytes);
+    assert!(json_text_len(&escaped) > max_bytes);
+    sender
+        .send(peer_envelope(PEER, AGENT, &escaped))
+        .expect("send");
+    await_unread(&mut client, &session).await;
+    let (_, first) = client.send_request(METHOD, params(Value::Null)).await;
+    let mut result = first["result"].clone();
+    let frame_id = result["frames"][0]["frameId"].as_str().unwrap().to_string();
+    let count = result["frames"][0]["window"]["count"]
+        .as_u64()
+        .expect("windowed");
+    assert!(count > 1, "{result}");
+    for window in 1..=count {
+        let text = result["text"].as_str().unwrap().to_string();
+        assert!(
+            json_text_len(&text) <= max_bytes,
+            "window {window} of {count}"
+        );
+        if window == count {
+            break;
+        }
+        let after = offer_tokens(&text, "next").pop().expect("next token");
+        let read = json!({"frameId": frame_id, "window": window, "after": after});
+        let (_, next) = client.send_request(METHOD, params(read)).await;
+        result = next["result"].clone();
+    }
+    assert_eq!(result["frames"][0]["complete"], true);
+    client.shutdown().await;
+    workspace.cleanup();
+}
+
 #[tokio::test]
 async fn acp_peer_offers_read_a_large_frame_in_windows() {
     const AGENT: &str = "acp-window-receiver";
@@ -8988,7 +9089,7 @@ async fn acp_peer_offers_read_a_large_frame_in_windows() {
     for window in 0..count {
         let text = result["text"].as_str().unwrap().to_string();
         assert!(
-            text.len() as u64 <= max_bytes,
+            json_text_len(&text) <= max_bytes,
             "window {window} within budget"
         );
         seen.push_str(&text);

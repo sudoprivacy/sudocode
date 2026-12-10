@@ -399,7 +399,9 @@ pub fn attach(agent_name: &str) -> Peer {
 pub fn status(agent: &str) -> runtime::mailbox::PeerStatus {
     let receiver = runtime::mailbox::receiver_state(agent)
         .map_or("none", runtime::mailbox::ReceiverState::as_str);
-    let (namespace, endpoint, error) = match attach(agent) {
+    let peer = attach(agent);
+    let sending = peer.mailbox().send_health();
+    let (namespace, endpoint, error) = match peer {
         Peer::Node(node) => {
             let (endpoint, error) = node.binding.snapshot();
             (Some("node"), endpoint, error)
@@ -415,6 +417,7 @@ pub fn status(agent: &str) -> runtime::mailbox::PeerStatus {
         cursor: runtime::mailbox::cursor_guarantee(agent)
             .map_or("none", runtime::cursor_fence::CursorGuarantee::as_str),
         health: runtime::mailbox::receiver_health(agent, error.is_some()),
+        sending,
         error,
         last_receiver_error: runtime::mailbox::last_receiver_error(agent),
     }

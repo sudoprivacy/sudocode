@@ -1433,6 +1433,28 @@ impl Mailbox {
         self.outbox.take_settled()
     }
 
+    /// Whether this mailbox's sends get out now.
+    #[must_use]
+    pub fn send_health(&self) -> SendHealth {
+        let queued = self.outbox.list().unwrap_or_else(|error| {
+            tracing::warn!(%error, "queued sends unreadable");
+            Vec::new()
+        });
+        let oldest_secs = queued.first().map(|oldest| {
+            crate::agent_mailbox::now_secs().saturating_sub(oldest.first_attempt_secs)
+        });
+        let level = if oldest_secs.is_some_and(|secs| secs >= degraded_grace().as_secs()) {
+            "warn"
+        } else {
+            "ok"
+        };
+        SendHealth {
+            level,
+            queued: queued.len(),
+            oldest_secs,
+        }
+    }
+
     /// Read new messages from own inbox starting at `cursor`.
     ///
     /// Returns `(messages, next_cursor)`. The caller persists `next_cursor`
@@ -2382,6 +2404,21 @@ pub struct PeerStatus {
     pub last_receiver_error: Option<String>,
     /// Whether receiving works now, unlike the historical error above.
     pub health: ReceiverHealth,
+    /// Whether sends get out now.
+    pub sending: SendHealth,
+}
+
+/// Whether an agent's sends get out: the ones queued after an unconfirmed
+/// delivery and not settled yet, read from the outbox that holds them.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SendHealth {
+    /// `"warn"` once the oldest queued send has waited past the grace period
+    /// receiving uses, otherwise `"ok"`.
+    pub level: &'static str,
+    /// Sends waiting for a retry.
+    pub queued: usize,
+    /// Whole seconds the oldest of them has waited.
+    pub oldest_secs: Option<u64>,
 }
 
 /// The current condition of an agent's receivers, read from the same

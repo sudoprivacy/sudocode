@@ -459,7 +459,8 @@ pub struct Mailbox {
     outbox: crate::send_outbox::SendOutbox,
     /// Held for one retry pass, so two passes never retry one send at once.
     outbox_pass: std::sync::Mutex<()>,
-    /// How often [`spawn_outbox_retrier`] retries what is queued.
+    /// How often [`spawn_outbox_retrier`] looks for queued sends that are due,
+    /// and the first gap of their back-off.
     outbox_retry_interval: std::time::Duration,
     /// What this process's consumer is being offered or has accepted, and the
     /// read position has not passed yet.
@@ -498,8 +499,8 @@ impl Mailbox {
         self
     }
 
-    /// Retry this mailbox's queued sends every `interval` instead of every
-    /// [`OUTBOX_RETRY_INTERVAL`].
+    /// Look for this mailbox's due sends, and start their back-off, every
+    /// `interval` instead of every [`OUTBOX_RETRY_INTERVAL`].
     #[must_use]
     pub fn with_outbox_retry_interval(mut self, interval: std::time::Duration) -> Self {
         self.outbox_retry_interval = interval;
@@ -1294,8 +1295,25 @@ impl Mailbox {
         }
     }
 
-    /// Retry the sends queued after an unconfirmed delivery, those addressed to
-    /// `only_to` or all of them.
+    /// Retry now the sends queued after an unconfirmed delivery, those
+    /// addressed to `only_to` or all of them.
+    ///
+    /// # Errors
+    /// The outbox cannot be listed, the backend cannot be resolved, or a
+    /// queued send's record cannot be updated.
+    pub fn retry_outbox(&self, only_to: Option<&str>) -> Result<(), String> {
+        self.retry_queued(|entry| only_to.is_none_or(|to| entry.envelope.to == to))
+    }
+
+    /// Retry the queued sends whose back-off has run out
+    /// ([`crate::send_outbox::QueuedSend::due`]).
+    fn retry_due(&self) -> Result<(), String> {
+        let now = crate::agent_mailbox::now_secs();
+        self.retry_queued(|entry| entry.due(now, self.outbox_retry_interval))
+    }
+
+    /// Retry the queued sends `pick` takes, oldest first. A send it leaves
+    /// holds back its peer's later sends, which would otherwise overtake it.
     ///
     /// Each is looked for first, since a late commit may have landed it, and
     /// otherwise appended again with its original identity, which a receiver
@@ -1305,27 +1323,35 @@ impl Mailbox {
     /// fails again ends that peer's turn in this pass: its later sends would
     /// overtake it, and while the link is down each would only wait out its
     /// own timeout.
-    ///
-    /// # Errors
-    /// The outbox cannot be listed, the backend cannot be resolved, or a
-    /// queued send's record cannot be updated.
-    pub fn retry_outbox(&self, only_to: Option<&str>) -> Result<(), String> {
+    fn retry_queued(
+        &self,
+        pick: impl Fn(&crate::send_outbox::QueuedSend) -> bool,
+    ) -> Result<(), String> {
         use crate::send_outbox::{QueuedSend, SendOutcome};
         let _pass = self
             .outbox_pass
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stalled: Vec<String> = Vec::new();
         let queued: Vec<QueuedSend> = self
             .outbox
             .list()?
             .into_iter()
-            .filter(|entry| only_to.is_none_or(|to| entry.envelope.to == to))
+            .filter(|entry| {
+                if stalled.contains(&entry.envelope.to) {
+                    return false;
+                }
+                let picked = pick(entry);
+                if !picked {
+                    stalled.push(entry.envelope.to.clone());
+                }
+                picked
+            })
             .collect();
         if queued.is_empty() {
             return Ok(());
         }
         let backend = self.backend.resolve()?;
-        let mut stalled: Vec<String> = Vec::new();
         for entry in queued {
             if stalled.contains(&entry.envelope.to) {
                 continue;
@@ -2757,8 +2783,8 @@ pub fn spawn_inbox_record_poller_with_notices(
         .expect("spawn inbox receiver thread")
 }
 
-/// Retry `mailbox`'s queued sends until `abort`: at once, then every
-/// [`Mailbox::with_outbox_retry_interval`].
+/// Retry `mailbox`'s queued sends until `abort`, each as its back-off falls
+/// due: look at once, then every [`Mailbox::with_outbox_retry_interval`].
 ///
 /// On a thread of its own, because nothing a receiver does can be relied on
 /// to come round: a tail waits for as long as its consumer holds a message, a
@@ -2774,7 +2800,7 @@ pub fn spawn_outbox_retrier(
             let interval_ms =
                 u64::try_from(mailbox.outbox_retry_interval.as_millis()).unwrap_or(u64::MAX);
             while !abort.is_aborted() {
-                if let Err(error) = mailbox.retry_outbox(None) {
+                if let Err(error) = mailbox.retry_due() {
                     tracing::warn!(%error, "mailbox retry of queued sends failed");
                 }
                 sleep_unless_aborted(&abort, interval_ms);
@@ -3306,7 +3332,8 @@ impl ConversationTail {
     }
 }
 
-/// How often queued sends are retried, unless a mailbox says otherwise.
+/// How often the retrier looks for queued sends that are due, and the first
+/// gap of their back-off, unless a mailbox says otherwise.
 pub const OUTBOX_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How many delivered sends a conversation tail remembers.

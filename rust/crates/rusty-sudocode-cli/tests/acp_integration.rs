@@ -8789,10 +8789,12 @@ async fn acp_peer_offer_preserves_confirmed_ranges_on_error() {
         assert_eq!(reader.read_position(peer).unwrap().unwrap_or(0), 0);
     }
 
-    // Both registers advance before the requested read of a retired frame.
-    ack["read"] = json!({"frameId":first["frames"][0]["frameId"]});
+    // Both registers advance before the requested read of a retired frame,
+    // which says the frame was acknowledged rather than that it is unknown.
+    let retired = first["frames"][0]["frameId"].clone();
+    ack["read"] = json!({"frameId":retired});
     let (_, reply) = client.send_request(METHOD, ack).await;
-    let (_, remaining) = client.send_request(METHOD, params).await;
+    let (_, remaining) = client.send_request(METHOD, params.clone()).await;
     assert_eq!(remaining["result"]["unread"], 0);
     let mut expected = Vec::new();
     for peer in PEERS {
@@ -8802,8 +8804,32 @@ async fn acp_peer_offer_preserves_confirmed_ranges_on_error() {
     }
     assert_eq!(
         reply["error"]["data"],
-        json!({"reason":"unknown_frame","phase":"present","commits":expected})
+        json!({"reason":"frame_acknowledged","phase":"present","commits":expected})
     );
+
+    // A later call that reads it again gets the same answer, and commits nothing.
+    let mut again = params.clone();
+    again["read"] = json!({"frameId":retired});
+    let (_, reply) = client.send_request(METHOD, again).await;
+    assert_eq!(
+        reply["error"]["data"],
+        json!({"reason":"frame_acknowledged","phase":"present"})
+    );
+    // An id past the read position, or of no conversation, names nothing.
+    let end = reader.read_position(PEERS[0]).unwrap().unwrap();
+    for frame_id in [
+        format!("{}:{end}-{}", PEERS[0], end + 1),
+        format!("no-such-peer:0-{end}"),
+    ] {
+        let mut unknown = params.clone();
+        unknown["read"] = json!({"frameId":frame_id});
+        let (_, reply) = client.send_request(METHOD, unknown).await;
+        assert_eq!(
+            reply["error"]["data"],
+            json!({"reason":"unknown_frame","phase":"present"}),
+            "{frame_id}"
+        );
+    }
     assert_eq!(server.captured_requests().await.len(), 0);
     client.shutdown().await;
     workspace.cleanup();

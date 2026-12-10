@@ -193,6 +193,7 @@ pub enum PeerOfferError {
     InvalidParams(String),
     BindingMismatch,
     UnknownFrame,
+    FrameAcknowledged,
     WindowTokenInvalid,
     WindowOutOfRange,
     MaxBytesTooSmall { minimum: u64 },
@@ -216,6 +217,7 @@ impl PeerOfferError {
             Self::InvalidParams(_) => "invalid_params",
             Self::BindingMismatch => "binding_mismatch",
             Self::UnknownFrame => "unknown_frame",
+            Self::FrameAcknowledged => "frame_acknowledged",
             Self::WindowTokenInvalid => "window_token_invalid",
             Self::WindowOutOfRange => "window_out_of_range",
             Self::MaxBytesTooSmall { .. } => "max_bytes_too_small",
@@ -242,9 +244,10 @@ impl std::fmt::Display for PeerOfferError {
             Self::BindingMismatch => {
                 f.write_str("sessionId or threadId is not this session's binding")
             }
-            Self::UnknownFrame => {
-                f.write_str("read.frameId is not an unread frame of this session")
-            }
+            Self::UnknownFrame => f.write_str("read.frameId names no unread frame of this session"),
+            Self::FrameAcknowledged => f.write_str(
+                "read.frameId names a frame the read position has passed: it was acknowledged",
+            ),
             Self::WindowTokenInvalid => {
                 f.write_str("read.after does not verify for the preceding window")
             }
@@ -435,6 +438,14 @@ impl OfferFrame {
     pub fn frame_id(&self) -> String {
         format!("{}:{}-{}", self.conversation, self.start, self.end)
     }
+}
+
+/// The conversation and end of a [`OfferFrame::frame_id`].
+fn frame_id_end(frame_id: &str) -> Option<(&str, u64)> {
+    let (conversation, range) = frame_id.rsplit_once(':')?;
+    let (start, end) = range.split_once('-')?;
+    let end: u64 = end.parse().ok()?;
+    (start.parse::<u64>().ok()? < end).then_some((conversation, end))
 }
 
 /// A frame or a legacy entry, reduced to what the presentation needs.
@@ -825,6 +836,36 @@ fn unit_meta(unit: &Unit<'_>, window: Option<WindowMeta>, complete: bool) -> Vec
 pub enum ReadTarget<'a> {
     Frame(&'a OfferFrame),
     Legacy(&'a LegacyEntry),
+}
+
+/// The unread frame or open legacy entry `frame_id` names. When it names
+/// neither, a frame its conversation's read position (one of `positions`) has
+/// passed was acknowledged; anything else names nothing.
+pub fn read_target<'a>(
+    frame_id: &str,
+    frames: &'a [OfferFrame],
+    legacy: &'a [LegacyEntry],
+    positions: &[(String, u64)],
+) -> Result<ReadTarget<'a>, PeerOfferError> {
+    if let Some(frame) = frames.iter().find(|frame| frame.frame_id() == frame_id) {
+        return Ok(ReadTarget::Frame(frame));
+    }
+    let legacy_id = frame_id
+        .strip_prefix(LEGACY_CONVERSATION)
+        .and_then(|rest| rest.strip_prefix(':'));
+    if let Some(entry) = legacy_id.and_then(|id| legacy.iter().find(|entry| entry.event_id == id)) {
+        return Ok(ReadTarget::Legacy(entry));
+    }
+    let acknowledged = frame_id_end(frame_id).is_some_and(|(conversation, end)| {
+        positions
+            .iter()
+            .any(|(peer, position)| peer == conversation && end <= *position)
+    });
+    Err(if acknowledged {
+        PeerOfferError::FrameAcknowledged
+    } else {
+        PeerOfferError::UnknownFrame
+    })
 }
 
 /// One unit read alone. Window 0 of a unit that fits whole returns it whole.
@@ -1387,6 +1428,7 @@ mod tests {
             ),
             (PeerOfferError::BindingMismatch, "binding_mismatch"),
             (PeerOfferError::UnknownFrame, "unknown_frame"),
+            (PeerOfferError::FrameAcknowledged, "frame_acknowledged"),
             (PeerOfferError::WindowTokenInvalid, "window_token_invalid"),
             (PeerOfferError::WindowOutOfRange, "window_out_of_range"),
             (
@@ -1395,6 +1437,66 @@ mod tests {
             ),
         ] {
             assert_eq!(error.reason(), reason);
+        }
+    }
+
+    /// A read names an unread frame or an open legacy entry. Otherwise a
+    /// frame its conversation's read position has passed was acknowledged, and
+    /// anything else, legacy ids included, names nothing.
+    #[test]
+    fn a_read_names_an_unread_frame_or_says_why_none() {
+        let frame = |start, end| OfferFrame {
+            conversation: "peer:with:colons".into(),
+            start,
+            end,
+            delivery_ids: Vec::new(),
+            blocks: Vec::new(),
+            redelivery: false,
+        };
+        let unread = [frame(90, 120)];
+        let legacy = [LegacyEntry {
+            event_id: "event-1".into(),
+            message: serde_json::json!({"text": "old"}),
+            possibly_delivered: false,
+        }];
+        let at = |position: u64| vec![("peer:with:colons".to_owned(), position)];
+        let target = |id: &str, position| read_target(id, &unread, &legacy, &at(position));
+        assert!(
+            matches!(target("peer:with:colons:90-120", 90), Ok(ReadTarget::Frame(f)) if f.start == 90)
+        );
+        assert!(
+            matches!(target("legacy:event-1", 90), Ok(ReadTarget::Legacy(e)) if e.event_id == "event-1")
+        );
+        let retired = frame(40, 90).frame_id();
+        assert_eq!(
+            target(&retired, 90).err(),
+            Some(PeerOfferError::FrameAcknowledged)
+        );
+        assert_eq!(
+            target(&retired, 200).err(),
+            Some(PeerOfferError::FrameAcknowledged)
+        );
+        assert_eq!(
+            target(&retired, 89).err(),
+            Some(PeerOfferError::UnknownFrame)
+        );
+        assert_eq!(
+            read_target(&retired, &[], &[], &[]).err(),
+            Some(PeerOfferError::UnknownFrame)
+        );
+        for id in [
+            "legacy:event-2",
+            "peer:with:colons:90-40",
+            "peer:with:colons:40-40",
+            "peer:x-90",
+            "peer",
+            "",
+        ] {
+            assert_eq!(
+                target(id, u64::MAX).err(),
+                Some(PeerOfferError::UnknownFrame),
+                "{id}"
+            );
         }
     }
 }

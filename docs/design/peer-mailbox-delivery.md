@@ -337,7 +337,8 @@ Errors are JSON-RPC errors with `data.reason`:
 |---|---|---|
 | -32602 | `invalid_params` | malformed request |
 | -32602 | `binding_mismatch` | `sessionId` or `threadId` is not this session's binding |
-| -32602 | `unknown_frame` | `read.frameId` is not an unread frame of this session |
+| -32602 | `unknown_frame` | `read.frameId` names no unread frame of this session |
+| -32602 | `frame_acknowledged` | `read.frameId` names a frame its conversation's read position has passed: it was acknowledged and cannot be read again |
 | -32602 | `window_token_invalid` | `read.after` does not verify for window `window - 1` |
 | -32602 | `window_out_of_range` | `read.window` is at or past the frame's window count |
 | -32602 | `max_bytes_too_small` | `maxBytes` cannot hold one window; `data.minimum` is the smallest that can |

@@ -1542,7 +1542,7 @@ fn offer_from_mailbox(
     offered: &std::collections::HashSet<String>,
     input: &PeerInput,
 ) -> Result<crate::peer_offer::PeerOfferResponse, Error> {
-    use crate::peer_offer::{CommitReport, CommitStatus, LegacyCommit, PeerOfferError, ReadTarget};
+    use crate::peer_offer::{CommitReport, CommitStatus, LegacyCommit, PeerOfferError};
     let acks: std::collections::HashSet<String> = request.ack.iter().cloned().collect();
     input
         .check_legacy(&request.legacy, &binding.session)
@@ -1575,10 +1575,12 @@ fn offer_from_mailbox(
             )
         })?
     };
-    let frames: Vec<crate::peer_offer::OfferFrame> = after
-        .into_iter()
-        .flat_map(|(_, _, frames)| frames)
-        .collect();
+    let mut positions = Vec::with_capacity(after.len());
+    let mut frames: Vec<crate::peer_offer::OfferFrame> = Vec::new();
+    for (peer, start, unread) in after {
+        positions.push((peer, start));
+        frames.extend(unread);
+    }
     let unread = u64::try_from(frames.len()).unwrap_or(u64::MAX);
     let legacy: Vec<crate::peer_offer::LegacyEntry> = request
         .legacy
@@ -1588,28 +1590,18 @@ fn offer_from_mailbox(
         .collect();
     let present = |e| peer_offer_error(&e, Some(OfferPhase::Present), &commits);
     let presentation = match &request.read {
-        Some(read) => {
-            let target = frames
-                .iter()
-                .find(|frame| frame.frame_id() == read.frame_id)
-                .map(ReadTarget::Frame)
-                .or_else(|| {
-                    read.frame_id
-                        .strip_prefix("legacy:")
-                        .and_then(|event_id| legacy.iter().find(|entry| entry.event_id == event_id))
-                        .map(ReadTarget::Legacy)
-                })
-                .ok_or_else(|| present(PeerOfferError::UnknownFrame))?;
-            crate::peer_offer::read_window(
-                key,
-                binding,
-                &target,
-                read.window,
-                read.after.as_deref(),
-                unread,
-                request.max_bytes,
-            )
-        }
+        Some(read) => crate::peer_offer::read_target(&read.frame_id, &frames, &legacy, &positions)
+            .and_then(|target| {
+                crate::peer_offer::read_window(
+                    key,
+                    binding,
+                    &target,
+                    read.window,
+                    read.after.as_deref(),
+                    unread,
+                    request.max_bytes,
+                )
+            }),
         None => crate::peer_offer::build_offer(
             key,
             binding,

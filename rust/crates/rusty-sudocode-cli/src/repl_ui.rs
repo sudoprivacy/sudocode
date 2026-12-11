@@ -43,6 +43,7 @@ use std::time::{Duration, Instant};
 use crate::render::activity::{ActivityState, ToolActivity};
 use engine_events::EngineState;
 use iocraft::prelude::*;
+use smol::stream::StreamExt;
 
 mod agents;
 mod ansi_text;
@@ -86,6 +87,8 @@ enum StatusSlot {
     /// Nothing — slot not rendered, saves vertical space.
     Empty,
 }
+
+const OUTPUT_CHANNEL_CAPACITY: usize = 512;
 
 /// Maximum number of options for DialPad mode (digit-key shortcuts 1–9).
 /// Questions with more options auto-route to FuzzySelect.
@@ -1102,25 +1105,25 @@ fn ctrlc_hint_ttl() -> Duration {
 /// so it can be used as a stdout replacement.
 #[derive(Clone)]
 pub struct OutputSender {
-    tx: SyncSender<OutputMsg>,
+    tx: smol::channel::Sender<OutputMsg>,
 }
 
 impl OutputSender {
     pub(crate) fn user_prompt(&self, input: runtime::turn_input::InputEcho) {
-        let _ = self.tx.send(OutputMsg::UserPrompt(input));
+        let _ = self.tx.send_blocking(OutputMsg::UserPrompt(input));
     }
     pub(crate) fn tool_progress(&self, text: Option<String>) {
-        let _ = self.tx.send(OutputMsg::ToolProgress(text));
+        let _ = self.tx.send_blocking(OutputMsg::ToolProgress(text));
     }
 
     pub(crate) fn transcript_update(&self, committed: Vec<HistoryPart>, preview: PreviewUpdate) {
         let _ = self
             .tx
-            .send(OutputMsg::TranscriptUpdate { committed, preview });
+            .send_blocking(OutputMsg::TranscriptUpdate { committed, preview });
     }
 
     pub fn println(&self, text: &str) {
-        let _ = self.tx.send(OutputMsg::Block(text.to_string()));
+        let _ = self.tx.send_blocking(OutputMsg::Block(text.to_string()));
     }
 
     pub fn suspend(&self) -> io::Result<TerminalSuspension> {
@@ -1128,7 +1131,7 @@ impl OutputSender {
         let (resume_tx, resume_rx) = mpsc::sync_channel(1);
         let (done_tx, done_rx) = mpsc::sync_channel(1);
         self.tx
-            .send(OutputMsg::Suspend(TerminalHandoff {
+            .send_blocking(OutputMsg::Suspend(TerminalHandoff {
                 ready: ready_tx,
                 resume: resume_rx,
                 done: done_tx,
@@ -1147,7 +1150,7 @@ impl OutputSender {
 impl Write for OutputSender {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let text = String::from_utf8_lossy(buf).to_string();
-        let _ = self.tx.send(OutputMsg::Raw(text));
+        let _ = self.tx.send_blocking(OutputMsg::Raw(text));
         Ok(buf.len())
     }
 
@@ -1402,7 +1405,7 @@ struct ReplContext {
     tasks: Arc<Mutex<TaskBrowser>>,
     prose_preview: Arc<Mutex<ProsePreview>>,
     initial_history: LayoutPolicy,
-    output_rx: Arc<Mutex<Receiver<OutputMsg>>>,
+    output_rx: smol::channel::Receiver<OutputMsg>,
     terminal_handoff: Arc<Mutex<Option<TerminalHandoff>>>,
     ui_rx: Arc<Mutex<Receiver<UiCommand>>>,
     input_tx: SyncSender<InputEvent>,
@@ -1447,7 +1450,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let prose_preview = ctx.prose_preview.clone();
     let prose_preview_for_future = ctx.prose_preview.clone();
     let initial_history = ctx.initial_history;
-    let output_rx = Arc::clone(&ctx.output_rx);
+    let output_rx = ctx.output_rx.clone();
     let terminal_handoff = Arc::clone(&ctx.terminal_handoff);
     let terminal_handoff_for_future = Arc::clone(&ctx.terminal_handoff);
     let ui_rx = Arc::clone(&ctx.ui_rx);
@@ -2029,20 +2032,26 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     // Clone handles for the future (StdoutHandle is Clone).
     let stdout_for_future = stdout.clone();
     let spinner_for_future = spinner.clone();
-    let output_rx_for_future = Arc::clone(&output_rx);
     let ui_rx_for_future = Arc::clone(&ui_rx);
     let stderr_redir_for_future = Arc::clone(&stderr_redir);
     let input_tx_for_future = input_tx.clone();
 
-    // 80ms tick loop: drain output/control channels, update spinner text.
+    // Wake for output as it arrives. The timer still drives the spinner and
+    // checks controls and deadlines while the output queue is quiet.
     hooks.use_future(async move {
         let mut todo_hide_deadline: Option<Instant> = None;
         let mut stderr_text = Utf8Stream::default();
         let mut history = initial_history;
         let mut task_clock_tick = Instant::now();
         let mut background_tick = Instant::now();
-        loop {
+        let ticks = smol::stream::unfold((), |()| async {
             smol::Timer::after(Duration::from_millis(80)).await;
+            Some((None, ()))
+        });
+        let updates = smol::stream::race(ticks, output_rx.clone().map(Some));
+        let mut updates = std::pin::pin!(updates);
+        while let Some(output) = updates.next().await {
+            let animation_tick = output.is_none();
             let previous_history = history;
             let mut is_preview_changed = false;
 
@@ -2059,50 +2068,49 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 }
             }
 
-            // Drain output channel.
-            if let Ok(rx) = output_rx_for_future.lock() {
-                loop {
-                    match rx.try_recv() {
-                        Ok(OutputMsg::UserPrompt(input)) => {
-                            let text = crate::cli::received::echo(&input, crate::render::query_terminal_width(), &crate::render::TerminalRenderer::new());
-                            write_history(&stdout_for_future, &mut history, [
-                                HistoryPart::Block(text), HistoryPart::Finish,
-                            ]);
+            // Coalesce queued output into one frame, with a bounded batch so
+            // sustained output still gives terminal input a turn.
+            let queued = std::iter::from_fn(|| output_rx.try_recv().ok());
+            for message in output.into_iter().chain(queued).take(OUTPUT_CHANNEL_CAPACITY) {
+                match message {
+                    OutputMsg::UserPrompt(input) => {
+                        let text = crate::cli::received::echo(&input, crate::render::query_terminal_width(), &crate::render::TerminalRenderer::new());
+                        write_history(&stdout_for_future, &mut history, [
+                            HistoryPart::Block(text), HistoryPart::Finish,
+                        ]);
+                    }
+                    OutputMsg::TranscriptUpdate { committed, preview } => {
+                        write_history(&stdout_for_future, &mut history, committed);
+                        prose_preview_for_future
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .update(preview);
+                        is_preview_changed = true;
+                        // use_output queues history for the same presentation
+                        // as the newly rendered preview, never an empty frame.
+                    }
+                    OutputMsg::Block(text) if text.is_empty() => {
+                        history.observe_external("\n");
+                        write_iocraft_output(&stdout_for_future, "", true);
+                    }
+                    OutputMsg::Block(text) => {
+                        write_history(&stdout_for_future, &mut history, [HistoryPart::Block(text)]);
+                    }
+                    OutputMsg::Raw(text) => {
+                        history.observe_external(&text);
+                        write_iocraft_output(&stdout_for_future, &text, false);
+                    }
+                    OutputMsg::ToolProgress(text) => {
+                        if *tool_progress.read() != text {
+                            tool_progress.set(text);
                         }
-                        Ok(OutputMsg::TranscriptUpdate { committed, preview }) => {
-                            write_history(&stdout_for_future, &mut history, committed);
-                            prose_preview_for_future
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .update(preview);
-                            is_preview_changed = true;
-                            // use_output queues history for the same presentation
-                            // as the newly rendered preview, never an empty frame.
-                        }
-                        Ok(OutputMsg::Block(text)) if text.is_empty() => {
-                            history.observe_external("\n");
-                            write_iocraft_output(&stdout_for_future, "", true);
-                        }
-                        Ok(OutputMsg::Block(text)) => {
-                            write_history(&stdout_for_future, &mut history, [HistoryPart::Block(text)]);
-                        }
-                        Ok(OutputMsg::Raw(text)) => {
-                            history.observe_external(&text);
-                            write_iocraft_output(&stdout_for_future, &text, false);
-                        }
-                        Ok(OutputMsg::ToolProgress(text)) => {
-                            if *tool_progress.read() != text {
-                                tool_progress.set(text);
-                            }
-                        }
-                        Ok(OutputMsg::Suspend(request)) => {
-                            *terminal_handoff_for_future
-                                .lock()
-                                .expect("terminal handoff mutex poisoned") = Some(request);
-                            frame.set(frame.get().wrapping_add(1));
-                            break;
-                        }
-                        Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+                    }
+                    OutputMsg::Suspend(request) => {
+                        *terminal_handoff_for_future
+                            .lock()
+                            .expect("terminal handoff mutex poisoned") = Some(request);
+                        frame.set(frame.get().wrapping_add(1));
+                        break;
                     }
                 }
             }
@@ -2362,7 +2370,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .position_after_history(&history);
             }
-            if state == EngineState::Running || is_preview_changed {
+            if (animation_tick && state == EngineState::Running) || is_preview_changed {
                 frame.set(idx.wrapping_add(1));
             }
             if state != EngineState::Idle && turn_result.read().is_some() {
@@ -2371,6 +2379,9 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             if foreground_state.get() != state {
                 foreground_state.set(state);
             }
+            // Give iocraft a chance to paint the preview (or perform a pending
+            // terminal handoff) before taking another ready output batch.
+            smol::future::yield_now().await;
         }
     });
 
@@ -3026,7 +3037,7 @@ pub fn spawn_repl_ui(
     completions: Arc<Mutex<commands::CompletionContext>>,
     turn_result: Option<(&crate::render::StyledLine, u32)>,
 ) -> ReplHandle {
-    let (output_tx, output_rx) = mpsc::sync_channel::<OutputMsg>(512);
+    let (output_tx, output_rx) = smol::channel::bounded(OUTPUT_CHANNEL_CAPACITY);
     let (ui_tx, ui_rx) = mpsc::sync_channel::<UiCommand>(16);
     let (input_tx, input_rx) = mpsc::sync_channel::<InputEvent>(16);
     let spinner = ActivityState::new();
@@ -3045,7 +3056,7 @@ pub fn spawn_repl_ui(
         })),
         prose_preview: Arc::new(Mutex::new(ProsePreview::default())),
         initial_history,
-        output_rx: Arc::new(Mutex::new(output_rx)),
+        output_rx,
         terminal_handoff: Arc::new(Mutex::new(None)),
         ui_rx: Arc::new(Mutex::new(ui_rx)),
         input_tx: input_tx.clone(),

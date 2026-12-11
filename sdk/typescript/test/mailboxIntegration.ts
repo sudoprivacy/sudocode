@@ -274,38 +274,46 @@ async function main(): Promise<void> {
     finally { restored.close(); }
     assert.ok(!fs.readFileSync(path.join(directory, 'migration.jsonl'), 'utf8').includes('原始'), 'new ledger holds no peer bodies');
 
-    // A late read result releases its single-flight fence. A late ACK keeps
-    // the unknown outcome fenced even if the transport subsequently replies.
-    const lateOffers = await Promise.allSettled([false, true].map(async hasAck => {
-      const log = path.join(directory, hasAck ? 'late-ack.jsonl' : 'late-read.jsonl');
+    // Hold the original ACP response beyond its deadline, then settle that same
+    // request. An independently issued read must never replay its ACK.
+    const lateOffers = await Promise.allSettled((['read', 'ack', 'refused', 'invalid', 'closed'] as const).map(async scenario => {
+      const log = path.join(directory, `late-${scenario}.jsonl`);
       const wire = await connectScode({ scodeArgv: [process.execPath, fixture, log, 'hold-first-offer'],
         workspace: directory, acpSessionId: 'acp-session', peerInputVersion: 3, onPeerUnread() {} });
-      const mailbox = openScodeMailbox(wire, 'root-thread', 8192);
+      const ledger = await openCodexMailboxMigration(path.join(directory, 'v2'), path.join(directory, `late-${scenario}-ledger.jsonl`),
+        {threadId:'root-thread',sessionId:'acp-session'}, async () => new Set([legacyCustody]));
+      const mailbox = openScodeMailbox(wire, 'root-thread', 8192, ledger);
       try {
-        const expected = hasAck ? /ACK outcome unknown/ : /read timed out/;
-        const original = hasAck ? mailbox.inbox({ ack: ['fixture-ack'] }) : mailbox.inspect();
+        const expected = scenario === 'read' ? /read timed out/ : /ACK outcome unknown/;
+        const ack = scenario === 'refused' ? ['refuse'] : ['fixture-ack', `legacy-ack:${legacyClean}`];
+        const original = scenario === 'read' ? mailbox.inspect()
+          : mailbox.inbox({ ack, ...(scenario === 'invalid' ? {read:'oversize'} : {}) });
         await assert.rejects(original, expected);
-        await assert.rejects(mailbox.inbox({ ack: ['fixture-ack'] }), expected);
+        await assert.rejects(mailbox.inspect(), expected);
         assert.equal(rows(log).filter(row => row.method === 'offer-start').length, 1);
+        if (scenario === 'closed') await mailbox.close();
         await wire.request('_fixture/release_offer', {});
         const deadline = performance.now() + 5000;
         while (!rows(log).some(row => row.method === 'offer-end')) {
           if (performance.now() >= deadline) throw new Error('The held offer did not finish');
           await pause(10);
         }
-        // An ordered ACP round trip ensures the original response reached the SDK.
+        // The ACP round trip orders the assertions after the original reply.
         await wire.request('_fixture/unread', {});
         assert.equal(rows(log).filter(row => row.method === 'offer-start').length, 1);
-        if (hasAck) {
-          await assert.rejects(mailbox.inspect(), expected);
+        const pending = ledger.pending().some(entry => entry.eventId === legacyClean);
+        assert.equal(pending, scenario !== 'ack', 'only a verified live-owner receipt retires the legacy entry');
+        if (scenario === 'invalid' || scenario === 'closed') {
+          await assert.rejects(mailbox.inspect(), scenario === 'closed' ? /closed/ : expected);
           assert.equal(rows(log).filter(row => row.method === 'offer-start').length, 1);
         } else {
-          assert.equal((await mailbox.inspect()).unread, 1);
+          const offer = await mailbox.inspect();
           const requests = rows(log).filter(row => row.method === 'offer-start');
           assert.equal(requests.length, 2);
-          assert.ok(requests.every(row => row.params.ack === undefined));
+          assert.equal(requests[1].params.ack, undefined);
+          assert.equal(offer.frames.length, scenario === 'ack' ? 0 : 1);
         }
-      } finally { await mailbox.close(); await wire.close(); }
+      } finally { await mailbox.close(); ledger.close(); await wire.close(); }
     }));
     for (const result of lateOffers) if (result.status === 'rejected') throw result.reason;
 

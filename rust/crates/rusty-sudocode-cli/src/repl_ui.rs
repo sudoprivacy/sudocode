@@ -1478,7 +1478,38 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     );
 
     let (stdout, _stderr) = hooks.use_output();
-    let mut system = hooks.use_context_mut::<SystemContext>();
+    let system = hooks.use_context::<SystemContext>().clone();
+    // The render loop runs the work once this frame is presented, with the
+    // terminal released. If it can't be released, the work is dropped and
+    // the closed channels tell the requester.
+    let hand_off_terminal = hooks.use_async_handler({
+        let system = system.clone();
+        let stderr_redir = Arc::clone(&stderr_redir);
+        move |request: TerminalHandoff| {
+            let system = system.clone();
+            let stderr_redir = Arc::clone(&stderr_redir);
+            async move {
+                let _ = system
+                    .suspend(async move {
+                        let mut redir =
+                            stderr_redir.lock().expect("stderr redirect mutex poisoned");
+                        let released = redir
+                            .as_mut()
+                            .map_or(Ok(()), stderr_redirect::StderrRedirect::suspend);
+                        let is_released = released.is_ok();
+                        if request.ready.send(released).is_ok() && is_released {
+                            // Channel closure also releases us if the caller unwinds.
+                            let _ = request.resume.recv();
+                        }
+                        let restored = redir
+                            .as_mut()
+                            .map_or(Ok(()), stderr_redirect::StderrRedirect::resume);
+                        let _ = request.done.send(restored);
+                    })
+                    .await;
+            }
+        }
+    });
     let mut input_value = hooks.use_state(String::new);
     let mut frame = hooks.use_state(|| 0usize);
     let mut background_frame = hooks.use_state(|| 0usize);
@@ -1988,7 +2019,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             // DialPad custom-input row (and FuzzySelect filter) that component is
             // not mounted, so route the paste into the active buffer here using
             // the SAME normalize/placeholder logic (DRY).
-            TerminalEvent::Paste(pasted) => {
+            TerminalEvent::BracketedPaste(pasted) => {
                 let frame_current = input_frame.is_current();
                 record_input(input_trace::ObservedInput::Paste, frame_current);
                 if !input_reviewable.get() || !frame_current {
@@ -2382,21 +2413,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         .expect("terminal handoff mutex poisoned")
         .take()
     {
-        system.suspend(move || {
-            let mut redir = stderr_redir.lock().expect("stderr redirect mutex poisoned");
-            let released = redir
-                .as_mut()
-                .map_or(Ok(()), stderr_redirect::StderrRedirect::suspend);
-            let is_released = released.is_ok();
-            if request.ready.send(released).is_ok() && is_released {
-                // Channel closure also releases us if the caller unwinds.
-                let _ = request.resume.recv();
-            }
-            let restored = redir
-                .as_mut()
-                .map_or(Ok(()), stderr_redirect::StderrRedirect::resume);
-            let _ = request.done.send(restored);
-        });
+        hand_off_terminal(request);
     }
     if *should_exit.read() {
         system.exit();
@@ -2844,7 +2861,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     // the next render. TextInput remains the only draft editor.
                     let mut browser = tasks_for_edit.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     let edits_draft = match event {
-                        TerminalEvent::Paste(_) => true,
+                        TerminalEvent::BracketedPaste(_) => true,
                         TerminalEvent::Key(KeyEvent { code: KeyCode::Char(_), modifiers, .. }) =>
                             !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT),
                         _ => false,
@@ -2896,7 +2913,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             Some(TextInputEdit { value: String::new(), cursor_offset: 0 }),
                         // Image paste: an empty bracketed paste (Cmd+V on macOS
                         // with only an image on the clipboard), or Ctrl+V/Alt+V.
-                        TerminalEvent::Paste(pasted) if pasted.is_empty() => {
+                        TerminalEvent::BracketedPaste(pasted) if pasted.is_empty() => {
                             match crate::clipboard_image::read_image_for_paste() {
                                 Ok(Some(path)) => {
                                     let mut id = next_paste_id.get();
@@ -2940,7 +2957,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             });
                             Some(unchanged)
                         }
-                        TerminalEvent::Paste(pasted) => {
+                        TerminalEvent::BracketedPaste(pasted) => {
                             let mut id = next_paste_id.get();
                             let mut store = paste_store.write();
                             let insertion = apply_paste_to_buffer("", pasted, &mut id, &mut store);
@@ -3083,7 +3100,8 @@ pub fn spawn_repl_ui(
                     ReplApp
                 }
             };
-            smol::block_on(app.render_loop().ignore_ctrl_c()).expect("iocraft render_loop failed");
+            smol::block_on(app.render_loop().enable_bracketed_paste().ignore_ctrl_c())
+                .expect("iocraft render_loop failed");
         })
         .expect("spawn repl-ui thread");
     // Small delay to let the render loop enter raw mode before the

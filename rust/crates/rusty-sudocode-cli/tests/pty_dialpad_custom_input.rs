@@ -135,7 +135,7 @@ fn dialpad_custom_input_row_accepts_typed_text_in_place() {
 
 /// Bracketed paste into the `DialPad` `[+]` row must work — including multi-line
 /// content (collapsed to a placeholder, expanded to the full text on submit).
-/// Regression: the `DialPad` path ignored `TerminalEvent::Paste` entirely.
+/// Regression: the `DialPad` path ignored `TerminalEvent::BracketedPaste` entirely.
 #[test]
 fn dialpad_custom_input_row_accepts_bracketed_paste() {
     let env = TestEnv::new("dialpad-paste");

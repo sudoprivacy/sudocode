@@ -155,35 +155,43 @@ export function openScodeMailbox(connection: ScodeConnection, threadId: string, 
           ...(validated.after ? { after: validated.after } : {}) } } : {}),
         ...(pending?.length ? { legacy: pending } : {}),
       });
-      const raw = await new Promise<unknown>((resolve, reject) => {
-        const hasAck = Boolean(validated.ack?.length);
+      const hasAck = Boolean(validated.ack?.length);
+      const verified = request.then(raw => {
+        // A closed owner cannot write to its migration ledger. A late plain read
+        // has no receipt to consume and only needs to finish on the transport.
+        if (blocked && (closed || connection.closed || !hasAck)) throw blocked;
+        const response = offer.parse(raw);
+        if (encodedTextBytes(response.text) > maxBytes) throw new Error('scode mailbox text exceeded its requested budget');
+        // Only scode's verified commit result may close a legacy ledger row.
+        legacy?.committed(response.commits);
+        const first = !validated.read && !validated.ack?.length ? pending?.[0] : undefined;
+        return { ...response, ...(first ? { legacyHead: {
+          eventId: first.eventId, deliveryId: first.message.deliveryId ?? first.eventId,
+        } } : {}) };
+      }, error => {
+        const remote = error as { code?: unknown; data?: unknown } | null;
+        throw new ScodeMailboxError(String(error), typeof remote?.code === 'number'
+          ? { code: remote.code, data: remote.data } : undefined, error);
+      });
+      return new Promise<ScodeMailboxOffer>((resolve, reject) => {
         const timer = setTimeout(() => {
           blocked = new ScodeMailboxError(hasAck
-            ? 'Mailbox request timed out after 15000ms; ACK outcome unknown. Close the ACP owner before replacing this mailbox'
+            ? 'Mailbox request timed out after 15000ms; ACK outcome unknown. Waiting for the original response'
             : 'Mailbox read timed out after 15000ms; waiting for the outstanding read to settle');
           reject(blocked);
         }, 15000);
-        const settled = () => {
+        verified.then(response => {
           clearTimeout(timer);
-          // A late read cannot retire a frame. Allow the next independent call
-          // only after the old request has settled, without replaying it.
+          // The original RPC finished and its commit reports have been consumed.
+          // A later call reads current state. The timed-out caller keeps its error.
+          blocked = undefined;
+          resolve(response);
+        }, error => {
+          clearTimeout(timer);
           if (!hasAck) blocked = undefined;
-        };
-        request.then(value => { settled(); resolve(value); }, error => {
-          settled();
-          const remote = error as { code?: unknown; data?: unknown } | null;
-          reject(new ScodeMailboxError(String(error), typeof remote?.code === 'number'
-            ? { code: remote.code, data: remote.data } : undefined, error));
+          reject(error);
         });
       });
-      const response = offer.parse(raw);
-      if (encodedTextBytes(response.text) > maxBytes) throw new Error('scode mailbox text exceeded its requested budget');
-      // Only scode's verified commit result may close a legacy ledger row.
-      legacy?.committed(response.commits);
-      const first = !validated.read && !validated.ack?.length ? pending?.[0] : undefined;
-      return { ...response, ...(first ? { legacyHead: {
-        eventId: first.eventId, deliveryId: first.message.deliveryId ?? first.eventId,
-      } } : {}) };
     });
     chain = task.catch(() => {});
     return task;

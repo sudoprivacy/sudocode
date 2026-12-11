@@ -144,8 +144,12 @@ Calls run in sequence per session. A second call before the first call's
 frames are acknowledged offers the same frames, marked `redelivery: true`.
 If a Codex bridge read times out, it rejects subsequent calls until the outstanding
 read settles. A fresh call can then read the authoritative mailbox. A timeout on
-a request carrying ACK tokens keeps that connection blocked until the owner
-closes it. The bridge never resends either request on timeout.
+a request carrying ACK tokens leaves its caller with an unknown outcome. If
+the same ACP request later returns a valid offer, the bridge applies its commit
+reports and accepts a fresh call. A refusal in that offer leaves the refused
+frames unread. If the reply is lost, invalid, or cannot be recorded, the
+mailbox stays blocked for the lifetime of that owner. The bridge never resends
+either request on timeout.
 scode keeps the set of offered frames in memory, so the first offer after a
 scode restart shows `redelivery: false`; the token is the same either way.
 

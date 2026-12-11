@@ -1,10 +1,13 @@
 //! Peer-messaging health reaches the terminal as state, not raw errors. An
 //! outage that heals within the grace period stays silent. A longer one shows
 //! in the footer until receiving recovers. `/status` reports the current
-//! health beside the historical last error, which survives recovery.
+//! health beside the historical last error, which survives recovery, and how
+//! many sends wait for a retry.
 //!
-//! The failure is real: the agent's conversation list is replaced by a regular
-//! file, so the receiver's discovery `read_dir` fails on every platform.
+//! The receiving failures are real: the agent's conversation list is replaced
+//! by a regular file, so the receiver's discovery `read_dir` fails on every
+//! platform, or a directory takes the place of its receiver seat, so the seat
+//! cannot be claimed.
 
 mod common;
 
@@ -14,6 +17,7 @@ use std::time::{Duration, Instant};
 use common::TestEnv;
 use pty_expect::PtySession;
 use runtime::mailbox::{local_pair_root_in, InboxConvention};
+use runtime::send_outbox::{QueuedSend, SendOutbox, SendOutcome};
 
 const AGENT: &str = "health-recipient";
 /// Long enough that a blip observed and repaired at once stays inside it.
@@ -54,7 +58,30 @@ impl ConversationList {
     }
 }
 
+/// The agent's receiver seat on disk.
+fn seat(env: &TestEnv) -> PathBuf {
+    local_pair_root_in(env.config_home())
+        .join("agents")
+        .join(AGENT)
+        .join("receiver.lock")
+}
+
+/// The agent's queued sends, where its session keeps them.
+fn outbox(env: &TestEnv) -> SendOutbox {
+    let root = local_pair_root_in(env.config_home());
+    let namespace = InboxConvention::new(root.to_string_lossy().into_owned()).agents_dir();
+    SendOutbox::in_config_home(env.config_home(), &namespace, AGENT)
+}
+
 fn start(env: &TestEnv) -> PtySession {
+    let mut session = spawn(env);
+    status_until(&mut session, "the receiver starts healthy", |status| {
+        status.receiving && status.health == "ok"
+    });
+    session
+}
+
+fn spawn(env: &TestEnv) -> PtySession {
     let settings_path = env.config_home().join("settings.json");
     let mut settings: serde_json::Value = std::fs::read_to_string(&settings_path)
         .ok()
@@ -73,15 +100,13 @@ fn start(env: &TestEnv) -> PtySession {
         ],
     );
     session.resize(60, 160).unwrap();
-    status_until(&mut session, "the receiver starts healthy", |status| {
-        status.receiving && status.health == "ok"
-    });
     session
 }
 
 struct Status {
     receiving: bool,
     health: String,
+    sending: String,
     failing_detail: bool,
     history: bool,
     footer: String,
@@ -124,6 +149,7 @@ fn status(session: &mut PtySession) -> Status {
     Status {
         receiving: last("Receiver").starts_with("receiving"),
         health: last("Health"),
+        sending: last("Sending"),
         failing_detail: screen.contains(&format!("    {SCOPE}: list conversations at")),
         history: !last("Last RX error").is_empty(),
         footer: common::input_and_footer_of(&screen).unwrap_or_default(),
@@ -214,5 +240,73 @@ fn persistent_outage_is_shown_until_receiving_recovers() {
         |status| status.health == "ok" && !status.footer.contains("A2A:"),
     );
     assert!(healed.history, "the last receiver error is kept as history");
+    finish(session);
+}
+
+#[test]
+fn a_receiver_seat_that_cannot_be_claimed_is_shown_until_it_can() {
+    let env = TestEnv::new_mock("a2a-health-seat");
+    let seat = seat(&env);
+    std::fs::create_dir_all(&seat).unwrap();
+    let mut session = spawn(&env);
+    let degraded = status_until(
+        &mut session,
+        "an unclaimable seat degrades after the grace period",
+        |status| {
+            status.health.starts_with("degraded:")
+                && status.footer.contains("A2A: receiver seat failing")
+        },
+    );
+    assert!(!degraded.receiving, "nothing receives without the seat");
+    std::fs::remove_dir(&seat).unwrap();
+    let healed = status_until(
+        &mut session,
+        "the seat is claimed once it can be",
+        |status| status.receiving && status.health == "ok" && !status.footer.contains("A2A:"),
+    );
+    assert_eq!(healed.sending, "ok");
+    finish(session);
+}
+
+#[test]
+fn queued_sends_are_shown_until_the_queue_empties() {
+    let env = TestEnv::new_mock("a2a-health-sending");
+    let mut session = start(&env);
+    // Planted rather than provoked: this test is about what the terminal shows.
+    // A send over the same-machine disk mailbox is never queued or retried, so
+    // the record stays until the test settles it.
+    let outbox = outbox(&env);
+    outbox
+        .queue(&runtime::agent_mailbox::MailboxEnvelope {
+            send_id: Some("planted-send".into()),
+            delivery: runtime::turn_input::InputDelivery::Steer,
+            from: AGENT.into(),
+            to: "away-peer".into(),
+            body: "hello".into(),
+            summary: None,
+            timestamp: 0,
+            color: None,
+            kind: runtime::agent_mailbox::kinds::MESSAGE.into(),
+            request_id: None,
+        })
+        .unwrap();
+    let queued = outbox.list().unwrap().remove(0);
+    let waited = QueuedSend {
+        first_attempt_secs: queued.first_attempt_secs - 600,
+        ..queued
+    };
+    outbox.bump(&waited, waited.first_attempt_secs).unwrap();
+    let degraded = status_until(&mut session, "the waiting send is shown", |status| {
+        status.sending.starts_with("degraded: 1 queued for retry")
+            && status.footer.contains("A2A: 1 send queued for 10m")
+    });
+    assert_eq!(degraded.health, "ok", "receiving is unaffected");
+    let left = outbox.list().unwrap().remove(0);
+    outbox.settle(&left, SendOutcome::Delivered).unwrap();
+    status_until(
+        &mut session,
+        "the tip clears once the queue empties",
+        |status| status.sending == "ok" && !status.footer.contains("A2A:"),
+    );
     finish(session);
 }

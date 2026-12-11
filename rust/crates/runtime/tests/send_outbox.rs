@@ -2,8 +2,9 @@
 //! confirmed until a retry settles it.
 use runtime::agent_mailbox::MailboxEnvelope;
 use runtime::send_outbox::{
-    SendOutbox, SendOutcome, SettledSend, MAX_AGE_SECS, MAX_ATTEMPTS, MAX_QUEUED,
+    QueuedSend, SendOutbox, SendOutcome, SettledSend, MAX_AGE_SECS, MAX_ATTEMPTS, MAX_QUEUED,
 };
+use std::time::Duration;
 
 fn envelope(send_id: &str) -> MailboxEnvelope {
     MailboxEnvelope {
@@ -196,5 +197,40 @@ fn mailboxes_that_share_an_agent_name_in_different_namespaces_keep_separate_outb
             .len(),
         1,
         "the same namespace and name find the same outbox again"
+    );
+}
+
+/// The background retrier retries once at once, then `base` after the
+/// original attempt, then twice as far apart each time up to an hour, so over
+/// a whole day a send that never gets through spends fewer than its attempts
+/// and is ended by its age.
+#[test]
+fn the_background_schedule_backs_off_and_ends_a_send_by_its_age() {
+    let dir = tempfile::tempdir().unwrap();
+    let outbox = SendOutbox::new(dir.path());
+    outbox.queue(&envelope("late")).unwrap();
+    let first = outbox.list().unwrap().remove(0);
+    let at = |attempts: u32| QueuedSend {
+        attempts,
+        ..first.clone()
+    };
+    let (t0, base) = (first.first_attempt_secs, Duration::from_secs(30));
+    assert!(at(1).due(t0, base), "the first retry is due at once");
+    // Then gaps of 30, 60, 120, ... 1920 s, and 3600 s from the eighth on.
+    for (attempts, due_after) in [(2, 30), (3, 90), (4, 210), (9, 7_410), (10, 11_010)] {
+        assert!(!at(attempts).due(t0 + due_after - 1, base), "{attempts}");
+        assert!(at(attempts).due(t0 + due_after, base), "{attempts}");
+    }
+    let mut attempts = 1;
+    while attempts < MAX_ATTEMPTS && at(attempts).due(t0 + MAX_AGE_SECS - 1, base) {
+        attempts += 1;
+    }
+    assert_eq!(
+        attempts, 31,
+        "attempts the schedule makes within the age limit"
+    );
+    assert!(
+        at(MAX_ATTEMPTS).due(t0, base),
+        "a send past its limits is due, to be settled"
     );
 }

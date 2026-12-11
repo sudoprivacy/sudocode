@@ -187,12 +187,17 @@ pub struct WindowMeta {
     pub count: u64,
 }
 
+/// How `maxBytes` counts `text`, as the `peerInput` echo advertises it in
+/// `textBytes`: its size inside a JSON string, every escape counted.
+pub const TEXT_BYTES: &str = "json";
+
 /// A refusal of the whole call, as a JSON-RPC error with `data.reason`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeerOfferError {
     InvalidParams(String),
     BindingMismatch,
     UnknownFrame,
+    FrameAcknowledged,
     WindowTokenInvalid,
     WindowOutOfRange,
     MaxBytesTooSmall { minimum: u64 },
@@ -216,6 +221,7 @@ impl PeerOfferError {
             Self::InvalidParams(_) => "invalid_params",
             Self::BindingMismatch => "binding_mismatch",
             Self::UnknownFrame => "unknown_frame",
+            Self::FrameAcknowledged => "frame_acknowledged",
             Self::WindowTokenInvalid => "window_token_invalid",
             Self::WindowOutOfRange => "window_out_of_range",
             Self::MaxBytesTooSmall { .. } => "max_bytes_too_small",
@@ -242,9 +248,10 @@ impl std::fmt::Display for PeerOfferError {
             Self::BindingMismatch => {
                 f.write_str("sessionId or threadId is not this session's binding")
             }
-            Self::UnknownFrame => {
-                f.write_str("read.frameId is not an unread frame of this session")
-            }
+            Self::UnknownFrame => f.write_str("read.frameId names no unread frame of this session"),
+            Self::FrameAcknowledged => f.write_str(
+                "read.frameId names a frame the read position has passed: it was acknowledged",
+            ),
             Self::WindowTokenInvalid => {
                 f.write_str("read.after does not verify for the preceding window")
             }
@@ -437,6 +444,14 @@ impl OfferFrame {
     }
 }
 
+/// The conversation and end of a [`OfferFrame::frame_id`].
+fn frame_id_end(frame_id: &str) -> Option<(&str, u64)> {
+    let (conversation, range) = frame_id.rsplit_once(':')?;
+    let (start, end) = range.split_once('-')?;
+    let end: u64 = end.parse().ok()?;
+    (start.parse::<u64>().ok()? < end).then_some((conversation, end))
+}
+
 /// A frame or a legacy entry, reduced to what the presentation needs.
 struct Unit<'a> {
     frame_id: String,
@@ -605,36 +620,35 @@ impl<'a> Unit<'a> {
             "\n⟦next {token}⟧\n{}",
             continuation(&self.frame_id, u64::MAX, &token)
         );
-        len_u64(&header) + len_u64(&lines) + len_u64(&footer(u64::MAX))
+        encoded_len(&header) + encoded_len(&lines) + encoded_len(&footer(u64::MAX))
     }
 
-    /// Windows of the body for `max_bytes`, cut on character boundaries.
+    /// Windows of the body for `max_bytes`, cut on character boundaries, each
+    /// as long as its JSON-encoded size allows.
     fn windows(&self, max_bytes: u64) -> Result<Vec<Window>, PeerOfferError> {
         let overhead = self.window_overhead_max();
-        let widest = self.body.chars().map(char::len_utf8).max().unwrap_or(1);
-        let minimum = overhead + u64::try_from(widest).unwrap_or(u64::MAX);
+        let widest = self.body.chars().map(encoded_char_len).max().unwrap_or(1);
+        let minimum = overhead + widest;
         if max_bytes < minimum {
             return Err(PeerOfferError::MaxBytesTooSmall { minimum });
         }
-        let room = usize::try_from(max_bytes - overhead).unwrap_or(usize::MAX);
-        let body = self.body.as_bytes();
+        let room = max_bytes - overhead;
         let mut windows = Vec::new();
-        let mut start: usize = 0;
-        loop {
-            let mut end = start.saturating_add(room).min(body.len());
-            while !self.body.is_char_boundary(end) {
-                end -= 1;
+        let (mut start, mut used) = (0, 0);
+        let cut = |windows: &mut Vec<Window>, start: usize, end: usize| {
+            let index = u64::try_from(windows.len()).unwrap_or(u64::MAX);
+            windows.push(Window { index, start, end });
+        };
+        for (at, c) in self.body.char_indices() {
+            let cost = encoded_char_len(c);
+            if used + cost > room {
+                cut(&mut windows, start, at);
+                (start, used) = (at, 0);
             }
-            windows.push(Window {
-                index: u64::try_from(windows.len()).unwrap_or(u64::MAX),
-                start,
-                end,
-            });
-            if end >= body.len() {
-                return Ok(windows);
-            }
-            start = end;
+            used += cost;
         }
+        cut(&mut windows, start, self.body.len());
+        Ok(windows)
     }
 
     fn window_text(
@@ -682,8 +696,22 @@ fn token_len() -> usize {
     data_encoding::BASE32_NOPAD.encode_len(TOKEN_BYTES)
 }
 
-fn len_u64(text: &str) -> u64 {
-    u64::try_from(text.len()).unwrap_or(u64::MAX)
+/// The bytes `c` takes inside a JSON string: a quotation mark, a backslash or
+/// a control character with a short escape (`\n`, `\t`, …) takes two, any other
+/// control character six (`\u00XX`), and every other character its UTF-8
+/// length. `serde_json` and JavaScript's `JSON.stringify` escape exactly these,
+/// so the count holds at every JSON hop a text crosses.
+fn encoded_char_len(c: char) -> u64 {
+    match c {
+        '"' | '\\' | '\u{8}' | '\u{c}' | '\n' | '\r' | '\t' => 2,
+        c if c < ' ' => 6,
+        c => u64::try_from(c.len_utf8()).unwrap_or(4),
+    }
+}
+
+/// `text`'s size inside a JSON string, quotes excluded: what `maxBytes` bounds.
+fn encoded_len(text: &str) -> u64 {
+    text.chars().map(encoded_char_len).sum()
 }
 
 fn continuation(frame_id: &str, next_window: u64, token: &str) -> String {
@@ -725,7 +753,7 @@ pub fn with_unmatched_notice(
     }
     let notice = unmatched_notice(unmatched);
     let footer = footer(unread);
-    let fits = len_u64(&presentation.text) + len_u64(&notice) <= max_bytes;
+    let fits = encoded_len(&presentation.text) + encoded_len(&notice) <= max_bytes;
     if fits && presentation.text.ends_with(&footer) {
         let at = presentation.text.len() - footer.len();
         presentation.text.insert_str(at, &notice);
@@ -761,9 +789,9 @@ pub fn build_offer(
     max_bytes: u64,
 ) -> Result<Presentation, PeerOfferError> {
     let footer = footer(unread);
-    if len_u64(&footer) > max_bytes {
+    if encoded_len(&footer) > max_bytes {
         return Err(PeerOfferError::MaxBytesTooSmall {
-            minimum: len_u64(&footer),
+            minimum: encoded_len(&footer),
         });
     }
     let units: Vec<Unit<'_>> = legacy
@@ -774,10 +802,10 @@ pub fn build_offer(
     // Budget against the widest possible position so the final numbering
     // can only shorten the text.
     let widest = (u64::MAX, u64::MAX);
-    let mut used = len_u64(&footer);
+    let mut used = encoded_len(&footer);
     let mut whole = 0;
     for unit in &units {
-        let needed = len_u64(&unit.whole(key, binding, widest));
+        let needed = encoded_len(&unit.whole(key, binding, widest));
         if used.saturating_add(needed) > max_bytes {
             break;
         }
@@ -827,6 +855,36 @@ pub enum ReadTarget<'a> {
     Legacy(&'a LegacyEntry),
 }
 
+/// The unread frame or open legacy entry `frame_id` names. When it names
+/// neither, a frame its conversation's read position (one of `positions`) has
+/// passed was acknowledged; anything else names nothing.
+pub fn read_target<'a>(
+    frame_id: &str,
+    frames: &'a [OfferFrame],
+    legacy: &'a [LegacyEntry],
+    positions: &[(String, u64)],
+) -> Result<ReadTarget<'a>, PeerOfferError> {
+    if let Some(frame) = frames.iter().find(|frame| frame.frame_id() == frame_id) {
+        return Ok(ReadTarget::Frame(frame));
+    }
+    let legacy_id = frame_id
+        .strip_prefix(LEGACY_CONVERSATION)
+        .and_then(|rest| rest.strip_prefix(':'));
+    if let Some(entry) = legacy_id.and_then(|id| legacy.iter().find(|entry| entry.event_id == id)) {
+        return Ok(ReadTarget::Legacy(entry));
+    }
+    let acknowledged = frame_id_end(frame_id).is_some_and(|(conversation, end)| {
+        positions
+            .iter()
+            .any(|(peer, position)| peer == conversation && end <= *position)
+    });
+    Err(if acknowledged {
+        PeerOfferError::FrameAcknowledged
+    } else {
+        PeerOfferError::UnknownFrame
+    })
+}
+
 /// One unit read alone. Window 0 of a unit that fits whole returns it whole.
 /// Window `k > 0` requires `after` to be window `k - 1`'s `next` token.
 pub fn read_window(
@@ -845,7 +903,7 @@ pub fn read_window(
     let footer = footer(unread);
     if window == 0 {
         let whole = unit.whole(key, binding, (1, 1));
-        if len_u64(&whole) + len_u64(&footer) <= max_bytes {
+        if encoded_len(&whole) + encoded_len(&footer) <= max_bytes {
             return Ok(Presentation {
                 text: whole + &footer,
                 frames: unit_meta(&unit, None, true),
@@ -1030,6 +1088,11 @@ mod tests {
         }
     }
 
+    /// `text`'s size inside a JSON string, as `serde_json` writes it.
+    fn json_len(text: &str) -> u64 {
+        u64::try_from(serde_json::to_string(text).unwrap().len() - 2).unwrap()
+    }
+
     fn tokens_in(text: &str, kind: &str) -> Vec<String> {
         let marker = format!("⟦{kind} ");
         text.match_indices(&marker)
@@ -1082,7 +1145,7 @@ mod tests {
     fn a_whole_offer_carries_ack_tokens_and_stays_within_budget() {
         let frames = vec![frame("c1", 0, 10, "one"), frame("c1", 10, 20, "two")];
         let offer = build_offer(&key(), &binding(), &[], &frames, 2, 64 * 1024).unwrap();
-        assert!(offer.text.len() <= 64 * 1024);
+        assert!(json_len(&offer.text) <= 64 * 1024);
         assert_eq!(tokens_in(&offer.text, "ack").len(), 2);
         assert!(offer.text.contains("⟦message 1/2 · frame c1:0-10 · "));
         assert!(offer.text.ends_with(&footer(2)));
@@ -1101,7 +1164,7 @@ mod tests {
             frame("c1", 10, 20, &"x".repeat(5000)),
         ];
         let offer = build_offer(&key(), &binding(), &[], &frames, 2, 2000).unwrap();
-        assert!(offer.text.len() <= 2000);
+        assert!(json_len(&offer.text) <= 2000);
         assert_eq!(offer.frames.len(), 1);
         assert_eq!(offer.frames[0].frame_id, "c1:0-10");
     }
@@ -1113,7 +1176,7 @@ mod tests {
         let f = frame("c1", 0, 99, &body);
         let max = 1200;
         let offer = build_offer(&key(), &binding(), &[], std::slice::from_ref(&f), 1, max).unwrap();
-        assert!(offer.text.len() <= usize::try_from(max).unwrap());
+        assert!(json_len(&offer.text) <= max);
         assert!(
             tokens_in(&offer.text, "ack").is_empty(),
             "window 0 carries no ack"
@@ -1136,7 +1199,7 @@ mod tests {
                 max,
             )
             .unwrap();
-            assert!(read.text.len() <= usize::try_from(max).unwrap());
+            assert!(json_len(&read.text) <= max);
             let windows = Unit::frame(&f).windows(max).unwrap();
             let w = &windows[usize::try_from(k).unwrap()];
             seen.push_str(&f.blocks[0][w.start..w.end]);
@@ -1158,6 +1221,69 @@ mod tests {
         // Deterministic windows.
         let again = build_offer(&key(), &binding(), &[], std::slice::from_ref(&f), 1, max).unwrap();
         assert_eq!(offer.text, again.text);
+    }
+
+    /// Offers and windows bound their JSON-encoded text, whatever mix of
+    /// escapes, multi-byte and plain characters a frame holds. Windows cover
+    /// the body exactly once and are full: each but the last ends where the
+    /// next character would no longer fit.
+    #[test]
+    fn offers_and_windows_bound_the_json_encoded_text() {
+        let palette = [
+            'a', ' ', '"', '\\', '\n', '\t', '\u{1}', '\u{1f}', '\u{7f}', 'é', '中', '🙂',
+        ];
+        let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut pick = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            palette[usize::try_from(state % 12).unwrap()]
+        };
+        for length in [0, 1, 7, 300, 2_000, 6_000] {
+            let raw: String = (0..length).map(|_| pick()).collect();
+            let f = frame("c1", 0, 99, &raw);
+            let body = &f.blocks[0];
+            for max in [1_000, 1_358, 8_153] {
+                let offer =
+                    build_offer(&key(), &binding(), &[], std::slice::from_ref(&f), 1, max).unwrap();
+                assert!(json_len(&offer.text) <= max, "offer of {length} at {max}");
+                let windows = Unit::frame(&f).windows(max).unwrap();
+                let room = max - Unit::frame(&f).window_overhead_max();
+                for (w, next) in windows.iter().zip(windows.iter().skip(1)) {
+                    let next_char = body[next.start..].chars().next().unwrap();
+                    let end = next.start + next_char.len_utf8();
+                    assert!(json_len(&body[w.start..w.end]) <= room);
+                    assert!(
+                        json_len(&body[w.start..end]) > room,
+                        "window {} is full",
+                        w.index
+                    );
+                }
+                let covered: String = windows.iter().map(|w| &body[w.start..w.end]).collect();
+                assert_eq!(&covered, body);
+                let Some(meta) = offer.frames[0].window else {
+                    continue;
+                };
+                let mut after = tokens_in(&offer.text, "next").pop();
+                for k in 1..meta.count {
+                    let read = read_window(
+                        &key(),
+                        &binding(),
+                        &ReadTarget::Frame(&f),
+                        k,
+                        after.as_deref(),
+                        1,
+                        max,
+                    )
+                    .unwrap();
+                    assert!(
+                        json_len(&read.text) <= max,
+                        "window {k} of {length} at {max}"
+                    );
+                    after = tokens_in(&read.text, "next").pop();
+                }
+            }
+        }
     }
 
     #[test]
@@ -1387,6 +1513,7 @@ mod tests {
             ),
             (PeerOfferError::BindingMismatch, "binding_mismatch"),
             (PeerOfferError::UnknownFrame, "unknown_frame"),
+            (PeerOfferError::FrameAcknowledged, "frame_acknowledged"),
             (PeerOfferError::WindowTokenInvalid, "window_token_invalid"),
             (PeerOfferError::WindowOutOfRange, "window_out_of_range"),
             (
@@ -1395,6 +1522,66 @@ mod tests {
             ),
         ] {
             assert_eq!(error.reason(), reason);
+        }
+    }
+
+    /// A read names an unread frame or an open legacy entry. Otherwise a
+    /// frame its conversation's read position has passed was acknowledged, and
+    /// anything else, legacy ids included, names nothing.
+    #[test]
+    fn a_read_names_an_unread_frame_or_says_why_none() {
+        let frame = |start, end| OfferFrame {
+            conversation: "peer:with:colons".into(),
+            start,
+            end,
+            delivery_ids: Vec::new(),
+            blocks: Vec::new(),
+            redelivery: false,
+        };
+        let unread = [frame(90, 120)];
+        let legacy = [LegacyEntry {
+            event_id: "event-1".into(),
+            message: serde_json::json!({"text": "old"}),
+            possibly_delivered: false,
+        }];
+        let at = |position: u64| vec![("peer:with:colons".to_owned(), position)];
+        let target = |id: &str, position| read_target(id, &unread, &legacy, &at(position));
+        assert!(
+            matches!(target("peer:with:colons:90-120", 90), Ok(ReadTarget::Frame(f)) if f.start == 90)
+        );
+        assert!(
+            matches!(target("legacy:event-1", 90), Ok(ReadTarget::Legacy(e)) if e.event_id == "event-1")
+        );
+        let retired = frame(40, 90).frame_id();
+        assert_eq!(
+            target(&retired, 90).err(),
+            Some(PeerOfferError::FrameAcknowledged)
+        );
+        assert_eq!(
+            target(&retired, 200).err(),
+            Some(PeerOfferError::FrameAcknowledged)
+        );
+        assert_eq!(
+            target(&retired, 89).err(),
+            Some(PeerOfferError::UnknownFrame)
+        );
+        assert_eq!(
+            read_target(&retired, &[], &[], &[]).err(),
+            Some(PeerOfferError::UnknownFrame)
+        );
+        for id in [
+            "legacy:event-2",
+            "peer:with:colons:90-40",
+            "peer:with:colons:40-40",
+            "peer:x-90",
+            "peer",
+            "",
+        ] {
+            assert_eq!(
+                target(id, u64::MAX).err(),
+                Some(PeerOfferError::UnknownFrame),
+                "{id}"
+            );
         }
     }
 }

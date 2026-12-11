@@ -216,6 +216,14 @@ The REPL footer then shows `A2A: <scope> failing for <time> · /status` until
 receiving recovers. `failing` means the node binding itself cannot be used.
 `SUDOCODE_A2A_DEGRADED_GRACE_MS` changes the 30 second grace period.
 
+Sending is reported as `Sending` in `/status` and `sending` in the structured
+peer status: how many sends wait in the queue for an unconfirmed delivery to
+be retried, and how long the oldest has waited. Once it has waited past the
+same grace period, the footer shows `A2A: <n> sends queued for <time>`, beside
+any receiving problem, until the queue empties. A queued send is retried, less
+often the longer it waits, for up to 24 hours; one that never gets through is
+then dropped and the model is told to resend it if it still matters.
+
 The connection record alone does not start Nexus. In shared mode, an
 interactive or ACP session whose workspace-derived Agent has no credential yet
 is issued one by this OS user's registered local Box in the background, without

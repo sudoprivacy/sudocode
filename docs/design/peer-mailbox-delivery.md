@@ -255,7 +255,7 @@ when it attaches to its scode session, and every 60 s.
 ## scode `peerInput` version 3
 
 A client sets `clientCapabilities._meta.sudocode.peerInput.version = 3`;
-scode echoes it and serves:
+scode echoes it with `textBytes: "json"` and serves:
 
 | Message | Direction | Shape |
 |---|---|---|
@@ -270,7 +270,12 @@ the negotiated set. Legacy receipts outside that set stay pending for an
 owner that admits their sender.
 
 scode renders the exact text the model reads, tokens included, and enforces
-`maxBytes` on its UTF-8 bytes. The client returns `text` verbatim as the
+`maxBytes` on its JSON-encoded size: the bytes `text` takes inside a JSON
+string, every escape counted and the quotes not, as `textBytes: "json"` says.
+Every hop that carries the text (the ACP response, an MCP tool result, a
+native queue submission) is JSON, so a client sizes `maxBytes` as its own
+encoded bound less its envelope, and refuses a scode whose echo lacks
+`textBytes: "json"`. The client returns `text` verbatim as the
 `scode_inbox` result and uses the structured fields for its own state and
 audit. One renderer and one acknowledgement key serve every frame.
 
@@ -341,7 +346,8 @@ Errors are JSON-RPC errors with `data.reason`:
 |---|---|---|
 | -32602 | `invalid_params` | malformed request |
 | -32602 | `binding_mismatch` | `sessionId` or `threadId` is not this session's binding |
-| -32602 | `unknown_frame` | `read.frameId` is not an unread frame of this session |
+| -32602 | `unknown_frame` | `read.frameId` names no unread frame of this session |
+| -32602 | `frame_acknowledged` | `read.frameId` names a frame its conversation's read position has passed: it was acknowledged and cannot be read again |
 | -32602 | `window_token_invalid` | `read.after` does not verify for window `window - 1` |
 | -32602 | `window_out_of_range` | `read.window` is at or past the frame's window count |
 | -32602 | `max_bytes_too_small` | `maxBytes` cannot hold one window; `data.minimum` is the smallest that can |

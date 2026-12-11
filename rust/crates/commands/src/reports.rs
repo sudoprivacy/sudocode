@@ -713,12 +713,25 @@ fn format_peer_report(peer: &runtime::mailbox::PeerStatus) -> String {
         (_, Some(failing)) => format!("ok; retrying {failing}{age}"),
         _ => "ok".to_string(),
     };
+    let sending = &peer.sending;
+    let sending_line = match (sending.level, sending.oldest_secs) {
+        (_, None) => "ok".to_string(),
+        ("warn", Some(secs)) => format!(
+            "degraded: {} queued for retry, the oldest for {secs}s",
+            sending.queued
+        ),
+        (_, Some(secs)) => format!(
+            "ok; {} queued for retry, the oldest for {secs}s",
+            sending.queued
+        ),
+    };
     let mut report = format!(
         "Peers
   Agent            {}
   Namespace        {namespace}
   Receiver         {receiver}
   Health           {health_line}
+  Sending          {sending_line}
   Cursor           {cursor}",
         peer.agent
     );

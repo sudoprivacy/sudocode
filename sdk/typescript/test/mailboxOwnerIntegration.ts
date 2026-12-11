@@ -10,7 +10,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import type { CodexMailboxAdmission } from '../src/index';
 import { journalHash } from '../src/codexJournal';
-import { CODEX_MAILBOX_DELIVERY_PROVENANCE } from '../src/codexMailboxWake';
+import { CODEX_MAILBOX_DELIVERY_PROVENANCE, mailboxSubmissionTextBudget } from '../src/codexMailboxWake';
 
 const sdk = path.resolve(__dirname, '../..');
 const threadId = '33333333-3333-3333-3333-333333333333';
@@ -158,8 +158,9 @@ async function main() {
     assert.deepEqual(offers()[0].params.legacy.map((entry: any) => entry.eventId), legacy.slice(1));
     assert.equal(rows(callbackLog + '.wake.jsonl')[0].value.key.conversation, `legacy:${legacy[1]}`,
       'only the first pending legacy entry is known to fit the fresh bounded offer');
-    assert.ok(offers()[0].params.maxBytes < Math.floor(4096 / 6),
-      'queue bound reserves provenance and identity overhead before worst-case JSON escaping');
+    const { actor } = rows(path.join(directory, 'enrollment.jsonl'))[0];
+    assert.equal(offers()[0].params.maxBytes, mailboxSubmissionTextBudget(actor, threadId, 4096),
+      'the queue bound less its provenance and identity is the whole encoded text budget');
     assert.equal((await call('scode_inbox', {}, '44444444-4444-4444-4444-444444444444')).isError, true);
     const offered = await call('scode_inbox');
     assert.deepEqual(offered.content, [{ type: 'text', text: `original legacy body\n⟦ack legacy-ack:${legacy[1]}⟧` }]);

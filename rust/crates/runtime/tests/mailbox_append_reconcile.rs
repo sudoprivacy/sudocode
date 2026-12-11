@@ -716,6 +716,60 @@ fn the_retrier_delivers_a_queued_send_without_a_receiver() {
     );
 }
 
+/// Attempts that keep failing are spaced out: passes run every second, but
+/// after the first retry, attempts fall due 1, 3 and 7 seconds after the
+/// original.
+#[test]
+fn the_retrier_backs_off_a_send_that_keeps_failing() {
+    let (alice, _bob, faulty) = pair();
+    let alice = Arc::new(alice.with_outbox_retry_interval(Duration::from_secs(1)));
+    faulty.set(Fault::TimeOut);
+    // Every check fails at once instead of waiting out a late commit.
+    faulty.unreadable.store(true, Ordering::SeqCst);
+    alice.send(message("backed off", 0)).unwrap_err();
+    let abort = runtime::HookAbortSignal::new();
+    let retrier = runtime::mailbox::spawn_outbox_retrier(Arc::clone(&alice), abort.clone());
+    std::thread::sleep(Duration::from_millis(5_500));
+    abort.abort();
+    retrier.join().unwrap();
+    let attempts = faulty.outbox("alice").list().unwrap()[0].attempts;
+    assert!(
+        (3..=4).contains(&attempts),
+        "{attempts} attempts in 5.5 s of one-second passes"
+    );
+}
+
+/// A send whose next attempt is not due holds back its peer's later sends,
+/// even once the link is back, so they cannot overtake it.
+#[test]
+fn a_send_waiting_out_its_back_off_holds_back_later_sends() {
+    let (alice, bob, faulty) = pair();
+    let alice = Arc::new(alice.with_outbox_retry_interval(Duration::from_secs(2)));
+    faulty.set(Fault::TimeOut);
+    faulty.unreadable.store(true, Ordering::SeqCst);
+    alice.send(message("one", 0)).unwrap_err();
+    let abort = runtime::HookAbortSignal::new();
+    let retrier = runtime::mailbox::spawn_outbox_retrier(Arc::clone(&alice), abort.clone());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while faulty.outbox("alice").list().unwrap()[0].attempts < 3 {
+        assert!(Instant::now() < deadline, "the retrier never retried");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // This send retries "one" first (its fourth attempt, the next falls due
+    // 14 s after the original) and is queued behind it.
+    alice.send(message("two", 1)).unwrap_err();
+    assert_eq!(faulty.outbox("alice").list().unwrap().len(), 2);
+    faulty.set(Fault::None);
+    // "two", on its first retry, would be due at the next pass.
+    std::thread::sleep(Duration::from_secs(3));
+    abort.abort();
+    retrier.join().unwrap();
+    faulty.unreadable.store(false, Ordering::SeqCst);
+    assert_eq!(bodies(&bob), Vec::<String>::new());
+    alice.retry_outbox(None).unwrap();
+    assert_eq!(bodies(&bob), ["one", "two"]);
+}
+
 /// Alice receiving over a backend whose seat can be lost. Her consumer holds
 /// a record whose body starts with "held" until the test answers it, and
 /// accepts any other at once.

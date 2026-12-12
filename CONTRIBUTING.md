@@ -671,6 +671,22 @@ profiles and Linux/Windows keep their existing execution. These environmental
 observations are supplementary diagnostics; completed signed profiles still
 require their actual commands and current protected recipe.
 
+On macOS the rendering profile also waits for a quiet host before each
+measurement, because other agents' builds on a shared Mac need not hold the
+host acceptance lease. After the binaries are built, the container asks the
+host before each scenario. The host answers once it has seen no compiler
+outside this run (`rustc`, `cargo`, `clang`/`cc`, `ld`, Swift), no other
+container above 50% CPU and a load average of at most half the logical CPUs for
+60 seconds. After 45 minutes it answers anyway, and the base-versus-base
+calibration still decides whether the measurement counts. A scenario whose
+calibration is noisy says nothing about the candidate, so it is measured again,
+at most twice, each time after a fresh wait. Every noisy attempt is kept beside
+the accepted one. Failed and invalid scenarios still stop at once. If a scenario
+stays noisy, the failure prints `TIMING_CONTENTION=` naming the competing
+processes with their working directories. Each wait and what was seen during
+it are in `host-contention.json`. Budgets, workloads, sample counts and the
+judgment itself are unchanged. Linux and Windows hosts measure without waiting.
+
 The timing context is created only when a profile calls it. Unused timing helper
 bodies do not invalidate ordinary native execution. Metadata preflight stages only
 its protected history checker; unrelated native fixture pins do not affect its
@@ -691,8 +707,8 @@ in `e2e/terminal-resize/performance-policy.json`. Each scenario names the metric
 it is judged on; the driver records them all. No scenario runs an unjudged
 warm-up; the short reply keeps five A/A and seven alternating A/B pairs, the check
 that caught a real RSS regression, and the heavy case uses three and three: 36 judged
-observations. A failed, noisy
-or invalid scenario stops the matrix. Drivers build in the binary-free
+observations. A failed or invalid
+scenario stops the matrix, as does one still noisy after its retries. Drivers build in the binary-free
 `scode-benchmark-drivers` package, so measuring compiles no extra CLI binary.
 CLI, engine-core, PTY harness/helper, rendering-driver and named native observer inputs
 require this Docker matrix. It runs on the hosted Linux worker or the enrolled author's host.

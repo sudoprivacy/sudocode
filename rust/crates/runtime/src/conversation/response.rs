@@ -271,11 +271,11 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             while let Some(update) = scheduler.take_update() {
                 self.observe_tool_update(update, &mut scheduler, iteration, observer);
             }
-            events.push(AssistantEvent::TextDelta(if cancelled {
-                format!("\n\n[{INTERRUPT_MESSAGE}]")
-            } else {
-                "\n\n[Provider stream failed; unfinished tool calls were cancelled.]".into()
-            }));
+            if cancelled {
+                events.push(AssistantEvent::TextDelta(format!(
+                    "\n\n[{INTERRUPT_MESSAGE}]"
+                )));
+            }
             events.push(AssistantEvent::MessageStop);
         }
         if let Err(failure) = self.persist_ready_results(&scheduler, &mut persisted_results) {

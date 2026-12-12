@@ -1,9 +1,9 @@
 """Exercise the timing quiet gate and the noisy-scenario retry with real processes.
 
-Contenders are copies of `sleep` under a private name that the gate is told
-to watch, so other builds on this host cannot affect the fixture. Nothing
-here measures performance, changes machine settings or grants product
-acceptance.
+Contenders run `yes` (busy) or `sleep` (idle) under a private name that the
+gate is told to watch, so other builds on this host cannot affect the
+fixture. Busy contenders burn one core for a few seconds. Nothing here
+measures performance, changes machine settings or grants product acceptance.
 """
 
 import argparse
@@ -15,7 +15,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import signal
 import subprocess
 import sys
 import time
@@ -32,21 +31,34 @@ def load():
     return profiles
 
 
-def contender(directory, seconds):
-    """Start a watched process that is not a child of this one. A symlink sets
-    argv[0]; macOS kills a renamed copy of a system binary."""
-    binary = directory / "bin" / COMPILER
+def watched(directory, program):
+    """A symlink sets argv[0]; macOS kills a renamed copy of a system binary."""
+    binary = directory / program / COMPILER
     if not binary.exists():
-        binary.parent.mkdir(parents=True, exist_ok=True)
-        binary.symlink_to(shutil.which("sleep"))
-    started = subprocess.run(["/bin/sh", "-c", f'"{binary}" {seconds} >/dev/null 2>&1 & echo $!'],
+        binary.parent.mkdir(parents=True)
+        binary.symlink_to(shutil.which(program))
+    return binary
+
+
+def contender(directory, seconds, program="yes"):
+    """Start a watched process that is not a child of this one. Its own alarm
+    ends it after `seconds`, which survives the exec."""
+    binary = watched(directory, program)
+    arguments = f" {seconds}" if program == "sleep" else ""
+    started = subprocess.run(["/bin/sh", "-c", f"perl -e 'alarm shift; exec {{$ARGV[0]}} @ARGV' {seconds} "
+                              f'"{binary}"{arguments} >/dev/null 2>&1 & echo $!'],
                              capture_output=True, text=True, check=True)
     return int(started.stdout.strip())
 
 
 def stop(pid):
-    with contextlib.suppress(ProcessLookupError):
-        os.kill(pid, signal.SIGKILL)
+    """Kill a contender only while the pid still belongs to it."""
+    import psutil
+
+    with contextlib.suppress(psutil.Error):
+        process = psutil.Process(pid)
+        if Path(process.cmdline()[0]).name == COMPILER:
+            process.kill()
 
 
 def gate(directory, name):
@@ -55,7 +67,7 @@ def gate(directory, name):
     os.environ.update({
         "SCODE_TIMING_GATE_COMPILERS": COMPILER, "SCODE_TIMING_GATE_DOCKER": "0",
         "SCODE_TIMING_GATE_LOAD_PER_CPU": "100000", "SCODE_TIMING_GATE_QUIET_SECONDS": "2",
-        "SCODE_TIMING_GATE_MAX_WAIT_SECONDS": "30" if name in {"gate-quiet", "gate-delayed", "gate-own-child"} else "4",
+        "SCODE_TIMING_GATE_MAX_WAIT_SECONDS": "4" if name in {"gate-persistent", "gate-noisy-report"} else "30",
         "SCODE_TIMING_GATE_ANSWER_MARGIN_SECONDS": "20",
         "SCODE_TIMING_GATE_DIR": str(directory / "timing-gate"),
     })
@@ -72,12 +84,14 @@ def gate(directory, name):
     pids, child = [], None
     if name == "gate-own-child":
         # A compiler this run started itself is not contention from elsewhere.
-        contender(directory, 0)
-        child = subprocess.Popen([str(directory / "bin" / COMPILER), "120"])
+        child = subprocess.Popen([str(watched(directory, "yes"))], stdout=subprocess.DEVNULL)
+    elif name == "gate-idle":
+        # A watched name that uses no CPU, like `cargo run` keeping a server up.
+        pids.append(contender(directory, 120, program="sleep"))
     elif name == "gate-delayed":
         pids.append(contender(directory, 6))
     elif name in {"gate-persistent", "gate-noisy-report"}:
-        pids.append(contender(directory, 120))
+        pids.append(contender(directory, 60))
     try:
         started = time.monotonic()
         if name == "gate-noisy-report":
@@ -100,23 +114,26 @@ def gate(directory, name):
             return
         with profiles.quiet_timing_gate(directory):
             answer = profiles.timing_gate_wait("short", 1)
-        waited = time.monotonic() - started
+            waited = time.monotonic() - started
+            # The wait limit covers the whole run, so a later gate does not wait again.
+            again = profiles.timing_gate_wait("short", 2) if name == "gate-persistent" else None
         if name == "gate-other-platform":
             assert answer is None and not (directory / "timing-gate").exists(), answer
             assert not (directory / "host-contention.json").exists()
             return
         assert answer["answered"], answer
         evidence = json.loads((directory / "host-contention.json").read_text())
-        assert len(evidence["gates"]) == 1 and not evidence["errors"], evidence
-        watched = evidence["gates"][0]["while_waiting"]["processes"]
-        if name in {"gate-quiet", "gate-own-child"}:
-            assert answer["quiet"] and waited < 15 and not watched, (answer, waited, watched)
+        assert len(evidence["gates"]) == (2 if again else 1) and not evidence["errors"], evidence
+        seen = evidence["gates"][0]["while_waiting"]["processes"]
+        if name in {"gate-quiet", "gate-own-child", "gate-idle"}:
+            assert answer["quiet"] and waited < 15 and not seen, (answer, waited, seen)
         elif name == "gate-delayed":
             assert answer["quiet"] and waited >= 5, (answer, waited)
-            assert str(pids[0]) in watched, watched
+            assert seen[str(pids[0])]["cpu"] >= 10, seen
         else:
             assert not answer["quiet"] and 3.5 <= answer["waited_seconds"] < 15, answer
             assert any(row["pid"] == pids[0] for row in answer["contenders"]), answer
+            assert again["answered"] and not again["quiet"] and again["waited_seconds"] < 4, again
     finally:
         for pid in pids:
             stop(pid)
@@ -198,7 +215,8 @@ def main():
              "gate-other-platform", "gate-unanswered"]
     # The host gate serves macOS only; its native process and load probes need POSIX.
     if os.name == "posix":
-        names += ["gate-quiet", "gate-own-child", "gate-delayed", "gate-persistent", "gate-noisy-report"]
+        names += ["gate-quiet", "gate-own-child", "gate-idle", "gate-delayed", "gate-persistent",
+                  "gate-noisy-report"]
     results = []
     for name in names:
         directory = output / name

@@ -674,11 +674,13 @@ require their actual commands and current protected recipe.
 On macOS the rendering profile also waits for a quiet host before each
 measurement, because other agents' builds on a shared Mac need not hold the
 host acceptance lease. After the binaries are built, the container asks the
-host before each scenario. The host answers once it has seen no compiler
-outside this run (`rustc`, `cargo`, `clang`/`cc`, `ld`, Swift), no other
-container above 50% CPU and a load average of at most half the logical CPUs for
-60 seconds. After 45 minutes it answers anyway, and the base-versus-base
-calibration still decides whether the measurement counts. A scenario whose
+host before each scenario. The host answers once, for 60 seconds, no
+compiler outside this run (`rustc`, `cargo`, `clang`/`cc`, `ld`, Swift) has
+used CPU, no other container has used more than 50% CPU and the load average
+has stayed at most half the logical CPUs. An idle compiler process, such as
+`cargo run` keeping a server up, does not count. Waiting stops after 45 minutes
+in total across all scenarios, so the host lease is not held much longer, and
+the base-versus-base calibration still decides whether the measurement counts. A scenario whose
 calibration is noisy says nothing about the candidate, so it is measured again,
 at most twice, each time after a fresh wait. Every noisy attempt is kept beside
 the accepted one. Failed and invalid scenarios still stop at once. If a scenario

@@ -458,30 +458,38 @@ def timing_contention_sample(own_container):
     """One observation of work that competes with a timing measurement.
 
     Agents share this Mac, and their builds need not hold the acceptance
-    lease. Record compiler processes outside this run, other containers' CPU
-    and the load average; the quiet gate holds measurement until all three
-    are low.
+    lease. Record busy compiler processes outside this run, other containers'
+    CPU and the load average; the quiet gate holds measurement until all
+    three are low.
     """
     import psutil
 
     names = os.environ.get("SCODE_TIMING_GATE_COMPILERS")
     compilers = (set(names.split(",")) if names else
                  {"rustc", "cargo", "clang", "clang++", "cc", "c++", "ld", "ld64", "swift-frontend", "swiftc"})
-    contenders = []
     own = {process.pid for process in psutil.Process().children(recursive=True)}
-    for process in psutil.process_iter(["pid", "name", "cmdline", "cwd"]):
-        info = process.info
-        if info["pid"] in own:
-            continue
-        # Also match argv[0]: compilers run as `cc` or through a rustup proxy,
-        # and the OS truncates long process names.
-        launched = Path(info["cmdline"][0]).name if info["cmdline"] else None
-        matched = info["name"] if info["name"] in compilers else launched if launched in compilers else None
-        if matched:
-            contenders.append({"pid": info["pid"], "name": matched,
-                               "command": " ".join(info["cmdline"])[:240], "cwd": info["cwd"]})
+
+    def compiler_cpu():
+        found = {}
+        for process in psutil.process_iter(["pid", "name", "cmdline", "cwd", "cpu_times", "create_time"]):
+            info = process.info
+            if info["pid"] in own or info["cpu_times"] is None:
+                continue
+            # Also match argv[0]: compilers run as `cc` or through a rustup
+            # proxy, and the OS truncates long process names.
+            launched = Path(info["cmdline"][0]).name if info["cmdline"] else None
+            matched = info["name"] if info["name"] in compilers else launched if launched in compilers else None
+            if matched:
+                found[(info["pid"], info["create_time"])] = (matched, info, info["cpu_times"].user + info["cpu_times"].system)
+        return found
+
+    # Count only compilers that use CPU: an idle `cargo run` that keeps a
+    # server up is no contention. The docker query doubles as the interval.
+    before, started = compiler_cpu(), time.monotonic()
     containers, docker_error = [], None
-    if os.environ.get("SCODE_TIMING_GATE_DOCKER", "1") != "0":
+    if os.environ.get("SCODE_TIMING_GATE_DOCKER", "1") == "0":
+        time.sleep(1)
+    else:
         try:
             listing = subprocess.run(["docker", "stats", "--no-stream", "--format", "{{.ID}}\t{{.Name}}\t{{.CPUPerc}}"],
                                      capture_output=True, text=True, timeout=20, check=True).stdout
@@ -492,6 +500,13 @@ def timing_contention_sample(own_container):
                     containers.append({"id": identity, "name": name, "cpu": usage})
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             docker_error = str(error)[:240]
+    window = max(time.monotonic() - started, 0.5)
+    contenders = []
+    for key, (matched, info, cpu) in compiler_cpu().items():
+        share = (cpu - before[key][2] if key in before else cpu) / window
+        if share >= 0.1:
+            contenders.append({"pid": info["pid"], "name": matched, "cpu": round(share * 100),
+                               "command": " ".join(info["cmdline"])[:240], "cwd": info["cwd"]})
     load = os.getloadavg()[0]
     limit = float(os.environ.get("SCODE_TIMING_GATE_LOAD_PER_CPU", "0.5")) * (os.cpu_count() or 1)
     container_cpu = sum(row["cpu"] for row in containers)
@@ -507,9 +522,10 @@ def quiet_timing_gate(output):
     measurement and waits for the matching `go-*.json`. Building the measured
     binaries is the run's own load, so the gate sits at the measurement
     boundary, not around the whole profile. It answers after the host has
-    been quiet for a minute, or after 45 minutes regardless; the calibration
-    still decides whether the measurement counts. Every observation is kept
-    in `host-contention.json`.
+    been quiet for a minute. Waiting stops after 45 minutes in total, so the
+    host lease is never held much longer; the calibration still decides
+    whether the measurement counts. Every observation is kept in
+    `host-contention.json`.
     """
     @contextmanager
     def gate_window():
@@ -568,8 +584,9 @@ def quiet_timing_gate(output):
                         else:
                             pending["quiet_since"] = None
                         waited = sample["at"] - pending["requested_at"]
+                        spent = sum(gate["waited_seconds"] for gate in gates if "waited_seconds" in gate)
                         quiet = pending["quiet_since"] is not None and sample["at"] - pending["quiet_since"] >= quiet_seconds
-                        if quiet or waited >= max_wait:
+                        if quiet or spent + waited >= max_wait:
                             pending.update(quiet=quiet, waited_seconds=round(waited, 1), answered_at=sample["at"])
                             write(directory / pending["answer"], {"version": 1, "case": pending["case"],
                                                                  "attempt": pending["attempt"], "quiet": quiet,
@@ -587,7 +604,8 @@ def quiet_timing_gate(output):
         write(directory / "serving.json", {"version": 1, "quiet_seconds": quiet_seconds,
                                            "max_wait_seconds": max_wait, "answer_margin_seconds": margin})
         print(f"Timing gate: each rendering measurement waits until no foreign compilers or busy containers "
-              f"have run for {quiet_seconds:.0f} s, or {max_wait:.0f} s at most; observations: {evidence}",
+              f"have run for {quiet_seconds:.0f} s; at most {max_wait:.0f} s of waiting in total; "
+              f"observations: {evidence}",
               flush=True)
         worker = threading.Thread(target=serve, name="acceptance-timing-gate", daemon=True)
         worker.start()
@@ -641,16 +659,20 @@ def timing_gate_wait(case, attempt):
                                   "container": socket.gethostname(), "at": time.time()}), encoding="utf-8")
     staged.replace(ready)
     print(f"Rendering scenario {case}, attempt {attempt}: waiting for the host to be quiet "
-          f"(at most {limits['max_wait_seconds']:.0f} s).", flush=True)
+          f"(at most {limits['max_wait_seconds']:.0f} s in total).", flush=True)
     answer = serving.with_name("go-" + name)
     deadline = time.monotonic() + float(limits["max_wait_seconds"]) + float(limits["answer_margin_seconds"])
-    while not answer.is_file():
+    while True:
+        try:
+            result = json.loads(answer.read_text(encoding="utf-8"))
+            break
+        except (OSError, ValueError):
+            pass
         if time.monotonic() >= deadline:
             print("The host gate did not answer; measuring anyway. The calibration still decides validity.",
                   flush=True)
             return {"case": case, "attempt": attempt, "answered": False}
         time.sleep(1)
-    result = json.loads(answer.read_text(encoding="utf-8"))
     print(f"Host gate: {'quiet after' if result['quiet'] else 'still busy at the wait limit,'} "
           f"{result['waited_seconds']:.0f} s; measuring.", flush=True)
     return {**result, "answered": True}
@@ -1532,7 +1554,7 @@ def native_guard_files():
         "e2e/local-acceptance/parallel_acceptance.py": "bac9a257cb0daac0bfe91920dd8f23552bfc98567ded9aa2fd6e340de704fd9a",
         "e2e/local-acceptance/policy_guard_acceptance.py": "242045ab62ef54ce11c1d5424e824ddfe94460569133e7c651795aa2e5427b29",
         "e2e/local-acceptance/power_acceptance.py": "47344bcd5a9d4910d091355629f19f3f8263ec40aa806740fba26354b7d1b945",
-        "e2e/local-acceptance/contention_acceptance.py": "32ad6ea5b6a57d69e8c3920febbe2261a124764dfe2973bda65de0fc1366cee3",
+        "e2e/local-acceptance/contention_acceptance.py": "210781a636baa4252b156e13bdd18426f74561f8ee5577745a7c9a82c5a002fe",
         "e2e/local-acceptance/profile_compat_acceptance.py": "97bbd63bcd0739daa689def0b48f41fb1aba466d40df109b45636df90b839408",
         "e2e/local-acceptance/publication_acceptance.py": "90fc1d40c278561b73d02dde102fa661ff093e355b44e7f6afb29b796d8fbb3c",
         "e2e/local-acceptance/release_acceptance.py": "be2826c6e67261e77ccaf7465f9f0e0930de19c84bd069d7ee001f9e7c798d38",

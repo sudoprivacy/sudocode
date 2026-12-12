@@ -49,3 +49,4 @@ jobs:
         with:
           name: scode-acp-${{ matrix.os }}-${{ github.sha }}
           path: sdk/typescript/artifacts/*
+          retention-days: 5

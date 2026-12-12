@@ -205,7 +205,8 @@ fn empty_shell_completes_before_a_held_sibling() {
         &env,
         &[
             bash("held", &fifo_read("held.fifo")),
-            bash("empty", &fifo_read("empty.fifo")),
+            // The released line is discarded, so the command produces no output.
+            bash("empty", &format!("{} > /dev/null", fifo_read("empty.fifo"))),
         ],
         "10",
     );
@@ -216,9 +217,11 @@ fn empty_shell_completes_before_a_held_sibling() {
         common::at_least(Duration::from_secs(15)),
         "both real shells running before releasing the empty one",
     );
-    // Both shells already exist, and this is the sole writer in the driver.
-    // Closing it without bytes supplies EOF with no stdout or stderr output.
-    drop(writer(&env, "empty.fifo", &sess));
+    // Release with a line rather than writer EOF. On macOS a FIFO reader can
+    // miss EOF: when the only writer opens and closes while the reader is
+    // still blocked in open(), the reader's read() then blocks until another
+    // writer arrives (seen on this test and with a native probe).
+    release(writer(&env, "empty.fifo", &sess), "");
     common::expect_screen(
         &sess,
         |screen| screen.contains("Running Bash") && !screen.contains("Running 2 tools"),

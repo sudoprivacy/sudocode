@@ -454,6 +454,230 @@ def stable_performance_power(output):
     return monitor_window()
 
 
+def timing_contention_sample(own_container):
+    """One observation of work that competes with a timing measurement.
+
+    Agents share this Mac, and their builds need not hold the acceptance
+    lease. Record busy compiler processes outside this run, other containers'
+    CPU and the load average; the quiet gate holds measurement until all
+    three are low.
+    """
+    import psutil
+
+    names = os.environ.get("SCODE_TIMING_GATE_COMPILERS")
+    compilers = (set(names.split(",")) if names else
+                 {"rustc", "cargo", "clang", "clang++", "cc", "c++", "ld", "ld64", "swift-frontend", "swiftc"})
+    own = {process.pid for process in psutil.Process().children(recursive=True)}
+
+    def compiler_cpu():
+        found = {}
+        for process in psutil.process_iter(["pid", "name", "cmdline", "cwd", "cpu_times", "create_time"]):
+            info = process.info
+            if info["pid"] in own or info["cpu_times"] is None:
+                continue
+            # Also match argv[0]: compilers run as `cc` or through a rustup
+            # proxy, and the OS truncates long process names.
+            launched = Path(info["cmdline"][0]).name if info["cmdline"] else None
+            matched = info["name"] if info["name"] in compilers else launched if launched in compilers else None
+            if matched:
+                found[(info["pid"], info["create_time"])] = (matched, info, info["cpu_times"].user + info["cpu_times"].system)
+        return found
+
+    # Count only compilers that use CPU: an idle `cargo run` that keeps a
+    # server up is no contention. The docker query doubles as the interval.
+    before, started = compiler_cpu(), time.monotonic()
+    containers, docker_error = [], None
+    if os.environ.get("SCODE_TIMING_GATE_DOCKER", "1") == "0":
+        time.sleep(1)
+    else:
+        try:
+            listing = subprocess.run(["docker", "stats", "--no-stream", "--format", "{{.ID}}\t{{.Name}}\t{{.CPUPerc}}"],
+                                     capture_output=True, text=True, timeout=20, check=True).stdout
+            for line in listing.splitlines():
+                identity, name, cpu = line.split("\t")
+                usage = float(cpu.rstrip("%"))
+                if usage >= 1 and not (own_container and identity.startswith(own_container[:12])):
+                    containers.append({"id": identity, "name": name, "cpu": usage})
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            docker_error = str(error)[:240]
+    window = max(time.monotonic() - started, 0.5)
+    contenders = []
+    for key, (matched, info, cpu) in compiler_cpu().items():
+        share = (cpu - before[key][2] if key in before else cpu) / window
+        if share >= 0.1:
+            contenders.append({"pid": info["pid"], "name": matched, "cpu": round(share * 100),
+                               "command": " ".join(info["cmdline"])[:240], "cwd": info["cwd"]})
+    load = os.getloadavg()[0]
+    limit = float(os.environ.get("SCODE_TIMING_GATE_LOAD_PER_CPU", "0.5")) * (os.cpu_count() or 1)
+    container_cpu = sum(row["cpu"] for row in containers)
+    return {"at": time.time(), "contenders": contenders, "containers": containers,
+            "container_cpu": container_cpu, "docker_error": docker_error, "load": load, "load_limit": limit,
+            "quiet": not contenders and container_cpu < 50 and load <= limit}
+
+
+def quiet_timing_gate(output):
+    """Hold each timing measurement until this host has been quiet for a while.
+
+    The rendering container writes `timing-gate/ready-*.json` before each
+    measurement and waits for the matching `go-*.json`. Building the measured
+    binaries is the run's own load, so the gate sits at the measurement
+    boundary, not around the whole profile. It answers after the host has
+    been quiet for a minute. Waiting stops after 45 minutes in total, so the
+    host lease is never held much longer; the calibration still decides
+    whether the measurement counts. Every observation is kept in
+    `host-contention.json`.
+    """
+    @contextmanager
+    def gate_window():
+        if platform.system() != "Darwin":
+            yield
+            return
+        import threading
+
+        directory = output / "timing-gate"
+        directory.mkdir(parents=True, exist_ok=True)
+        quiet_seconds = float(os.environ.get("SCODE_TIMING_GATE_QUIET_SECONDS", "60"))
+        max_wait = float(os.environ.get("SCODE_TIMING_GATE_MAX_WAIT_SECONDS", "2700"))
+        margin = float(os.environ.get("SCODE_TIMING_GATE_ANSWER_MARGIN_SECONDS", "300"))
+        evidence = output / "host-contention.json"
+        gates, errors = [], []
+        stopped = threading.Event()
+
+        def write(path, value):
+            staged = path.with_name(path.name + ".stage")
+            staged.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+            staged.replace(path)
+
+        def remember(phase, sample):
+            for row in sample["contenders"]:
+                seen = phase["processes"].setdefault(str(row["pid"]), {**row, "samples": 0})
+                seen["samples"] += 1
+            phase["max_container_cpu"] = max(phase["max_container_cpu"], sample["container_cpu"])
+            phase["max_load"] = max(phase["max_load"], sample["load"])
+
+        def serve():
+            pending, measured_at = None, 0
+            while not stopped.wait(1):
+                try:
+                    if pending is None:
+                        for ready in sorted(directory.glob("ready-*.json")):
+                            answer = directory / ("go-" + ready.name.removeprefix("ready-"))
+                            if not answer.exists():
+                                request = json.loads(ready.read_text(encoding="utf-8"))
+                                pending = {"case": request["case"], "attempt": request["attempt"],
+                                           "container": request.get("container"), "answer": answer.name,
+                                           "requested_at": time.time(), "quiet_since": None,
+                                           "while_waiting": {"processes": {}, "max_container_cpu": 0, "max_load": 0},
+                                           "while_measuring": {"processes": {}, "max_container_cpu": 0, "max_load": 0}}
+                                gates.append(pending)
+                                break
+                    current = pending or (gates[-1] if gates else None)
+                    # Nothing to watch before the first measurement; while measuring,
+                    # sample lightly so the probe itself adds little load.
+                    if current is None or (pending is None and time.time() - measured_at < 10):
+                        continue
+                    sample = timing_contention_sample(current["container"])
+                    if pending is not None:
+                        remember(pending["while_waiting"], sample)
+                        if sample["quiet"]:
+                            pending["quiet_since"] = pending["quiet_since"] or sample["at"]
+                        else:
+                            pending["quiet_since"] = None
+                        waited = sample["at"] - pending["requested_at"]
+                        spent = sum(gate["waited_seconds"] for gate in gates if "waited_seconds" in gate)
+                        quiet = pending["quiet_since"] is not None and sample["at"] - pending["quiet_since"] >= quiet_seconds
+                        if quiet or spent + waited >= max_wait:
+                            pending.update(quiet=quiet, waited_seconds=round(waited, 1), answered_at=sample["at"])
+                            write(directory / pending["answer"], {"version": 1, "case": pending["case"],
+                                                                 "attempt": pending["attempt"], "quiet": quiet,
+                                                                 "waited_seconds": round(waited, 1),
+                                                                 "contenders": list(pending["while_waiting"]["processes"].values())[:20]})
+                            pending = None
+                    else:
+                        measured_at = sample["at"]
+                        remember(current["while_measuring"], sample)
+                except Exception as error:
+                    errors.append(f"{type(error).__name__}: {error}"[:240])
+                write(evidence, {"kind": "native-timing-contention", "quiet_seconds": quiet_seconds,
+                                 "max_wait_seconds": max_wait, "gates": gates, "errors": errors[-20:]})
+
+        write(directory / "serving.json", {"version": 1, "quiet_seconds": quiet_seconds,
+                                           "max_wait_seconds": max_wait, "answer_margin_seconds": margin})
+        print(f"Timing gate: each rendering measurement waits until no foreign compilers or busy containers "
+              f"have run for {quiet_seconds:.0f} s; at most {max_wait:.0f} s of waiting in total; "
+              f"observations: {evidence}",
+              flush=True)
+        worker = threading.Thread(target=serve, name="acceptance-timing-gate", daemon=True)
+        worker.start()
+        try:
+            yield
+        except BaseException:
+            # Name what competed with the noisy measurements, then preserve the
+            # original failure unchanged.
+            stopped.set()
+            worker.join()
+            try:
+                report = json.loads((container_profile_output(output, "rendering") / "measurements/report.json")
+                                    .read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                report = {}
+            if report.get("status") == "noisy":
+                seen = {}
+                for gate in gates:
+                    for phase in (gate["while_waiting"], gate["while_measuring"]):
+                        seen.update(phase["processes"])
+                print("TIMING_CONTENTION=" + json.dumps({
+                    "contenders": list(seen.values())[:20],
+                    "max_container_cpu": max([gate["while_measuring"]["max_container_cpu"] for gate in gates] or [0]),
+                    "max_load": max([gate["while_measuring"]["max_load"] for gate in gates] or [0]),
+                    "evidence": str(evidence)}), flush=True)
+                print("Rendering stayed noisy after its retries. The processes above competed with the "
+                      "measurements; ask their owners to pause or use the host acceptance lease, then rerun.",
+                      flush=True)
+            raise
+        finally:
+            stopped.set()
+            worker.join()
+    return gate_window()
+
+
+def timing_gate_wait(case, attempt):
+    """Inside the rendering container: ask the host gate to hold this
+    measurement until the host is quiet. Returns the host's answer, or None
+    when no host gate serves this run (Linux and Windows hosts)."""
+    configured = os.environ.get("SCODE_TIMING_GATE_DIR")
+    serving = Path(configured) / "serving.json" if configured else None
+    if serving is None or not serving.is_file():
+        return None
+    import socket
+
+    limits = json.loads(serving.read_text(encoding="utf-8"))
+    name = f"{case}-{attempt}.json"
+    ready = serving.with_name("ready-" + name)
+    staged = serving.with_name("ready-" + name + ".stage")
+    staged.write_text(json.dumps({"version": 1, "case": case, "attempt": attempt,
+                                  "container": socket.gethostname(), "at": time.time()}), encoding="utf-8")
+    staged.replace(ready)
+    print(f"Rendering scenario {case}, attempt {attempt}: waiting for the host to be quiet "
+          f"(at most {limits['max_wait_seconds']:.0f} s in total).", flush=True)
+    answer = serving.with_name("go-" + name)
+    deadline = time.monotonic() + float(limits["max_wait_seconds"]) + float(limits["answer_margin_seconds"])
+    while True:
+        try:
+            result = json.loads(answer.read_text(encoding="utf-8"))
+            break
+        except (OSError, ValueError):
+            pass
+        if time.monotonic() >= deadline:
+            print("The host gate did not answer; measuring anyway. The calibration still decides validity.",
+                  flush=True)
+            return {"case": case, "attempt": attempt, "answered": False}
+        time.sleep(1)
+    print(f"Host gate: {'quiet after' if result['quiet'] else 'still busy at the wait limit,'} "
+          f"{result['waited_seconds']:.0f} s; measuring.", flush=True)
+    return {**result, "answered": True}
+
+
 NATIVE_RUST_PTY_CHECKS = {"native-workspace", "native-resize", "native-release", "native-services"}
 
 
@@ -1236,7 +1460,7 @@ def run(name, root, output, base, execute):
             except AttributeError:
                 policy_ref = candidate_ref = None
             if name == "rendering":
-                with stable_performance_power(output):
+                with stable_performance_power(output), quiet_timing_gate(output):
                     container(name, root, output, base, command, execute,
                               policy_ref=policy_ref, candidate_ref=candidate_ref)
             else:
@@ -1301,7 +1525,7 @@ def native_guard_files():
         ".github/local-acceptance/cross_platform.py": "0293d33054ba9a251e151a626a4c5dff18b7380201ad1da01ba8dfd1056deb4e",
         ".github/local-acceptance/hosted_profiles.py": "4925d35d94a4340595fd00f69d16eddcc8d36cfcb199094d72dfdbbedab79635",
         ".github/local-acceptance/gate.py": "c317cb695603613a6af3b896a9de9dc697976586e73ee27e8d940d297cad2eb4",
-        ".github/local-acceptance/native_guard.py": "ac7016f16686a2c8b50353c30f3d2914d7e3e5efbdf0588a40d0c274c280878c",
+        ".github/local-acceptance/native_guard.py": "a84f9d7913496c8f30c1fb74f13ed8d034cfa029b67209818ab27762271ea0b7",
         "e2e/local-acceptance/parallel_guards_acceptance.py": "82d58151cae51702e0602852233c730acf6dfa87adcddd8f8fb2da47085afbb6",
         ".github/local-acceptance/parallel_guard.py": "c13f6bcd37333d6f09fe7076530764b5aa668e2ef95bc26fb26fd5adab32c1b2",
         ".github/local-acceptance/nextest_guard.py": "27a0b28c7e09a465f068d1e816fc5cbb5c9f8c9f915dd9065053cf64bdc72c61",
@@ -1322,7 +1546,7 @@ def native_guard_files():
         "e2e/local-acceptance/examples_acceptance.py": "0c681b8cde0f60c773cfb0eee82f6b0262dd3f7f79d437591cca0daaaae7f581",
         "e2e/local-acceptance/fixture_environment.py": "8b6985281d33187318caa091aea0947f8f6b45ac1c66de65f85f7893a8a444a1",
         "e2e/local-acceptance/grouped_targets_acceptance.py": "d28aee206a7538b334ff1143916cf44a1c512f8d7118cfcd9f0c40e55425a385",
-        "e2e/local-acceptance/host_lease_acceptance.py": "8b0ac7c41262bd7e74ea68f690073ccfbcf341529525a78b316f865d27b90b3e",
+        "e2e/local-acceptance/host_lease_acceptance.py": "9787bb48883c981aae285970803e44b6997df41ce46215772ab50fab1e99276b",
         "e2e/local-acceptance/inherited_lease_acceptance.py": "cd984f8945d635f0ca7d70f6e0435f84bfb919ab466dc5fc24ca70d98e2d8857",
         "e2e/local-acceptance/native.py": "cbc0c624b225a7ccd35139f677b337081f8c770747945b2133a32d036fcad552",
         "e2e/local-acceptance/native_cache_acceptance.py": "b71091dec05e5a44e372037e0fd73a1a75244c914c0c4d67024694165a268042",
@@ -1330,6 +1554,7 @@ def native_guard_files():
         "e2e/local-acceptance/parallel_acceptance.py": "bac9a257cb0daac0bfe91920dd8f23552bfc98567ded9aa2fd6e340de704fd9a",
         "e2e/local-acceptance/policy_guard_acceptance.py": "242045ab62ef54ce11c1d5424e824ddfe94460569133e7c651795aa2e5427b29",
         "e2e/local-acceptance/power_acceptance.py": "47344bcd5a9d4910d091355629f19f3f8263ec40aa806740fba26354b7d1b945",
+        "e2e/local-acceptance/contention_acceptance.py": "210781a636baa4252b156e13bdd18426f74561f8ee5577745a7c9a82c5a002fe",
         "e2e/local-acceptance/profile_compat_acceptance.py": "97bbd63bcd0739daa689def0b48f41fb1aba466d40df109b45636df90b839408",
         "e2e/local-acceptance/publication_acceptance.py": "90fc1d40c278561b73d02dde102fa661ff093e355b44e7f6afb29b796d8fbb3c",
         "e2e/local-acceptance/release_acceptance.py": "be2826c6e67261e77ccaf7465f9f0e0930de19c84bd069d7ee001f9e7c798d38",
@@ -1871,7 +2096,7 @@ def container(name, root, output, base, command, execute, policy_ref, candidate_
     scratch = []
     if name == "rendering":
         scratch = ["--tmpfs", "/benchmark-tmp:rw,nosuid,nodev,exec,size=512m",
-                   "--env", "TMPDIR=/benchmark-tmp"]
+                   "--env", "TMPDIR=/benchmark-tmp", "--env", "SCODE_TIMING_GATE_DIR=/evidence/timing-gate"]
         print("RENDERING_FIXTURE_STORAGE: throwaway sessions use a private 512 MiB tmpfs; "
               "reports, binaries and build caches retain their existing storage. "
               "This isolates render measurements from host disk flushes and does not qualify "
@@ -2118,10 +2343,41 @@ def rendering_cases(terminal, arguments, output, command, plan):
               f"Paired rounds: {policy.get('case_rounds', {}).get(case, policy['rounds'])}; no unjudged warm-ups. "
               f"Complete paired result: {output / case / 'report.json'}. "
               "A failed scenario stops this matrix and releases the benchmark lease.", flush=True)
-        succeeded = False
+        # A noisy result comes from the base-versus-base calibration alone, so
+        # it says nothing about the candidate: measure again once the host is
+        # quiet, keeping each noisy attempt. Failed and invalid results still
+        # stop at once.
+        attempts = 3
+        for attempt in range(1, attempts + 1):
+            gate = timing_gate_wait(case, attempt)
+            if gate is not None:
+                report.setdefault("timing_gates", []).append(gate)
+                save()
+            succeeded, failure = False, None
+            try:
+                command(*arguments, "--output", str(output / case), "--policy", str(selected_path),
+                        "--profile", profile)
+                succeeded = True
+            except Exception as error:
+                failure = error
+            try:
+                noisy = json.loads((output / case / "report.json").read_text(encoding="utf-8"))["status"] == "noisy"
+            except (OSError, ValueError, KeyError, TypeError):
+                noisy = False
+            if succeeded or not noisy or attempt == attempts:
+                break
+            aside = output / f"{case}.noisy-{attempt}"
+            (output / case).rename(aside)
+            report.setdefault("noisy_attempts", []).append({
+                "case": case, "attempt": attempt, "path": aside.name,
+                "failures": json.loads((aside / "report.json").read_text(encoding="utf-8")).get("failures", [])})
+            save()
+            print(f"Rendering scenario {case}, attempt {attempt}, was noisy: its base-versus-base calibration "
+                  f"varied too much to judge the candidate. Measuring again ({attempt + 1}/{attempts}); "
+                  f"the noisy attempt is kept in {aside}.", flush=True)
         try:
-            command(*arguments, "--output", str(output / case), "--policy", str(selected_path), "--profile", profile)
-            succeeded = True
+            if failure is not None:
+                raise failure
         finally:
             child_path = output / case / "report.json"
             try:

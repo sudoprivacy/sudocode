@@ -20,6 +20,8 @@ use std::fmt::Write as _;
 
 const COMPACT: &str = "Create a concise checkpoint";
 const RESPONSE_LOG_ONLY: &str = "RESPONSE_LOG_ONLY_MUST_STAY_OUT_OF_CONTEXT";
+const TWO_TEXT_BLOCKS_PROMPT: &str = "Send the two adjacent text blocks.";
+const SECOND_TEXT_BLOCK: &str = " Follow-up text in a separate block.";
 const WAIT: Duration = Duration::from_secs(30);
 const DIAGNOSTIC_SSE: usize = 1;
 const DIAGNOSTIC_JSON: usize = 2;
@@ -312,6 +314,26 @@ impl CaptureState {
         }
         if shape == DIAGNOSTIC_SSE {
             events[0].1["message"]["diagnostics"] = diagnostics;
+        }
+        if number == 1
+            && request["messages"]
+                .as_array()
+                .and_then(|messages| messages.last())
+                .is_some_and(|message| {
+                    message["content"]
+                        .to_string()
+                        .contains(TWO_TEXT_BLOCKS_PROMPT)
+                })
+        {
+            let index = block_index + 1;
+            events.splice(
+                4..4,
+                [
+                    ("content_block_start", json!({"type":"content_block_start","index":index,"content_block":{"type":"text","text":""}})),
+                    ("content_block_delta", json!({"type":"content_block_delta","index":index,"delta":{"type":"text_delta","text":SECOND_TEXT_BLOCK}})),
+                    ("content_block_stop", json!({"type":"content_block_stop","index":index})),
+                ],
+            );
         }
         if block_index > 0 {
             events.splice(1..1, thinking_stream_events(number));
@@ -1733,6 +1755,50 @@ fn cache_diagnostics_survive_resume_without_crossing_session_boundaries() {
 
 fn turn(cli: &mut PtySession, text: &str) {
     common::run_turn(cli, text, WAIT, text);
+}
+
+#[test]
+fn adjacent_streamed_text_blocks_survive_followups_and_restart() {
+    let env = TestEnv::new_mock("streamed-text-block-prefix");
+    let capture = Capture::new();
+    capture.thinking_blocks.store(true, Ordering::Relaxed);
+    let path = fixture(&env, &capture);
+    let mut cli = spawn(&env, &path);
+    turn(&mut cli, TWO_TEXT_BLOCKS_PROMPT);
+    turn(&mut cli, "Continue the same conversation.");
+    exit(&mut cli);
+
+    let mut resumed = spawn(&env, &path);
+    turn(
+        &mut resumed,
+        "Continue the same conversation after restart.",
+    );
+    exit(&mut resumed);
+
+    let requests = capture.bodies();
+    assert_eq!(requests.len(), 3);
+    for request in &requests[1..] {
+        let assistant = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| {
+                message["role"] == "assistant"
+                    && message["content"].to_string().contains("PREFIX_REPLY_1")
+            })
+            .expect("the original streamed reply is in the outgoing history");
+        let content = assistant["content"].as_array().unwrap();
+        let text: Vec<_> = content
+            .iter()
+            .filter(|block| block["type"] == "text")
+            .map(|block| block["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(text, ["PREFIX_REPLY_1", SECOND_TEXT_BLOCK]);
+        assert!(content.iter().any(|block| block["type"] == "thinking"
+            && block["signature"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())));
+    }
 }
 
 fn cache_rows(directory: &std::path::Path) -> Vec<Value> {

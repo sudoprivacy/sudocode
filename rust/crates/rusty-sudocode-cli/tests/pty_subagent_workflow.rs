@@ -118,12 +118,43 @@ fn parallel_agents_preserve_active_staging_and_publish_results() {
             .unwrap()
             .contains(&evidence));
     }
+    let requests: Vec<Value> = env
+        .captured_message_bodies()
+        .iter()
+        .map(|body| serde_json::from_str(body).unwrap())
+        .collect();
+    assert_distinct_agent_conversations(&requests, batch.len());
     let mut starts = BTreeSet::new();
     let mut results = BTreeMap::new();
+    for request in &requests {
+        for block in wire_requests::request_tool_blocks(request) {
+            if block["type"] == "tool_use"
+                && tools::canonicalize_tool_name(block["name"].as_str().unwrap()) == "agent_spawn"
+            {
+                starts.insert(block["id"].as_str().unwrap().to_owned());
+            }
+            if block["type"] == "tool_result" {
+                results.insert(block["tool_use_id"].as_str().unwrap().to_owned(), block);
+            }
+        }
+    }
+    assert_eq!(
+        starts.len(),
+        3,
+        "no failed spawn may cause a fourth attempt"
+    );
+    for id in starts {
+        let result = results.get(&id).expect("each child returned to the parent");
+        assert_ne!(result["is_error"], true, "{result}");
+        let output: Value = serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+        assert_eq!(output["status"], "completed");
+    }
+}
+
+fn assert_distinct_agent_conversations(requests: &[Value], expected_children: usize) {
     let mut parent_sessions = BTreeSet::new();
     let mut child_sessions = BTreeMap::<usize, BTreeSet<String>>::new();
-    for body in env.captured_message_bodies() {
-        let request: Value = serde_json::from_str(&body).unwrap();
+    for request in requests {
         let messages = request["messages"].as_array().unwrap();
         let first = messages
             .iter()
@@ -136,7 +167,7 @@ fn parallel_agents_preserve_active_staging_and_publish_results() {
         if content.contains("TOOL_BATCH:") {
             parent_sessions.insert(session.to_owned());
         } else if content.contains("PARITY_SCENARIO:subagent_workflow_child") {
-            let index = (0..batch.len())
+            let index = (0..expected_children)
                 .find(|index| content.contains(&format!("Child fixture {index}.")))
                 .expect("the mock request identifies the isolated child");
             child_sessions
@@ -144,34 +175,21 @@ fn parallel_agents_preserve_active_staging_and_publish_results() {
                 .or_default()
                 .insert(session.to_owned());
         }
-        for block in wire_requests::request_tool_blocks(&request) {
-            if block["type"] == "tool_use"
-                && tools::canonicalize_tool_name(block["name"].as_str().unwrap()) == "agent_spawn"
-            {
-                starts.insert(block["id"].as_str().unwrap().to_owned());
-            }
-            if block["type"] == "tool_result" {
-                results.insert(block["tool_use_id"].as_str().unwrap().to_owned(), block);
-            }
-        }
     }
     assert_eq!(parent_sessions.len(), 1, "the parent keeps the same ID");
-    assert_eq!(child_sessions.len(), 3, "all children sent requests");
+    assert_eq!(
+        child_sessions.len(),
+        expected_children,
+        "all children sent requests"
+    );
     assert!(child_sessions.values().all(|sessions| sessions.len() == 1));
     let sessions: BTreeSet<_> = child_sessions.into_values().flatten().collect();
-    assert_eq!(sessions.len(), 3, "siblings have independent checkpoints");
-    assert!(sessions.is_disjoint(&parent_sessions));
     assert_eq!(
-        starts.len(),
-        3,
-        "no failed spawn may cause a fourth attempt"
+        sessions.len(),
+        expected_children,
+        "siblings have independent checkpoints"
     );
-    for id in starts {
-        let result = results.get(&id).expect("each child returned to the parent");
-        assert_ne!(result["is_error"], true, "{result}");
-        let output: Value = serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
-        assert_eq!(output["status"], "completed");
-    }
+    assert!(sessions.is_disjoint(&parent_sessions));
 }
 
 #[test]

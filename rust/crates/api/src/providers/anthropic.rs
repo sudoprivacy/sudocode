@@ -383,6 +383,11 @@ impl AnthropicClient {
         &self.base_url
     }
 
+    pub(crate) fn supports_sudorouter_affinity(&self) -> bool {
+        reqwest::Url::parse(self.base_url())
+            .is_ok_and(|url| url.scheme() == "https" && is_sudorouter(&url))
+    }
+
     #[must_use]
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         // OAuth subscription tokens must always use the direct Anthropic API.
@@ -1877,10 +1882,7 @@ fn add_sudorouter_headers(
     let Ok(url) = reqwest::Url::parse(url) else {
         return;
     };
-    if !url
-        .host_str()
-        .is_some_and(|host| host == "sudorouter.ai" || host.ends_with(".sudorouter.ai"))
-    {
+    if !is_sudorouter(&url) {
         return;
     }
     if request.stream && request.messages.len() > 1 {
@@ -1894,6 +1896,11 @@ fn add_sudorouter_headers(
     {
         headers.push(("x-sudorouter-session-affinity".into(), affinity));
     }
+}
+
+fn is_sudorouter(url: &reqwest::Url) -> bool {
+    url.host_str()
+        .is_some_and(|host| host == "sudorouter.ai" || host.ends_with(".sudorouter.ai"))
 }
 
 /// Attach the model conversation ID if the caller did not provide metadata.

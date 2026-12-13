@@ -12,7 +12,7 @@ from loopback_http import LoopbackHTTPServer
 
 
 def main():
-    certificate, key, backend_url, ready_path = sys.argv[1:]
+    certificate, key, backend_url, ready_path, *tunnel = sys.argv[1:]
     backend = urlsplit(backend_url)
     assert backend.scheme == "http" and backend.hostname == "127.0.0.1"
 
@@ -42,10 +42,31 @@ def main():
         def log_message(self, _format, *_args):
             pass
 
-    server = LoopbackHTTPServer(("127.0.0.1", 0), Gateway)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(certificate, key)
-    server.socket = context.wrap_socket(server.socket, server_side=True)
+
+    class ConnectGateway(Gateway):
+        def do_CONNECT(self):
+            if self.path != tunnel[0]:
+                self.send_error(403)
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.flush()
+            self.close_connection = True
+            with context.wrap_socket(self.connection, server_side=True) as connection:
+                Gateway(connection, self.client_address, self.server)
+
+        def reject_direct_request(self):
+            self.send_error(405)
+
+        do_GET = reject_direct_request
+        do_POST = reject_direct_request
+
+    assert len(tunnel) <= 1
+    server = LoopbackHTTPServer(("127.0.0.1", 0), ConnectGateway if tunnel else Gateway)
+    if not tunnel:
+        server.socket = context.wrap_socket(server.socket, server_side=True)
     # Publish only after binding and configuring TLS; no fixed port or startup sleep.
     Path(ready_path).write_text(json.dumps({"port": server.server_port}), encoding="utf-8")
     server.serve_forever()

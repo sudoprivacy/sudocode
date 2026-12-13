@@ -113,7 +113,7 @@ fn questions_command_uses_help_completion_and_explicit_cancellation() {
 fn pending_multi_select_restores_choices_and_delivers_each_value() {
     let env = TestEnv::new_mock("interaction-multi-select");
     let fields = json!([
-        {"id":"scope", "kind":"multi_select", "prompt":"Choose scopes", "options":[
+        {"id":"scope", "kind":"multi_select", "prompt":"Choose scopes", "allow_custom_input":false, "options":[
             {"value":"cli", "label":"Terminal"}, {"value":"web", "label":"Dashboard"}
         ]},
         {"id":"when", "kind":"single_select", "prompt":"Choose timing", "options":[
@@ -146,10 +146,14 @@ fn pending_multi_select_restores_choices_and_delivers_each_value() {
     expect_field(&terminal, "Choose scopes");
     terminal.send("12").unwrap();
     expect_field(&terminal, "(2 chosen)");
+    terminal.send("\x1b[B").unwrap();
+    expect_field(&terminal, "> [Submit] (2 chosen)");
     terminal.send("\r").unwrap();
     expect_field(&terminal, "Choose timing");
     terminal.send("\x1b[D").unwrap();
     expect_field(&terminal, "(2 chosen)");
+    terminal.send("\x1b[B\x1b[B").unwrap();
+    expect_field(&terminal, "> [Submit] (2 chosen)");
     terminal.send("\r").unwrap();
     expect_field(&terminal, "Choose timing");
     let turn = common::turn_status_marker(&terminal);

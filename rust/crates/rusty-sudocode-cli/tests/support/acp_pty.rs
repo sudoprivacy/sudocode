@@ -128,8 +128,7 @@ impl Host {
 
     fn read_response(&mut self) {
         let response = self
-            .terminal
-            .expect(r#"\{"jsonrpc":"2.0","(?:result|error)":[^\r\n]*,"id":[0-9]+\}"#)
+            .expect_line(r#"\{"jsonrpc":"2.0","(?:result|error)":[^\r\n]*,"id":[0-9]+\}"#)
             .unwrap_or_else(|error| {
                 panic!(
                     "ACP reply: {error}; {}",
@@ -137,7 +136,6 @@ impl Host {
                 )
             });
         self.last_read.clone_from(&response);
-        self.retain_messages(&response);
         assert!(
             !self.responses.is_empty(),
             "response line missing: {response}"
@@ -147,6 +145,14 @@ impl Host {
     pub(crate) fn input(&mut self, mut action: Value) -> Value {
         action["sessionId"] = json!(self.session);
         self.request(METHOD, &action)
+    }
+
+    /// Consume through the line break so a partial JSON object cannot match.
+    /// Keep every request and reply read on the way for its waiting caller.
+    pub(crate) fn expect_line(&mut self, pattern: &str) -> pty_expect::Result<String> {
+        let text = self.terminal.expect(&format!(r"{pattern}[^\r\n]*\r?\n"))?;
+        self.retain_messages(&text);
+        Ok(text)
     }
 
     fn retain_messages(&mut self, text: &str) {
@@ -174,12 +180,10 @@ impl Host {
             return self.incoming.remove(index);
         }
         let message = self
-            .terminal
-            .expect(&format!(
+            .expect_line(&format!(
                 r#"\{{"jsonrpc":"2.0","method":"{method}",[^\r\n]*\}}"#
             ))
             .unwrap();
-        self.retain_messages(&message);
         let index = self
             .incoming
             .iter()

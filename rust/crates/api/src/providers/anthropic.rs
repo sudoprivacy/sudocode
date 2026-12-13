@@ -3102,7 +3102,7 @@ mod tests {
         ] {
             headers.clear();
             super::add_sudorouter_headers(&mut headers, url, &request, injected);
-            assert!(headers.is_empty());
+            assert_eq!(headers, [] as [(String, String); 0]);
         }
     }
 
@@ -3160,6 +3160,6 @@ mod tests {
             &explicit,
             injected,
         );
-        assert!(headers.is_empty());
+        assert_eq!(headers, [] as [(String, String); 0]);
     }
 }

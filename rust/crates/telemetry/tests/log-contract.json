@@ -10,6 +10,7 @@
       "timestamp_ms": 100,
       "attributes": {
         "request_id": "overridden",
+        "initial_request_id": "original",
         "custom": 3
       }
     },
@@ -20,6 +21,7 @@
       "event": "request_started",
       "attributes": {
         "request_id": "request",
+        "initial_request_id": "original",
         "custom": 3,
         "attempt": 2,
         "method": "POST",

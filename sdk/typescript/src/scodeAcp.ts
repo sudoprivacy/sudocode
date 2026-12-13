@@ -119,6 +119,8 @@ export interface ScodeAcpConfig {
   onPeerMessage?: (message: ScodePeerMessage) => void | Promise<void>;
   /** v2 requires durable acceptance before resolving onPeerMessage. */
   peerInputVersion?: 2 | 3;
+  /** Restrict v3 offers and unread notifications to these senders. An empty list admits none. */
+  peerInputPeers?: readonly string[];
   /** Opt in to mailbox offers. v3 reports only unread counts; the client must
    * obtain text and forward model acknowledgements with peer_offer. */
   onPeerUnread?: (event: ScodePeerUnread) => void | Promise<void>;
@@ -137,6 +139,15 @@ export interface ScodeConnection {
   notify(method: string, params?: unknown): Promise<void>;
   /** Explicitly close this connection's owned CLI, not another agent or the Nexus node. */
   close(): Promise<void>;
+}
+
+/** Build reported by the current receiver during ACP initialize. */
+export function connectedScodeBuild(connection?: ScodeConnection): {version: string; gitSha?: string} | undefined {
+  const info = connection?.initialized.agentInfo;
+  if (!connection || connection.closed || info?.name !== 'scode' || !info.version) return undefined;
+  const meta = info._meta?.sudocode;
+  const sha = meta && typeof meta === 'object' && 'gitSha' in meta ? meta.gitSha : undefined;
+  return {version: info.version, ...(typeof sha === 'string' && /^[0-9a-f]{4,64}$/.test(sha) ? {gitSha: sha} : {})};
 }
 
 /** Never start a replacement while the previous owned child may still exist. */
@@ -217,6 +228,12 @@ export async function connectScode(
     throw new Error('peerInput v3 requires onPeerUnread without onPeerMessage; v2 requires onPeerMessage');
   }
   const peerOwned = !!(config.onPeerMessage || config.onPeerUnread);
+  const peers = config.peerInputPeers;
+  if (peers !== undefined && (config.peerInputVersion !== 3 || !Array.isArray(peers)
+      || peers.some(name => typeof name !== 'string' || !name || name.includes('\0')))) {
+    throw new Error('peerInputPeers requires v3 and a list of nonempty peer names');
+  }
+  const requestedPeers = peers === undefined ? undefined : [...new Set(peers)].sort();
   const startupMs = duration(config.startupTimeoutMs, 30000);
   const closeMs = duration(config.closeTimeoutMs, 3000);
   const closePhaseMs = Math.max(1, Math.floor(closeMs / 3));
@@ -233,7 +250,7 @@ export async function connectScode(
   const child = spawn(config.scodeArgv[0], config.scodeArgv.slice(1), {
     cwd: config.workspace, env, stdio: ['pipe','pipe','pipe'], windowsHide: true, shell: false,
   });
-  let sessionId = config.acpSessionId ?? '';
+  let sessionId = '';
   let receiveHealth: ScodeReceiveHealth = {inputOwner:peerOwned?'client':'session',state:'unknown'};
   const closing = new AbortController();
   let stopped = false;
@@ -383,17 +400,24 @@ export async function connectScode(
     const initialized = await timeout(request<acp.InitializeResponse>(acp.methods.agent.initialize, {
       protocolVersion: 1,
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false,
-        ...(peerOwned ? { _meta: { sudocode: { peerInput: { version: config.peerInputVersion ?? 2 } } } } : {}) },
+        ...(peerOwned ? { _meta: { sudocode: { peerInput: { version: config.peerInputVersion ?? 2,
+          ...(requestedPeers === undefined ? {} : {peers: requestedPeers}) } } } } : {}) },
     }), startupMs, 'ACP initialize');
-    const peerInput = (initialized._meta?.sudocode as { peerInput?: { version?: number } } | undefined)?.peerInput;
+    const peerInput = (initialized._meta?.sudocode as { peerInput?: { version?: number; peers?: unknown } } | undefined)?.peerInput;
     if (peerOwned && !(typeof peerInput?.version === 'number'
         && (config.peerInputVersion === 3 ? peerInput.version === 3 : peerInput.version >= (config.peerInputVersion ?? 2)))) {
       throw new Error('This scode does not support client-owned peer input; refusing a connection whose peers would be answered twice');
+    }
+    if (requestedPeers !== undefined && (!Array.isArray(peerInput?.peers)
+        || peerInput.peers.length !== requestedPeers.length
+        || [...peerInput.peers].sort().some((name, i) => name !== requestedPeers[i]))) {
+      throw new Error('scode did not confirm the requested peer allowlist');
     }
     if (config.acpSessionId) {
       if (!initialized.agentCapabilities?.loadSession) {
         throw new Error('Agent cannot load the supplied native session; refusing fresh-session fallback');
       }
+      sessionId = config.acpSessionId;
       await timeout(request(acp.methods.agent.session.load, { sessionId, cwd: config.workspace, mcpServers: [] }), startupMs, 'ACP session/load');
     } else {
       const created = await timeout(request<acp.NewSessionResponse>(acp.methods.agent.session.new, {

@@ -241,6 +241,9 @@ pub enum TelemetryEvent {
         #[serde(default, skip_serializing_if = "Map::is_empty")]
         attributes: Map<String, Value>,
     },
+    /// The model transport captures the body on the first HTTP attempt.
+    /// A replay with a new wire ID links to this record through
+    /// `request_started.attributes.initial_request_id` in the same session.
     HttpRequestDebug {
         session_id: String,
         /// Unique request ID for tracking and reconciliation with LLM providers.
@@ -581,6 +584,45 @@ pub struct UsageCost<'a> {
     pub currency: Option<&'a str>,
 }
 
+/// Env switch that puts full request bodies in the log.
+pub const LOG_BODIES_ENV: &str = "SCODE_LOG_BODIES";
+
+/// Whether `request_debug` carries the full request body.
+///
+/// A request body is the whole conversation, so it grows with every turn: on a
+/// long session each one was about 1 MB and made up 98% of `scode.log`, which
+/// then rotated every couple of minutes and lost the evidence it was kept for.
+/// The metadata events stay; the body is opt-in for whoever is capturing.
+#[must_use]
+pub fn log_request_bodies() -> bool {
+    bodies_enabled(std::env::var(LOG_BODIES_ENV).ok().as_deref())
+}
+
+fn bodies_enabled(value: Option<&str>) -> bool {
+    value.is_some_and(|value| !matches!(value.trim(), "" | "0" | "false" | "off"))
+}
+
+/// What is left of a request body when bodies are not logged: its shape, so a
+/// reader can still tell a long conversation from a short one.
+fn omitted_request_body(body: &Value) -> Value {
+    let mut summary = Map::new();
+    summary.insert(
+        "omitted".into(),
+        Value::String(format!("set {LOG_BODIES_ENV}=1 to log request bodies")),
+    );
+    for key in ["model", "stream", "max_tokens"] {
+        if let Some(value) = body.get(key) {
+            summary.insert(key.into(), value.clone());
+        }
+    }
+    for key in ["messages", "input", "tools"] {
+        if let Some(items) = body.get(key).and_then(Value::as_array) {
+            summary.insert(format!("{key}_count"), items.len().into());
+        }
+    }
+    Value::Object(summary)
+}
+
 #[derive(Clone)]
 pub struct SessionTracer {
     session_id: String,
@@ -758,7 +800,11 @@ impl SessionTracer {
             url: url.into(),
             method: method.into(),
             headers,
-            body,
+            body: if log_request_bodies() {
+                body
+            } else {
+                omitted_request_body(&body)
+            },
         });
     }
 
@@ -1169,5 +1215,38 @@ mod tests {
         assert_eq!(parsed["event"], "request_started");
         assert_eq!(parsed["component"], "scode");
         assert_eq!(parsed["attributes"]["request_id"], "req_test-123");
+    }
+
+    #[test]
+    fn request_bodies_are_logged_only_when_opted_in() {
+        assert!(!super::bodies_enabled(None));
+        for off in ["", "0", "false", "off"] {
+            assert!(!super::bodies_enabled(Some(off)), "{off:?}");
+        }
+        assert!(super::bodies_enabled(Some("1")));
+        assert!(super::bodies_enabled(Some("true")));
+    }
+
+    #[test]
+    fn an_omitted_request_body_keeps_its_shape() {
+        let body = serde_json::json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 64000,
+            "stream": true,
+            "system": "a very long system prompt",
+            "messages": [{"role": "user"}, {"role": "assistant"}, {"role": "user"}],
+            "tools": [{"name": "bash"}],
+        });
+        let summary = super::omitted_request_body(&body);
+        assert_eq!(summary["model"], "claude-opus-5-5");
+        assert_eq!(summary["max_tokens"], 64000);
+        assert_eq!(summary["messages_count"], 3);
+        assert_eq!(summary["tools_count"], 1);
+        assert!(summary.get("system").is_none());
+        assert!(summary.get("messages").is_none());
+        assert!(summary["omitted"]
+            .as_str()
+            .unwrap()
+            .contains("SCODE_LOG_BODIES=1"));
     }
 }

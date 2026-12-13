@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -18,6 +19,7 @@ CLI_BINARY = "scode"
 class Fixture:
     def __init__(self, root: Path, source: Path, env: dict[str, str]):
         self.root, self.env = root, env.copy()
+        self.target = root / "target"
         self.package = root / "nested" / "cli"
         self.step = 0
         if not self.package.exists():
@@ -65,10 +67,10 @@ class Fixture:
         self.git("commit", "--allow-empty", "-m", "Change only Git identity")
         return self.git("rev-parse", "--short", "HEAD")
 
-    def build(self, expected_count: int, expected_sha: str, verify_paths: bool = True) -> None:
+    def build(self, expected_count: int | None, expected_sha: str, verify_paths: bool = True) -> None:
         messages = self.command("cargo", "build", "--offline", "--jobs", "1", "-vv", "--message-format=json",
                                 "--manifest-path", str(self.package / "Cargo.toml"),
-                                "--target-dir", str(self.root / "target"))
+                                "--target-dir", str(self.target))
         # Cargo names the build script's OUT_DIR in its JSON messages, fresh or rerun;
         # the directory layout under target/ is internal and differs between releases.
         # `-vv` interleaves the build script's own `[package] ...` lines on stdout.
@@ -80,7 +82,8 @@ class Fixture:
         assert len(out_dirs) == 1, out_dirs
         out_dir = Path(out_dirs.pop())
         count = int((out_dir / "count").read_text(encoding="utf-8"))
-        assert count == expected_count, f"{self.root.name}: build script ran {count} times, expected {expected_count}"
+        if expected_count is not None:
+            assert count == expected_count, f"{self.root.name}: build script ran {count} times, expected {expected_count}"
         # Cargo keeps the build script's stdout beside OUT_DIR: `output` before 1.100,
         # `run/stdout` from 1.100 on.
         records = [path for path in (out_dir.parent / "output", out_dir.parent / "run" / "stdout") if path.exists()]
@@ -90,7 +93,7 @@ class Fixture:
                 path = Path(line.split("=", 1)[1])
                 path = path if path.is_absolute() else self.package / path
                 assert path.exists(), f"Build script watches missing path: {path}"
-        binary = self.root / "target/debug" / f"{CLI_BINARY}{'.exe' if os.name == 'nt' else ''}"
+        binary = self.target / "debug" / f"{CLI_BINARY}{'.exe' if os.name == 'nt' else ''}"
         assert self.command(str(binary)) == f"{expected_sha}|{self.env['BUILD_DATE']}"
 
 
@@ -146,6 +149,27 @@ def main() -> None:
         linked.build(4, sha)
         report["checks"].append("detached HEAD refreshes SHA and reuses unchanged build")
 
+        # Build the linked source from a hook carrying a different HEAD, index
+        # and object database. Only the source commit should invalidate Cargo.
+        foreign = Fixture(evidence / "invoking repository", source, env)
+        foreign.git("init")
+        foreign.git("commit", "--allow-empty", "-m", "Unrelated hook source")
+        source_sha = linked.commit()
+        gitdir = foreign.root / ".git"
+        linked.env.update(GIT_DIR=str(gitdir), GIT_WORK_TREE=str(foreign.root),
+                          GIT_INDEX_FILE=str(gitdir / "index"), GIT_OBJECT_DIRECTORY=str(gitdir / "objects"))
+        linked.build(5, source_sha)
+        foreign.commit()
+        linked.build(5, source_sha)
+        report["checks"].append("a foreign hook cannot select the revision or Cargo's watched references")
+
+        extracted = Fixture(normal.root / "extracted archive", source, env)
+        extracted.build(1, "unknown")
+        extracted.git("add", "Cargo.toml", "nested/cli")
+        adopted_sha = extracted.commit()
+        extracted.build(2, adopted_sha)
+        report["checks"].append("an enclosing repository supplies a revision only after committing the package")
+
         archive = Fixture(evidence / "source archive", source, env)
         archive.build(1, "unknown")
         archive.build(1, "unknown")
@@ -154,6 +178,20 @@ def main() -> None:
         archive.env["SOURCE_DATE_EPOCH"] = "1792454400"
         archive.build(3, "unknown")
         report["checks"].append("source archive reuses build and tracks both date environment inputs")
+
+        # Both inputs predate the shared build. Cargo can otherwise reuse a
+        # build-script result from the other workspace in either direction.
+        for fixture in (normal, archive):
+            config = fixture.root / ".cargo/config.toml"
+            config.parent.mkdir(exist_ok=True)
+            shutil.copy2(ROOT / "rust/.cargo/config.toml", config)
+            fixture.target = evidence / "shared Cargo target"
+            fixture.env = env.copy()
+        normal.build(None, adopted_sha)
+        archive.build(None, "unknown")
+        normal.build(None, adopted_sha)
+        report["checks"].append("a shared target follows the selected workspace across checkout and archive builds")
+
         report["success"] = True
     except Exception as error:
         report["error"] = str(error)

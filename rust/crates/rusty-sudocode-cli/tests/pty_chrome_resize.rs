@@ -384,6 +384,22 @@ fn shared_budget_preserves_history_draft_and_cursor_in_the_real_terminal() {
 
 #[test]
 #[ignore = "requires the pinned real terminal host; CI runs this test explicitly"]
+fn live_area_keeps_one_blank_row_below_history_through_resizes() {
+    let env = TestEnv::new_mock("live-area-edge-resize");
+    let output = run_terminal(
+        &env,
+        &["--permission-mode", "read-only"],
+        "edge",
+        serde_json::json!({
+            "first": env.prompt("Say hello", "streaming_text"),
+            "second": env.prompt("Say hello again", "streaming_text"),
+        }),
+    );
+    common::terminal_host::assert_success(&output);
+}
+
+#[test]
+#[ignore = "requires the pinned real terminal host; CI runs this test explicitly"]
 fn grapheme_clusters_follow_the_terminal_rule_measured_at_startup() {
     // xterm.js with Unicode 11 (VS Code) lays out each code point of the
     // cluster, 4 cells; the graphemes addon draws one 2-cell glyph, as iTerm2,

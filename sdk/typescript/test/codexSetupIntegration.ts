@@ -97,6 +97,9 @@ async function main():Promise<void>{
     assert.equal(good.calls().filter(c=>c[0]==='mcp'&&c[1]==='add').length,writes,'No replay of a completed setup');
 
     const check=fixture('check-only');
+    const oldConfig=JSON.parse(fs.readFileSync(check.config,'utf8'));
+    delete oldConfig.peerInputVersion;
+    fs.writeFileSync(check.config,JSON.stringify(oldConfig));
     const checkEntry=fs.readFileSync(check.target),checkConfig=fs.readFileSync(check.config);
     const checked=await check.preflight();assert.equal(checked.code,0,checked.stderr);
     assert.deepEqual(JSON.parse(checked.stdout),{checked:true,peerInputVersion:2,requiredCapability:'durableQueueAddOnce',checkedAt:'preflight',version:1,a2aJourneyVerified:false});
@@ -108,7 +111,7 @@ async function main():Promise<void>{
 
     for(const [label,value] of [['missing',undefined],['wrong-version','1']] as const){
       capability=value;
-      const unsupported=fixture('capability-'+label);
+      const unsupported=fixture('capability-'+label,{},['--peer-input-version','2']);
       const entry=fs.readFileSync(unsupported.target),runtime=fs.readFileSync(unsupported.config);
       const checked=await unsupported.preflight();assert.equal(checked.code,1);
       assert.match(checked.stderr,/did not negotiate durable/);
@@ -128,11 +131,12 @@ async function main():Promise<void>{
       assert.deepEqual(JSON.parse(admitted.stdout),{checked:true,peerInputVersion:3,requiredCapability:'mailboxInventory',checkedAt:'attach',version:1,a2aJourneyVerified:false});
     }
     const allowlistMailbox=path.join(dir,'mailbox-allowlist.json');
-    const allowlistRefused=await run([process.execPath,server,'--init-codex','--config',allowlistMailbox,
+    const allowlistSetup=await run([process.execPath,server,'--init-codex','--config',allowlistMailbox,
       '--native-codex',fs.realpathSync.native(process.execPath),'--enrollment',JSON.stringify([process.execPath,'never-enroll']),
-      '--peers','[]','--peer-input-version','3']);
-    assert.equal(allowlistRefused.code,1);assert.match(allowlistRefused.stderr,/Invalid Codex autojoin MCP configuration/);
-    assert(!fs.existsSync(allowlistMailbox));
+      '--peers','[]']);
+    assert.equal(allowlistSetup.code,0,allowlistSetup.stderr);
+    const scoped=JSON.parse(fs.readFileSync(allowlistMailbox,'utf8'));
+    assert.equal(scoped.peerPolicy,'allowlist');assert.deepEqual(scoped.peers,[]);assert.equal(scoped.peerInputVersion,3);
     capability=1;
     const unreachable=fixture('native-connection-refused',{SCODE_SETUP_PROXY_REFUSAL:'1'});
     const unreachableEntry=fs.readFileSync(unreachable.target);

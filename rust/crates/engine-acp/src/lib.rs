@@ -18,6 +18,7 @@ pub mod managed;
 pub mod managed_agent;
 pub mod managed_child;
 pub mod native_control;
+mod peer_input;
 /// scode `peerInput` version 3: offers, acknowledgement tokens and windows.
 pub mod peer_offer;
 mod recovery;

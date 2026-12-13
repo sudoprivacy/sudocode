@@ -282,3 +282,47 @@ test('trace evidence identifies quota failures without labelling a successful re
     removeFixture(directory);
   }
 });
+
+test('stream replay keeps wire results and follows the body within its session across rotation', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'scode-provider-probe-'));
+  const input = path.join(directory, 'trace.jsonl');
+  const output = path.join(directory, 'evidence.json');
+  const line = (session_id, event, attributes) => JSON.stringify({ session_id, event, attributes });
+  try {
+    const providerId = 'sk-fixture987654321';
+    fs.writeFileSync(input + '.1', [
+      line('one', 'request_debug', { request_id: 'initial', url: 'https://example.invalid/v1/messages',
+        body: { model: 'first', messages: [{ role: 'user', content: 'private-test-prompt' }] } }),
+      line('one', 'request_failed', { request_id: 'initial', attempt: 1, error: 'stream closed' }),
+      line('two', 'request_debug', { request_id: 'initial', url: 'https://example.invalid/v1/messages',
+        body: { model: 'second' } }),
+    ].join('\n'));
+    fs.writeFileSync(input, [
+      line('one', 'request_started', { request_id: 'replay', initial_request_id: 'initial', attempt: 2 }),
+      line('one', 'request_started', { request_id: 'replay', initial_request_id: 'initial', attempt: 3 }),
+      line('one', 'response_debug', { request_id: 'replay', status: 200, headers: { 'request-id': providerId } }),
+      line('one', 'response_usage', { request_id: providerId, output_tokens: 7 }),
+      line('three', 'request_started', { request_id: 'orphan', initial_request_id: 'initial', attempt: 2 }),
+      line('three', 'response_debug', { request_id: 'orphan', status: 503 }),
+    ].join('\n'));
+    await promisify(execFile)(process.execPath, [path.join(__dirname, 'summarize_live_model_trace.cjs'), input, output]);
+    const encoded = fs.readFileSync(output, 'utf8');
+    assert.ok(!encoded.includes('private-test-prompt'));
+    assert.ok(!encoded.includes(providerId));
+    const { requests } = JSON.parse(encoded);
+    assert.deepEqual(requests.map(row => row.requestId), ['initial', 'initial', 'replay', 'orphan']);
+    assert.equal(requests[0].failures[0].attempt, 1);
+    assert.equal(requests[1].model, 'second');
+    assert.equal(requests[1].failures, undefined);
+    assert.equal(requests[2].model, 'first');
+    assert.equal(requests[2].initialRequestId, 'initial');
+    assert.equal(requests[2].response.status, 200);
+    assert.equal(requests[2].response.ids['request-id'], '[REDACTED]');
+    assert.equal(requests[2].usage.outputTokens, 7);
+    assert.equal(requests[2].failures, undefined);
+    assert.equal(requests[3].model, undefined);
+    assert.equal(requests[3].providerFailure, 'service');
+  } finally {
+    removeFixture(directory);
+  }
+});

@@ -524,22 +524,9 @@ pub(super) fn open_context(
     let head = session
         .current_history_head()
         .map_err(|error| error.to_string())?;
-    let contents = fs
-        .read_to_string(&transcript.to_string_lossy())
+    let ancestors = crate::session::transcript::Transcript::open(fs, transcript)
+        .and_then(|source| source.ancestry(head.as_deref()))
         .map_err(|error| error.to_string())?;
-    let ancestors = if crate::session::history::is_record_history(contents.as_bytes()) {
-        let graph = crate::session::history::HistoryGraph::decode(contents.as_bytes())
-            .map_err(|error| error.to_string())?;
-        head.as_deref()
-            .map(|head| graph.ancestry(head))
-            .transpose()
-            .map_err(|error| error.to_string())?
-            .unwrap_or_default()
-    } else {
-        let history = Session::shared_history_suffix(&contents)?.ok_or("shared history missing")?;
-        crate::session_history::ancestry(history, head.as_deref())
-            .map_err(|error| error.to_string())?
-    };
     let context_path =
         |anchor: &str| directory.join(format!("{}.json", checksum(anchor.as_bytes())));
     let candidates = ancestors

@@ -142,6 +142,14 @@ retries a refused commit.
 
 Calls run in sequence per session. A second call before the first call's
 frames are acknowledged offers the same frames, marked `redelivery: true`.
+If a Codex bridge read times out, it rejects subsequent calls until the outstanding
+read settles. A fresh call can then read the authoritative mailbox. A timeout on
+a request carrying ACK tokens leaves its caller with an unknown outcome. If
+the same ACP request later returns a valid offer, the bridge applies its commit
+reports and accepts a fresh call. A refusal in that offer leaves the refused
+frames unread. If the reply is lost, invalid, or cannot be recorded, the
+mailbox stays blocked for the lifetime of that owner. The bridge never resends
+either request on timeout.
 scode keeps the set of offered frames in memory, so the first offer after a
 scode restart shows `redelivery: false`; the token is the same either way.
 
@@ -247,15 +255,27 @@ when it attaches to its scode session, and every 60 s.
 ## scode `peerInput` version 3
 
 A client sets `clientCapabilities._meta.sudocode.peerInput.version = 3`;
-scode echoes it and serves:
+scode echoes it with `textBytes: "json"` and serves:
 
 | Message | Direction | Shape |
 |---|---|---|
 | `_sudocode/session/peer_unread` | notification, scode → client | `{"sessionId": string, "unread": integer}` when the unread set changes |
 | `_sudocode/session/peer_offer` | request, client → scode | below |
 
+The client can include a `peers` array alongside `version` to restrict this
+connection to those sender names. It must verify the echoed set before it
+opens or loads a session. Omitting the list selects every conversation. An
+empty list selects none. Unread notifications, offers, reads and ACKs all use
+the negotiated set. Legacy receipts outside that set stay pending for an
+owner that admits their sender.
+
 scode renders the exact text the model reads, tokens included, and enforces
-`maxBytes` on its UTF-8 bytes. The client returns `text` verbatim as the
+`maxBytes` on its JSON-encoded size: the bytes `text` takes inside a JSON
+string, every escape counted and the quotes not, as `textBytes: "json"` says.
+Every hop that carries the text (the ACP response, an MCP tool result, a
+native queue submission) is JSON, so a client sizes `maxBytes` as its own
+encoded bound less its envelope, and refuses a scode whose echo lacks
+`textBytes: "json"`. The client returns `text` verbatim as the
 `scode_inbox` result and uses the structured fields for its own state and
 audit. One renderer and one acknowledgement key serve every frame.
 
@@ -326,11 +346,23 @@ Errors are JSON-RPC errors with `data.reason`:
 |---|---|---|
 | -32602 | `invalid_params` | malformed request |
 | -32602 | `binding_mismatch` | `sessionId` or `threadId` is not this session's binding |
-| -32602 | `unknown_frame` | `read.frameId` is not an unread frame of this session |
+| -32602 | `unknown_frame` | `read.frameId` names no unread frame of this session |
+| -32602 | `frame_acknowledged` | `read.frameId` names a frame its conversation's read position has passed: it was acknowledged and cannot be read again |
 | -32602 | `window_token_invalid` | `read.after` does not verify for window `window - 1` |
 | -32602 | `window_out_of_range` | `read.window` is at or past the frame's window count |
 | -32602 | `max_bytes_too_small` | `maxBytes` cannot hold one window; `data.minimum` is the smallest that can |
 | -32603 | `mailbox_unavailable` | the reader cannot reach the mailbox now; retry later |
+
+An error observed at a known point includes `data.phase`. The values are
+`prepare` (request and binding setup), `read` (initial unread scan), `commit`
+(register advancement), `refresh` (unread scan after ACK processing), and
+`present` (rendering the requested offer or window). An interrupted worker or
+transport may have no phase.
+
+If the mailbox already returned conversation outcomes, `data.commits` contains
+those reports in successful-response format. Each report applies to its named
+conversation and range. A missing report leaves that range unconfirmed. Legacy
+entries remain pending in the client until it receives a successful offer.
 
 Two mailbox operations back it:
 

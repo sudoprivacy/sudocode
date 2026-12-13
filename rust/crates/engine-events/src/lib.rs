@@ -271,7 +271,6 @@ pub struct ContextOccupancy {
 pub struct SessionDisplay {
     pub session_id: String,
     pub model: String,
-    pub effort_model: String,
     pub effort_preference: Option<String>,
     pub effort_effective: Option<String>,
     pub permission_mode: PermissionMode,
@@ -372,6 +371,10 @@ pub enum EngineEvent {
     /// (was `AssistantEvent::Model`, previously only reaching `TurnSummary`).
     ModelResolved {
         wire_model: String,
+    },
+    /// A public content block opened. A thinking block can have an empty summary.
+    ResponseBlockStarted {
+        thinking: bool,
     },
     /// Incremental thinking/reasoning text (was
     /// `RuntimeObserver::on_thinking_delta`).

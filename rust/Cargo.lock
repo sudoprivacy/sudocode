@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "a2a"
 version = "0.1.0"
-source = "git+https://github.com/nexi-lab/nexus-vfs?tag=v0.8.29-rc.14#a9767d2936867da6e6012668924cc8b5ed631b62"
+source = "git+https://github.com/nexi-lab/nexus-vfs?tag=v0.8.29-rc.21#09fe8bcfd365f8b14d439a7eed434f8281c20034"
 dependencies = [
  "blake3",
  "contracts",
@@ -171,7 +171,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "api"
-version = "0.2.44"
+version = "0.2.45"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -214,7 +214,7 @@ dependencies = [
  "objc2-foundation",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
  "x11rb",
 ]
 
@@ -411,7 +411,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 [[package]]
 name = "auth"
 version = "0.1.0"
-source = "git+https://github.com/nexi-lab/nexus-vfs?tag=v0.8.29-rc.14#a9767d2936867da6e6012668924cc8b5ed631b62"
+source = "git+https://github.com/nexi-lab/nexus-vfs?tag=v0.8.29-rc.21#09fe8bcfd365f8b14d439a7eed434f8281c20034"
 dependencies = [
  "contracts",
  "dashmap",
@@ -491,7 +491,7 @@ dependencies = [
 [[package]]
 name = "backends"
 version = "0.1.0"
-source = "git+https://github.com/nexi-lab/nexus-vfs?tag=v0.8.29-rc.14#a9767d2936867da6e6012668924cc8b5ed631b62"
+source = "git+https://github.com/nexi-lab/nexus-vfs?tag=v0.8.29-rc.21#09fe8bcfd365f8b14d439a7eed434f8281c20034"
 dependencies = [
  "ahash",
  "base64 0.22.1",
@@ -872,7 +872,7 @@ dependencies = [
 
 [[package]]
 name = "commands"
-version = "0.2.44"
+version = "0.2.45"
 dependencies = [
  "api",
  "plugins",
@@ -883,7 +883,7 @@ dependencies = [
 
 [[package]]
 name = "compat-harness"
-version = "0.2.44"
+version = "0.2.45"
 dependencies = [
  "commands",
  "runtime",
@@ -953,7 +953,7 @@ checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
 [[package]]
 name = "contracts"
 version = "0.1.0"
-source = "git+https://github.com/nexi-lab/nexus-vfs?tag=v0.8.29-rc.14#a9767d2936867da6e6012668924cc8b5ed631b62"
+source = "git+https://github.com/nexi-lab/nexus-vfs?tag=v0.8.29-rc.21#09fe8bcfd365f8b14d439a7eed434f8281c20034"
 dependencies = [
  "parking_lot",
  "serde",
@@ -1471,7 +1471,7 @@ dependencies = [
 [[package]]
 name = "egress-gate"
 version = "0.1.0"
-source = "git+https://github.com/nexi-lab/nexus-vfs?tag=v0.8.29-rc.14#a9767d2936867da6e6012668924cc8b5ed631b62"
+source = "git+https://github.com/nexi-lab/nexus-vfs?tag=v0.8.29-rc.21#09fe8bcfd365f8b14d439a7eed434f8281c20034"
 dependencies = [
  "a2a",
  "contracts",
@@ -1517,7 +1517,7 @@ checksum = "869b0adbda23651a9c5c0c3d270aac9fcb52e8622a8f2b17e57802d7791962f2"
 
 [[package]]
 name = "engine-acp"
-version = "0.2.44"
+version = "0.2.45"
 dependencies = [
  "a2a",
  "agent-client-protocol",
@@ -1542,6 +1542,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
+ "telemetry",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -1550,7 +1551,7 @@ dependencies = [
 
 [[package]]
 name = "engine-core"
-version = "0.2.44"
+version = "0.2.45"
 dependencies = [
  "api",
  "async-trait",
@@ -1566,7 +1567,7 @@ dependencies = [
 
 [[package]]
 name = "engine-events"
-version = "0.2.44"
+version = "0.2.45"
 dependencies = [
  "runtime",
  "serde",
@@ -1575,7 +1576,7 @@ dependencies = [
 
 [[package]]
 name = "engine-host"
-version = "0.2.44"
+version = "0.2.45"
 dependencies = [
  "backends",
  "commands",
@@ -1624,7 +1625,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2459,8 +2460,8 @@ dependencies = [
 
 [[package]]
 name = "iocraft"
-version = "0.8.4"
-source = "git+https://github.com/sudoprivacy/iocraft.git?rev=eb739ec3552e2255743687fbeba1ae3d2d7627d1#eb739ec3552e2255743687fbeba1ae3d2d7627d1"
+version = "0.9.7"
+source = "git+https://github.com/sudoprivacy/iocraft.git?rev=9c53fca117e278db1bf5fe0bc56bf18a4457468e#9c53fca117e278db1bf5fe0bc56bf18a4457468e"
 dependencies = [
  "async-io",
  "bitflags 2.13.1",
@@ -2476,9 +2477,10 @@ dependencies = [
 
 [[package]]
 name = "iocraft-macros"
-version = "0.2.4"
-source = "git+https://github.com/sudoprivacy/iocraft.git?rev=eb739ec3552e2255743687fbeba1ae3d2d7627d1#eb739ec3552e2255743687fbeba1ae3d2d7627d1"
+version = "0.2.8"
+source = "git+https://github.com/sudoprivacy/iocraft.git?rev=9c53fca117e278db1bf5fe0bc56bf18a4457468e#9c53fca117e278db1bf5fe0bc56bf18a4457468e"
 dependencies = [
+ "proc-macro-crate",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -2498,7 +2500,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2648,7 +2650,7 @@ dependencies = [
 [[package]]
 name = "kernel"
 version = "0.10.1"
-source = "git+https://github.com/nexi-lab/nexus-vfs?tag=v0.8.29-rc.14#a9767d2936867da6e6012668924cc8b5ed631b62"
+source = "git+https://github.com/nexi-lab/nexus-vfs?tag=v0.8.29-rc.21#09fe8bcfd365f8b14d439a7eed434f8281c20034"
 dependencies = [
  "ahash",
  "arc-swap",
@@ -2710,7 +2712,7 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 [[package]]
 name = "lib"
 version = "0.1.0"
-source = "git+https://github.com/nexi-lab/nexus-vfs?tag=v0.8.29-rc.14#a9767d2936867da6e6012668924cc8b5ed631b62"
+source = "git+https://github.com/nexi-lab/nexus-vfs?tag=v0.8.29-rc.21#09fe8bcfd365f8b14d439a7eed434f8281c20034"
 dependencies = [
  "ahash",
  "arc-swap",
@@ -2799,7 +2801,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 [[package]]
 name = "llm-mount"
 version = "0.1.0"
-source = "git+https://github.com/nexi-lab/nexus-vfs?tag=v0.8.29-rc.14#a9767d2936867da6e6012668924cc8b5ed631b62"
+source = "git+https://github.com/nexi-lab/nexus-vfs?tag=v0.8.29-rc.21#09fe8bcfd365f8b14d439a7eed434f8281c20034"
 dependencies = [
  "contracts",
  "dashmap",
@@ -2840,7 +2842,7 @@ checksum = "112b39cec0b298b6c1999fee3e31427f74f676e4cb9879ed1a121b43661a4154"
 [[package]]
 name = "managed-agent"
 version = "0.1.0"
-source = "git+https://github.com/nexi-lab/nexus-vfs?tag=v0.8.29-rc.14#a9767d2936867da6e6012668924cc8b5ed631b62"
+source = "git+https://github.com/nexi-lab/nexus-vfs?tag=v0.8.29-rc.21#09fe8bcfd365f8b14d439a7eed434f8281c20034"
 dependencies = [
  "a2a",
  "contracts",
@@ -2931,7 +2933,7 @@ dependencies = [
 
 [[package]]
 name = "mock-anthropic-service"
-version = "0.2.44"
+version = "0.2.45"
 dependencies = [
  "api",
  "serde_json",
@@ -2984,7 +2986,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 [[package]]
 name = "nexus-cluster"
 version = "0.1.1"
-source = "git+https://github.com/nexi-lab/nexus-vfs?tag=v0.8.29-rc.14#a9767d2936867da6e6012668924cc8b5ed631b62"
+source = "git+https://github.com/nexi-lab/nexus-vfs?tag=v0.8.29-rc.21#09fe8bcfd365f8b14d439a7eed434f8281c20034"
 dependencies = [
  "a2a",
  "anyhow",
@@ -2994,6 +2996,7 @@ dependencies = [
  "contracts",
  "egress-gate",
  "gethostname",
+ "hex",
  "kernel",
  "lib",
  "libc",
@@ -3003,8 +3006,10 @@ dependencies = [
  "pem 3.0.6",
  "raft 0.1.0",
  "rand 0.10.2",
+ "ring",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tonic",
  "tracing",
@@ -3017,12 +3022,12 @@ dependencies = [
 [[package]]
 name = "nexus-plugin-abi"
 version = "0.1.0"
-source = "git+https://github.com/nexi-lab/nexus-vfs?tag=v0.8.29-rc.14#a9767d2936867da6e6012668924cc8b5ed631b62"
+source = "git+https://github.com/nexi-lab/nexus-vfs?tag=v0.8.29-rc.21#09fe8bcfd365f8b14d439a7eed434f8281c20034"
 
 [[package]]
 name = "nexus-rebac"
 version = "0.1.0"
-source = "git+https://github.com/nexi-lab/nexus-vfs?tag=v0.8.29-rc.14#a9767d2936867da6e6012668924cc8b5ed631b62"
+source = "git+https://github.com/nexi-lab/nexus-vfs?tag=v0.8.29-rc.21#09fe8bcfd365f8b14d439a7eed434f8281c20034"
 dependencies = [
  "ahash",
  "contracts",
@@ -3037,7 +3042,7 @@ dependencies = [
 [[package]]
 name = "nexus-search-common"
 version = "0.1.0"
-source = "git+https://github.com/nexi-lab/nexus-vfs?tag=v0.8.29-rc.14#a9767d2936867da6e6012668924cc8b5ed631b62"
+source = "git+https://github.com/nexi-lab/nexus-vfs?tag=v0.8.29-rc.21#09fe8bcfd365f8b14d439a7eed434f8281c20034"
 dependencies = [
  "dashmap",
  "lib",
@@ -3050,18 +3055,21 @@ dependencies = [
 
 [[package]]
 name = "nexus-vfs-client"
-version = "0.2.44"
+version = "0.2.45"
 dependencies = [
+ "axum",
+ "contracts",
  "kernel",
  "lib",
  "serde_json",
  "tokio",
  "tonic",
+ "transport",
 ]
 
 [[package]]
 name = "nexusd-cohost"
-version = "0.2.44"
+version = "0.2.45"
 dependencies = [
  "a2a",
  "anyhow",
@@ -3148,7 +3156,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3550,7 +3558,7 @@ dependencies = [
 
 [[package]]
 name = "plugins"
-version = "0.2.44"
+version = "0.2.45"
 dependencies = [
  "process-text",
  "serde",
@@ -3655,6 +3663,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "proc-macro-crate"
+version = "3.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e67ba7e9b2b56446f1d419b1d807906278ffa1a658a8a5d8a39dcb1f5a78614f"
+dependencies = [
+ "toml_edit 0.25.21+spec-1.1.0",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3665,7 +3682,7 @@ dependencies = [
 
 [[package]]
 name = "process-text"
-version = "0.2.44"
+version = "0.2.45"
 dependencies = [
  "stdin-peek",
 ]
@@ -3982,7 +3999,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4019,7 +4036,7 @@ dependencies = [
 [[package]]
 name = "raft"
 version = "0.1.0"
-source = "git+https://github.com/nexi-lab/nexus-vfs?tag=v0.8.29-rc.14#a9767d2936867da6e6012668924cc8b5ed631b62"
+source = "git+https://github.com/nexi-lab/nexus-vfs?tag=v0.8.29-rc.21#09fe8bcfd365f8b14d439a7eed434f8281c20034"
 dependencies = [
  "base64 0.22.1",
  "bincode",
@@ -4036,6 +4053,7 @@ dependencies = [
  "protobuf",
  "protoc-bin-vendored",
  "raft 0.7.0",
+ "raft-proto",
  "rand 0.10.2",
  "rcgen",
  "redb",
@@ -4422,7 +4440,7 @@ dependencies = [
 
 [[package]]
 name = "runtime"
-version = "0.2.44"
+version = "0.2.45"
 dependencies = [
  "a2a",
  "async-trait",
@@ -4505,7 +4523,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.4.15",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4518,7 +4536,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4576,7 +4594,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4604,7 +4622,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rusty-sudocode-cli"
-version = "0.2.44"
+version = "0.2.45"
 dependencies = [
  "a2a",
  "arboard",
@@ -4754,7 +4772,7 @@ dependencies = [
 
 [[package]]
 name = "scode-benchmark-drivers"
-version = "0.2.44"
+version = "0.2.45"
 dependencies = [
  "a2a",
  "flate2",
@@ -4771,7 +4789,7 @@ dependencies = [
 
 [[package]]
 name = "scode-test-support"
-version = "0.2.44"
+version = "0.2.45"
 dependencies = [
  "a2a",
  "mock-anthropic-service",
@@ -4987,13 +5005,14 @@ dependencies = [
 
 [[package]]
 name = "service-host"
-version = "0.2.44"
+version = "0.2.45"
 dependencies = [
  "a2a",
  "axum",
  "base64 0.22.1",
  "flate2",
  "fs2",
+ "lib",
  "nexus-vfs-client",
  "prost 0.13.5",
  "prost-build 0.13.5",
@@ -5231,7 +5250,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "stdin-peek"
-version = "0.2.44"
+version = "0.2.45"
 dependencies = [
  "windows-sys 0.61.2",
 ]
@@ -5282,7 +5301,7 @@ dependencies = [
 [[package]]
 name = "subprocess"
 version = "0.1.0"
-source = "git+https://github.com/nexi-lab/nexus-vfs?tag=v0.8.29-rc.14#a9767d2936867da6e6012668924cc8b5ed631b62"
+source = "git+https://github.com/nexi-lab/nexus-vfs?tag=v0.8.29-rc.21#09fe8bcfd365f8b14d439a7eed434f8281c20034"
 dependencies = [
  "contracts",
  "kernel",
@@ -5404,7 +5423,7 @@ dependencies = [
 
 [[package]]
 name = "telemetry"
-version = "0.2.44"
+version = "0.2.45"
 dependencies = [
  "chrono",
  "dirs",
@@ -5423,7 +5442,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.4",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5661,8 +5680,8 @@ checksum = "dc1beb996b9d83529a9e75c17a1686767d148d70663143c7854d8b4a09ced362"
 dependencies = [
  "serde",
  "serde_spanned",
- "toml_datetime",
- "toml_edit",
+ "toml_datetime 0.6.11",
+ "toml_edit 0.22.27",
 ]
 
 [[package]]
@@ -5675,6 +5694,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "toml_datetime"
+version = "1.1.3+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "173f25c883cd2176a2d8212155638c0a60d484a9d84546d270866f40f56b6e49"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
 name = "toml_edit"
 version = "0.22.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5683,9 +5711,30 @@ dependencies = [
  "indexmap 2.14.1",
  "serde",
  "serde_spanned",
- "toml_datetime",
+ "toml_datetime 0.6.11",
  "toml_write",
- "winnow",
+ "winnow 0.7.15",
+]
+
+[[package]]
+name = "toml_edit"
+version = "0.25.21+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "88497dab46de5bf343ec66b05c251e48c6213f3e9170c70a70a823f7abe886a4"
+dependencies = [
+ "indexmap 2.14.1",
+ "toml_datetime 1.1.3+spec-1.1.0",
+ "toml_parser",
+ "winnow 1.0.5",
+]
+
+[[package]]
+name = "toml_parser"
+version = "1.1.7+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
+dependencies = [
+ "winnow 1.0.5",
 ]
 
 [[package]]
@@ -5765,7 +5814,7 @@ dependencies = [
 
 [[package]]
 name = "tools"
-version = "0.2.44"
+version = "0.2.45"
 dependencies = [
  "api",
  "async-trait",
@@ -5912,7 +5961,7 @@ dependencies = [
 [[package]]
 name = "transport"
 version = "0.1.0"
-source = "git+https://github.com/nexi-lab/nexus-vfs?tag=v0.8.29-rc.14#a9767d2936867da6e6012668924cc8b5ed631b62"
+source = "git+https://github.com/nexi-lab/nexus-vfs?tag=v0.8.29-rc.21#09fe8bcfd365f8b14d439a7eed434f8281c20034"
 dependencies = [
  "axum",
  "backends",
@@ -6539,6 +6588,15 @@ name = "winnow"
 version = "0.7.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df79d97927682d2fd8adb29682d1140b343be4ac0f08fd68b7765d9c059d3945"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
+name = "winnow"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 dependencies = [
  "memchr",
 ]

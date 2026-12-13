@@ -4,7 +4,7 @@
 //! send stopped before its append was never written, and is queued the same.
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use kernel::kernel::Kernel;
@@ -16,6 +16,13 @@ use runtime::send_outbox::{
 };
 use runtime::{FsBackend, KernelFsBackend};
 
+#[path = "common/lease_fault.rs"]
+#[expect(
+    dead_code,
+    reason = "Only the seat-renewal fault is used here; the rest is exercised by mailbox_nexus_live, receiver_retry_diagnostics and receiver_single_lease, which share this fixture."
+)]
+mod lease_fault;
+
 #[derive(Clone, Copy, PartialEq)]
 enum Fault {
     None,
@@ -25,6 +32,8 @@ enum Fault {
     TimeOut,
     /// The append is refused outright.
     Refuse,
+    /// Nothing is written, and the backend says so.
+    NotCommitted,
 }
 
 /// What a send does before its append.
@@ -97,6 +106,10 @@ impl FsBackend for Faulty {
             }
             Fault::TimeOut => Err(timed_out()),
             Fault::Refuse => Err(io::Error::new(io::ErrorKind::PermissionDenied, "refused")),
+            Fault::NotCommitted => Err(nexus_vfs_client::MutationOutcome::NotCommitted.error(
+                io::ErrorKind::Other,
+                "the append stopped before its frame was sent",
+            )),
         }
     }
     fn delete(&self, path: &str) -> io::Result<()> {
@@ -507,6 +520,47 @@ fn a_send_stopped_before_its_append_is_queued_and_delivered_once() {
     }
 }
 
+/// An append the backend says wrote nothing is not looked for. It is queued as
+/// a send that has not left yet, costs no attempt while the backend keeps saying
+/// so, and reaches the peer once when the append goes through.
+#[test]
+fn an_append_that_wrote_nothing_is_queued_without_a_search_or_an_attempt() {
+    let (alice, bob, faulty) = pair();
+    faulty.set(Fault::NotCommitted);
+    let error = alice.send(message("held", 0)).unwrap_err();
+    assert!(error.starts_with("not sent yet: "), "{error}");
+    assert_eq!(
+        faulty.tail_reads.load(Ordering::SeqCst),
+        0,
+        "nothing was written, so there is nothing to look for"
+    );
+    let queued = faulty.outbox("alice").list().unwrap();
+    assert_eq!(queued.len(), 1, "{queued:?}");
+    let send_id = queued[0].send_id().to_string();
+
+    alice.retry_outbox(None).unwrap();
+    let waiting = faulty.outbox("alice").list().unwrap();
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert_eq!(
+        waiting[0].attempts, 1,
+        "an append that wrote nothing is not an attempt"
+    );
+    assert_eq!(bodies(&bob), Vec::<String>::new());
+
+    faulty.set(Fault::None);
+    alice.retry_outbox(None).unwrap();
+    assert_eq!(bodies(&bob), ["held"]);
+    assert_eq!(
+        alice.take_settled_outcomes(),
+        [SettledSend {
+            to: "bob".into(),
+            send_id,
+            outcome: SendOutcome::Delivered,
+            attempts: 2,
+        }]
+    );
+}
+
 /// The backend saying no is an answer, not an outage: nothing is queued.
 #[test]
 fn a_send_refused_before_its_append_is_reported_not_queued() {
@@ -616,4 +670,431 @@ fn a_running_receiver_delivers_a_queued_first_message_on_its_own() {
         faulty.outbox("alice").list().unwrap().is_empty(),
         "a delivered send leaves the queue"
     );
+}
+
+/// Queued sends are retried on a thread of their own, so a session with no
+/// receiver at all still gets them out.
+#[test]
+fn the_retrier_delivers_a_queued_send_without_a_receiver() {
+    let (alice, bob, faulty) = pair();
+    let alice = Arc::new(alice.with_outbox_retry_interval(Duration::from_millis(50)));
+    let abort = runtime::HookAbortSignal::new();
+    let retrier = runtime::mailbox::spawn_outbox_retrier(Arc::clone(&alice), abort.clone());
+
+    // Queued after the retrier started, so only one of its later passes can
+    // send it.
+    faulty.fail_before_append(Some((Step::Provision, io::ErrorKind::Other)));
+    alice.send(message("first words", 0)).unwrap_err();
+    assert_eq!(faulty.outbox("alice").list().unwrap().len(), 1);
+    faulty.fail_before_append(None);
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while bodies(&bob) != ["first words"] {
+        assert!(
+            Instant::now() < deadline,
+            "the retrier never sent what was queued: {:?}",
+            faulty.outbox("alice").list().unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The record is removed after the append returns, so it can still be
+    // there for a moment after bob sees the message.
+    while !faulty.outbox("alice").list().unwrap().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "a delivered send leaves the queue"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    abort.abort();
+    let asked = Instant::now();
+    retrier.join().unwrap();
+    assert!(
+        asked.elapsed() < Duration::from_secs(2),
+        "the retrier stops when told to, not at its next pass"
+    );
+}
+
+/// Attempts that keep failing are spaced out: passes run every second, but
+/// after the first retry, attempts fall due 1, 3 and 7 seconds after the
+/// original.
+#[test]
+fn the_retrier_backs_off_a_send_that_keeps_failing() {
+    let (alice, _bob, faulty) = pair();
+    let alice = Arc::new(alice.with_outbox_retry_interval(Duration::from_secs(1)));
+    faulty.set(Fault::TimeOut);
+    // Every check fails at once instead of waiting out a late commit.
+    faulty.unreadable.store(true, Ordering::SeqCst);
+    alice.send(message("backed off", 0)).unwrap_err();
+    let abort = runtime::HookAbortSignal::new();
+    let retrier = runtime::mailbox::spawn_outbox_retrier(Arc::clone(&alice), abort.clone());
+    std::thread::sleep(Duration::from_millis(5_500));
+    abort.abort();
+    retrier.join().unwrap();
+    let attempts = faulty.outbox("alice").list().unwrap()[0].attempts;
+    assert!(
+        (3..=4).contains(&attempts),
+        "{attempts} attempts in 5.5 s of one-second passes"
+    );
+}
+
+/// A send whose next attempt is not due holds back its peer's later sends,
+/// even once the link is back, so they cannot overtake it.
+#[test]
+fn a_send_waiting_out_its_back_off_holds_back_later_sends() {
+    let (alice, bob, faulty) = pair();
+    let alice = Arc::new(alice.with_outbox_retry_interval(Duration::from_secs(2)));
+    faulty.set(Fault::TimeOut);
+    faulty.unreadable.store(true, Ordering::SeqCst);
+    alice.send(message("one", 0)).unwrap_err();
+    let abort = runtime::HookAbortSignal::new();
+    let retrier = runtime::mailbox::spawn_outbox_retrier(Arc::clone(&alice), abort.clone());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while faulty.outbox("alice").list().unwrap()[0].attempts < 3 {
+        assert!(Instant::now() < deadline, "the retrier never retried");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // This send retries "one" first (its fourth attempt, the next falls due
+    // 14 s after the original) and is queued behind it.
+    alice.send(message("two", 1)).unwrap_err();
+    assert_eq!(faulty.outbox("alice").list().unwrap().len(), 2);
+    faulty.set(Fault::None);
+    // "two", on its first retry, would be due at the next pass.
+    std::thread::sleep(Duration::from_secs(3));
+    abort.abort();
+    retrier.join().unwrap();
+    faulty.unreadable.store(false, Ordering::SeqCst);
+    assert_eq!(bodies(&bob), Vec::<String>::new());
+    alice.retry_outbox(None).unwrap();
+    assert_eq!(bodies(&bob), ["one", "two"]);
+}
+
+/// Alice receiving over a backend whose seat can be lost. Her consumer holds
+/// a record whose body starts with "held" until the test answers it, and
+/// accepts any other at once.
+struct HeldReceiver {
+    probe: Arc<lease_fault::Probe>,
+    offered: Arc<Mutex<Vec<String>>>,
+    answer: mpsc::Sender<bool>,
+    abort: runtime::HookAbortSignal,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl HeldReceiver {
+    fn start(faulty: &Faulty) -> Self {
+        let probe = lease_fault::Probe::new();
+        let receiving = Mailbox::new(
+            Arc::new(lease_fault::FaultyBackend::new(
+                Arc::clone(&faulty.inner),
+                Arc::clone(&probe),
+            )),
+            "alice".into(),
+            InboxConvention::new("/workspace/mail".to_string()),
+        )
+        .with_outbox(faulty.outbox("alice"));
+        let offered = Arc::new(Mutex::new(Vec::new()));
+        let (answer, answers) = mpsc::channel();
+        let (log, answers) = (Arc::clone(&offered), Mutex::new(answers));
+        let abort = runtime::HookAbortSignal::new();
+        let thread = runtime::mailbox::spawn_inbox_record_poller(
+            Arc::new(receiving),
+            100,
+            "held-receiver-test",
+            abort.clone(),
+            move |record| {
+                let body = record.envelope().body.clone();
+                log.lock().unwrap().push(body.clone());
+                !body.starts_with("held") || answers.lock().unwrap().recv().unwrap_or(false)
+            },
+        );
+        Self {
+            probe,
+            offered,
+            answer,
+            abort,
+            thread,
+        }
+    }
+
+    fn offered(&self) -> Vec<String> {
+        self.offered.lock().unwrap().clone()
+    }
+
+    fn wait_for(&self, done: impl Fn(&[String]) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done(&self.offered()) {
+            assert!(
+                Instant::now() < deadline,
+                "the consumer was offered {:?}",
+                self.offered()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Fail one renewal of the seat, and return once the renewal worker hit it.
+    fn lose_seat(&self) {
+        let armed = Instant::now();
+        self.probe.set(lease_fault::Fault::SeatRenewFails(1));
+        while !self
+            .probe
+            .renewals()
+            .iter()
+            .any(|r| r.requested >= armed && r.outcome == lease_fault::Outcome::Injected)
+        {
+            assert!(
+                armed.elapsed() < Duration::from_secs(40),
+                "the seat was never renewed"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Lose the seat, and return once the receiver has claimed it again.
+    fn lose_and_reclaim_seat(&self) {
+        let claims = self.probe.acquisitions().len();
+        self.lose_seat();
+        let lost = Instant::now();
+        while self.probe.acquisitions().len() == claims {
+            assert!(
+                lost.elapsed() < Duration::from_secs(10),
+                "the seat was not claimed again while the consumer held {:?}",
+                self.offered()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Stop the receiver. A held record nobody answered is refused, so that a
+    /// receiver that offered one too many ends instead of hanging the test.
+    fn stop(self) -> Vec<String> {
+        let Self {
+            offered,
+            answer,
+            abort,
+            thread,
+            ..
+        } = self;
+        abort.abort();
+        drop(answer);
+        thread.join().unwrap();
+        let offered = offered.lock().unwrap().clone();
+        offered
+    }
+}
+
+fn from_bob(body: &str) -> MailboxEnvelope {
+    MailboxEnvelope {
+        from: "bob".into(),
+        to: "alice".into(),
+        ..message(body, 0)
+    }
+}
+
+/// A consumer that accepted a message is not handed it again when the seat was
+/// lost before the commit: the next claim of the seat commits past it.
+#[test]
+fn a_message_accepted_after_the_seat_was_lost_is_handed_over_once() {
+    let (_alice, bob, faulty) = pair();
+    bob.send(from_bob("held while the seat is lost")).unwrap();
+    let receiver = HeldReceiver::start(&faulty);
+    receiver.wait_for(|offered| offered.len() == 1);
+    receiver.lose_seat();
+    receiver.answer.send(true).unwrap();
+    bob.send(from_bob("after")).unwrap();
+    receiver.wait_for(|offered| offered.last().is_some_and(|body| body == "after"));
+    assert_eq!(receiver.stop(), ["held while the seat is lost", "after"]);
+
+    // The stored position is past both: a receiver that starts afresh, as
+    // after a restart, is offered neither.
+    bob.send(from_bob("for the next receiver")).unwrap();
+    let next = HeldReceiver::start(&faulty);
+    next.wait_for(|offered| !offered.is_empty());
+    assert_eq!(next.stop(), ["for the next receiver"]);
+}
+
+/// A receiver that lost its seat while its consumer holds a message claims the
+/// seat again without waiting for the answer. Another peer's message is
+/// delivered meanwhile; the held one reaches the consumer once, and what
+/// follows it in its conversation comes after it.
+#[test]
+fn a_receiver_goes_on_receiving_while_a_message_is_held_past_a_lost_seat() {
+    let (_alice, bob, faulty) = pair();
+    let carol = Mailbox::new(
+        Arc::clone(&faulty.inner),
+        "carol".into(),
+        InboxConvention::new("/workspace/mail".to_string()),
+    )
+    .with_outbox(faulty.outbox("carol"));
+    bob.send(from_bob("held past the lost seat")).unwrap();
+    let receiver = HeldReceiver::start(&faulty);
+    receiver.wait_for(|offered| offered.len() == 1);
+    receiver.lose_and_reclaim_seat();
+
+    carol
+        .send(MailboxEnvelope {
+            from: "carol".into(),
+            to: "alice".into(),
+            ..message("from another peer", 0)
+        })
+        .unwrap();
+    receiver.wait_for(|offered| {
+        offered
+            .last()
+            .is_some_and(|body| body == "from another peer")
+    });
+    bob.send(from_bob("after the held one")).unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(
+        receiver.offered(),
+        ["held past the lost seat", "from another peer"],
+        "the held message is offered once, and its conversation waits for the answer"
+    );
+
+    receiver.answer.send(true).unwrap();
+    receiver.wait_for(|offered| {
+        offered
+            .last()
+            .is_some_and(|body| body == "after the held one")
+    });
+    assert_eq!(
+        receiver.stop(),
+        [
+            "held past the lost seat",
+            "from another peer",
+            "after the held one"
+        ]
+    );
+}
+
+/// A message the consumer refuses after the seat was lost is not taken for
+/// accepted: the next seat's tail offers it again.
+#[test]
+fn a_message_refused_after_the_seat_was_lost_is_offered_again() {
+    let (_alice, bob, faulty) = pair();
+    bob.send(from_bob("held, then refused once")).unwrap();
+    let receiver = HeldReceiver::start(&faulty);
+    receiver.wait_for(|offered| offered.len() == 1);
+    receiver.lose_and_reclaim_seat();
+    receiver.answer.send(false).unwrap();
+    receiver.wait_for(|offered| offered.len() == 2);
+    receiver.answer.send(true).unwrap();
+    bob.send(from_bob("after")).unwrap();
+    receiver.wait_for(|offered| offered.last().is_some_and(|body| body == "after"));
+    assert_eq!(
+        receiver.stop(),
+        [
+            "held, then refused once",
+            "held, then refused once",
+            "after"
+        ]
+    );
+}
+
+/// Stopping a receiver still means it has stopped: it does not return while a
+/// tail of a seat it lost is inside the consumer.
+#[test]
+fn stopping_a_receiver_waits_for_a_message_held_past_a_lost_seat() {
+    let (_alice, bob, faulty) = pair();
+    bob.send(from_bob("held while stopping")).unwrap();
+    let receiver = HeldReceiver::start(&faulty);
+    receiver.wait_for(|offered| offered.len() == 1);
+    receiver.lose_and_reclaim_seat();
+
+    receiver.abort.abort();
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(
+        !receiver.thread.is_finished(),
+        "the receiver ended while its consumer still held a message"
+    );
+    receiver.answer.send(false).unwrap();
+    assert_eq!(receiver.stop(), ["held while stopping"]);
+}
+
+/// A tail waits for as long as the session holds a message: the one that
+/// started its turn is held until the turn ends, also when the seat is lost
+/// meanwhile. A send queued meanwhile must not wait with it.
+#[test]
+fn a_queued_send_leaves_while_a_message_is_held_past_a_lost_seat() {
+    let (alice, bob, faulty) = pair();
+    bob.send(MailboxEnvelope {
+        from: "bob".into(),
+        to: "alice".into(),
+        ..message("hold this", 0)
+    })
+    .unwrap();
+
+    // The same agent as a receiver, over a backend whose seat can be lost.
+    let probe = lease_fault::Probe::new();
+    let receiving = Mailbox::new(
+        Arc::new(lease_fault::FaultyBackend::new(
+            Arc::clone(&faulty.inner),
+            Arc::clone(&probe),
+        )),
+        "alice".into(),
+        InboxConvention::new("/workspace/mail".to_string()),
+    )
+    .with_outbox(faulty.outbox("alice"))
+    .with_outbox_retry_interval(Duration::from_millis(100));
+    let (held_tx, held_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let (held_tx, release_rx) = (Mutex::new(held_tx), Mutex::new(release_rx));
+    let abort = runtime::HookAbortSignal::new();
+    let receiver = runtime::mailbox::spawn_inbox_record_poller(
+        Arc::new(receiving),
+        100,
+        "lost-seat-test",
+        abort.clone(),
+        move |_| {
+            let _ = held_tx.lock().unwrap().send(());
+            // Held until the test lets go.
+            let _ = release_rx.lock().unwrap().recv();
+            true
+        },
+    );
+    held_rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the receiver hands bob's message over");
+
+    let armed = Instant::now();
+    probe.set(lease_fault::Fault::SeatRenewFails(1));
+    while !probe
+        .renewals()
+        .iter()
+        .any(|r| r.requested >= armed && r.outcome == lease_fault::Outcome::Injected)
+    {
+        assert!(
+            armed.elapsed() < Duration::from_secs(40),
+            "the seat was never renewed"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // The receiver looks at its seat once a second. From here on the tail
+    // that holds bob's message belongs to a seat that is lost.
+    std::thread::sleep(Duration::from_secs(2));
+
+    faulty.fail_before_append(Some((Step::Provision, io::ErrorKind::Other)));
+    alice
+        .send(message("after the seat was lost", 1))
+        .unwrap_err();
+    faulty.fail_before_append(None);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !bodies(&bob).contains(&"after the seat was lost".to_string()) {
+        assert!(
+            Instant::now() < deadline,
+            "the queued send waited for the held message: {:?}",
+            faulty.outbox("alice").list().unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        held_rx.try_recv().is_err(),
+        "bob's message is still held, handed over once"
+    );
+
+    drop(release_tx);
+    abort.abort();
+    receiver.join().unwrap();
 }

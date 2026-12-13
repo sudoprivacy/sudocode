@@ -619,7 +619,7 @@ impl AnthropicClient {
                 ),
             pending: VecDeque::new(),
             done: false,
-            completion: MessageCompletion::Streaming,
+            completion: MessageCompletion::AwaitingEvent,
             terminal_deadline: None,
             request: request.clone(),
             prompt_cache: self.prompt_cache.clone(),
@@ -715,6 +715,15 @@ impl AnthropicClient {
             headers.push(("authorization".to_string(), format!("Bearer {token}")));
         }
         headers.extend(self.request_profile.header_pairs());
+        if request.stream
+            && request.messages.len() > 1
+            && reqwest::Url::parse(&url).is_ok_and(|url| {
+                url.host_str()
+                    .is_some_and(|host| host == "sudorouter.ai" || host.ends_with(".sudorouter.ai"))
+            })
+        {
+            headers.push(("x-sudoapi-history-progress".into(), "stream".into()));
+        }
         if diagnose_cache {
             // Merge into the existing opt-in list rather than adding a second
             // `anthropic-beta` header, which some proxies forward as only one.
@@ -1206,12 +1215,23 @@ pub struct MessageStream {
 /// A provider stop reason completes content before its terminal frame arrives.
 #[derive(Debug, PartialEq, Eq)]
 enum MessageCompletion {
+    AwaitingEvent,
     Streaming,
     LogicalStop,
     TerminalStop,
 }
 
+impl MessageCompletion {
+    fn has_stop(&self) -> bool {
+        matches!(self, Self::LogicalStop | Self::TerminalStop)
+    }
+}
+
 impl MessageStream {
+    pub(crate) fn last_provider_progress(&self) -> Option<tokio::time::Instant> {
+        self.parser.last_provider_progress()
+    }
+
     #[must_use]
     pub fn request_id(&self) -> Option<&str> {
         self.request_id.as_deref()
@@ -1254,7 +1274,7 @@ impl MessageStream {
                         return Err(self.record_refusal(error))
                     }
                     Err(error @ ApiError::InvalidSseFrame(_)) => return Err(error),
-                    Err(_) if self.completion != MessageCompletion::Streaming => Vec::new(),
+                    Err(_) if self.completion.has_stop() => Vec::new(),
                     Err(error) => return Err(error),
                 };
                 for event in &remaining {
@@ -1272,6 +1292,13 @@ impl MessageStream {
                     let event = StreamEvent::MessageStop(MessageStopEvent {});
                     self.observe_event(&event);
                     return Ok(Some(event));
+                }
+                if self.completion == MessageCompletion::AwaitingEvent {
+                    return Err(ApiError::incomplete_stream(
+                        "Anthropic",
+                        &self.request.model,
+                        "response ended before the first message event",
+                    ));
                 }
                 return Ok(None);
             }
@@ -1307,7 +1334,7 @@ impl MessageStream {
                 // stream, just like a partial SSE frame at clean HTTP EOF.
                 // Preserve that transport classification for recovery callers.
                 // A confirmed logical end may survive a broken terminal tail.
-                Err(_) if self.completion != MessageCompletion::Streaming => {
+                Err(_) if self.completion.has_stop() => {
                     self.done = true;
                 }
                 Err(error) => {
@@ -1363,6 +1390,9 @@ impl MessageStream {
     }
 
     fn observe_event(&mut self, event: &StreamEvent) {
+        if self.completion == MessageCompletion::AwaitingEvent {
+            self.completion = MessageCompletion::Streaming;
+        }
         self.progress.observe_event(event);
         match event {
             StreamEvent::MessageStart(start) => {
@@ -1426,7 +1456,7 @@ impl MessageStream {
         let mut observation = self.observation.clone();
         if let Some(observation) = &mut observation {
             observation.response_completed_ms = crate::cache_observation::now_ms();
-            observation.completed = self.completion != MessageCompletion::Streaming;
+            observation.completed = self.completion.has_stop();
         }
         if let Some(prompt_cache) = &self.prompt_cache {
             let record = prompt_cache.record_usage_observed(
@@ -1491,15 +1521,25 @@ async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response
     let retry_after = parse_retry_after(response.headers());
     let body = response.text().await.unwrap_or_else(|_| String::new());
     let parsed_error = serde_json::from_str::<ProviderErrorEnvelope>(&body).ok();
-    let retryable = crate::error::is_retryable_http_status(status.as_u16())
-        || crate::error::is_retryable_masked_400(status, &body);
+    let mut error_type = parsed_error.as_ref().and_then(|error| error.error.kind());
+    let message = parsed_error.and_then(|error| error.error.message);
+    // Older SudoRouter relays wrap the backend's specific conflict as
+    // unknown_error. Match only its exact stable message on a 409.
+    let session_conflict = status == reqwest::StatusCode::CONFLICT
+        && (error_type.as_deref() == Some("session_backend_conflict")
+            || message.as_deref()
+                == Some("This conversation is bound to a different account, key or backend."));
+    if session_conflict {
+        error_type = Some("session_backend_conflict".to_owned());
+    }
+    let retryable = !session_conflict
+        && (crate::error::is_retryable_http_status(status.as_u16())
+            || crate::error::is_retryable_masked_400(status, &body));
 
     Err(ApiError::Api {
         status,
-        error_type: parsed_error.as_ref().and_then(|error| error.error.kind()),
-        message: parsed_error
-            .as_ref()
-            .and_then(|error| error.error.message.clone()),
+        error_type,
+        message,
         request_id,
         body,
         retryable,

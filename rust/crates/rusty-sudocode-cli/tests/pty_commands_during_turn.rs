@@ -9,6 +9,10 @@ use serde_json::{json, Value};
 use std::{fs, path::PathBuf};
 
 const SWITCHED_MODEL: &str = "mock-switched-model";
+/// A model whose provider id accepts every effort level.
+const EFFORT_MODEL: &str = "claude-opus-4-8";
+/// A model with a shorter effort ladder than [`EFFORT_MODEL`].
+const SHORT_EFFORT_MODEL: &str = "claude-opus-4-5";
 
 /// Releases the held tool when the test ends, pass or fail, so a failed
 /// assertion never leaves the turn waiting.
@@ -27,15 +31,17 @@ impl Drop for Release {
 }
 
 /// A REPL whose turn is held open on a shell tool until `release-tool`
-/// exists, with one more model configured to switch to.
+/// exists, with more models configured to switch to.
 fn start_held_turn(label: &str) -> (TestEnv, PtySession, Release) {
     let env = TestEnv::new_mock(label);
     let config_path = env.config_home().join("sudocode.json");
     let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-    config["models"][SWITCHED_MODEL] = json!({
-        "alias": SWITCHED_MODEL, "name": "Switched model fixture", "input": ["text"],
-        "providers": {"api-key": {"provider": "anthropic", "model": SWITCHED_MODEL}}
-    });
+    for model in [SWITCHED_MODEL, EFFORT_MODEL, SHORT_EFFORT_MODEL] {
+        config["models"][model] = json!({
+            "alias": model, "name": "Switched model fixture", "input": ["text"],
+            "providers": {"api-key": {"provider": "anthropic", "model": model}}
+        });
+    }
     fs::write(config_path, config.to_string()).unwrap();
     fs::write(
         env.workspace_root().join("wait.sh"),
@@ -201,6 +207,168 @@ fn a_model_chosen_during_a_turn_applies_when_the_turn_ends() {
     finish(session, &env);
 }
 
+/// Where the queued message `marker` sits among the requests sent so far, once
+/// it has been sent.
+fn queued_request(session: &PtySession, env: &TestEnv, marker: &str) -> (Vec<Value>, usize) {
+    common::expect_screen(
+        session,
+        |_| request_with(env, marker).is_some(),
+        env.timeout(),
+        "the queued message is sent",
+    );
+    let bodies = requests(env);
+    let queued = bodies
+        .iter()
+        .position(|body| body.to_string().contains(marker))
+        .unwrap();
+    (bodies, queued)
+}
+
+#[test]
+fn a_model_and_its_effort_are_chosen_together_during_a_turn_and_apply_when_it_ends() {
+    let (env, mut session, release) = start_held_turn("turn-commands-model-effort");
+    enter(&mut session, &env, "/model");
+    common::expect_screen(
+        &session,
+        |view| view.contains("Select model"),
+        env.timeout(),
+        "the model picker opens during the turn",
+    );
+    session.send(&format!("{EFFORT_MODEL}\r")).unwrap();
+    // `xhigh` is on the chosen model's ladder and not on the current one's.
+    common::expect_screen(
+        &session,
+        |view| view.contains("Select effort") && view.contains("xhigh"),
+        env.timeout(),
+        "the chosen model's effort is asked while the turn runs",
+    );
+    session.send("medium\r").unwrap();
+    common::expect_screen(
+        &session,
+        |view| {
+            view.contains(&format!(
+                "Model switches to {EFFORT_MODEL} and effort to medium after this turn."
+            ))
+        },
+        env.timeout(),
+        "both choices wait for the turn",
+    );
+    assert!(
+        !env.workspace_root().join("release-tool").exists(),
+        "both were chosen while the turn was held"
+    );
+    queue_message(&mut session, &env, "QUEUED_AFTER_BOTH");
+    release.now();
+    // A picker opened when the turn ends would hold the queue, so the queued
+    // message going out shows that nothing more was asked.
+    let (bodies, queued) = queued_request(&session, &env, "QUEUED_AFTER_BOTH");
+    for body in &bodies[..queued] {
+        assert_ne!(body["model"], EFFORT_MODEL, "the held turn keeps its model");
+    }
+    assert_eq!(bodies[queued]["model"], EFFORT_MODEL);
+    assert_eq!(
+        bodies[queued]["output_config"]["effort"], "medium",
+        "{}",
+        bodies[queued]
+    );
+    common::expect_screen(
+        &session,
+        |view| view.contains(&format!("[{EFFORT_MODEL}] · turn")),
+        env.timeout(),
+        "the queued turn completes on the new model",
+    );
+    finish(session, &env);
+}
+
+#[test]
+fn esc_on_the_effort_step_during_a_turn_discards_the_model_choice_too() {
+    let (env, mut session, release) = start_held_turn("turn-commands-effort-esc");
+    enter(&mut session, &env, "/model");
+    common::expect_screen(
+        &session,
+        |view| view.contains("Select model"),
+        env.timeout(),
+        "the model picker opens during the turn",
+    );
+    session.send(&format!("{EFFORT_MODEL}\r")).unwrap();
+    common::expect_screen(
+        &session,
+        |view| view.contains("Select effort"),
+        env.timeout(),
+        "the effort step opens during the turn",
+    );
+    session.send("\x1b").unwrap();
+    let screen = common::expect_screen(
+        &session,
+        |view| !view.contains("Select effort") && !view.contains("Select model"),
+        env.timeout(),
+        "Esc closes the effort step",
+    );
+    assert!(
+        !screen.contains("Model switches to"),
+        "nothing was chosen:\n{screen}"
+    );
+    queue_message(&mut session, &env, "QUEUED_AFTER_ESC");
+    release.now();
+    let (bodies, queued) = queued_request(&session, &env, "QUEUED_AFTER_ESC");
+    assert_ne!(
+        bodies[queued]["model"], EFFORT_MODEL,
+        "the model staged before Esc does not apply"
+    );
+    let screen = session.render(common::screen_contents);
+    assert!(
+        screen.contains("HELD_TOOL_DONE") && !screen.contains("Cancelled"),
+        "Esc left the turn running:\n{screen}"
+    );
+    finish(session, &env);
+}
+
+#[test]
+fn the_effort_picker_during_a_turn_belongs_to_the_model_chosen_in_that_turn() {
+    let (env, mut session, release) = start_held_turn("turn-commands-effort-next-model");
+    enter(&mut session, &env, &format!("/model {SHORT_EFFORT_MODEL}"));
+    common::expect_screen(
+        &session,
+        |view| {
+            view.contains(&format!(
+                "Model switches to {SHORT_EFFORT_MODEL} after this turn."
+            ))
+        },
+        env.timeout(),
+        "the switch waits for the turn",
+    );
+    enter(&mut session, &env, "/effort");
+    let picker = common::expect_screen(
+        &session,
+        |view| view.contains("Select effort"),
+        env.timeout(),
+        "the effort picker opens during the turn",
+    );
+    // auto plus low, medium and high: the chosen model's ladder, not the
+    // current model's (which also has max).
+    assert!(
+        picker.contains("4 items"),
+        "the levels offered are the chosen model's:\n{picker}"
+    );
+    session.send("low\r").unwrap();
+    common::expect_screen(
+        &session,
+        |view| view.contains("Effort switches to low after this turn."),
+        env.timeout(),
+        "the effort waits for the turn",
+    );
+    queue_message(&mut session, &env, "QUEUED_AFTER_EFFORT");
+    release.now();
+    let (bodies, queued) = queued_request(&session, &env, "QUEUED_AFTER_EFFORT");
+    assert_eq!(bodies[queued]["model"], SHORT_EFFORT_MODEL);
+    assert_eq!(
+        bodies[queued]["output_config"]["effort"], "low",
+        "{}",
+        bodies[queued]
+    );
+    finish(session, &env);
+}
+
 #[test]
 fn model_picker_and_confirmation_have_separate_history_from_streaming_thinking() {
     let env = TestEnv::new_mock("thinking-model-picker-spacing");
@@ -252,6 +420,13 @@ fn model_picker_and_confirmation_have_separate_history_from_streaming_thinking()
     session.send("\r").unwrap();
     common::expect_screen(
         &session,
+        |screen| screen.contains("Select effort"),
+        env.timeout(),
+        "the selected model's effort is asked while thinking is still gated",
+    );
+    session.send("\r").unwrap();
+    common::expect_screen(
+        &session,
         |screen| {
             screen
                 .lines()
@@ -268,10 +443,13 @@ fn model_picker_and_confirmation_have_separate_history_from_streaming_thinking()
                 .lines()
                 .any(|row| row.trim() == "Second reasoning marker.")
                 && screen.contains("Concurrency batch done.")
-                && screen.contains("Select effort")
         },
         env.timeout(),
-        "the streamed turn ended and opened the selected model's effort picker",
+        "the streamed turn ended",
+    );
+    assert!(
+        !screen.contains("Select effort"),
+        "nothing more is asked when the turn ends:\n{screen}"
     );
     let rows: Vec<_> = screen.lines().collect();
     let boundaries = [
@@ -290,7 +468,6 @@ fn model_picker_and_confirmation_have_separate_history_from_streaming_thinking()
         assert_eq!(after, before + 2, "{screen}");
         assert!(rows[before + 1].trim().is_empty(), "{screen}");
     }
-    session.send("\x1b").unwrap();
     finish(session, &env);
 }
 

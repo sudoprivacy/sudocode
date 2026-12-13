@@ -1,0 +1,32 @@
+name: Build the A2A bridge package
+description: >-
+  Build sdk/typescript at the checked-out commit, for a scode build to embed.
+  Run it on a clean checkout: the package records whether its sources were
+  committed, and a scode build refuses one that was not.
+outputs:
+  directory:
+    description: Absolute folder of the built package, the value of SCODE_A2A_SDK_DIR.
+    value: ${{ steps.package.outputs.directory }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+    - name: Build the package from its lockfile
+      shell: bash
+      working-directory: ${{ github.workspace }}/sdk/typescript
+      run: |
+        set -euo pipefail
+        npm ci
+        npm run build
+    # The build script reads this as a native path, which a POSIX shell on
+    # Windows does not print.
+    - name: Name the built package
+      id: package
+      shell: python
+      working-directory: ${{ github.workspace }}/sdk/typescript
+      run: |
+        import os, pathlib
+        with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+            output.write(f'directory={pathlib.Path.cwd()}\n')

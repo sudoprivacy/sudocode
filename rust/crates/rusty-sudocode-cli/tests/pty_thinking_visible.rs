@@ -96,3 +96,39 @@ fn thinking_content_is_rendered_before_the_answer() {
     });
     assert_eq!(exit, 0, "clean exit code");
 }
+
+#[test]
+fn thinking_status_precedes_summary_and_signature() {
+    let env = TestEnv::new_mock("thinking-status-before-summary");
+    let gate = env.workspace_root().join("release-summary");
+    let path = env.workspace_root().join("sample.txt");
+    std::fs::write(&path, "sample").unwrap();
+    let batch = serde_json::json!([{
+        "id": "read", "name": "Read", "input": {"file_path": path},
+        "stream_wait_for": gate,
+        "stream_pause_at": "thinking_start",
+        "stream_thinking": [{"thinking": "", "signature": "fixture-signature"}]
+    }]);
+    let prompt = env.prompt(
+        &format!("Read the sample. TOOL_BATCH:{batch}"),
+        "tool_concurrency",
+    );
+    let mut session = env.spawn(&["--permission-mode", "read-only"]);
+    common::expect_input_line_cleared(&session, env.timeout(), "initial prompt");
+    let marker = common::turn_status_marker(&session);
+    session.send(&format!("{prompt}\r")).unwrap();
+
+    common::expect_screen(
+        &session,
+        |screen| gate.with_extension("ready").exists() && screen.contains("Thinking..."),
+        env.timeout(),
+        "terminal shows thinking while the provider is holding the empty block open",
+    );
+    std::fs::write(gate, "release").unwrap();
+    common::expect_turn_complete_after(&session, &marker, env.timeout(), "tool turn finished");
+    assert!(!session
+        .render(common::screen_contents)
+        .contains("Thinking..."));
+    session.send("/exit\r").unwrap();
+    assert_eq!(session.expect_eof().unwrap(), 0);
+}

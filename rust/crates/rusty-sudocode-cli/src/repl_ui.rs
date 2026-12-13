@@ -36,13 +36,14 @@ use crate::render::layout_policy::{HistoryPart, LayoutPolicy};
 use crate::render::TextRole;
 use std::collections::BTreeSet;
 use std::io::{self, Write};
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::render::activity::{ActivityState, ToolActivity};
 use engine_events::EngineState;
 use iocraft::prelude::*;
+use smol::stream::StreamExt;
 
 mod agents;
 mod ansi_text;
@@ -87,6 +88,8 @@ enum StatusSlot {
     Empty,
 }
 
+const OUTPUT_CHANNEL_CAPACITY: usize = 512;
+
 /// Maximum number of options for DialPad mode (digit-key shortcuts 1–9).
 /// Questions with more options auto-route to FuzzySelect.
 const DIALPAD_MAX_OPTIONS: usize = 9;
@@ -130,8 +133,8 @@ pub struct QuestionPromptView {
     /// An earlier answer to restore when the user comes back to this
     /// question: the option the cursor starts on, or typed text to refill.
     pub initial_value: Option<String>,
-    /// Several options may be chosen: Space or a digit toggles one, and Enter
-    /// sends every chosen option, or the highlighted one when none is chosen.
+    /// Several options may be chosen: Enter, Space or a digit toggles one, and
+    /// Enter on the Submit row below them sends every chosen option.
     pub multi_select: bool,
 }
 
@@ -208,32 +211,74 @@ impl QuestionPromptView {
             .collect()
     }
 
-    /// What a multi-select Enter sends: the chosen options, else `fallback`,
-    /// plus any typed answer. `None` when that is nothing at all.
-    fn multi_answer(
+    /// The row below the options that takes a typed answer, when the question
+    /// takes one.
+    fn custom_row(&self) -> Option<usize> {
+        self.allow_custom_input.then_some(self.options.len())
+    }
+
+    /// The last row of a short multi-select question. Enter sends the answer
+    /// only from there: on an option it chooses, so the key that picks an
+    /// option never sends the answer with it.
+    fn submit_row(&self) -> Option<usize> {
+        self.multi_select
+            .then(|| self.options.len() + usize::from(self.allow_custom_input))
+    }
+
+    /// The last row the cursor can rest on.
+    fn last_row(&self) -> usize {
+        self.submit_row()
+            .or(self.custom_row())
+            .unwrap_or(self.options.len().saturating_sub(1))
+    }
+
+    /// What Enter does on `row` of a short multi-select question.
+    fn multi_select_enter(
         &self,
+        row: usize,
         checked: &BTreeSet<usize>,
-        fallback: Option<usize>,
         typed: &str,
-    ) -> Option<String> {
+    ) -> MultiSelectEnter {
+        if row < self.options.len() {
+            return MultiSelectEnter::Toggle(row);
+        }
+        if Some(row) == self.custom_row() {
+            return match self.submit_row() {
+                Some(submit) if !typed.trim().is_empty() => MultiSelectEnter::GoTo(submit),
+                _ => MultiSelectEnter::Stay,
+            };
+        }
+        self.multi_answer(checked, typed)
+            .map_or(MultiSelectEnter::Stay, MultiSelectEnter::Send)
+    }
+
+    /// What a multi-select question sends: the chosen options plus any typed
+    /// answer. `None` when that is nothing at all.
+    fn multi_answer(&self, checked: &BTreeSet<usize>, typed: &str) -> Option<String> {
         let mut values: Vec<String> = checked
             .iter()
             .filter_map(|&index| self.options.get(index))
             .map(|option| option.value.clone())
             .collect();
-        if values.is_empty() {
-            values.extend(
-                fallback
-                    .and_then(|index| self.options.get(index))
-                    .map(|option| option.value.clone()),
-            );
-        }
         let typed = typed.trim();
         if !typed.is_empty() {
             values.push(typed.to_string());
         }
         (!values.is_empty()).then(|| multi_select_answer(&values))
     }
+}
+
+/// What Enter does on a row of a short multi-select question.
+#[derive(Debug, PartialEq, Eq)]
+enum MultiSelectEnter {
+    /// Choose this option, or take it out again.
+    Toggle(usize),
+    /// Move to this row: a typed answer is finished, not sent.
+    GoTo(usize),
+    /// Send this answer.
+    Send(String),
+    /// Nothing is chosen or typed yet.
+    Stay,
 }
 
 /// Add `index` to the chosen options, or take it out again.
@@ -246,9 +291,9 @@ fn toggle_choice(checked: &mut BTreeSet<usize>, index: usize) {
 /// A multi-select row's mark: filled when chosen.
 fn choice_mark(chosen: bool) -> &'static str {
     if chosen {
-        "\u{25c9} "
+        "\u{2611} "
     } else {
-        "\u{25cb} "
+        "\u{2610} "
     }
 }
 
@@ -327,11 +372,19 @@ impl FuzzySelectState {
 
     fn move_down(&mut self) {
         if !self.filtered.is_empty() {
-            self.cursor = (self.cursor + 1).min(self.filtered.len() - 1);
-            if self.cursor >= self.scroll + FUZZY_WINDOW_SIZE {
+            // A multi-select list has its Submit row below the last option.
+            let last = self.filtered.len() - usize::from(!self.question.multi_select);
+            self.cursor = (self.cursor + 1).min(last);
+            if self.cursor < self.filtered.len() && self.cursor >= self.scroll + FUZZY_WINDOW_SIZE {
                 self.scroll = self.cursor + 1 - FUZZY_WINDOW_SIZE;
             }
         }
+    }
+
+    /// Whether the cursor is on a multi-select list's Submit row. With no
+    /// option left to choose, Enter can only mean sending.
+    fn on_submit_row(&self) -> bool {
+        self.question.multi_select && self.cursor >= self.filtered.len()
     }
 
     fn selected_value(&self) -> Option<String> {
@@ -345,10 +398,16 @@ impl FuzzySelectState {
         }
     }
 
-    /// What Enter sends: the highlighted option, or the typed filter when it
-    /// matches nothing and the question takes typed answers. A multi-select
-    /// question sends its chosen options instead, when it has any.
-    fn answer(&self) -> Option<String> {
+    /// What Enter does; `Some` is an answer to send. A single-choice question
+    /// sends the highlighted option, or the typed filter when it matches
+    /// nothing and the question takes typed answers. A multi-select question
+    /// chooses the highlighted option instead, and sends its chosen options
+    /// (with such a typed answer) from the Submit row.
+    fn enter(&mut self) -> Option<String> {
+        if self.question.multi_select && !self.on_submit_row() {
+            self.toggle();
+            return None;
+        }
         let typed = self.filter.trim();
         let typed = if self.question.allow_custom_input && self.filtered.is_empty() {
             typed
@@ -356,10 +415,7 @@ impl FuzzySelectState {
             ""
         };
         if self.question.multi_select {
-            let highlighted = self.filtered.get(self.cursor).copied();
-            return self
-                .question
-                .multi_answer(&self.checked, highlighted, typed);
+            return self.question.multi_answer(&self.checked, typed);
         }
         self.selected_value()
             .or_else(|| (!typed.is_empty()).then(|| typed.to_string()))
@@ -419,10 +475,12 @@ impl FuzzySelectState {
             lines.push(caption.muted(&format!("  … {} more", self.filtered.len() - end)));
         }
         if self.question.multi_select {
-            lines.push(caption.muted(&format!(
-                "  Space choose \u{00b7} Enter confirm ({} chosen)",
-                self.checked.len()
-            )));
+            lines.push(submit_row_line(
+                support,
+                self.on_submit_row(),
+                self.checked.len(),
+            ));
+            lines.push(caption.muted("  Enter/Space choose \u{00b7} [Submit] sends"));
         }
         if self.question.allow_custom_input && !self.filter.is_empty() && self.filtered.is_empty() {
             let hint = self
@@ -948,6 +1006,13 @@ fn format_question_panel(
             choice.prefix(&format!("{selector} [+] "))
         ));
     }
+    if let Some(row) = question.submit_row() {
+        lines.push(submit_row_line(
+            support,
+            selected_index == row,
+            checked.len(),
+        ));
+    }
     let arrow_hint = if question.back_value.is_none() {
         ""
     } else if question.options.iter().any(|o| o.is_navigable) {
@@ -966,21 +1031,33 @@ fn format_question_panel(
         } else {
             String::new()
         };
-        format!(" \u{00b7} Space{digits} choose")
+        format!(" \u{00b7} Enter/Space{digits} choose")
     } else if max_digit >= 2 {
         format!(" \u{00b7} 1-{max_digit} quick select")
     } else {
         String::new()
     };
-    let chosen = if question.multi_select {
-        format!(" ({} chosen)", checked.len())
+    let enter_hint = if question.multi_select {
+        "[Submit] sends"
     } else {
-        String::new()
+        "Enter confirm"
     };
     lines.push(caption.muted(&format!(
-        "  {arrow_hint}\u{2191}\u{2193} navigate{digit_hint}{custom_hint} \u{00b7} Enter confirm{chosen}",
+        "  {arrow_hint}\u{2191}\u{2193} navigate{digit_hint}{custom_hint} \u{00b7} {enter_hint}",
     )));
     lines.join("\n")
+}
+
+/// The row that sends a multi-select answer, with how many options it holds.
+fn submit_row_line(support: crate::render::ColorSupport, on_row: bool, chosen: usize) -> String {
+    let choice = ChoiceText::new(crate::render::theme(), support, on_row);
+    let selector = if on_row { ">" } else { " " };
+    format!(
+        "{}{}{}",
+        choice.prefix(&format!("{selector} ")),
+        choice.body("[Submit]"),
+        choice.muted(&format!(" ({chosen} chosen)")),
+    )
 }
 
 /// Message type for the output channel: distinguishes complete lines
@@ -1063,25 +1140,25 @@ fn ctrlc_hint_ttl() -> Duration {
 /// so it can be used as a stdout replacement.
 #[derive(Clone)]
 pub struct OutputSender {
-    tx: SyncSender<OutputMsg>,
+    tx: smol::channel::Sender<OutputMsg>,
 }
 
 impl OutputSender {
     pub(crate) fn user_prompt(&self, input: runtime::turn_input::InputEcho) {
-        let _ = self.tx.send(OutputMsg::UserPrompt(input));
+        let _ = self.tx.send_blocking(OutputMsg::UserPrompt(input));
     }
     pub(crate) fn tool_progress(&self, text: Option<String>) {
-        let _ = self.tx.send(OutputMsg::ToolProgress(text));
+        let _ = self.tx.send_blocking(OutputMsg::ToolProgress(text));
     }
 
     pub(crate) fn transcript_update(&self, committed: Vec<HistoryPart>, preview: PreviewUpdate) {
         let _ = self
             .tx
-            .send(OutputMsg::TranscriptUpdate { committed, preview });
+            .send_blocking(OutputMsg::TranscriptUpdate { committed, preview });
     }
 
     pub fn println(&self, text: &str) {
-        let _ = self.tx.send(OutputMsg::Block(text.to_string()));
+        let _ = self.tx.send_blocking(OutputMsg::Block(text.to_string()));
     }
 
     pub fn suspend(&self) -> io::Result<TerminalSuspension> {
@@ -1089,7 +1166,7 @@ impl OutputSender {
         let (resume_tx, resume_rx) = mpsc::sync_channel(1);
         let (done_tx, done_rx) = mpsc::sync_channel(1);
         self.tx
-            .send(OutputMsg::Suspend(TerminalHandoff {
+            .send_blocking(OutputMsg::Suspend(TerminalHandoff {
                 ready: ready_tx,
                 resume: resume_rx,
                 done: done_tx,
@@ -1108,7 +1185,7 @@ impl OutputSender {
 impl Write for OutputSender {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let text = String::from_utf8_lossy(buf).to_string();
-        let _ = self.tx.send(OutputMsg::Raw(text));
+        let _ = self.tx.send_blocking(OutputMsg::Raw(text));
         Ok(buf.len())
     }
 
@@ -1364,7 +1441,7 @@ struct ReplContext {
     tasks: Arc<Mutex<TaskBrowser>>,
     prose_preview: Arc<Mutex<ProsePreview>>,
     initial_history: LayoutPolicy,
-    output_rx: Arc<Mutex<Receiver<OutputMsg>>>,
+    output_rx: smol::channel::Receiver<OutputMsg>,
     terminal_handoff: Arc<Mutex<Option<TerminalHandoff>>>,
     ui_rx: smol::channel::Receiver<UiCommand>,
     input_tx: SyncSender<InputEvent>,
@@ -1408,7 +1485,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let prose_preview = ctx.prose_preview.clone();
     let prose_preview_for_future = ctx.prose_preview.clone();
     let initial_history = ctx.initial_history;
-    let output_rx = Arc::clone(&ctx.output_rx);
+    let output_rx = ctx.output_rx.clone();
     let terminal_handoff = Arc::clone(&ctx.terminal_handoff);
     let terminal_handoff_for_future = Arc::clone(&ctx.terminal_handoff);
     let ui_rx = ctx.ui_rx.clone();
@@ -1439,7 +1516,38 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     );
 
     let (stdout, _stderr) = hooks.use_output();
-    let mut system = hooks.use_context_mut::<SystemContext>();
+    let system = hooks.use_context::<SystemContext>().clone();
+    // The render loop runs the work once this frame is presented, with the
+    // terminal released. If it can't be released, the work is dropped and
+    // the closed channels tell the requester.
+    let hand_off_terminal = hooks.use_async_handler({
+        let system = system.clone();
+        let stderr_redir = Arc::clone(&stderr_redir);
+        move |request: TerminalHandoff| {
+            let system = system.clone();
+            let stderr_redir = Arc::clone(&stderr_redir);
+            async move {
+                let _ = system
+                    .suspend(async move {
+                        let mut redir =
+                            stderr_redir.lock().expect("stderr redirect mutex poisoned");
+                        let released = redir
+                            .as_mut()
+                            .map_or(Ok(()), stderr_redirect::StderrRedirect::suspend);
+                        let is_released = released.is_ok();
+                        if request.ready.send(released).is_ok() && is_released {
+                            // Channel closure also releases us if the caller unwinds.
+                            let _ = request.resume.recv();
+                        }
+                        let restored = redir
+                            .as_mut()
+                            .map_or(Ok(()), stderr_redirect::StderrRedirect::resume);
+                        let _ = request.done.send(restored);
+                    })
+                    .await;
+            }
+        }
+    });
     let mut input_value = hooks.use_state(String::new);
     let mut frame = hooks.use_state(|| 0usize);
     let mut background_frame = hooks.use_state(|| 0usize);
@@ -1618,24 +1726,39 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         match &current_slot {
                             InputSlot::DialPad(question) => {
                                 let selected = dialpad_cursor.get();
-                                let on_custom_row =
-                                    question.allow_custom_input && selected == question.options.len();
-                                if on_custom_row {
-                                    // On the `[+]` row: submit the typed buffer
-                                    // as the free-text answer. Empty buffer does
-                                    // nothing (stay on the row so the user can
-                                    // type), matching an input field. Expand any
-                                    // paste placeholders so a collapsed paste is
-                                    // sent in full (same as TextInput submit).
-                                    let raw = dialpad_input.read().clone();
-                                    let store_snap = paste_store.read().clone();
-                                    let typed =
-                                        expand_paste_placeholders(&raw, &store_snap).0.trim().to_string();
+                                // Expand any paste placeholders so a collapsed
+                                // paste is sent in full (same as TextInput
+                                // submit).
+                                let raw = dialpad_input.read().clone();
+                                let store_snap = paste_store.read().clone();
+                                let typed =
+                                    expand_paste_placeholders(&raw, &store_snap).0.trim().to_string();
+                                if question.multi_select || Some(selected) == question.custom_row() {
                                     let answer = if question.multi_select {
-                                        question
-                                            .multi_answer(&dialpad_checked.read(), None, &typed)
-                                            .unwrap_or_default()
+                                        // Enter chooses; only the Submit row
+                                        // sends.
+                                        let enter = question.multi_select_enter(
+                                            selected,
+                                            &dialpad_checked.read(),
+                                            &typed,
+                                        );
+                                        match enter {
+                                            MultiSelectEnter::Toggle(index) => {
+                                                toggle_choice(&mut dialpad_checked.write(), index);
+                                                String::new()
+                                            }
+                                            MultiSelectEnter::GoTo(row) => {
+                                                dialpad_cursor.set(row);
+                                                String::new()
+                                            }
+                                            MultiSelectEnter::Send(answer) => answer,
+                                            MultiSelectEnter::Stay => String::new(),
+                                        }
                                     } else {
+                                        // On the `[+]` row: the typed buffer is
+                                        // the answer. An empty buffer does
+                                        // nothing (stay on the row so the user
+                                        // can type), matching an input field.
                                         typed
                                     };
                                     if !answer.is_empty() {
@@ -1651,17 +1774,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                         input_slot.set(InputSlot::TextInput);
                                     }
                                 } else {
-                                    if question.multi_select {
-                                        let raw = dialpad_input.read().clone();
-                                        let typed = expand_paste_placeholders(&raw, &paste_store.read()).0;
-                                        if let Some(answer) =
-                                            question.multi_answer(&dialpad_checked.read(), Some(selected), &typed)
-                                        {
-                                            let _ = input_tx_for_events.send(question.answer(answer));
-                                        }
-                                    } else {
-                                        submit_dialpad_selection(question, selected, &input_tx_for_events);
-                                    }
+                                    submit_dialpad_selection(question, selected, &input_tx_for_events);
                                     if !*has_submitted.read() { has_submitted.set(true); }
                                     input_value.set(String::new());
                                     input_slot.set(InputSlot::TextInput);
@@ -1673,10 +1786,12 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                 // custom input, submit the raw filter text as a
                                 // free-form answer (e.g. a model name not in the
                                 // list) instead of silently doing nothing.
+                                // A multi-select list chooses the highlighted
+                                // option instead, and sends from its Submit row.
                                 let answer = {
-                                    let slot = input_slot.read();
-                                    if let InputSlot::FuzzySelect(fs) = &*slot {
-                                        fs.answer()
+                                    let mut slot = input_slot.write();
+                                    if let InputSlot::FuzzySelect(fs) = &mut *slot {
+                                        fs.enter()
                                     } else {
                                         None
                                     }
@@ -1701,10 +1816,10 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     KeyCode::Down if matches!(current_slot, InputSlot::DialPad(ref q) if !q.options.is_empty()) => {
                         let cur = dialpad_cursor.get();
                         let max = match &current_slot {
-                            // With custom input, options.len() is the extra
-                            // `[+]` row, so the cursor may reach it.
-                            InputSlot::DialPad(q) if q.allow_custom_input => q.options.len(),
-                            InputSlot::DialPad(q) => q.options.len().saturating_sub(1),
+                            // Below the options: the `[+]` row of a question
+                            // that takes typed answers, then the Submit row of
+                            // a multi-select one.
+                            InputSlot::DialPad(q) => q.last_row(),
                             _ => 0,
                         };
                         dialpad_cursor.set((cur + 1).min(max));
@@ -1777,7 +1892,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         if matches!(current_slot, InputSlot::DialPad(ref q)
                             if q.options.len() >= 2
                                 && dialpad_input.read().is_empty()
-                                && dialpad_cursor.get() != q.options.len())
+                                && Some(dialpad_cursor.get()) != q.custom_row())
                             && ch.is_ascii_digit()
                             && !modifiers.contains(KeyModifiers::CONTROL)
                             && !modifiers.contains(KeyModifiers::ALT) =>
@@ -1943,7 +2058,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             // DialPad custom-input row (and FuzzySelect filter) that component is
             // not mounted, so route the paste into the active buffer here using
             // the SAME normalize/placeholder logic (DRY).
-            TerminalEvent::Paste(pasted) => {
+            TerminalEvent::BracketedPaste(pasted) => {
                 let frame_current = input_frame.is_current();
                 record_input(input_trace::ObservedInput::Paste, frame_current);
                 if !input_reviewable.get() || !frame_current {
@@ -1984,41 +2099,38 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     // Clone handles for the future (StdoutHandle is Clone).
     let stdout_for_future = stdout.clone();
     let spinner_for_future = spinner.clone();
-    let output_rx_for_future = Arc::clone(&output_rx);
-    let ui_rx_for_future = ui_rx.clone();
     let stderr_redir_for_future = Arc::clone(&stderr_redir);
     let input_tx_for_future = input_tx.clone();
 
-    // Control changes wake the UI; streaming output and animation retain their
-    // 80ms batching cadence. A control burst never postpones the next tick.
+    // Output and controls wake the UI immediately. The timer drives animation and deadlines.
     hooks.use_future(async move {
-        let cadence = Duration::from_millis(80);
-        let mut next_tick = Instant::now() + cadence;
         let mut todo_hide_deadline: Option<Instant> = None;
         let mut stderr_text = Utf8Stream::default();
         let mut history = initial_history;
         let mut task_clock_tick = Instant::now();
         let mut background_tick = Instant::now();
-        loop {
-            let mut first_command = smol::future::race(
-                async {
-                    match ui_rx_for_future.recv().await {
-                        Ok(command) => Some(command),
-                        // Keep draining output on the clock if the control
-                        // sender closes; a closed channel must not busy-loop.
-                        Err(_) => std::future::pending().await,
-                    }
-                },
-                async {
-                    smol::Timer::at(next_tick).await;
-                    None
-                },
-            )
-            .await;
-            let animation_tick = Instant::now() >= next_tick;
-            if animation_tick {
-                next_tick = Instant::now() + cadence;
-            }
+        enum Wake {
+            Output(OutputMsg),
+            Control(UiCommand),
+            Tick,
+        }
+        let ticks = smol::stream::unfold((), |()| async {
+            smol::Timer::after(Duration::from_millis(80)).await;
+            Some((Wake::Tick, ()))
+        });
+        let events = smol::stream::race(
+            output_rx.clone().map(Wake::Output),
+            ui_rx.clone().map(Wake::Control),
+        );
+        let updates = smol::stream::race(ticks, events);
+        let mut updates = std::pin::pin!(updates);
+        while let Some(wake) = updates.next().await {
+            let animation_tick = matches!(wake, Wake::Tick);
+            let (output, mut first_command) = match wake {
+                Wake::Output(output) => (Some(output), None),
+                Wake::Control(command) => (None, Some(command)),
+                Wake::Tick => (None, None),
+            };
             let previous_history = history;
             let mut is_preview_changed = false;
 
@@ -2035,56 +2147,55 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 }
             }
 
-            // Drain output channel.
-            if let Ok(rx) = output_rx_for_future.lock() {
-                loop {
-                    match rx.try_recv() {
-                        Ok(OutputMsg::UserPrompt(input)) => {
-                            let text = crate::cli::received::echo(&input, crate::render::query_terminal_width(), &crate::render::TerminalRenderer::new());
-                            write_history(&stdout_for_future, &mut history, [
-                                HistoryPart::Block(text), HistoryPart::Finish,
-                            ]);
+            // Coalesce queued output into one frame, with a bounded batch so
+            // sustained output still gives terminal input a turn.
+            let queued = std::iter::from_fn(|| output_rx.try_recv().ok());
+            for message in output.into_iter().chain(queued).take(OUTPUT_CHANNEL_CAPACITY) {
+                match message {
+                    OutputMsg::UserPrompt(input) => {
+                        let text = crate::cli::received::echo(&input, crate::render::query_terminal_width(), &crate::render::TerminalRenderer::new());
+                        write_history(&stdout_for_future, &mut history, [
+                            HistoryPart::Block(text), HistoryPart::Finish,
+                        ]);
+                    }
+                    OutputMsg::TranscriptUpdate { committed, preview } => {
+                        write_history(&stdout_for_future, &mut history, committed);
+                        prose_preview_for_future
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .update(preview);
+                        is_preview_changed = true;
+                        // use_output queues history for the same presentation
+                        // as the newly rendered preview, never an empty frame.
+                    }
+                    OutputMsg::Block(text) if text.is_empty() => {
+                        history.observe_external("\n");
+                        write_iocraft_output(&stdout_for_future, "", true);
+                    }
+                    OutputMsg::Block(text) => {
+                        write_history(&stdout_for_future, &mut history, [HistoryPart::Block(text)]);
+                    }
+                    OutputMsg::Raw(text) => {
+                        history.observe_external(&text);
+                        write_iocraft_output(&stdout_for_future, &text, false);
+                    }
+                    OutputMsg::ToolProgress(text) => {
+                        if *tool_progress.read() != text {
+                            tool_progress.set(text);
                         }
-                        Ok(OutputMsg::TranscriptUpdate { committed, preview }) => {
-                            write_history(&stdout_for_future, &mut history, committed);
-                            prose_preview_for_future
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .update(preview);
-                            is_preview_changed = true;
-                            // use_output queues history for the same presentation
-                            // as the newly rendered preview, never an empty frame.
-                        }
-                        Ok(OutputMsg::Block(text)) if text.is_empty() => {
-                            history.observe_external("\n");
-                            write_iocraft_output(&stdout_for_future, "", true);
-                        }
-                        Ok(OutputMsg::Block(text)) => {
-                            write_history(&stdout_for_future, &mut history, [HistoryPart::Block(text)]);
-                        }
-                        Ok(OutputMsg::Raw(text)) => {
-                            history.observe_external(&text);
-                            write_iocraft_output(&stdout_for_future, &text, false);
-                        }
-                        Ok(OutputMsg::ToolProgress(text)) => {
-                            if *tool_progress.read() != text {
-                                tool_progress.set(text);
-                            }
-                        }
-                        Ok(OutputMsg::Suspend(request)) => {
-                            *terminal_handoff_for_future
-                                .lock()
-                                .expect("terminal handoff mutex poisoned") = Some(request);
-                            frame.set(frame.get().wrapping_add(1));
-                            break;
-                        }
-                        Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+                    }
+                    OutputMsg::Suspend(request) => {
+                        *terminal_handoff_for_future
+                            .lock()
+                            .expect("terminal handoff mutex poisoned") = Some(request);
+                        frame.set(frame.get().wrapping_add(1));
+                        break;
                     }
                 }
             }
 
             loop {
-                match first_command.take().map_or_else(|| ui_rx_for_future.try_recv(), Ok) {
+                match first_command.take().map_or_else(|| ui_rx.try_recv(), Ok) {
                     Ok(UiCommand::ActivityChanged) => {},
                     Ok(UiCommand::PromptAccepted(text)) => {
                         input_history::append(&mut prompt_history.write(), &text);
@@ -2353,12 +2464,15 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .position_after_history(&history);
             }
-            if (state == EngineState::Running && animation_tick) || is_preview_changed {
+            if (animation_tick && state == EngineState::Running) || is_preview_changed {
                 frame.set(idx.wrapping_add(1));
             }
             if foreground_state.get() != state {
                 foreground_state.set(state);
             }
+            // Give iocraft a chance to paint the preview (or perform a pending
+            // terminal handoff) before taking another ready output batch.
+            smol::future::yield_now().await;
         }
     });
 
@@ -2370,21 +2484,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         .expect("terminal handoff mutex poisoned")
         .take()
     {
-        system.suspend(move || {
-            let mut redir = stderr_redir.lock().expect("stderr redirect mutex poisoned");
-            let released = redir
-                .as_mut()
-                .map_or(Ok(()), stderr_redirect::StderrRedirect::suspend);
-            let is_released = released.is_ok();
-            if request.ready.send(released).is_ok() && is_released {
-                // Channel closure also releases us if the caller unwinds.
-                let _ = request.resume.recv();
-            }
-            let restored = redir
-                .as_mut()
-                .map_or(Ok(()), stderr_redirect::StderrRedirect::resume);
-            let _ = request.done.send(restored);
-        });
+        hand_off_terminal(request);
     }
     if *should_exit.read() {
         system.exit();
@@ -2775,6 +2875,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 height: Size::Length(row_height(preview_rows))) {
                 #(preview_text.map(|text| element! { RichText(content: text, wrap: TextWrap::NoWrap, width: slot_width) }))
             }
+            View(height: row_height(layout.gap), flex_shrink: 0.0)
             #(row_text("pending", layout.pending.content, layout.pending.rows))
             #(row_text("status", layout.status.content, layout.status.rows))
             // TodoSlot owns semantic spans; separator grey is not its
@@ -2831,7 +2932,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     // the next render. TextInput remains the only draft editor.
                     let mut browser = tasks_for_edit.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     let edits_draft = match event {
-                        TerminalEvent::Paste(_) => true,
+                        TerminalEvent::BracketedPaste(_) => true,
                         TerminalEvent::Key(KeyEvent { code: KeyCode::Char(_), modifiers, .. }) =>
                             !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT),
                         _ => false,
@@ -2885,7 +2986,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             Some(TextInputEdit { value: String::new(), cursor_offset: 0 }),
                         // Image paste: an empty bracketed paste (Cmd+V on macOS
                         // with only an image on the clipboard), or Ctrl+V/Alt+V.
-                        TerminalEvent::Paste(pasted) if pasted.is_empty() => {
+                        TerminalEvent::BracketedPaste(pasted) if pasted.is_empty() => {
                             match crate::clipboard_image::read_image_for_paste() {
                                 Ok(Some(path)) => {
                                     let mut id = next_paste_id.get();
@@ -2929,7 +3030,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             });
                             Some(unchanged)
                         }
-                        TerminalEvent::Paste(pasted) => {
+                        TerminalEvent::BracketedPaste(pasted) => {
                             let mut id = next_paste_id.get();
                             let mut store = paste_store.write();
                             let insertion = apply_paste_to_buffer("", pasted, &mut id, &mut store);
@@ -3015,7 +3116,7 @@ pub fn spawn_repl_ui(
     completions: Arc<Mutex<commands::CompletionContext>>,
     turn_result: Option<(&crate::render::StyledLine, u32)>,
 ) -> ReplHandle {
-    let (output_tx, output_rx) = mpsc::sync_channel::<OutputMsg>(512);
+    let (output_tx, output_rx) = smol::channel::bounded(OUTPUT_CHANNEL_CAPACITY);
     let (ui_tx, ui_rx) = smol::channel::bounded::<UiCommand>(16);
     let (input_tx, input_rx) = mpsc::sync_channel::<InputEvent>(16);
     let spinner = ActivityState::new();
@@ -3034,7 +3135,7 @@ pub fn spawn_repl_ui(
         })),
         prose_preview: Arc::new(Mutex::new(ProsePreview::default())),
         initial_history,
-        output_rx: Arc::new(Mutex::new(output_rx)),
+        output_rx,
         terminal_handoff: Arc::new(Mutex::new(None)),
         ui_rx,
         input_tx: input_tx.clone(),
@@ -3072,7 +3173,8 @@ pub fn spawn_repl_ui(
                     ReplApp
                 }
             };
-            smol::block_on(app.render_loop().ignore_ctrl_c()).expect("iocraft render_loop failed");
+            smol::block_on(app.render_loop().enable_bracketed_paste().ignore_ctrl_c())
+                .expect("iocraft render_loop failed");
         })
         .expect("spawn repl-ui thread");
     // Small delay to let the render loop enter raw mode before the
@@ -3297,11 +3399,16 @@ mod tests {
         let question = multi_select_question();
         let chosen = BTreeSet::from([1]);
         let panel = StyledText::from_ansi(&format_question_panel(&question, 0, "", &chosen)).text;
-        assert!(panel.contains("> [1] \u{25cb} Project"), "{panel}");
-        assert!(panel.contains("  [2] \u{25c9} User"), "{panel}");
-        assert!(panel.contains("Space/1-2 choose"), "{panel}");
-        assert!(panel.contains("Enter confirm (1 chosen)"), "{panel}");
+        assert!(panel.contains("> [1] \u{2610} Project"), "{panel}");
+        assert!(panel.contains("  [2] \u{2611} User"), "{panel}");
+        assert!(panel.contains("  [Submit] (1 chosen)"), "{panel}");
+        assert!(panel.contains("Enter/Space/1-2 choose"), "{panel}");
+        assert!(panel.contains("[Submit] sends"), "{panel}");
         assert!(!panel.contains("quick select"), "{panel}");
+        assert!(!panel.contains("Enter confirm"), "{panel}");
+        let on_submit =
+            StyledText::from_ansi(&format_question_panel(&question, 2, "", &chosen)).text;
+        assert!(on_submit.contains("> [Submit] (1 chosen)"), "{on_submit}");
         // A single-choice question keeps its rows and hints unchanged.
         let single = StyledText::from_ansi(&format_question_panel(
             &question_with_options(),
@@ -3316,24 +3423,103 @@ mod tests {
         );
     }
 
+    /// Enter on an option chooses it and sends nothing: a key that picks an
+    /// option must not also send the answer. Only the Submit row sends.
     #[test]
-    fn multi_select_sends_the_chosen_options_or_else_the_highlighted_one() {
+    fn multi_select_enter_chooses_and_only_the_submit_row_sends() {
+        let sent = |enter: MultiSelectEnter| match enter {
+            MultiSelectEnter::Send(answer) => multi_select_values(&answer),
+            other => panic!("expected an answer, got {other:?}"),
+        };
         let question = multi_select_question();
-        let values =
-            |answer: Option<String>| answer.and_then(|answer| multi_select_values(&answer));
+        assert_eq!(question.last_row(), 2, "the Submit row follows the options");
         assert_eq!(
-            values(question.multi_answer(&BTreeSet::from([1, 0]), Some(1), "")),
+            question.multi_select_enter(0, &BTreeSet::new(), ""),
+            MultiSelectEnter::Toggle(0)
+        );
+        assert_eq!(
+            question.multi_select_enter(1, &BTreeSet::from([1]), ""),
+            MultiSelectEnter::Toggle(1)
+        );
+        assert_eq!(
+            question.multi_select_enter(2, &BTreeSet::new(), ""),
+            MultiSelectEnter::Stay,
+            "nothing chosen, nothing sent"
+        );
+        assert_eq!(
+            sent(question.multi_select_enter(2, &BTreeSet::from([1, 0]), "")),
             Some(vec!["project".to_string(), "user".to_string()])
         );
+
+        let mut typed = multi_select_question();
+        typed.allow_custom_input = true;
+        assert_eq!(typed.last_row(), 3, "the typed row, then Submit");
         assert_eq!(
-            values(question.multi_answer(&BTreeSet::new(), Some(1), "")),
-            Some(vec!["user".to_string()])
+            typed.multi_select_enter(2, &BTreeSet::from([0]), " typed "),
+            MultiSelectEnter::GoTo(3),
+            "Enter finishes a typed answer without sending it"
         );
         assert_eq!(
-            values(question.multi_answer(&BTreeSet::from([0]), None, " typed ")),
+            typed.multi_select_enter(2, &BTreeSet::from([0]), "  "),
+            MultiSelectEnter::Stay
+        );
+        assert_eq!(
+            sent(typed.multi_select_enter(3, &BTreeSet::from([0]), " typed ")),
             Some(vec!["project".to_string(), "typed".to_string()])
         );
-        assert_eq!(question.multi_answer(&BTreeSet::new(), None, "  "), None);
+        assert_eq!(
+            sent(typed.multi_select_enter(3, &BTreeSet::new(), "only typed")),
+            Some(vec!["only typed".to_string()])
+        );
+
+        // A single-choice question has no Submit row.
+        let mut single = question_with_options();
+        assert_eq!(single.last_row(), 1);
+        single.allow_custom_input = true;
+        assert_eq!(single.last_row(), 2);
+    }
+
+    /// The filterable list behaves the same: Enter chooses, the Submit row
+    /// below the last option sends, and a filter that matches nothing is a
+    /// typed answer sent with the chosen options.
+    #[test]
+    fn multi_select_list_enter_chooses_and_submit_sends() {
+        let mut fuzzy = FuzzySelectState::new(multi_select_question());
+        assert_eq!(fuzzy.enter(), None, "Enter on an option sends nothing");
+        assert_eq!(fuzzy.checked, BTreeSet::from([0]));
+        fuzzy.move_down();
+        fuzzy.move_down();
+        assert!(fuzzy.on_submit_row());
+        fuzzy.move_down();
+        assert!(fuzzy.on_submit_row(), "Submit is the last row");
+        let panel = StyledText::from_ansi(&fuzzy.format_panel()).text;
+        assert!(panel.contains("> [Submit] (1 chosen)"), "{panel}");
+        assert_eq!(
+            fuzzy
+                .enter()
+                .and_then(|answer| multi_select_values(&answer)),
+            Some(vec!["project".to_string()])
+        );
+
+        let mut question = multi_select_question();
+        question.allow_custom_input = true;
+        let mut fuzzy = FuzzySelectState::new(question);
+        fuzzy.toggle();
+        fuzzy.filter = "zz top".to_string();
+        fuzzy.apply_filter();
+        assert!(fuzzy.on_submit_row(), "no option is left to choose");
+        assert_eq!(
+            fuzzy
+                .enter()
+                .and_then(|answer| multi_select_values(&answer)),
+            Some(vec!["project".to_string(), "zz top".to_string()])
+        );
+
+        // A single-choice list still sends the highlighted option at once.
+        let mut single = FuzzySelectState::new(question_with_options());
+        single.move_down();
+        single.move_down();
+        assert_eq!(single.enter().as_deref(), Some("user"));
     }
 
     #[test]
@@ -3375,16 +3561,17 @@ mod tests {
         fuzzy.move_down();
         fuzzy.toggle();
         assert_eq!(fuzzy.checked, BTreeSet::from([0]));
-        assert_eq!(
-            fuzzy
-                .answer()
-                .and_then(|answer| multi_select_values(&answer)),
-            Some(vec!["project".to_string()])
-        );
         let panel = StyledText::from_ansi(&fuzzy.format_panel()).text;
         assert!(
-            panel.contains("\u{25c9} Project") && panel.contains("(1 chosen)"),
+            panel.contains("\u{2611} Project") && panel.contains("(1 chosen)"),
             "{panel}"
+        );
+        fuzzy.move_down();
+        assert_eq!(
+            fuzzy
+                .enter()
+                .and_then(|answer| multi_select_values(&answer)),
+            Some(vec!["project".to_string()])
         );
     }
 

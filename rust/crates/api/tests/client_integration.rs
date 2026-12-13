@@ -520,6 +520,11 @@ async fn retries_retryable_failures_before_succeeding() {
                 "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"slow down\"}}",
             ),
             http_response(
+                "409 Conflict",
+                "application/json",
+                "{\"type\":\"error\",\"error\":{\"type\":\"conversation_in_progress\",\"message\":\"This conversation already has a turn in progress\"}}",
+            ),
+            http_response(
                 "200 OK",
                 "application/json",
                 "{\"id\":\"msg_retry\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Recovered\"}],\"model\":\"claude-3-7-sonnet-latest\",\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}",
@@ -538,7 +543,39 @@ async fn retries_retryable_failures_before_succeeding() {
         .expect("retry should eventually succeed");
 
     assert_eq!(response.total_tokens(), 5);
-    assert_eq!(state.lock().await.len(), 2);
+    assert_eq!(state.lock().await.len(), 3);
+}
+
+#[tokio::test]
+async fn anthropic_session_backend_conflict_stops_without_retrying() {
+    for error_type in ["session_backend_conflict", "unknown_error"] {
+        let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+        let body = json!({
+            "type": "error", "error": {
+                "type": error_type,
+                "message": "This conversation is bound to a different account, key or backend."
+            }
+        })
+        .to_string();
+        let server = spawn_server(
+            state.clone(),
+            vec![http_response("409 Conflict", "application/json", &body)],
+        )
+        .await;
+        let client = ApiClient::new("test-key")
+            .with_base_url(server.base_url())
+            .with_retry_policy(2, Duration::from_millis(1), Duration::from_millis(2));
+        let err = client
+            .send_message(&sample_request(false), None)
+            .await
+            .expect_err("an unchanged request cannot repair this conflict");
+        assert!(matches!(
+            err,
+            ApiError::Api { ref error_type, retryable: false, .. }
+                if error_type.as_deref() == Some("session_backend_conflict")
+        ));
+        assert_eq!(state.lock().await.len(), 1);
+    }
 }
 
 #[tokio::test]

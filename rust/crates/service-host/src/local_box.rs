@@ -27,7 +27,8 @@ pub(crate) struct LocalBox {
     identity_dir: PathBuf,
     node_id: String,
     ca_sha256: String,
-    certificate_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    certificate_sha256: Option<String>,
     /// A numeric loopback address on the Node's existing listening port.
     local_endpoint: SocketAddr,
     advertise_addr: String,
@@ -84,7 +85,8 @@ impl LocalBox {
         &self.data_dir
     }
 
-    pub(crate) fn validate(&self) -> Result<()> {
+    /// Check persisted ownership and return the current verified public Node certificate.
+    pub(crate) fn validate(&self) -> Result<Vec<u8>> {
         if self.schema_version != 1
             || !self.local_endpoint.ip().is_loopback()
             || self.local_endpoint.port() == 0
@@ -109,7 +111,10 @@ impl LocalBox {
         {
             return Err("Invalid existing local Box declaration".into());
         }
-        for path in [&self.binary, &self.data_dir, &self.identity_dir] {
+        if !self.binary.is_absolute() {
+            return Err("Local Box executable path must be absolute".into());
+        }
+        for path in [&self.data_dir, &self.identity_dir] {
             if !path.is_absolute() || !path.exists() {
                 return Err("Local Box paths must be absolute and already exist".into());
             }
@@ -121,9 +126,6 @@ impl LocalBox {
                 "Local Box identity and data require separate persistent directories".into(),
             );
         }
-        pinned_file(&self.binary, &self.binary_sha256)?;
-        pinned_file(&data.join("tls/ca.pem"), &self.ca_sha256)?;
-        pinned_file(&data.join("tls/node.pem"), &self.certificate_sha256)?;
         // Nexus persists the opaque ID as exactly eight big-endian bytes.
         // Read only: the native read-or-mint function must never create it here.
         let node_id: [u8; 8] = fs::read(data.join(".node_id"))?
@@ -156,14 +158,30 @@ impl LocalBox {
                 );
             }
         }
-        Ok(())
+        let (_, certificate) = self.verified_certificates()?;
+        Ok(certificate)
+    }
+
+    fn verified_certificates(&self) -> Result<(Vec<u8>, Vec<u8>)> {
+        let tls = self.data_dir.join("tls");
+        let ca = fs::read(tls.join("ca.pem"))?;
+        if format!("{:x}", Sha256::digest(&ca)) != self.ca_sha256 {
+            return Err("Local Box cluster CA does not match the registered CA".into());
+        }
+        let cert = fs::read(tls.join("node.pem"))?;
+        let node = lib::transport_primitives::local_node_identity(&cert, &ca)?;
+        if node.node_id.to_string() != self.node_id {
+            return Err("Local Box certificate names a different Node".into());
+        }
+        Ok((ca, cert))
     }
 
     pub(crate) fn client(&self) -> Result<NexusVfsClient> {
+        let (ca, cert) = self.verified_certificates()?;
         Ok(NexusVfsClient::connect_tls(
             &self.local_endpoint.to_string(),
-            fs::read(self.data_dir.join("tls/ca.pem"))?,
-            fs::read(self.data_dir.join("tls/node.pem"))?,
+            ca,
+            cert,
             fs::read(self.data_dir.join("tls/node-key.pem"))?,
             &self.server_name,
         )?)
@@ -193,7 +211,7 @@ impl LocalBox {
         if self.external_running()? {
             return Err("The local Box is already running outside this service owner".into());
         }
-        let mut command = self.node_process();
+        let mut command = self.node_process()?;
         command.args([
             "--advertise-addr",
             &self.advertise_addr,
@@ -209,7 +227,8 @@ impl LocalBox {
     }
 
     /// The pinned Node executable on this Box's own data and identity.
-    fn node_process(&self) -> Command {
+    fn node_process(&self) -> Result<Command> {
+        pinned_file(&self.binary, &self.binary_sha256)?;
         let mut command = Command::new(&self.binary);
         // The supervisor's caller cannot inject bootstrap/auth/storage settings.
         // No enrollment token, CA mint, cluster-init, force, or shell is used.
@@ -228,14 +247,14 @@ impl LocalBox {
             .arg(&self.data_dir)
             .arg("--identity-dir")
             .arg(&self.identity_dir);
-        command
+        Ok(command)
     }
 
     /// The Node's own online issuance for one Agent name, addressed to its
     /// loopback listener. Never `--allow-existing`: Nexus refuses a name
     /// already claimed anywhere in the cluster instead of rotating it.
-    fn mint_agent_command(&self, agent: &str) -> Command {
-        let mut command = self.node_process();
+    fn mint_agent_command(&self, agent: &str) -> Result<Command> {
+        let mut command = self.node_process()?;
         command
             .args(["--bind-addr", &self.local_endpoint.to_string()])
             .args(["auth", "mint", "--subject-type", "agent"])
@@ -244,11 +263,11 @@ impl LocalBox {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         super::supervisor::hide_console(&mut command);
-        command
+        Ok(command)
     }
 
-    fn list_credentials_command(&self) -> Command {
-        let mut command = self.node_process();
+    fn list_credentials_command(&self) -> Result<Command> {
+        let mut command = self.node_process()?;
         command
             .args(["--bind-addr", &self.local_endpoint.to_string()])
             .args(["auth", "list"])
@@ -256,7 +275,7 @@ impl LocalBox {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         super::supervisor::hide_console(&mut command);
-        command
+        Ok(command)
     }
 
     pub(crate) fn status(&self, managed: bool) -> Value {
@@ -276,8 +295,10 @@ impl LocalBox {
 /// publishes no client record, starts nothing, and refuses replacement.
 pub fn register_local_box(config: &Path, owner_root: Option<&Path>) -> Result<Value> {
     let root = artifacts::owner_root(owner_root)?;
-    let profile: LocalBox = serde_json::from_slice(&fs::read(config)?)?;
-    profile.validate()?;
+    let mut profile: LocalBox = serde_json::from_slice(&fs::read(config)?)?;
+    let certificate = profile.validate()?;
+    profile.certificate_sha256 = Some(format!("{:x}", Sha256::digest(&certificate)));
+    pinned_file(&profile.binary, &profile.binary_sha256)?;
     let registration = super::supervisor::lock_file(&root, "registration.lock")?;
     fs2::FileExt::lock_exclusive(&registration)?;
     let lifetime = super::supervisor::lock_file(&root, "service.lock")?;
@@ -566,7 +587,7 @@ fn issue(
     timeout: Duration,
 ) -> Result<AgentEnrollment> {
     let started = SystemTime::now();
-    let output = match run_bounded(profile.mint_agent_command(agent), timeout) {
+    let output = match run_bounded(profile.mint_agent_command(agent)?, timeout) {
         Ok(output) => output,
         Err(error) => return settle(profile, agent, bundle, &error.to_string(), started),
     };
@@ -738,7 +759,7 @@ fn issued_here(profile: &LocalBox, bundle: &Path, agent: &str, since: SystemTime
 
 /// Whether the running Node lists `agent:<agent>` among its credentials.
 fn recorded(profile: &LocalBox, agent: &str) -> Result<bool> {
-    let output = run_bounded(profile.list_credentials_command(), LIST_TIMEOUT)?;
+    let output = run_bounded(profile.list_credentials_command()?, LIST_TIMEOUT)?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
         return Err(format!(
@@ -984,12 +1005,16 @@ echo "minted agent cert subject=agent:$name via https://$bind -> written" >&2
                 ca_key.serialize_pem(),
             );
             fs::write(data.join("tls/ca.pem"), &ca.0).unwrap();
-            for (name, body) in [
-                ("tls/node.pem", "node"),
-                ("tls/node-key.pem", "key"),
-                ("metastore.redb", ""),
-                ("root/raft/raft.redb", ""),
-            ] {
+            let issuer = rcgen::Issuer::from_ca_cert_pem(&ca.0, ca_key).unwrap();
+            let node_key = rcgen::KeyPair::generate().unwrap();
+            let mut leaf = rcgen::CertificateParams::default();
+            leaf.subject_alt_names = vec![rcgen::SanType::URI(
+                "nexus://zone/root/node/7".try_into().unwrap(),
+            )];
+            let node_leaf = leaf.signed_by(&node_key, &issuer).unwrap();
+            fs::write(data.join("tls/node.pem"), node_leaf.pem()).unwrap();
+            fs::write(data.join("tls/node-key.pem"), node_key.serialize_pem()).unwrap();
+            for (name, body) in [("metastore.redb", ""), ("root/raft/raft.redb", "")] {
                 fs::write(data.join(name), body).unwrap();
             }
             fs::write(data.join(".node_id"), 7u64.to_be_bytes()).unwrap();

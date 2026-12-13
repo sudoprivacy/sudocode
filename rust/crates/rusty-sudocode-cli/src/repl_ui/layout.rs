@@ -91,6 +91,11 @@ impl Placement {
 }
 
 pub(super) struct ChromeLayout {
+    /// The blank row between history and the live area. History never ends
+    /// with one (`LayoutPolicy` writes edges before blocks), so this is the
+    /// only owner of that edge. It is drawn below the prose preview, which
+    /// continues the last history block and must stay flush with it.
+    pub gap: usize,
     pub pending: Placement,
     pub status: Placement,
     pub todo: Placement,
@@ -149,6 +154,7 @@ impl ChromeLayout {
             placed
         });
         let mut layout = Self {
+            gap: 0,
             pending,
             status,
             todo,
@@ -161,6 +167,9 @@ impl ChromeLayout {
         let overhead =
             layout.pending.rows + layout.status.rows + layout.todo.rows + layout.footer.rows + 2;
         if overhead < available && width >= 16 {
+            // The gap gives way before any draft row, and prose after it.
+            layout.gap = usize::from(overhead + desired_input < available);
+            let overhead = overhead + layout.gap;
             layout.input_rows = desired_input.min(available - overhead);
             // Prose is optional and has the lowest row priority. Keep the
             // existing extra anchor margin for concurrent status changes.

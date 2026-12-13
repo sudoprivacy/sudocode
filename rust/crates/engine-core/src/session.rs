@@ -1262,6 +1262,10 @@ impl RuntimeObserver for ObserverAdapter {
         let _ = self.tx.send(EngineEvent::Notice { text: text.into() });
     }
 
+    fn on_response_block_start(&mut self, thinking: bool) {
+        let _ = self.tx.send(EngineEvent::ResponseBlockStarted { thinking });
+    }
+
     fn on_thinking_delta(&mut self, delta: &str) {
         let _ = self
             .tx

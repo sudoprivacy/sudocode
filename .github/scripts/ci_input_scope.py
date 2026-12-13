@@ -43,6 +43,7 @@ REVIEWED_VERIFIER_LAYOUTS = {
     "0c9d04fe226d3537743afbf9eb11ca1fa731ddf53b130dd4bcc81e449d1103b4",
     "c406c993a86ccf4e9e84b37733836593c12089d0e89584c3d33c18aaff294cee",
     "153985d8725e35ae5abb9b09fe776671d7f337f8bb6a265337bc4810cd3e3232",
+    "15f0a040b7d5ec3a0815ddb3909896112a3b0c16389dd5b2a8f36b4b2ad2b525",
 }
 
 
@@ -537,7 +538,7 @@ POLICY_FIXTURE_INPUTS = {
     ".github/scripts/probe_live_usage.test.cjs": [
         "100644",
         "blob",
-        "0518aea397e02ec1d28533e32064de9db9ead055"
+        "4ddf5a9de37d480a87a9e2a0bfa8a3eb2fd8e32d"
     ],
     ".github/scripts/probe_live_usage.cjs": [
         "100644",
@@ -562,7 +563,7 @@ POLICY_FIXTURE_INPUTS = {
     ".github/scripts/local_acceptance.py": [
         "100644",
         "blob",
-        "c1be1dcb22bf365609e4b67d68f0e7ef5fb96e1c"
+        "62ceba2e215d90cf6d6568e040eea9a88cd9ef4e"
     ],
     ".github/scripts/nexus_pin_workflow_e2e.py": [
         "100644",
@@ -612,7 +613,7 @@ POLICY_FIXTURE_INPUTS = {
     ".github/workflows/ci-dependency-cache.yml": [
         "100644",
         "blob",
-        "f49ca6dab500ebe0d8f7a34f9dd44aa4ec6200ff"
+        "f59429f771e84f2e1c9b55eec5d35851aeb51575"
     ],
     ".gitignore": [
         "100644",

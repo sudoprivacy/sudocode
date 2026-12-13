@@ -1,5 +1,7 @@
 //! Exercise real CLI failures from interrupted, empty, refused or rejected requests.
 mod common;
+#[path = "support/request_evidence.rs"]
+mod request_evidence;
 
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -15,6 +17,7 @@ use serde_json::{json, Value};
 #[derive(Debug, Clone, Copy)]
 enum ResponseKind {
     Interrupted,
+    HistoryMigration,
     Complete,
     StopReasonOnly,
     DelayedTerminal,
@@ -43,7 +46,9 @@ enum ResponseKind {
     ResponsesHeartbeat,
     AlwaysHeartbeat,
     HeartbeatAfterOverload,
+    NativeHeartbeatEofAfterOverload,
     ToolThenHeartbeat,
+    ToolThenSlowStart,
     ToolThenEmptyThenComplete,
     NativePartial,
     ChatPartial,
@@ -53,6 +58,7 @@ enum ResponseKind {
     ResponsesDropThenContinue,
     ToolThenDrop,
     NativeSlow,
+    NativeDeferredOutput,
     ChatSlow,
     ResponsesSlow,
     FiniteHeartbeat,
@@ -412,7 +418,10 @@ fn raw_stream_capture_preserves_signed_content_through_resume() {
     let provider = StreamProvider::new(ResponseKind::SignedCapture);
     configure_peer(&env, &provider, ResponseKind::SignedCapture);
     let log = env.workspace_root().join("capture-events.jsonl");
-    let variables = [("SCODE_LOG_PATH", log.to_str().unwrap())];
+    let variables = [
+        ("SCODE_LOG_BODIES", "1"),
+        ("SCODE_LOG_PATH", log.to_str().unwrap()),
+    ];
     let mut cli = env.spawn_with_env(&["--print", "Report the stream result"], &variables);
     assert_eq!(cli.expect_eof().unwrap(), 0);
     let screen = common::expect_screen(
@@ -1150,6 +1159,11 @@ fn spliced_attempts_preserve_partial_progress_without_mixing_cache_usage() {
 }
 
 #[test]
+fn history_migration_is_visible_and_stays_out_of_the_transcript() {
+    check_response(ResponseKind::HistoryMigration);
+}
+
+#[test]
 fn successful_start_with_zero_cache_creation_reaches_session_accounting() {
     check_response(ResponseKind::RetryUsageComplete);
 }
@@ -1165,7 +1179,10 @@ fn check_response(kind: ResponseKind) {
     configure_peer(&env, &provider, kind);
     let log_path = env.workspace_root().join("provider-events.jsonl");
     let mut args = vec!["--permission-mode", "read-only"];
-    if !matches!(kind, ResponseKind::OverloadedThenComplete) {
+    if !matches!(
+        kind,
+        ResponseKind::OverloadedThenComplete | ResponseKind::HistoryMigration
+    ) {
         args.push("--print");
     }
     args.push("Report the stream result");
@@ -1178,6 +1195,7 @@ fn check_response(kind: ResponseKind) {
     let mut cli = env.spawn_with_env(
         &args,
         &[
+            ("SCODE_LOG_BODIES", "1"),
             ("SCODE_LOG_PATH", log_path.to_str().unwrap()),
             ("SUDOCODE_API_READ_TIMEOUT", "2"),
         ],
@@ -1191,6 +1209,16 @@ fn check_response(kind: ResponseKind) {
     );
     if is_missing_model {
         cli.set_default_timeout(common::at_least(Duration::from_secs(15)));
+    }
+    if matches!(kind, ResponseKind::HistoryMigration) {
+        for status in [
+            r"Migrating conversation history \(0/800 turns\)",
+            r"Migrating conversation history \(400/800 turns\)",
+            r"Conversation history restored \(800/800 turns\)",
+        ] {
+            cli.expect(status)
+                .expect("migration visible in original conversation");
+        }
     }
     if matches!(kind, ResponseKind::OverloadedThenComplete) {
         cli.expect(r"retry 1/8 .* 503")
@@ -1455,14 +1483,25 @@ fn liveness_response(
         // then a final answer, after the first request's real tool execution.
         return false;
     }
-    if matches!(kind, ResponseKind::HeartbeatAfterOverload) && index == 0 {
+    if matches!(
+        kind,
+        ResponseKind::HeartbeatAfterOverload | ResponseKind::NativeHeartbeatEofAfterOverload
+    ) && index == 0
+    {
         let body = r#"{"error":{"type":"overloaded_error","message":"temporarily overloaded"}}"#;
         let _ = write!(socket, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
         return true;
     }
+    if matches!(kind, ResponseKind::NativeHeartbeatEofAfterOverload) && index == 1 {
+        let body = ": heartbeat\n\n";
+        let _ = write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        return true;
+    }
     let tool_turn = matches!(
         kind,
-        ResponseKind::ToolThenHeartbeat | ResponseKind::ToolThenEmptyThenComplete
+        ResponseKind::ToolThenHeartbeat
+            | ResponseKind::ToolThenSlowStart
+            | ResponseKind::ToolThenEmptyThenComplete
     ) && index == 0;
     // These drop mid-response on the first request only; later requests are
     // the continuation and complete with different text.
@@ -1482,7 +1521,10 @@ fn liveness_response(
     };
     let slow = matches!(
         kind,
-        ResponseKind::NativeSlow | ResponseKind::ChatSlow | ResponseKind::ResponsesSlow
+        ResponseKind::NativeSlow
+            | ResponseKind::NativeDeferredOutput
+            | ResponseKind::ChatSlow
+            | ResponseKind::ResponsesSlow
     );
     let heartbeat = matches!(
         kind,
@@ -1498,7 +1540,16 @@ fn liveness_response(
                 | ResponseKind::ChatAnnotations
                 | ResponseKind::ResponsesHeartbeat
         ) && index == 0);
-    let (prefix, deltas, tail) = liveness_frames(kind, texts, tool_turn, tool_then_drop);
+    let (prefix, mut deltas, tail) = liveness_frames(kind, texts, tool_turn, tool_then_drop);
+    if matches!(kind, ResponseKind::NativeDeferredOutput) {
+        let notices = (1..=4).map(|sequence| {
+            format!(
+                "event: ping\ndata: {}\n\n",
+                json!({"type": "ping", "sudoapi_sdk_progress": sequence})
+            )
+        });
+        deltas.splice(..0, notices);
+    }
     let body = format!("{prefix}{}{tail}", deltas.join(""));
     let length = if heartbeat || partial {
         1_000_000
@@ -1506,6 +1557,9 @@ fn liveness_response(
         body.len()
     };
     if write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n").is_err() { return true; }
+    if matches!(kind, ResponseKind::ToolThenSlowStart) && index == 1 {
+        thread::sleep(Duration::from_secs(12));
+    }
     if !heartbeat {
         let _ = socket.write_all(prefix.as_bytes());
         for delta in &deltas {
@@ -1555,7 +1609,18 @@ fn hold_stream_open(
             let _ = socket.write_all(body.as_bytes());
             break;
         }
-        let frame: &[u8] = if matches!(kind, ResponseKind::ChatAnnotations) {
+        if matches!(kind, ResponseKind::NativeHeartbeat) {
+            // Progress is only meaningful after this HTTP attempt has accepted a message.
+            let notice =
+                json!({"type":"ping", "sudoapi_sdk_progress": started.elapsed().as_millis() + 1});
+            if write!(socket, "event: ping\ndata: {notice}\n\n").is_err() {
+                break;
+            }
+        }
+        let frame: &[u8] = if matches!(kind, ResponseKind::NativePartial) {
+            // A repeated notice cannot keep a stalled, already accepted turn alive.
+            b"event: ping\ndata: {\"type\":\"ping\",\"sudoapi_sdk_progress\":1}\n\n"
+        } else if matches!(kind, ResponseKind::ChatAnnotations) {
             b"data: {\"id\":\"\",\"model\":\"\",\"choices\":[{\"index\":0,\"finish_reason\":null,\"content_filter_results\":{}}]}\n\n"
         } else {
             b": ping\n\n"
@@ -1598,6 +1663,7 @@ fn check_liveness_with_provider(
     let is_tool = matches!(
         kind,
         ResponseKind::ToolThenHeartbeat
+            | ResponseKind::ToolThenSlowStart
             | ResponseKind::ToolThenEmptyThenComplete
             | ResponseKind::ToolThenDrop
     );
@@ -1606,20 +1672,19 @@ fn check_liveness_with_provider(
         ResponseKind::NativePartial | ResponseKind::ChatPartial | ResponseKind::ResponsesPartial
     );
     let continues = always_drops || kind.drops_once();
-    let interactive = matches!(
-        kind,
-        ResponseKind::NativeHeartbeat
-            | ResponseKind::ChatHeartbeat
-            | ResponseKind::ChatAnnotations
-            | ResponseKind::ResponsesHeartbeat
-            | ResponseKind::HeartbeatAfterOverload
-            | ResponseKind::NativePartial
-            | ResponseKind::ChatPartial
-            | ResponseKind::ResponsesPartial
-            | ResponseKind::NativeDropThenContinue
-            | ResponseKind::ChatDropThenContinue
-            | ResponseKind::ResponsesDropThenContinue
-    );
+    let interactive = always_drops
+        || matches!(
+            kind,
+            ResponseKind::NativeHeartbeat
+                | ResponseKind::ChatHeartbeat
+                | ResponseKind::ChatAnnotations
+                | ResponseKind::ResponsesHeartbeat
+                | ResponseKind::HeartbeatAfterOverload
+                | ResponseKind::NativeHeartbeatEofAfterOverload
+                | ResponseKind::NativeDropThenContinue
+                | ResponseKind::ChatDropThenContinue
+                | ResponseKind::ResponsesDropThenContinue
+        );
     let mut args = vec![
         "--permission-mode",
         if is_tool {
@@ -1636,6 +1701,7 @@ fn check_liveness_with_provider(
         &args,
         &[
             ("SUDOCODE_API_READ_TIMEOUT", read_timeout),
+            ("SCODE_LOG_BODIES", "1"),
             ("SCODE_LOG_PATH", log.to_str().unwrap()),
         ],
     );
@@ -1822,6 +1888,16 @@ fn active_provider_events_outlive_the_idle_timeout() {
 }
 
 #[test]
+fn deferred_output_progress_keeps_one_request_alive_until_content_arrives() {
+    check_liveness(ResponseKind::NativeDeferredOutput, "2", 1, true);
+}
+
+#[test]
+fn post_tool_continuation_uses_the_configured_stream_deadline() {
+    check_liveness(ResponseKind::ToolThenSlowStart, "30", 2, true);
+}
+
+#[test]
 fn completed_tool_survives_an_empty_continuation_replay() {
     check_liveness(ResponseKind::ToolThenHeartbeat, "2", 3, true);
 }
@@ -1834,6 +1910,7 @@ fn empty_tool_continuation_reuses_history_and_finalizes_without_reexecuting_tool
 #[test]
 fn http_retries_and_stream_replay_share_one_attempt_sequence() {
     check_liveness(ResponseKind::HeartbeatAfterOverload, "2", 3, true);
+    check_liveness(ResponseKind::NativeHeartbeatEofAfterOverload, "2", 3, true);
 }
 
 #[test]
@@ -2152,6 +2229,14 @@ impl ResponseCheck<'_> {
         assert_eq!(provider.requests.load(Ordering::SeqCst), 2);
     }
     fn assert_completed_response(&self) {
+        if matches!(self.kind, ResponseKind::HistoryMigration) {
+            assert!(!self.screen.contains("do-not-render-provider-text"));
+            assert!(!self.screen.contains("(1/800 turns)"));
+            let (path, _) = capture_session_paths(self.env);
+            let saved = std::fs::read_to_string(path).unwrap();
+            assert!(saved.contains("STREAM_BODY_VERIFIED"));
+            assert!(!saved.contains("Migrating conversation history"));
+        }
         let kind = self.kind;
         let provider = self.provider;
         let screen = self.screen;
@@ -2197,6 +2282,7 @@ impl ResponseCheck<'_> {
         if matches!(
             kind,
             ResponseKind::Complete
+                | ResponseKind::HistoryMigration
                 | ResponseKind::StopReasonOnly
                 | ResponseKind::DelayedTerminal
                 | ResponseKind::StopReasonKeepAlive
@@ -2300,6 +2386,31 @@ fn stream_body_for(kind: ResponseKind, index: usize) -> String {
     let mut body = refusal_body(kind)
         .unwrap_or_else(|| response_body(!matches!(kind, ResponseKind::Interrupted), empty));
     body = adjust_stream_body(kind, index, body);
+    if matches!(kind, ResponseKind::HistoryMigration) {
+        let mut prefix = String::new();
+        for (phase, completed) in [
+            ("replaying", 0),
+            ("replaying", 1),
+            ("replaying", 2),
+            ("replaying", 3),
+            ("replaying", 4),
+            ("replaying", 5),
+            ("replaying", 6),
+            ("replaying", 7),
+            ("replaying", 8),
+            ("replaying", 400),
+            ("history_restored", 800),
+        ] {
+            mock_anthropic_service::append_sse(
+                &mut prefix,
+                "ping",
+                json!({"type":"ping","sudoapi_history":{
+                    "phase":phase,"completed_turns":completed,"total_turns":800,"extra":"do-not-render-provider-text"
+                }}),
+            );
+        }
+        body.insert_str(0, &prefix);
+    }
     if empty
         && matches!(
             kind,
@@ -2407,6 +2518,18 @@ fn write_stream_response(
     stop: &AtomicBool,
     release: &AtomicUsize,
 ) {
+    if matches!(kind, ResponseKind::HistoryMigration) {
+        // The first visible 10% milestone takes longer than the two-second idle budget.
+        for frame in response.split_inclusive("\n\n") {
+            if socket.write_all(frame.as_bytes()).is_err() {
+                return;
+            }
+            if frame.contains("sudoapi_history") {
+                thread::sleep(Duration::from_millis(350));
+            }
+        }
+        return;
+    }
     if matches!(kind, ResponseKind::CaptureIdleGaps) {
         socket.set_nodelay(true).unwrap();
         let size = response.len().div_ceil(3);
@@ -2500,7 +2623,9 @@ impl ResponseKind {
                 | ResponseKind::ResponsesHeartbeat
                 | ResponseKind::AlwaysHeartbeat
                 | ResponseKind::HeartbeatAfterOverload
+                | ResponseKind::NativeHeartbeatEofAfterOverload
                 | ResponseKind::ToolThenHeartbeat
+                | ResponseKind::ToolThenSlowStart
                 | ResponseKind::ToolThenEmptyThenComplete
                 | ResponseKind::NativePartial
                 | ResponseKind::ChatPartial
@@ -2510,6 +2635,7 @@ impl ResponseKind {
                 | ResponseKind::ResponsesDropThenContinue
                 | ResponseKind::ToolThenDrop
                 | ResponseKind::NativeSlow
+                | ResponseKind::NativeDeferredOutput
                 | ResponseKind::ChatSlow
                 | ResponseKind::ResponsesSlow
                 | ResponseKind::FiniteHeartbeat
@@ -2702,6 +2828,12 @@ impl ResponseCheck<'_> {
                 bodies[first..].iter().all(|body| body == &bodies[first]),
                 "safe replay must preserve the request bytes"
             );
+            if matches!(kind, ResponseKind::NativeHeartbeat) {
+                assert_eq!(
+                    request_evidence::accepted_requests(self.log_path, &["/messages"]),
+                    bodies
+                );
+            }
         }
     }
     fn assert_liveness_completion(
@@ -2747,19 +2879,33 @@ impl ResponseCheck<'_> {
                 "partial output is not repeated: {screen}"
             );
         }
-        if matches!(kind, ResponseKind::HeartbeatAfterOverload) {
+        if matches!(
+            kind,
+            ResponseKind::HeartbeatAfterOverload | ResponseKind::NativeHeartbeatEofAfterOverload
+        ) {
             assert!(
                 common::screen_contains(screen, "retry 2/8"),
                 "one shared retry sequence: {screen}"
             );
-            let attempts: Vec<_> = std::fs::read_to_string(log_path)
+            let events: Vec<_> = std::fs::read_to_string(log_path)
                 .unwrap()
                 .lines()
                 .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .collect();
+            let attempts: Vec<_> = events
+                .iter()
                 .filter(|event| event["event"] == "request_started")
                 .map(|event| event["attributes"]["attempt"].as_u64().unwrap())
                 .collect();
             assert_eq!(attempts, [1, 2, 3]);
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event["event"] == "request_debug"
+                        && event["attributes"]["body"].is_object())
+                    .count(),
+                1
+            );
         }
     }
 }

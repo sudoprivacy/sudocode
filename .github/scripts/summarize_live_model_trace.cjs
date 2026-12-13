@@ -9,6 +9,10 @@ const [input, output] = process.argv.slice(2);
 if (!input || !output) throw new Error('Usage: summarize_live_model_trace.cjs INPUT OUTPUT');
 const { clean, writeEvidence, providerFailure } = require('./live_model_evidence.cjs');
 const report = { traceFiles: 0, malformedLines: 0, malformedRecords: [], requests: [] };
+const keyFor = (sessionId, requestId) => JSON.stringify([sessionId, requestId]);
+const requests = [];
+const capturedShapes = new Map();
+const replayIds = new Set();
 const responses = new Map();
 const refusals = new Map();
 const usages = new Map();
@@ -34,42 +38,51 @@ for (const file of [3, 2, 1, 0].map(n => n ? `${input}.${n}` : input)) {
       continue;
     }
     const data = event.attributes ?? {};
-    if (event.event === 'response_debug') {
+    const sessionId = event.session_id;
+    const requestId = data.request_id;
+    const key = keyFor(sessionId, requestId);
+    if (event.event === 'request_started' && typeof requestId === 'string' && typeof data.initial_request_id === 'string') {
+      if (!replayIds.has(key)) {
+        requests.push({ sessionId, requestId, initialRequestId: data.initial_request_id });
+        replayIds.add(key);
+      }
+    } else if (event.event === 'response_debug') {
       const ids = {};
-      for (const [key, value] of Object.entries(data.headers ?? {})) {
-        if (['request-id', 'x-request-id', 'x-client-request-id', 'x-oneapi-request-id'].includes(key.toLowerCase())) {
-          ids[key.toLowerCase()] = clean(value, 256);
+      for (const [name, value] of Object.entries(data.headers ?? {})) {
+        const header = name.toLowerCase();
+        if (typeof value === 'string' && ['request-id', 'x-request-id', 'x-client-request-id', 'x-oneapi-request-id'].includes(header)) {
+          ids[header] = value;
         }
       }
-      responses.set(data.request_id, { status: data.status, ids });
+      responses.set(key, { status: data.status, ids });
     } else if (event.event === 'response_usage') {
-      usages.set(data.request_id, {
+      usages.set(key, {
         inputTokens: data.input_tokens, outputTokens: data.output_tokens,
         cacheReadTokens: data.cache_read_input_tokens,
         cacheWriteTokens: data.cache_creation_input_tokens,
         reportedTotalTokens: data.reported_total_tokens,
       });
     } else if (event.event === 'request_failed') {
-      const rows = failures.get(data.request_id) ?? [];
+      const rows = failures.get(key) ?? [];
       rows.push({ attempt: data.attempt, retryable: data.retryable,
         durationMs: data.duration_ms, error: clean(data.error) });
-      failures.set(data.request_id, rows);
+      failures.set(key, rows);
     } else if (event.event === 'response_stream_progress') {
-      const rows = progress.get(data.request_id) ?? [];
+      const rows = progress.get(key) ?? [];
       rows.push({ phase: clean(data.phase, 64), chunks: data.chunks_read, bytes: data.bytes_read,
         bufferedBytes: data.buffered_bytes, unframedJson: data.unframed_json,
         frames: data.sse_events_read, events: data.normalized_events,
         textDeltas: data.text_deltas, thinkingDeltas: data.thinking_deltas,
         toolDeltas: data.tool_deltas, elapsedMs: data.elapsed_ms, finished: data.finished });
-      progress.set(data.request_id, rows);
+      progress.set(key, rows);
     } else if (event.event === 'stream_error') {
-      streamErrors.set(data.request_id, {
+      streamErrors.set(key, {
         chunksRead: data.chunks_read, eventsRead: data.sse_events_read,
         usageSeen: data.usage_seen, streamFinished: data.stream_finished,
         message: clean(data.error_message),
       });
     } else if (event.event === 'provider_refusal') {
-      refusals.set(data.request_id, {
+      refusals.set(key, {
         model: clean(data.model, 256), category: clean(data.category, 256),
         explanation: clean(data.explanation),
       });
@@ -105,17 +118,24 @@ for (const file of [3, 2, 1, 0].map(n => n ? `${input}.${n}` : input)) {
       }
       let origin, route;
       try { const url = new URL(data.url); origin = url.origin; route = url.pathname; } catch {}
-      report.requests.push({ requestId: clean(data.request_id, 256),
-        sessionId: clean(event.session_id, 256), origin: clean(origin), route: clean(route, 256),
-        model: clean(body.model, 256), messageCount: body.messages?.length ?? 0,
-        environment, assistantTools });
+      const shape = { origin: clean(origin), route: clean(route, 256),
+        model: clean(body.model, 256), messageCount: messages.length, environment, assistantTools };
+      capturedShapes.set(key, shape);
+      requests.push({ sessionId, requestId, shape });
     }
   }
 }
-for (const request of report.requests) {
-  request.response = responses.get(request.requestId);
-  const ids = [request.requestId, ...Object.values(request.response?.ids ?? {})];
-  const find = map => ids.map(id => map.get(id)).find(value => value !== undefined);
+for (const { sessionId, requestId, initialRequestId, shape } of requests) {
+  const request = { requestId: clean(requestId, 256), sessionId: clean(sessionId, 256),
+    initialRequestId: clean(initialRequestId, 256), ...(shape ?? capturedShapes.get(keyFor(sessionId, initialRequestId))) };
+  report.requests.push(request);
+  const response = responses.get(keyFor(sessionId, requestId));
+  if (response) {
+    request.response = { status: response.status,
+      ids: Object.fromEntries(Object.entries(response.ids).map(([name, value]) => [name, clean(value, 256)])) };
+  }
+  const keys = [requestId, ...Object.values(response?.ids ?? {})].map(id => keyFor(sessionId, id));
+  const find = map => keys.map(key => map.get(key)).find(value => value !== undefined);
   request.refusal = find(refusals);
   request.usage = find(usages);
   request.streamError = find(streamErrors);

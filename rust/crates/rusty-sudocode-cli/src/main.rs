@@ -2932,7 +2932,7 @@ fn echo_input(output: &repl_ui::OutputSender, input: &engine_events::InputView) 
 
 /// Peer-messaging health, not raw receiver errors, reaches the footer. An
 /// outage that heals within the grace period shows nothing, and the tip clears
-/// itself once receiving recovers. Detail stays in `/status`.
+/// itself once receiving recovers and no send waits. Detail stays in `/status`.
 fn spawn_a2a_health_tip(agent: String, ui: repl_ui::UiCommandSender) {
     let _ = thread::Builder::new()
         .name("a2a-health-tip".into())
@@ -2940,7 +2940,7 @@ fn spawn_a2a_health_tip(agent: String, ui: repl_ui::UiCommandSender) {
             let mut shown = None;
             loop {
                 let status = engine_host::peer::status(&agent);
-                let tip = a2a_health_tip(&status.health, status.error.as_deref());
+                let tip = a2a_health_tip(&status);
                 if tip != shown {
                     ui.set_status_tip(repl_ui::StatusSource::A2a, tip.clone());
                     shown = tip;
@@ -2950,17 +2950,37 @@ fn spawn_a2a_health_tip(agent: String, ui: repl_ui::UiCommandSender) {
         });
 }
 
-fn a2a_health_tip(
+fn a2a_health_tip(status: &runtime::mailbox::PeerStatus) -> Option<engine_core::Tip> {
+    let mut problems = Vec::new();
+    if let Some(receiving) = receiving_problem(&status.health, status.error.as_deref()) {
+        problems.push(receiving);
+    }
+    let sending = &status.sending;
+    if sending.level == "warn" {
+        let sends = if sending.queued == 1 { "send" } else { "sends" };
+        problems.push(format!(
+            "{} {sends} queued{}",
+            sending.queued,
+            outage_age(sending.oldest_secs)
+        ));
+    }
+    // Important, not Urgent: it stays visible at the prompt, but the footer
+    // does not hold it through every turn of a session that may not use A2A
+    // at all.
+    (!problems.is_empty()).then(|| engine_core::Tip {
+        priority: engine_core::TipPriority::Important,
+        message: format!("A2A: {} · /status", problems.join("; ")),
+    })
+}
+
+/// What fails in receiving, once it is past the grace period.
+fn receiving_problem(
     health: &runtime::mailbox::ReceiverHealth,
     binding_error: Option<&str>,
-) -> Option<engine_core::Tip> {
-    // Important, not Urgent, for both: it stays visible at the prompt, but the
-    // footer does not hold it through every turn of a session that may not use
-    // A2A at all.
+) -> Option<String> {
     if !matches!(health.level, "warn" | "fail") {
         return None;
     }
-    let priority = engine_core::TipPriority::Important;
     let what = match health.failing.as_slice() {
         [] if health.level == "fail"
             && binding_error
@@ -2980,15 +3000,16 @@ fn a2a_health_tip(
         [(scope, _)] => format!("{scope} failing"),
         [(scope, _), rest @ ..] => format!("{scope} and {} more failing", rest.len()),
     };
-    let age = match health.outage_secs {
+    Some(format!("{what}{}", outage_age(health.outage_secs)))
+}
+
+/// ` for <age>` in minutes from a minute on, else in seconds.
+fn outage_age(secs: Option<u64>) -> String {
+    match secs {
         Some(secs) if secs >= 60 => format!(" for {}m", secs / 60),
         Some(secs) => format!(" for {secs}s"),
         None => String::new(),
-    };
-    Some(engine_core::Tip {
-        priority,
-        message: format!("A2A: {what}{age} · /status"),
-    })
+    }
 }
 
 /// The footer's cache-TTL tip and whether it offers a choice. Pinned, the tip
@@ -3127,7 +3148,13 @@ fn run_repl_iocraft_dispatch(
     };
     let permission_label = cli.lifecycle.current_permission_mode().as_str().to_string();
     // The TTL panel applies a choice without the LiveCli lock a turn holds.
-    let mut session_display = cli.lifecycle.display_snapshot();
+    let picker_context = |cli: &LiveCli| {
+        (
+            cli.lifecycle.display_snapshot(),
+            cli.lifecycle.effort_resolver(),
+        )
+    };
+    let (mut session_display, mut effort_resolver) = picker_context(&cli);
     // On resume, seed the status line with the session's running totals so the
     // ChromeSlot shows the previous result. Fresh-session guidance belongs
     // to the shared footer, leaving the upper status area empty until needed.
@@ -3721,6 +3748,7 @@ fn run_repl_iocraft_dispatch(
                                     command,
                                     &cli::turn_settings::SettingsView::from_display(
                                         &session_display,
+                                        Arc::clone(&effort_resolver),
                                     ),
                                     &pending_settings,
                                     &repl_ui_cmd,
@@ -3889,11 +3917,8 @@ fn run_repl_iocraft_dispatch(
                         }
                     };
                     if is_slash {
-                        session_display = cli_shared
-                            .lock()
-                            .expect("LiveCli mutex poisoned")
-                            .lifecycle
-                            .display_snapshot();
+                        (session_display, effort_resolver) =
+                            picker_context(&cli_shared.lock().expect("LiveCli mutex poisoned"));
                         if pending_slash_selection.is_some() {
                             selection_lease = lease;
                         }
@@ -3946,7 +3971,7 @@ fn run_repl_iocraft_dispatch(
                             repl_ui_cmd.begin_turn();
                         }
                         repl_ui_cmd.set_cache_tip(cli.cache_ttl_tip());
-                        session_display = cli.lifecycle.display_snapshot();
+                        (session_display, effort_resolver) = picker_context(&cli);
                         if pending_slash_selection.is_none() {
                             selection_lease = None;
                         }
@@ -3966,21 +3991,15 @@ fn run_repl_iocraft_dispatch(
             if let Some(runner) = runner_handle.take() {
                 let _ = runner.join();
             }
-            pending_slash_selection = cli::turn_settings::apply_pending(
+            cli::turn_settings::apply_pending(
                 &pending_settings,
                 &cli_shared,
                 &repl_ui_cmd,
                 &repl_output,
             );
-            session_display = cli_shared
-                .lock()
-                .expect("LiveCli mutex poisoned")
-                .lifecycle
-                .display_snapshot();
-            // A follow-up effort picker retains the same engine reservation.
-            selection_lease = next_turn_lease
-                .take()
-                .filter(|_| pending_slash_selection.is_some());
+            (session_display, effort_resolver) =
+                picker_context(&cli_shared.lock().expect("LiveCli mutex poisoned"));
+            next_turn_lease = None;
         }
         if !input_state.running
             && !input_state.paused

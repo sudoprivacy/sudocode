@@ -269,7 +269,7 @@ impl HttpTransport {
                 attempt: observed_attempt,
                 ..attempt
             };
-            self.log_request_attempt(attempt, url, headers, body);
+            self.log_request_attempt(attempt, request_scope.as_ref(), url, headers, body);
 
             runtime::compaction_scope::reserve_request_attempt()
                 .map_err(|error| ApiError::Configuration(error.to_string()))?;
@@ -384,28 +384,36 @@ impl HttpTransport {
     fn log_request_attempt(
         &self,
         attempt: telemetry::HttpRequestAttempt<'_>,
+        scope: Option<&RequestScope>,
         url: &str,
         headers: &[(String, String)],
         body: &Value,
     ) {
-        // Log started.
-        if let Some(tracer) = &self.session_tracer {
-            tracer.record_http_request_started(
-                attempt.request_id,
-                attempt.attempt,
-                "POST",
-                attempt.path,
-                Map::new(),
+        let Some(tracer) = &self.session_tracer else {
+            return;
+        };
+        let mut attributes = Map::new();
+        if let Some(initial) = scope
+            .map(|scope| scope.initial_trace_request_id(attempt.request_id))
+            .filter(|initial| *initial != attempt.request_id)
+        {
+            attributes.insert(
+                "initial_request_id".into(),
+                Value::String(initial.to_owned()),
             );
         }
-
-        // Log debug (every attempt — matches existing Anthropic behavior).
-        // Include X-Request-ID in the logged headers for visibility.
-        if let Some(tracer) = &self.session_tracer {
+        tracer.record_http_request_started(
+            attempt.request_id,
+            attempt.attempt,
+            "POST",
+            attempt.path,
+            attributes,
+        );
+        if attempt.attempt == 1 {
             let mut logged_headers = telemetry::mask_sensitive_headers(headers);
             logged_headers.insert(
-                "X-Request-ID".to_string(),
-                Value::String(attempt.request_id.to_string()),
+                "X-Request-ID".into(),
+                Value::String(attempt.request_id.to_owned()),
             );
             tracer.record_http_request_debug(
                 attempt.request_id,

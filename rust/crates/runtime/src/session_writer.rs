@@ -13,6 +13,7 @@ pub struct SessionWriter {
     transcript: PathBuf,
     cursor: Mutex<Option<String>>,
     deleted: AtomicBool,
+    append_uncertain: AtomicBool,
     writes: Mutex<()>,
     history: Mutex<Option<ActiveHistory>>,
     // Rust drops fields in declaration order. Keep admission visible until
@@ -110,13 +111,10 @@ impl SessionWriter {
         if fs.exists(&path).map_err(|error| error.to_string())?
             && fs.stat(&path).map_err(|error| error.to_string())?.len > 0
         {
-            let bytes = fs.read_snapshot(&path).map_err(|error| error.to_string())?;
-            let contents =
-                crate::session_history::decode(&bytes).map_err(|error| error.to_string())?;
-            let shared = crate::Session::shared_history_suffix(contents)?.is_some();
-            if !shared {
-                let converted = crate::Session::upgrade_legacy_transcript(contents)
-                    .map_err(|error| error.to_string())?;
+            let source = crate::session::transcript::Transcript::open(fs.as_ref(), transcript)
+                .map_err(|error| error.to_string())?;
+            if source.format != crate::session::transcript::Format::Shared {
+                let converted = source.upgrade().map_err(|error| error.to_string())?;
                 fs.write_atomic(&path, converted.as_bytes())
                     .map_err(|error| error.to_string())?;
             }
@@ -139,6 +137,7 @@ impl SessionWriter {
             transcript: transcript.to_path_buf(),
             cursor: Mutex::default(),
             deleted: AtomicBool::new(false),
+            append_uncertain: AtomicBool::new(false),
             writes: Mutex::new(()),
             native: Mutex::new(NativeHandles {
                 presence: Some(presence),
@@ -178,6 +177,7 @@ impl SessionWriter {
             transcript: transcript.to_path_buf(),
             cursor: Mutex::default(),
             deleted: AtomicBool::new(false),
+            append_uncertain: AtomicBool::new(false),
             writes: Mutex::new(()),
             native: Mutex::default(),
             history: Mutex::default(),
@@ -256,6 +256,7 @@ impl SessionWriter {
             transcript: transcript.to_path_buf(),
             cursor: Mutex::default(),
             deleted: AtomicBool::new(false),
+            append_uncertain: AtomicBool::new(false),
             writes: Mutex::new(()),
             native: Mutex::new(NativeHandles {
                 presence,
@@ -481,7 +482,44 @@ impl SessionWriter {
         }
     }
 
+    /// The caller holds the native commit lock. A backend error may follow
+    /// the write. Look only at the bytes beyond this attempt's original end:
+    /// assistant updates can legitimately reuse the same message ID and body.
+    pub(crate) fn append_frame(
+        &self,
+        data: &[u8],
+        known_length: Option<u64>,
+    ) -> std::io::Result<()> {
+        let path = self.transcript.to_string_lossy();
+        let fs = match &self.backend {
+            CommitBackend::Native(fs) => fs,
+            CommitBackend::Stream(fs) => return fs.append(&path, data),
+        };
+        let start = match known_length {
+            Some(length) => length,
+            None => fs.stat(&path)?.len,
+        };
+        if let Err(error) = fs.append(&path, data) {
+            if start.checked_add(data.len() as u64).is_some_and(|end| {
+                fs.stat(&path).is_ok_and(|stat| stat.len == end)
+                    && fs
+                        .tail_read(&path, start, 0)
+                        .is_ok_and(|(tail, position, _)| position == end && tail == data)
+            }) {
+                return Ok(());
+            }
+            // Never send another frame with this writer after ambiguous I/O.
+            // A fresh load replays the actual committed tail before admitting work.
+            self.append_uncertain.store(true, Ordering::Release);
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub fn check(&self) -> Result<(), String> {
+        if self.append_uncertain.load(Ordering::Acquire) {
+            return Err("session append outcome unknown; reload the transcript".into());
+        }
         if self.deleted() {
             return Err("session_deleted".into());
         }

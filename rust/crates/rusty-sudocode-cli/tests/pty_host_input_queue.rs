@@ -78,8 +78,7 @@ impl Host {
             ))
             .unwrap();
         let response = self
-            .terminal
-            .expect(&format!(
+            .expect_line(&format!(
                 r#"\{{"jsonrpc":"2.0","(?:result|error)":[^\r\n]*,"id":{}\}}"#,
                 self.id
             ))
@@ -90,7 +89,6 @@ impl Host {
                 )
             });
         self.last_read.clone_from(&response);
-        self.retain_requests(&response);
         let response: Value = response
             .lines()
             .rev()
@@ -116,6 +114,18 @@ impl Host {
         )).unwrap();
     }
 
+    /// Wait for a complete output line matching `pattern`, consuming through
+    /// its line break. `expect` returns the first match among the bytes read so
+    /// far, so an open pattern such as `[^\r\n]*\}` can end inside a line the
+    /// PTY has only partly delivered (at an inner `}`), leaving a fragment
+    /// that neither parses nor matches later. Server requests read on the way
+    /// are retained for their consumers.
+    fn expect_line(&mut self, pattern: &str) -> pty_expect::Result<String> {
+        let text = self.terminal.expect(&format!(r"{pattern}[^\r\n]*\r?\n"))?;
+        self.retain_requests(&text);
+        Ok(text)
+    }
+
     fn retain_requests(&mut self, text: &str) {
         self.incoming.extend(
             text.lines()
@@ -133,7 +143,7 @@ impl Host {
         {
             return self.incoming.remove(index);
         }
-        let message = match self.terminal.expect(&format!(
+        let message = match self.expect_line(&format!(
             r#"\{{"jsonrpc":"2.0","method":"{method}",[^\r\n]*\}}"#
         )) {
             Ok(message) => message,
@@ -144,7 +154,6 @@ impl Host {
                 self.terminal.render(common::screen_contents)
             ),
         };
-        self.retain_requests(&message);
         let index = self
             .incoming
             .iter()
@@ -362,8 +371,7 @@ fn host_cancel_keeps_queued_input_until_an_explicit_flush() {
     // reach the wire first. Wait for the admission unless reading the reply
     // already consumed it.
     if !admits_a_turn(&host.last_read) {
-        host.terminal
-            .expect(r#""kind":"state","state":\{"activeTurnId":[1-9]"#)
+        host.expect_line(r#""kind":"state","state":\{"activeTurnId":[1-9]"#)
             .unwrap();
     }
     let done = host.idle();
@@ -480,8 +488,7 @@ fn native_host_background_completion_wakes_an_idle_model_without_human_input() {
     assert_eq!(status["foreground"], json!({"state":"idle"}));
     assert_eq!(status["background"]["terminals"], 1, "{status}");
     fs::write(env.workspace_root().join("release-input-tool"), "release").unwrap();
-    host.terminal
-        .expect(r#""kind":"committed"[^\r\n]*"source":"background""#)
+    host.expect_line(r#""kind":"committed"[^\r\n]*"source":"background""#)
         .unwrap();
     let idle = host.idle();
     assert!(idle["pending"].as_array().unwrap().is_empty(), "{idle}");
@@ -571,8 +578,7 @@ fn native_host_background_completion_steers_into_the_running_turn() {
 
     fs::write(root.join("release-fg"), "release").unwrap();
     let before_commit = host
-        .terminal
-        .expect(r#""kind":"committed"[^\r\n]*"source":"background""#)
+        .expect_line(r#""kind":"committed"[^\r\n]*"source":"background""#)
         .unwrap();
     assert!(
         !before_commit.contains(r#""kind":"turn_complete""#),
@@ -597,8 +603,7 @@ fn native_host_queued_input_starts_after_the_current_tool_and_turn_finish() {
         "queue",
     );
     fs::write(env.workspace_root().join("release-input-tool"), "release").unwrap();
-    host.terminal
-        .expect(r#""clientId":"next-turn"[^\r\n]*"kind":"committed""#)
+    host.expect_line(r#""clientId":"next-turn"[^\r\n]*"kind":"committed""#)
         .unwrap();
     let idle = host.idle();
     assert!(idle["pending"].as_array().unwrap().is_empty(), "{idle}");

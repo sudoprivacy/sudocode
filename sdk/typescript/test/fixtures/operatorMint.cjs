@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 // Public protocol fixture ONLY. No CA, Node credentials, signing or network.
 // It keeps the Node operator's records: an attempt is reserved before the
 // request leaves, and a receipt once it is issued. A reserved operation replays
@@ -9,6 +10,12 @@ let input='';
 process.stdin.on('data',bytes=>{input+=bytes;});
 process.stdin.on('end',()=>{
   const claim=JSON.parse(input);
+  if(process.argv[2]==='--grant'){
+    if(process.argv.length!==5 || process.argv[4]!=='--receipt-only')throw new Error('Expected an offline receipt lookup');
+    const {receipt}=JSON.parse(fs.readFileSync(process.argv[3],'utf8'));
+    process.stdout.write(fs.existsSync(receipt)?fs.readFileSync(receipt):JSON.stringify({outcome:'unknown',detail:'No issued receipt'}));
+    return;
+  }
   const operations=path.join(directory,'operations');
   fs.mkdirSync(operations,{recursive:true});
   const attempt=path.join(operations,claim.actor+'.attempt'), receipt=path.join(operations,claim.actor+'.receipt');

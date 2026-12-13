@@ -454,6 +454,230 @@ def stable_performance_power(output):
     return monitor_window()
 
 
+def timing_contention_sample(own_container):
+    """One observation of work that competes with a timing measurement.
+
+    Agents share this Mac, and their builds need not hold the acceptance
+    lease. Record busy compiler processes outside this run, other containers'
+    CPU and the load average; the quiet gate holds measurement until all
+    three are low.
+    """
+    import psutil
+
+    names = os.environ.get("SCODE_TIMING_GATE_COMPILERS")
+    compilers = (set(names.split(",")) if names else
+                 {"rustc", "cargo", "clang", "clang++", "cc", "c++", "ld", "ld64", "swift-frontend", "swiftc"})
+    own = {process.pid for process in psutil.Process().children(recursive=True)}
+
+    def compiler_cpu():
+        found = {}
+        for process in psutil.process_iter(["pid", "name", "cmdline", "cwd", "cpu_times", "create_time"]):
+            info = process.info
+            if info["pid"] in own or info["cpu_times"] is None:
+                continue
+            # Also match argv[0]: compilers run as `cc` or through a rustup
+            # proxy, and the OS truncates long process names.
+            launched = Path(info["cmdline"][0]).name if info["cmdline"] else None
+            matched = info["name"] if info["name"] in compilers else launched if launched in compilers else None
+            if matched:
+                found[(info["pid"], info["create_time"])] = (matched, info, info["cpu_times"].user + info["cpu_times"].system)
+        return found
+
+    # Count only compilers that use CPU: an idle `cargo run` that keeps a
+    # server up is no contention. The docker query doubles as the interval.
+    before, started = compiler_cpu(), time.monotonic()
+    containers, docker_error = [], None
+    if os.environ.get("SCODE_TIMING_GATE_DOCKER", "1") == "0":
+        time.sleep(1)
+    else:
+        try:
+            listing = subprocess.run(["docker", "stats", "--no-stream", "--format", "{{.ID}}\t{{.Name}}\t{{.CPUPerc}}"],
+                                     capture_output=True, text=True, timeout=20, check=True).stdout
+            for line in listing.splitlines():
+                identity, name, cpu = line.split("\t")
+                usage = float(cpu.rstrip("%"))
+                if usage >= 1 and not (own_container and identity.startswith(own_container[:12])):
+                    containers.append({"id": identity, "name": name, "cpu": usage})
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            docker_error = str(error)[:240]
+    window = max(time.monotonic() - started, 0.5)
+    contenders = []
+    for key, (matched, info, cpu) in compiler_cpu().items():
+        share = (cpu - before[key][2] if key in before else cpu) / window
+        if share >= 0.1:
+            contenders.append({"pid": info["pid"], "name": matched, "cpu": round(share * 100),
+                               "command": " ".join(info["cmdline"])[:240], "cwd": info["cwd"]})
+    load = os.getloadavg()[0]
+    limit = float(os.environ.get("SCODE_TIMING_GATE_LOAD_PER_CPU", "0.5")) * (os.cpu_count() or 1)
+    container_cpu = sum(row["cpu"] for row in containers)
+    return {"at": time.time(), "contenders": contenders, "containers": containers,
+            "container_cpu": container_cpu, "docker_error": docker_error, "load": load, "load_limit": limit,
+            "quiet": not contenders and container_cpu < 50 and load <= limit}
+
+
+def quiet_timing_gate(output):
+    """Hold each timing measurement until this host has been quiet for a while.
+
+    The rendering container writes `timing-gate/ready-*.json` before each
+    measurement and waits for the matching `go-*.json`. Building the measured
+    binaries is the run's own load, so the gate sits at the measurement
+    boundary, not around the whole profile. It answers after the host has
+    been quiet for a minute. Waiting stops after 45 minutes in total, so the
+    host lease is never held much longer; the calibration still decides
+    whether the measurement counts. Every observation is kept in
+    `host-contention.json`.
+    """
+    @contextmanager
+    def gate_window():
+        if platform.system() != "Darwin":
+            yield
+            return
+        import threading
+
+        directory = output / "timing-gate"
+        directory.mkdir(parents=True, exist_ok=True)
+        quiet_seconds = float(os.environ.get("SCODE_TIMING_GATE_QUIET_SECONDS", "60"))
+        max_wait = float(os.environ.get("SCODE_TIMING_GATE_MAX_WAIT_SECONDS", "2700"))
+        margin = float(os.environ.get("SCODE_TIMING_GATE_ANSWER_MARGIN_SECONDS", "300"))
+        evidence = output / "host-contention.json"
+        gates, errors = [], []
+        stopped = threading.Event()
+
+        def write(path, value):
+            staged = path.with_name(path.name + ".stage")
+            staged.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+            staged.replace(path)
+
+        def remember(phase, sample):
+            for row in sample["contenders"]:
+                seen = phase["processes"].setdefault(str(row["pid"]), {**row, "samples": 0})
+                seen["samples"] += 1
+            phase["max_container_cpu"] = max(phase["max_container_cpu"], sample["container_cpu"])
+            phase["max_load"] = max(phase["max_load"], sample["load"])
+
+        def serve():
+            pending, measured_at = None, 0
+            while not stopped.wait(1):
+                try:
+                    if pending is None:
+                        for ready in sorted(directory.glob("ready-*.json")):
+                            answer = directory / ("go-" + ready.name.removeprefix("ready-"))
+                            if not answer.exists():
+                                request = json.loads(ready.read_text(encoding="utf-8"))
+                                pending = {"case": request["case"], "attempt": request["attempt"],
+                                           "container": request.get("container"), "answer": answer.name,
+                                           "requested_at": time.time(), "quiet_since": None,
+                                           "while_waiting": {"processes": {}, "max_container_cpu": 0, "max_load": 0},
+                                           "while_measuring": {"processes": {}, "max_container_cpu": 0, "max_load": 0}}
+                                gates.append(pending)
+                                break
+                    current = pending or (gates[-1] if gates else None)
+                    # Nothing to watch before the first measurement; while measuring,
+                    # sample lightly so the probe itself adds little load.
+                    if current is None or (pending is None and time.time() - measured_at < 10):
+                        continue
+                    sample = timing_contention_sample(current["container"])
+                    if pending is not None:
+                        remember(pending["while_waiting"], sample)
+                        if sample["quiet"]:
+                            pending["quiet_since"] = pending["quiet_since"] or sample["at"]
+                        else:
+                            pending["quiet_since"] = None
+                        waited = sample["at"] - pending["requested_at"]
+                        spent = sum(gate["waited_seconds"] for gate in gates if "waited_seconds" in gate)
+                        quiet = pending["quiet_since"] is not None and sample["at"] - pending["quiet_since"] >= quiet_seconds
+                        if quiet or spent + waited >= max_wait:
+                            pending.update(quiet=quiet, waited_seconds=round(waited, 1), answered_at=sample["at"])
+                            write(directory / pending["answer"], {"version": 1, "case": pending["case"],
+                                                                 "attempt": pending["attempt"], "quiet": quiet,
+                                                                 "waited_seconds": round(waited, 1),
+                                                                 "contenders": list(pending["while_waiting"]["processes"].values())[:20]})
+                            pending = None
+                    else:
+                        measured_at = sample["at"]
+                        remember(current["while_measuring"], sample)
+                except Exception as error:
+                    errors.append(f"{type(error).__name__}: {error}"[:240])
+                write(evidence, {"kind": "native-timing-contention", "quiet_seconds": quiet_seconds,
+                                 "max_wait_seconds": max_wait, "gates": gates, "errors": errors[-20:]})
+
+        write(directory / "serving.json", {"version": 1, "quiet_seconds": quiet_seconds,
+                                           "max_wait_seconds": max_wait, "answer_margin_seconds": margin})
+        print(f"Timing gate: each rendering measurement waits until no foreign compilers or busy containers "
+              f"have run for {quiet_seconds:.0f} s; at most {max_wait:.0f} s of waiting in total; "
+              f"observations: {evidence}",
+              flush=True)
+        worker = threading.Thread(target=serve, name="acceptance-timing-gate", daemon=True)
+        worker.start()
+        try:
+            yield
+        except BaseException:
+            # Name what competed with the noisy measurements, then preserve the
+            # original failure unchanged.
+            stopped.set()
+            worker.join()
+            try:
+                report = json.loads((container_profile_output(output, "rendering") / "measurements/report.json")
+                                    .read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                report = {}
+            if report.get("status") == "noisy":
+                seen = {}
+                for gate in gates:
+                    for phase in (gate["while_waiting"], gate["while_measuring"]):
+                        seen.update(phase["processes"])
+                print("TIMING_CONTENTION=" + json.dumps({
+                    "contenders": list(seen.values())[:20],
+                    "max_container_cpu": max([gate["while_measuring"]["max_container_cpu"] for gate in gates] or [0]),
+                    "max_load": max([gate["while_measuring"]["max_load"] for gate in gates] or [0]),
+                    "evidence": str(evidence)}), flush=True)
+                print("Rendering stayed noisy after its retries. The processes above competed with the "
+                      "measurements; ask their owners to pause or use the host acceptance lease, then rerun.",
+                      flush=True)
+            raise
+        finally:
+            stopped.set()
+            worker.join()
+    return gate_window()
+
+
+def timing_gate_wait(case, attempt):
+    """Inside the rendering container: ask the host gate to hold this
+    measurement until the host is quiet. Returns the host's answer, or None
+    when no host gate serves this run (Linux and Windows hosts)."""
+    configured = os.environ.get("SCODE_TIMING_GATE_DIR")
+    serving = Path(configured) / "serving.json" if configured else None
+    if serving is None or not serving.is_file():
+        return None
+    import socket
+
+    limits = json.loads(serving.read_text(encoding="utf-8"))
+    name = f"{case}-{attempt}.json"
+    ready = serving.with_name("ready-" + name)
+    staged = serving.with_name("ready-" + name + ".stage")
+    staged.write_text(json.dumps({"version": 1, "case": case, "attempt": attempt,
+                                  "container": socket.gethostname(), "at": time.time()}), encoding="utf-8")
+    staged.replace(ready)
+    print(f"Rendering scenario {case}, attempt {attempt}: waiting for the host to be quiet "
+          f"(at most {limits['max_wait_seconds']:.0f} s in total).", flush=True)
+    answer = serving.with_name("go-" + name)
+    deadline = time.monotonic() + float(limits["max_wait_seconds"]) + float(limits["answer_margin_seconds"])
+    while True:
+        try:
+            result = json.loads(answer.read_text(encoding="utf-8"))
+            break
+        except (OSError, ValueError):
+            pass
+        if time.monotonic() >= deadline:
+            print("The host gate did not answer; measuring anyway. The calibration still decides validity.",
+                  flush=True)
+            return {"case": case, "attempt": attempt, "answered": False}
+        time.sleep(1)
+    print(f"Host gate: {'quiet after' if result['quiet'] else 'still busy at the wait limit,'} "
+          f"{result['waited_seconds']:.0f} s; measuring.", flush=True)
+    return {**result, "answered": True}
+
+
 NATIVE_RUST_PTY_CHECKS = {"native-workspace", "native-resize", "native-release", "native-services"}
 
 
@@ -1236,7 +1460,7 @@ def run(name, root, output, base, execute):
             except AttributeError:
                 policy_ref = candidate_ref = None
             if name == "rendering":
-                with stable_performance_power(output):
+                with stable_performance_power(output), quiet_timing_gate(output):
                     container(name, root, output, base, command, execute,
                               policy_ref=policy_ref, candidate_ref=candidate_ref)
             else:
@@ -1268,7 +1492,7 @@ def native_guard_files():
     """Bind external tool bytes through the existing executable fingerprint format."""
     return {
         **preflight_guard_files(),
-        "e2e/shared-services/existing_box.py": "1594cb4ad1dfa97b72d37b37465d06a6cdbb1571cd417e44f8038a2353897404",
+        "e2e/shared-services/existing_box.py": "41bfa20050a20b211ccee6ffab26efb7b1ad5d6985ac21d6c02f670ad91fc6b6",
         "e2e/shared-services/grpcurl_process_acceptance.py": "cf981be3f4fe49dd81aa79fea387b3f01f78a91aa66ff9fe40e5f4af2e1e72a2",
         "e2e/shared-services/run.py": "861aedd1b69edfd764929f6631289e79d14debe2aaadae6a63936dded224fb66",
         "e2e/local-acceptance/compiler_storage_acceptance.py": "98e5f5b223ae900da913ed6d1a3f6306ed509def067f26d226dab6d9e7038a1f",
@@ -1287,10 +1511,10 @@ def native_guard_files():
         ".github/actions/release-artifact/action.yml": "7e7739f00a01541af7f51be3cf403639e8a3d7cc58a19c766577beb904e6eefa",
         ".github/actions/release-artifact/msvc.ps1": "d2f1f373582b2dfaced39e5661dce1beb15e0a7086f552cb2ed4762196a4d447",
         ".github/scripts/release_artifact_acceptance.py": "aab9028c35ebed14bcddc18cadb7385e328395617ff478ed4ccd53f810ac01e0",
-        ".github/workflows/release.yml": "15e49f5e939a0da2799a136db79ca3690dfc531ed5f8beb5027d7fd577a8e300",
+        ".github/workflows/release.yml": "cab35f221abe2bee92c9f05830005b48dea27121b98baf7f86436f90769ac127",
         "e2e/local-acceptance/release_artifact_acceptance.py": "88aec2bbaaf500d3acdbbd5a6edd28d85ad55a689e66dd1b9646831199b9d4dc",
-        "rust/crates/rusty-sudocode-cli/build.rs": "774e7c17a31b6840673de565fe80c03e5809995e4481a9dc04606f711c23bb40",
-        ".github/scripts/ci_input_scope.py": "cdf22d667b63c5db68d914f84f7df46581d76091f0761d6ca99b651a1b6efe6e",
+        "rust/crates/rusty-sudocode-cli/build.rs": "0a9aaa8ba5a8a72c802b8df16f9b8a017f2ff5641167078983517794221f916b",
+        ".github/scripts/ci_input_scope.py": "c4bd592809b27ab79b7888441a2edc7b9012cb2ee8c482b99d2b33ab8ef7a66c",
         ".github/workflows/rust-ci.yml": "906c9396c4b3a746ac4c2232577d83e048e250baf47fca9dffee043f42655443",
         "e2e/terminal-resize/setup_windows.py": "f10420a57c46d3c673c8120316a5a5dc4cc1a234cbbac94c96831fb85ee4bf4e",
         ".github/actions/vfs-search-cache/functional.toml": "b18466ab7343e44325977e3eb4cf49e8abb744a758aadd9bd1c91519ad871f42",
@@ -1299,29 +1523,30 @@ def native_guard_files():
         ".github/actions/vfs-search-cache/action.yml": "0143e64fff113e5394365718792e22dcfb88d361634dc57d85306c3ffac3b596",
         ".github/local-acceptance/cache_layout.py": "f1c0495fc61f0c645d204e7aec1991f3a50d67923f1284d1521a9ecd1c5068da",
         ".github/local-acceptance/cross_platform.py": "0293d33054ba9a251e151a626a4c5dff18b7380201ad1da01ba8dfd1056deb4e",
-        ".github/local-acceptance/gate.py": "12df22d6f6467dedf08d83492c615ead950ea541904a66753a2915f6bbe91d40",
-        ".github/local-acceptance/native_guard.py": "ac7016f16686a2c8b50353c30f3d2914d7e3e5efbdf0588a40d0c274c280878c",
+        ".github/local-acceptance/hosted_profiles.py": "4925d35d94a4340595fd00f69d16eddcc8d36cfcb199094d72dfdbbedab79635",
+        ".github/local-acceptance/gate.py": "c317cb695603613a6af3b896a9de9dc697976586e73ee27e8d940d297cad2eb4",
+        ".github/local-acceptance/native_guard.py": "a84f9d7913496c8f30c1fb74f13ed8d034cfa029b67209818ab27762271ea0b7",
         "e2e/local-acceptance/parallel_guards_acceptance.py": "82d58151cae51702e0602852233c730acf6dfa87adcddd8f8fb2da47085afbb6",
         ".github/local-acceptance/parallel_guard.py": "c13f6bcd37333d6f09fe7076530764b5aa668e2ef95bc26fb26fd5adab32c1b2",
         ".github/local-acceptance/nextest_guard.py": "27a0b28c7e09a465f068d1e816fc5cbb5c9f8c9f915dd9065053cf64bdc72c61",
-        ".github/local-acceptance/publish.py": "c35807caae9dd5ec1aea1f7af15d6201a9e1df99e50b5d9a771a774e6e3e925d",
-        ".github/scripts/local_acceptance.py": "76de867ec676fbdf676f03fec6f77fdb35364c18cec5f789a286703d6423cf79",
+        ".github/local-acceptance/publish.py": "06c651969ec60373c026d82cc44d648964762b33a0f190bf93ebfe59ab8ca92f",
+        ".github/scripts/local_acceptance.py": "46c8d14fcdc4f180d4cd7517055f1c9fac5d9095a09ca3395c8cfe739734caa3",
         ".github/scripts/vfs_search_publication.py": "70d4c329078b83d56d54fd16db25971c71f58f04774c2dccede882601f705c94",
         ".github/scripts/vfs_search_cache.py": "e7c69ed5afd1462892ba3f5472a480ca0d8917c94edfe0fe73a632aedff9aab5",
-        ".github/workflows/ci-dependency-cache.yml": "5eaa704184461bbdc67a47bb43d24c457ce5d447019cb9d1bdefe24e0197799e",
+        ".github/workflows/ci-dependency-cache.yml": "36c5c912aed88f4eceefef6a9e63cbeda01075b8098108114aebbe3e8eb61194",
         ".github/workflows/local-acceptance-publish.yml": "f787bb8ed1c1e2da68d25d3e2e2c3a9c7d83639c474b4f5388f02c31c1983194",
-        ".github/workflows/local-acceptance.yml": "4c68140aae586b40ce0cb61217e77359f3c273f92eebbc4974bcacb67c8a4808",
+        ".github/workflows/local-acceptance.yml": "45a56c0dd5ac79e1b6fe049666784e4faf93be33e3d2bc223aeceb9ff4ad85f7",
         ".github/workflows/local-acceptance-workspace.yml": "ef46222e71c38e472b6ca53a86792efb50dd4ba40b96369ded9afba19b1d3a1b",
         "e2e/local-acceptance/carryover_acceptance.py": "2845304e382b512b7ab775f50e27a80d765c41eadb240aa7260ed2dfccdb1767",
         "e2e/local-acceptance/cohost_acceptance.py": "39cd3a272fdcc7aab3d1434911238924edd208fd247db80ae7cb90e6abb80dc0",
         "e2e/local-acceptance/contract_reads_acceptance.py": "0334d86aff40b82a03fc7dd1c668b2f15ab5606e252096819a05d72059c8ebf1",
         "e2e/local-acceptance/deferred_push_acceptance.py": "336686a3ebec10e1dce88c10090dc0192e1d31326e60a072ab7a84dd97975f06",
-        "e2e/local-acceptance/dependency_scope_acceptance.py": "30ccf72757e1938a067d0af5c53e295f7d7e014997366b4028fd416ea3aed01c",
+        "e2e/local-acceptance/dependency_scope_acceptance.py": "132da73e0a1d37ca4b442f86a8c3efa2ce4f32c841752573f336ed6c629725a9",
         "e2e/local-acceptance/docker_health_acceptance.py": "2d03be855f74aeeabe04db9fd2aceccaf2b68936eb6e7d5c2e212e100397e99a",
         "e2e/local-acceptance/examples_acceptance.py": "0c681b8cde0f60c773cfb0eee82f6b0262dd3f7f79d437591cca0daaaae7f581",
         "e2e/local-acceptance/fixture_environment.py": "8b6985281d33187318caa091aea0947f8f6b45ac1c66de65f85f7893a8a444a1",
         "e2e/local-acceptance/grouped_targets_acceptance.py": "d28aee206a7538b334ff1143916cf44a1c512f8d7118cfcd9f0c40e55425a385",
-        "e2e/local-acceptance/host_lease_acceptance.py": "8b0ac7c41262bd7e74ea68f690073ccfbcf341529525a78b316f865d27b90b3e",
+        "e2e/local-acceptance/host_lease_acceptance.py": "9787bb48883c981aae285970803e44b6997df41ce46215772ab50fab1e99276b",
         "e2e/local-acceptance/inherited_lease_acceptance.py": "cd984f8945d635f0ca7d70f6e0435f84bfb919ab466dc5fc24ca70d98e2d8857",
         "e2e/local-acceptance/native.py": "cbc0c624b225a7ccd35139f677b337081f8c770747945b2133a32d036fcad552",
         "e2e/local-acceptance/native_cache_acceptance.py": "b71091dec05e5a44e372037e0fd73a1a75244c914c0c4d67024694165a268042",
@@ -1329,8 +1554,9 @@ def native_guard_files():
         "e2e/local-acceptance/parallel_acceptance.py": "bac9a257cb0daac0bfe91920dd8f23552bfc98567ded9aa2fd6e340de704fd9a",
         "e2e/local-acceptance/policy_guard_acceptance.py": "242045ab62ef54ce11c1d5424e824ddfe94460569133e7c651795aa2e5427b29",
         "e2e/local-acceptance/power_acceptance.py": "47344bcd5a9d4910d091355629f19f3f8263ec40aa806740fba26354b7d1b945",
+        "e2e/local-acceptance/contention_acceptance.py": "210781a636baa4252b156e13bdd18426f74561f8ee5577745a7c9a82c5a002fe",
         "e2e/local-acceptance/profile_compat_acceptance.py": "97bbd63bcd0739daa689def0b48f41fb1aba466d40df109b45636df90b839408",
-        "e2e/local-acceptance/publication_acceptance.py": "597998d9fe8cd3bffb9491839d367c85528b6f5638a77258811209ef8382d392",
+        "e2e/local-acceptance/publication_acceptance.py": "90fc1d40c278561b73d02dde102fa661ff093e355b44e7f6afb29b796d8fbb3c",
         "e2e/local-acceptance/release_acceptance.py": "be2826c6e67261e77ccaf7465f9f0e0930de19c84bd069d7ee001f9e7c798d38",
         "e2e/local-acceptance/resource_scheduling_acceptance.py": "5539ff93d2aa9adff6bf7ce93b55cc7f8df440539fcb0cd81e2279bd90c08a1b",
         "e2e/local-acceptance/resume_acceptance.py": "fd8cda7f271679d874c6812c291135d58243aafc37f0a223c46ec5b616aaea43",
@@ -1392,7 +1618,7 @@ def stage_profile_executor(root, policy_ref, name, policy_root):
     helper = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(helper)
     helper.ROOT = root
-    expected = {'native-release': 'cab1b38e3f9c578be7a5351d1454d90fb1077eec63b4d4400c11cee6c9410846', 'native-context': 'ba5f9723d69dd8566ffa38b337a3bce94cf4b32f2dd4a12fe6d61772fd35d78e', 'native-services': '4e9c8ffb3bbfc322493e8505c81e675cf6f19ad2093fc4d183b3a84b8e08bc6c'}
+    expected = {'native-release': '525b5f6bd41e19fe0216793fc4df9c7310b99596bfec81b7db65b9fdf6044952', 'native-context': '8f2803f9496097d9e2d4cdbe781e29cb47abbd0d9304e9221686684aee4d6f19', 'native-services': '15513c1b9601646f2d7538336b0c28e9dc7d33a73daeeeb798be4a274b23c05f'}
     observed = helper.reachable_profile_commands_hashes(policy_ref, list(expected))
     for name, digest in expected.items():
         if observed[name] != digest:
@@ -1516,7 +1742,7 @@ def guard_image_context(root, policy_ref, context):
     # Keep image bindings inside the existing executable fingerprint format.
     # A changed image/entrypoint must update its pin before any Docker work.
     pins = {
-        "Dockerfile.guard": "18e43024b70b296e4e8ae9cf33c4e54ae3e27bd2019ba91eb6743f5cdbf6bada",
+        "Dockerfile.guard": "631a6c94992e669479eb5e6e8f9457031f8dbe3b9fbf22f61f44667c613696e4",
         "guard.py": "e53a8247775bae41059513f4a964bd639146cca0468c92531bd0b40699ceb3f4",
     }
     for name, destination in [("Dockerfile.guard", "Dockerfile"), ("guard.py", "guard.py")]:
@@ -1562,6 +1788,7 @@ def guard_image_context(root, policy_ref, context):
 def verify_guard_image(image, command):
     """Run all three offline preflight checks on the same immutable image."""
     program = """
+test "$RUSTUP_AUTO_INSTALL" = 0 || { echo 'Guard image must disable Rustup runtime downloads' >&2; exit 1; }
 echo 'GUARD_OFFLINE_CHECK: nextest archive and executable'
 python3 /opt/nextest_seed.py
 echo 'GUARD_OFFLINE_CHECK: compiler cache archive and executable'
@@ -1869,7 +2096,7 @@ def container(name, root, output, base, command, execute, policy_ref, candidate_
     scratch = []
     if name == "rendering":
         scratch = ["--tmpfs", "/benchmark-tmp:rw,nosuid,nodev,exec,size=512m",
-                   "--env", "TMPDIR=/benchmark-tmp"]
+                   "--env", "TMPDIR=/benchmark-tmp", "--env", "SCODE_TIMING_GATE_DIR=/evidence/timing-gate"]
         print("RENDERING_FIXTURE_STORAGE: throwaway sessions use a private 512 MiB tmpfs; "
               "reports, binaries and build caches retain their existing storage. "
               "This isolates render measurements from host disk flushes and does not qualify "
@@ -2116,10 +2343,41 @@ def rendering_cases(terminal, arguments, output, command, plan):
               f"Paired rounds: {policy.get('case_rounds', {}).get(case, policy['rounds'])}; no unjudged warm-ups. "
               f"Complete paired result: {output / case / 'report.json'}. "
               "A failed scenario stops this matrix and releases the benchmark lease.", flush=True)
-        succeeded = False
+        # A noisy result comes from the base-versus-base calibration alone, so
+        # it says nothing about the candidate: measure again once the host is
+        # quiet, keeping each noisy attempt. Failed and invalid results still
+        # stop at once.
+        attempts = 3
+        for attempt in range(1, attempts + 1):
+            gate = timing_gate_wait(case, attempt)
+            if gate is not None:
+                report.setdefault("timing_gates", []).append(gate)
+                save()
+            succeeded, failure = False, None
+            try:
+                command(*arguments, "--output", str(output / case), "--policy", str(selected_path),
+                        "--profile", profile)
+                succeeded = True
+            except Exception as error:
+                failure = error
+            try:
+                noisy = json.loads((output / case / "report.json").read_text(encoding="utf-8"))["status"] == "noisy"
+            except (OSError, ValueError, KeyError, TypeError):
+                noisy = False
+            if succeeded or not noisy or attempt == attempts:
+                break
+            aside = output / f"{case}.noisy-{attempt}"
+            (output / case).rename(aside)
+            report.setdefault("noisy_attempts", []).append({
+                "case": case, "attempt": attempt, "path": aside.name,
+                "failures": json.loads((aside / "report.json").read_text(encoding="utf-8")).get("failures", [])})
+            save()
+            print(f"Rendering scenario {case}, attempt {attempt}, was noisy: its base-versus-base calibration "
+                  f"varied too much to judge the candidate. Measuring again ({attempt + 1}/{attempts}); "
+                  f"the noisy attempt is kept in {aside}.", flush=True)
         try:
-            command(*arguments, "--output", str(output / case), "--policy", str(selected_path), "--profile", profile)
-            succeeded = True
+            if failure is not None:
+                raise failure
         finally:
             child_path = output / case / "report.json"
             try:

@@ -179,7 +179,7 @@ build_binaries() {
 
 # Build a bundle for `target` into `dist`; sets BUNDLE and BUNDLE_SHA256.
 make_bundle() {
-    local target="$1" dist="$2" head channel stage exe name
+    local target="$1" dist="$2" head channel stage exe dirty name
     require curl git rustup
     [ -n "${PROTOC:-}" ] || command -v protoc >/dev/null 2>&1 || die "protoc is required (PATH or PROTOC)"
     target_pins "$target"
@@ -227,7 +227,10 @@ BUILD_HOST=$(uname -srm)
 SCODE_SHA256=$(sha256_of "$stage/bin/scode")
 TEST_SHA256=$(sha256_of "$stage/bin/pty_vault_live")
 EOF
-    name="vault-live-$(printf '%s' "$head" | cut -c1-12)$(case "$head" in *+dirty) echo -dirty ;; esac)-$target.tar.gz"
+    # macOS ships bash 3.2, which cannot parse a case statement inside $( ).
+    dirty=""
+    case "$head" in *+dirty) dirty=-dirty ;; esac
+    name="vault-live-$(printf '%s' "$head" | cut -c1-12)$dirty-$target.tar.gz"
     COPYFILE_DISABLE=1 tar -czf "$dist/$name" -C "$WORK/stage" vault-live-bundle
     BUNDLE="$dist/$name"
     BUNDLE_SHA256="$(sha256_of "$BUNDLE")"

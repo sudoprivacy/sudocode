@@ -573,10 +573,8 @@ impl Controller {
             .expect("controller thread")
             .expect("controller channel");
     }
-}
 
-impl Drop for Controller {
-    fn drop(&mut self) {
+    fn cancel_session(&self) {
         let _ = self.client.call(
             "managed_agent.cancel_v1",
             json!({"session_id":self.pid,"mode":"session"})
@@ -584,14 +582,24 @@ impl Drop for Controller {
                 .as_bytes(),
             &self.auth,
         );
-        self.stopped.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for Controller {
+    fn drop(&mut self) {
         if let Some(worker) = self.worker.take() {
+            // Forced disconnect: finish the bounded read before revoking its attachment.
+            self.stopped.store(true, Ordering::Release);
             let result = worker.join();
+            self.cancel_session();
             if !thread::panicking() {
                 result
                     .expect("controller thread")
                     .expect("controller channel");
             }
+        } else if thread::panicking() {
+            // Handshake or graceful close failed after taking the worker.
+            self.cancel_session();
         }
     }
 }

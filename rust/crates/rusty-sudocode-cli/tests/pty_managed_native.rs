@@ -191,8 +191,7 @@ fn question_journey(late: bool) {
         );
         assert_question_result(&env, round);
     }
-    std::fs::write(env.workspace_root().join("native-control-finish"), "finish").unwrap();
-    assert_eq!(terminal.expect_eof().unwrap(), 0);
+    finish_native_fixture(&env, &mut terminal);
 }
 
 fn assert_question_result(env: &TestEnv, round: usize) {
@@ -366,8 +365,7 @@ fn input_queue_journey(next_model: Option<&str>) {
     terminal
         .send("\x15")
         .expect("clear recalled draft without submitting it");
-    std::fs::write(env.workspace_root().join("native-control-finish"), "finish").unwrap();
-    assert_eq!(terminal.expect_eof().unwrap(), 0);
+    finish_native_fixture(&env, &mut terminal);
     let path = common::find_session_transcript(&env.workspace_root().join(".scode/sessions"))
         .expect("shared session must persist after managed close");
     let restored = runtime::Session::load_from_path(path).unwrap();
@@ -543,8 +541,7 @@ fn subscription_journey(subscribed: bool) {
         if subscribed { 1 } else { 3 },
         "subscription must not start a model turn"
     );
-    std::fs::write(env.workspace_root().join("native-control-finish"), "finish").unwrap();
-    assert_eq!(terminal.expect_eof().unwrap(), 0);
+    finish_native_fixture(&env, &mut terminal);
 }
 
 fn assert_subscription_report(report: &Value, phase: usize) {
@@ -762,8 +759,7 @@ fn permission_journey(late: bool) {
         );
     }
     assert_changed_permission_policy(&env, &mut terminal);
-    std::fs::write(env.workspace_root().join("native-control-finish"), "finish").unwrap();
-    assert_eq!(terminal.expect_eof().unwrap(), 0);
+    finish_native_fixture(&env, &mut terminal);
 }
 
 fn assert_changed_permission_policy(env: &TestEnv, terminal: &mut pty_expect::PtySession) {
@@ -1064,15 +1060,16 @@ fn journey(ending: &str) {
         common::DEFAULT_TIMEOUT,
         "resize preserves native input",
     );
-    std::fs::write(env.workspace_root().join("native-control-finish"), "finish").unwrap();
-    assert_native_teardown(&env, &mut terminal, ending);
+    finish_native_fixture(&env, &mut terminal);
+    assert_native_teardown(&env, ending);
 
     if ending == "close" {
         assert_direct_provider_prefix(&env, &prompt);
     }
 }
 
-fn assert_native_teardown(env: &TestEnv, terminal: &mut pty_expect::PtySession, ending: &str) {
+fn finish_native_fixture(env: &TestEnv, terminal: &mut pty_expect::PtySession) {
+    std::fs::write(env.workspace_root().join("native-control-finish"), "finish").unwrap();
     let status = terminal.expect_eof().unwrap();
     assert_eq!(
         status,
@@ -1081,6 +1078,9 @@ fn assert_native_teardown(env: &TestEnv, terminal: &mut pty_expect::PtySession, 
         terminal.render(common::screen_contents),
         std::fs::read_to_string(env.workspace_root().join("native-control-receipt.json"))
     );
+}
+
+fn assert_native_teardown(env: &TestEnv, ending: &str) {
     let receipt: Value = serde_json::from_slice(
         &std::fs::read(env.workspace_root().join("native-control-receipt.json")).unwrap(),
     )
@@ -1460,15 +1460,14 @@ async fn native_control_client(
     .await
     .unwrap();
     std::fs::write(cwd.join("native-admitted"), "ready").unwrap();
-    let controller = Arc::new(Controller::attach_raw(&client, &started, ""));
-    let writer = Arc::clone(&controller);
+    let writer = Arc::new(Controller::attach_raw(&client, &started, ""));
     let mut lines = Lines {
-        incoming: Arc::clone(&controller),
+        incoming: Arc::clone(&writer),
         requests: VecDeque::new(),
     };
     let mut states = vec![started["state"].as_str().unwrap().to_uppercase()];
     await_late_initialization(cwd, ending).await;
-    let sid = controller.session_id().to_string();
+    let sid = writer.session_id().to_string();
     native_control_handshake(cwd, &sid, &writer, &mut lines).await;
     if matches!(
         ending,
@@ -1531,8 +1530,18 @@ async fn native_control_client(
         .await;
         assert!(response.get("result").is_some(), "{response}");
     }
-    drop(writer);
     drop(lines);
+    let controller =
+        Arc::into_inner(writer).expect("native client owns the last controller handle");
+    tokio::task::spawn_blocking(move || {
+        if closed {
+            controller.wait_closed();
+        } else {
+            drop(controller);
+        }
+    })
+    .await
+    .expect("join native controller");
     (closed, states)
 }
 

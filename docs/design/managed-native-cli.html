@@ -11,13 +11,13 @@ table{border-collapse:collapse;width:100%;margin:20px 0}th,td{padding:10px;borde
 .diagram{display:block;width:100%;height:auto;margin:24px 0}pre{overflow:auto;padding:16px;background:#f6f8fa}
 </style>
 <h1>Managed native CLI: startup and ownership</h1>
-<p class="status"><strong>Implementation in progress, 2026-11-19; not qualified.</strong>
-The native CLI now obtains managed admission and runs in the same shell-created
-process, with no resident launcher. Functional journeys exercise both native
-and ACP input through one engine. Short-gap replay and long-gap conversation
-recovery share the existing session state. Full performance qualification, a
-published unified dependency and final acceptance remain required before merge
-and installation. ACP-only hosting remains available.</p>
+<p class="status"><strong>Native CLI under ManagedAgentService.</strong>
+Run <code>scode managed --controller-agent-name CONTROLLER</code> from the project
+directory in an existing terminal. The shell owns the CLI process and terminal.
+ManagedAgentService admits that process and gives the authorized controller ACP
+access to the same engine. On reconnect, recent events are replayed from the
+live session. After the replay window expires, the client can recover the
+committed conversation and any approvals still pending in the engine.</p>
 
 <h2>Separate placement, resources and presentation</h2>
 <table>
@@ -29,13 +29,11 @@ and installation. ACP-only hosting remains available.</p>
 </table>
 
 <h2>Development source and shared boundaries</h2>
-<p>Nexus host transport is tracked in
-<a href="https://github.com/nexi-lab/nexus-vfs/pull/512">PR #512</a>; scode
-consumes it through the workspace
-<a href="../../rust/Cargo.toml">unified dependency declarations</a>.
-Development validation binds source revisions, working-tree content and exact
-executables in its receipts. A private path patch is not a publishable
-dependency; the final source and lockfile must use one published Nexus tag.</p>
+<p>The <a href="../../rust/Cargo.toml">Rust workspace</a> selects the published
+Nexus dependency for every host. The service host selects the corresponding
+daemon from its <a href="../../rust/crates/service-host/runtime-artifacts.json">release manifest</a>.
+The generic local host transport landed in
+<a href="https://github.com/nexi-lab/nexus-vfs/pull/512">Nexus PR #512</a>.</p>
 <ul>
 <li><code>SessionEngine::build</code>, <code>open_persisted</code> and
 <code>for_host</code> share engine state initialization. Their remaining runtime

@@ -16,6 +16,7 @@ mailbox = ["dep:a2a", "dep:kernel"]
 # translates to/from the ACP wire. Runtime remains a dependency for composition
 # and lifecycle operations.
 runtime = { path = "../runtime" }
+telemetry = { path = "../telemetry" }
 tools = { path = "../tools" }
 # The slash-command SSOT (AcpSlashCommandSpec + the command table) the ACP server
 # advertises. `commands` sits below the renderer, so this is a forward edge.

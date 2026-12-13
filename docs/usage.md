@@ -89,6 +89,9 @@ workspace folder name plus a short hash of its path. For a long-lived role, set
 a readable `agentName` when the agent is first created. Renaming an existing
 agent gives it a new identity and leaves its conversations under the old name.
 
+Standalone workspaces can have spaces, Unicode characters, and percent signs in
+their names. Local file tools and peer messaging use the same workspace spelling.
+
 Liveness is separate from these stored descriptions. Each `agent_list` row
 carries one `active` bit: a peer seen online in the zone, or a running subagent
 task. `active_only` keeps those rows. `active: false` means not seen online.
@@ -212,6 +215,14 @@ attempt. A longer one is `degraded`, with each failing scope and its detail.
 The REPL footer then shows `A2A: <scope> failing for <time> · /status` until
 receiving recovers. `failing` means the node binding itself cannot be used.
 `SUDOCODE_A2A_DEGRADED_GRACE_MS` changes the 30 second grace period.
+
+Sending is reported as `Sending` in `/status` and `sending` in the structured
+peer status: how many sends wait in the queue for an unconfirmed delivery to
+be retried, and how long the oldest has waited. Once it has waited past the
+same grace period, the footer shows `A2A: <n> sends queued for <time>`, beside
+any receiving problem, until the queue empties. A queued send is retried, less
+often the longer it waits, for up to 24 hours; one that never gets through is
+then dropped and the model is told to resend it if it still matters.
 
 The connection record alone does not start Nexus. In shared mode, an
 interactive or ACP session whose workspace-derived Agent has no credential yet
@@ -739,8 +750,9 @@ Slash commands typed while a turn runs never reach the model:
 
 - `/help` and `/tasks` run at once.
 - `/model` and `/effort` (with or without an argument) choose the setting now.
-  The running turn keeps its model and effort; the choice applies when it
-  ends, before any queued message is sent.
+  `/model` without an argument asks for the model and then its effort, as it
+  does between turns. The running turn keeps its model and effort; the choices
+  apply when it ends, before any queued message is sent.
 - Every other command waits in the staging area as `queued: /compact` and runs
   as a command when the turn ends, in order with queued messages. Esc steers
   queued messages into the turn but leaves queued commands for its end; ↑

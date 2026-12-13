@@ -72,7 +72,9 @@ void [connectScode, sendScodeMessage, runScodeMcp, connectCodex, forwardScodeToC
   assert.deepEqual(prepared.registrationArgv,[process.execPath,'mcp','add','nexus_scode','--',process.execPath,fs.realpathSync(entry),'--codex','--config',autoConfig]);
   const autoBytes=fs.readFileSync(autoConfig);
   const auto=JSON.parse(autoBytes);
-  assert.equal(auto.mode,'codex-autojoin');assert.match(auto.endpoint.token,/^[0-9a-f]{64}$/);
+  assert.equal(auto.mode,'codex-autojoin');
+  assert.equal(auto.peerInputVersion,3);
+  assert.match(auto.endpoint.token,/^[0-9a-f]{64}$/);
   assert.equal(auto.acpSessionId,undefined,'global config must not bind every root to one session');
   assert.equal(auto.workspace,undefined,'global config must not infer identity from a workspace');
   assert.throws(()=>run(process.execPath,initCodex,{stdio:'pipe'}),/EEXIST/);

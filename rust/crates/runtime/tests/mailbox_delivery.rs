@@ -375,11 +375,10 @@ fn one_send_at_two_positions_is_delivered_once() {
     );
 }
 
-/// A batch the consumer refuses part of is read again and offered whole, the
-/// sends it accepted the first time included: nothing counts as delivered
-/// until its batch is committed.
+/// A batch the consumer refuses part of is read again, and only what it
+/// refused is offered again: what it accepted the first time it already has.
 #[test]
-fn a_refused_batch_is_redelivered_whole() {
+fn a_refused_batch_is_read_again_without_repeating_what_was_accepted() {
     let (sender, receiver) = pair();
     sender.send(note("accepted")).unwrap();
     sender.send(note("refused once")).unwrap();
@@ -391,16 +390,17 @@ fn a_refused_batch_is_redelivered_whole() {
                 .count()
                 > 1
     });
-    receiver.wait_for(|offered| offered.len() == 6);
+    receiver.wait_for(|offered| offered.len() == 4);
+    sender.send(note("after the batch")).unwrap();
+    receiver.wait_for(|offered| offered.last().is_some_and(|body| body == "after the batch"));
     assert_eq!(
         receiver.stop(),
         [
             "durable delivery",
             "accepted",
             "refused once",
-            "durable delivery",
-            "accepted",
-            "refused once"
+            "refused once",
+            "after the batch"
         ]
     );
 }

@@ -10,7 +10,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import type { CodexMailboxAdmission } from '../src/index';
 import { journalHash } from '../src/codexJournal';
-import { CODEX_MAILBOX_DELIVERY_PROVENANCE } from '../src/codexMailboxWake';
+import { CODEX_MAILBOX_DELIVERY_PROVENANCE, mailboxSubmissionTextBudget } from '../src/codexMailboxWake';
 
 const sdk = path.resolve(__dirname, '../..');
 const threadId = '33333333-3333-3333-3333-333333333333';
@@ -98,7 +98,7 @@ async function main() {
   const ownerAddress = reservation.address(); assert.ok(ownerAddress && typeof ownerAddress !== 'string');
   await new Promise<void>(resolve => reservation.close(() => resolve()));
   fs.writeFileSync(runtime, JSON.stringify({ version: 1, mode: 'codex-autojoin', native, stateDirectory, auditLog: audit,
-    peers: [], peerPolicy: 'node-namespace', enrollmentArgv: [process.execPath, __filename, '--enroll', directory],
+    peers: ['peer','conversation'], enrollmentArgv: [process.execPath, __filename, '--enroll', directory],
     endpoint: { port: ownerAddress.port, token: '12'.repeat(32) } }), { mode: 0o600 });
   const attach = async (registrationId?: string) => {
     const transport = new StdioClientTransport({ command: process.execPath, stderr: 'inherit',
@@ -141,10 +141,6 @@ async function main() {
   };
   try {
     await assert.rejects(runCodexMcp(runtime, __filename, 'broken'), /Invalid MCP registration ID/);
-    await assert.rejects(connectCodexAutojoin({ native, stateDirectory, peers: [],
-      mailbox: { encodedResultBytes: 8192, encodedSubmissionBytes: 4096, qualified: async () => true },
-      async resolveAgent() { throw new Error('must not enroll'); } }),
-    /Invalid Codex/, 'v3 must not silently broaden the legacy allowlist');
     await open();
     assert.equal((await status()).length, 1, 'the native fixture supplies one valid loaded root');
     assert.equal((await status())[0].state, 'native_unqualified');
@@ -157,12 +153,14 @@ async function main() {
     await waitQueue(1);
     assert.equal(rows(path.join(directory, 'enrollment.jsonl')).length, 1);
     assert.equal(rows(path.join(directory, 'acp.jsonl')).find(row => row.method === 'initialize').peerOwned, 3);
+    assert.deepEqual(rows(path.join(directory, 'acp.jsonl')).find(row => row.method === 'initialize').peers, ['conversation','peer']);
     assert.deepEqual(rows(callbackLog + '.migration.jsonl').map(row => row.value.state), ['native_custody', 'offered', 'offered']);
     assert.deepEqual(offers()[0].params.legacy.map((entry: any) => entry.eventId), legacy.slice(1));
     assert.equal(rows(callbackLog + '.wake.jsonl')[0].value.key.conversation, `legacy:${legacy[1]}`,
       'only the first pending legacy entry is known to fit the fresh bounded offer');
-    assert.ok(offers()[0].params.maxBytes < Math.floor(4096 / 6),
-      'queue bound reserves provenance and identity overhead before worst-case JSON escaping');
+    const { actor } = rows(path.join(directory, 'enrollment.jsonl'))[0];
+    assert.equal(offers()[0].params.maxBytes, mailboxSubmissionTextBudget(actor, threadId, 4096),
+      'the queue bound less its provenance and identity is the whole encoded text budget');
     assert.equal((await call('scode_inbox', {}, '44444444-4444-4444-4444-444444444444')).isError, true);
     const offered = await call('scode_inbox');
     assert.deepEqual(offered.content, [{ type: 'text', text: `original legacy body\n⟦ack legacy-ack:${legacy[1]}⟧` }]);

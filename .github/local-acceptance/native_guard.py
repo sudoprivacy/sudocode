@@ -58,6 +58,10 @@ def fixture_inventory(repository, output, args):
         "--output", str(output / "power"),
     ], SOURCE, output / "power.log")
     fixture([
+        sys.executable, str(SOURCE / "e2e/local-acceptance/contention_acceptance.py"),
+        "--output", str(output / "contention"),
+    ], SOURCE, output / "contention.log")
+    fixture([
         sys.executable, str(SOURCE / ".github/local-acceptance/nextest_guard.py"),
         "--repository", str(repository), "--output", str(output / "nextest-executor"),
         "--executable", str(args.executable), "--source-receipt", str(args.source_receipt),
@@ -99,8 +103,8 @@ def fixture_inventory(repository, output, args):
     ], SOURCE, output / "native-lint.log")
     protocol = [row for row in fixtures if Path(row["command"][1]).name == "parallel_acceptance.py"]
     native = [row for row in fixtures if row not in protocol]
-    if len(protocol) != 1 or len(native) != 16:
-        raise RuntimeError(f"Native guard inventory requires 1 protocol and 16 native fixtures; "
+    if len(protocol) != 1 or len(native) != 17:
+        raise RuntimeError(f"Native guard inventory requires 1 protocol and 17 native fixtures; "
                            f"found {len(protocol)} protocol and {len(native)} native. "
                            "Reconcile the fixture list and required counts, then rerun the same acceptance command. "
                            "Full guard execution remains required.")

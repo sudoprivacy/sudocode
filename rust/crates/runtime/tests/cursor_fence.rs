@@ -282,7 +282,7 @@ fn an_unknown_commit_that_landed_is_kept_without_redelivery() {
 }
 
 #[test]
-fn an_unknown_commit_that_did_not_land_is_redelivered_under_a_new_fence() {
+fn an_unknown_commit_that_did_not_land_is_made_again_under_a_new_fence() {
     const AGENT: &str = "fence-unknown-lost";
     let root = tmp_root("unknown-lost");
     let seen: Seen = Arc::default();
@@ -305,8 +305,8 @@ fn an_unknown_commit_that_did_not_land_is_redelivered_under_a_new_fence() {
     });
     assert_eq!(
         bodies(&seen, "A"),
-        ["m1", "m2", "m2"],
-        "a commit that did not land leaves the message unread, so it comes again"
+        ["m1", "m2"],
+        "the consumer has m2: the fresh claim records it without handing it over again"
     );
 
     drop(a);

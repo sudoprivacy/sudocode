@@ -291,7 +291,7 @@ fn base_command_with_mode(
         cmd.env(key, value);
     }
     if let Some(path) = std::env::var_os("SCODE_LOG_PATH") {
-        cmd.env("SCODE_LOG_PATH", path);
+        cmd.env("SCODE_LOG_BODIES", "1").env("SCODE_LOG_PATH", path);
     }
     // The live job's stream budget must survive environment isolation; otherwise
     // the default 300s budget outlives the harness's 120s receive bound.

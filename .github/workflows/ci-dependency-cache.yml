@@ -96,6 +96,10 @@ jobs:
           shared-key: ci-dependencies
           env-vars: ImageOS
           cmd-format: ${{ steps.rust_toolchain.outputs.dependency-cache-command }}
+      # Workspace build scripts (raft-proto) need protoc, which the macOS image lacks.
+      - name: Install the protobuf compiler for a missing key
+        if: steps.lookup.outcome == 'success' && steps.lookup.outputs.cache-hit != 'true'
+        uses: ./.github/actions/setup-protoc
       - name: Compile workspace dependencies without running tests
         if: steps.lookup.outcome == 'success' && steps.lookup.outputs.cache-hit != 'true'
         # Library/bin test builds include dev dependencies, including those used

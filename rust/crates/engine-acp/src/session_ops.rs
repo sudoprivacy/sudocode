@@ -371,6 +371,38 @@ pub(crate) fn build_new_session(
     Ok((Arc::new(engine), cwd))
 }
 
+/// Record why `session/load` failed in the local log.
+///
+/// The JSON-RPC error already carries the cause in `data`, but a host that
+/// logs only the RPC `message` sees nothing but "Internal error", and scode
+/// wrote no record of its own, so a broken restore left no trace on either
+/// side. A not-found id is an expected answer, not a failure, and is skipped.
+pub(crate) fn record_load_failure(session_id: &str, error: &crate::AcpError) {
+    let Some(attributes) = load_failure_attributes(error) else {
+        return;
+    };
+    if let Ok(sink) = telemetry::SudoclawLogSink::new() {
+        telemetry::SessionTracer::new(session_id, std::sync::Arc::new(sink))
+            .record("session_load_failed", attributes);
+    }
+}
+
+fn load_failure_attributes(
+    error: &crate::AcpError,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let (kind, message) = match error {
+        crate::AcpError::SessionNotFound(_) => return None,
+        crate::AcpError::InvalidParams(message) => ("invalid_params", message),
+        crate::AcpError::Internal(message) | crate::AcpError::Turn { message, .. } => {
+            ("internal", message)
+        }
+    };
+    let mut attributes = serde_json::Map::new();
+    attributes.insert("kind".to_string(), kind.into());
+    attributes.insert("error".to_string(), message.as_str().into());
+    Some(attributes)
+}
+
 /// Open a persisted session (`session/load`). The caller has entered the cwd
 /// lease + scope.
 pub(crate) fn open_loaded_session(
@@ -660,4 +692,31 @@ pub(crate) fn record_turn_usage(engine: &SessionEngine, complete: &TurnComplete)
                 .map(runtime::UsageCostCurrency::as_str),
         },
     );
+}
+
+#[cfg(test)]
+mod load_failure_tests {
+    use super::load_failure_attributes;
+    use crate::AcpError;
+
+    #[test]
+    fn an_unreadable_transcript_is_logged_with_its_cause() {
+        let error = AcpError::internal(
+            "failed to load session: invalid JSONL record at line 2: unterminated string",
+        );
+        let attributes = load_failure_attributes(&error).expect("a failure is logged");
+        assert_eq!(attributes["kind"], "internal");
+        assert_eq!(
+            attributes["error"],
+            "failed to load session: invalid JSONL record at line 2: unterminated string"
+        );
+    }
+
+    #[test]
+    fn rejected_params_are_logged_but_not_found_is_an_answer() {
+        let attributes = load_failure_attributes(&AcpError::invalid_params("session cwd mismatch"))
+            .expect("a rejected request is logged");
+        assert_eq!(attributes["kind"], "invalid_params");
+        assert!(load_failure_attributes(&AcpError::session_not_found("session-x")).is_none());
+    }
 }

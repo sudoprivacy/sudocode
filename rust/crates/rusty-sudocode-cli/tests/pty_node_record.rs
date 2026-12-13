@@ -201,6 +201,7 @@ fn startup_and_resume_with_credential(has_credential: bool) {
             ("HOME", home.as_ref()),
             ("USERPROFILE", home.as_ref()),
             ("SUDOCODE_INTERRUPT_QUEUE_MODE", mode),
+            ("SCODE_LOG_BODIES", "1"),
             ("SCODE_LOG_PATH", log_text.as_ref()),
             ("SCODE_SERVICE_ROOT", services_env.as_ref()),
             ("PAGER", ""),
@@ -401,6 +402,7 @@ fn the_original_receiver_retries_a_new_bundle_without_a_restart_or_tool_call() {
             ("USERPROFILE", home.as_ref()),
             ("PAGER", ""),
             ("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue"),
+            ("SCODE_LOG_BODIES", "1"),
             ("SCODE_LOG_PATH", log_text.as_ref()),
         ],
     );

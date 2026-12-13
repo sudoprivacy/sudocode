@@ -974,7 +974,7 @@ fn resumed_status_scopes_semantic_accents_and_cache_colors() {
         for (read, creation, hit, write) in
             [(7500, 2500, "⚡75%", "✎25%"), (9000, 1000, "⚡90%", "✎10%")]
         {
-            let env = TestEnv::new("chrome-status-spans");
+            let env = TestEnv::new_mock("chrome-status-spans");
             assert!(std::process::Command::new("git")
                 .args(["init", "-b", "chrome-style-branch"])
                 .current_dir(env.workspace_root())

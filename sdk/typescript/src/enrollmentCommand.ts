@@ -20,10 +20,11 @@ export function runEnrollmentCommand(argv: string[], claim: CodexAgentClaim): Pr
       bytes = Buffer.concat([bytes,chunk]);
       if(bytes.length>8192)kill(new Error('Enrollment response exceeded its bound'));
     });
-    child.once('close',code=>{
+    child.once('close',(code,signal)=>{
       clearTimeout(timer);
       try {
         if(failure)throw failure;
+        if(bytes.length===0)throw new Error(`Enrollment command exited (${signal ?? code}) without a response`);
         const result = JSON.parse(bytes.toString('utf8'));
         if(result && ['not_submitted','resumable','unknown'].includes(result.outcome) && typeof result.detail==='string') {
           throw new CodexEnrollmentError(result.outcome,result.detail);

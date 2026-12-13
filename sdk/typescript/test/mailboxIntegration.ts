@@ -27,7 +27,7 @@ const deliveryText = '最新 peer body 🧪\n"\\\u0001\n⟦ack fresh-token⟧';
 
 async function mcpChild(directory: string): Promise<void> {
   const wire = await connectScode({ scodeArgv: [process.execPath, fixture, path.join(directory, 'acp.jsonl')],
-    workspace: directory, acpSessionId: 'acp-session', peerInputVersion: 3, onPeerUnread() {}, closeTimeoutMs: 900 });
+    workspace: directory, acpSessionId: 'acp-session', peerInputVersion: 3, peerInputPeers: ['peer'], onPeerUnread() {}, closeTimeoutMs: 900 });
   const native = await connectCodex(JSON.parse(fs.readFileSync(path.join(directory, 'native.json'), 'utf8')));
   const snapshot = await readCodexMailboxSnapshot(native, 'root-thread');
   assert.ok(snapshot.loaded, 'migration requires a complete loaded native inventory');
@@ -187,14 +187,29 @@ async function main(): Promise<void> {
     await assert.rejects(connectScode({ scodeArgv: [process.execPath, fixture, oldLog, 'older'], workspace: directory,
       acpSessionId: 'acp-session', peerInputVersion: 3, onPeerUnread() {} }), /peer input|peerInput/i);
     assert.equal(rows(oldLog).filter(row => row.method === 'session/load').length, 0, 'refuse before loading a v2 peer');
+    const unmeasured = await connectScode({ scodeArgv: [process.execPath, fixture, path.join(directory, 'unmeasured.jsonl'), 'unmeasured'],
+      workspace: directory, acpSessionId: 'acp-session', peerInputVersion: 3, onPeerUnread() {} });
+    try {
+      assert.throws(() => openScodeMailbox(unmeasured, 'root-thread', 8192), /JSON-encoded size; update scode/,
+        'a scode that bounds UTF-8 text could exceed the encoded budget, so no mailbox opens on it');
+    } finally { await unmeasured.close(); }
+    for (const [scenario, peers] of [['unscoped', []], ['different-peers', ['peer']]] as const) {
+      const log = path.join(directory, scenario + '.jsonl');
+      await assert.rejects(connectScode({ scodeArgv: [process.execPath, fixture, log, scenario], workspace: directory,
+        acpSessionId: 'acp-session', peerInputVersion: 3, peerInputPeers: peers, onPeerUnread() {} }), /confirm the requested peer allowlist/);
+      assert.deepEqual(rows(log).map(row => row.method), ['initialize']);
+    }
 
     fs.mkdirSync(path.join(directory, 'v2'), { mode: 0o700 });
     const oldFiles: string[] = [];
-    for (const [index, eventId] of [legacyCustody, legacyClean, legacyUnresolved].entries()) {
-      const message = { sessionId: 'acp-session', text: '原始 legacy 🧪', body: 'body', sudocode: { a2a: { from: 'peer', kind: 'message' } } };
+    const unlisted = '44444444-4444-4444-4444-444444444444';
+    for (const [index, eventId] of [legacyCustody, legacyClean, legacyUnresolved, unlisted].entries()) {
+      const from = eventId === unlisted ? 'other-peer' : 'peer';
+      const message = { sessionId: 'acp-session', text: '原始 legacy 🧪', body: 'body', sudocode: { a2a: { from, kind: 'message' } } };
       const file = path.join(directory, 'v2', eventId + '.json'); oldFiles.push(file);
       fs.writeFileSync(file, JSON.stringify({ version: 1, threadId: 'root-thread', sessionId: 'acp-session', eventId,
-        messageHash: journalHash(message), message, receivedAt: 1, sequence: index + 1, state: 'pending', attempts: index === 1 ? 0 : 1 }), { mode: 0o600 });
+        messageHash: journalHash(message), message, receivedAt: 1, sequence: eventId === unlisted ? 1 : index + 2,
+        state: 'pending', attempts: index === 1 ? 0 : 1 }), { mode: 0o600 });
     }
     const originalHashes = oldFiles.map(bytesHash);
     const changedInbox = path.join(directory, 'changed-inbox'), changedLedger = path.join(directory, 'changed-ledger.jsonl');
@@ -245,9 +260,18 @@ async function main(): Promise<void> {
       assert.deepEqual(diagnostic.rpcError, { code: -32602, data: { reason: 'max_bytes_too_small', minimum: 12345 } });
       assert.equal(diagnostic.automaticRetry, false);
       assert.equal((await call(client, { read: 'oversize' })).isError, true, 'oversize presentation is refused, never cut');
+      assert.equal((await call(client, { read: 'escaped-oversize' })).isError, true,
+        'text within maxBytes as UTF-8 but over it once JSON-encoded is refused');
+      const full = await call(client, { read: 'full' });
+      const fullText = (full.content as any[])[0].text;
+      assert.equal(full.isError, undefined);
+      assert.equal(Buffer.byteLength(JSON.stringify(fullText)) - 2, mailboxTextBudget(8192));
+      assert.equal(Buffer.byteLength(JSON.stringify({ content: [{ type: 'text', text: fullText }] })), 8192,
+        'escape-heavy text at the budget fills the encoded result exactly and passes MCP unchanged');
       await call(client, { ack: ['refuse'] });
       await call(client, { ack: [`legacy-ack:${legacyClean}`] });
-      assert.deepEqual(rows(path.join(directory, 'migration.jsonl')).map(row => row.value.state), ['native_custody', 'offered', 'offered', 'committed']);
+      assert.deepEqual(rows(path.join(directory, 'migration.jsonl')).map(row => [row.value.eventId, row.value.state]),
+        [[legacyCustody,'native_custody'],[legacyClean,'offered'],[legacyUnresolved,'offered'],[unlisted,'offered'],[legacyClean,'committed']]);
     });
     await session(async client => {
       await call(client, {});
@@ -258,7 +282,54 @@ async function main(): Promise<void> {
       assert.equal(rows(path.join(directory, 'acp.jsonl')).filter(row => row.method === 'offer-start').at(-1).params.legacy, undefined);
     });
     assert.deepEqual(oldFiles.map(bytesHash), originalHashes, 'all original v2 receipt bytes remain untouched');
+    const restored = await openCodexMailboxMigration(path.join(directory, 'v2'), path.join(directory, 'migration.jsonl'),
+      {threadId:'root-thread',sessionId:'acp-session'}, async () => new Set([legacyCustody]));
+    try { assert.deepEqual(restored.pending().map(entry => entry.eventId), [unlisted]); }
+    finally { restored.close(); }
     assert.ok(!fs.readFileSync(path.join(directory, 'migration.jsonl'), 'utf8').includes('原始'), 'new ledger holds no peer bodies');
+
+    // Hold the original ACP response beyond its deadline, then settle that same
+    // request. An independently issued read must never replay its ACK.
+    const lateOffers = await Promise.allSettled((['read', 'ack', 'refused', 'invalid', 'closed'] as const).map(async scenario => {
+      const log = path.join(directory, `late-${scenario}.jsonl`);
+      const wire = await connectScode({ scodeArgv: [process.execPath, fixture, log, 'hold-first-offer'],
+        workspace: directory, acpSessionId: 'acp-session', peerInputVersion: 3, onPeerUnread() {} });
+      const ledger = await openCodexMailboxMigration(path.join(directory, 'v2'), path.join(directory, `late-${scenario}-ledger.jsonl`),
+        {threadId:'root-thread',sessionId:'acp-session'}, async () => new Set([legacyCustody]));
+      const mailbox = openScodeMailbox(wire, 'root-thread', 8192, ledger);
+      try {
+        const expected = scenario === 'read' ? /read timed out/ : /ACK outcome unknown/;
+        const ack = scenario === 'refused' ? ['refuse'] : ['fixture-ack', `legacy-ack:${legacyClean}`];
+        const original = scenario === 'read' ? mailbox.inspect()
+          : mailbox.inbox({ ack, ...(scenario === 'invalid' ? {read:'oversize'} : {}) });
+        await assert.rejects(original, expected);
+        await assert.rejects(mailbox.inspect(), expected);
+        assert.equal(rows(log).filter(row => row.method === 'offer-start').length, 1);
+        if (scenario === 'closed') await mailbox.close();
+        await wire.request('_fixture/release_offer', {});
+        const deadline = performance.now() + 5000;
+        while (!rows(log).some(row => row.method === 'offer-end')) {
+          if (performance.now() >= deadline) throw new Error('The held offer did not finish');
+          await pause(10);
+        }
+        // The ACP round trip orders the assertions after the original reply.
+        await wire.request('_fixture/unread', {});
+        assert.equal(rows(log).filter(row => row.method === 'offer-start').length, 1);
+        const pending = ledger.pending().some(entry => entry.eventId === legacyClean);
+        assert.equal(pending, scenario !== 'ack', 'only a verified live-owner receipt retires the legacy entry');
+        if (scenario === 'invalid' || scenario === 'closed') {
+          await assert.rejects(mailbox.inspect(), scenario === 'closed' ? /closed/ : expected);
+          assert.equal(rows(log).filter(row => row.method === 'offer-start').length, 1);
+        } else {
+          const offer = await mailbox.inspect();
+          const requests = rows(log).filter(row => row.method === 'offer-start');
+          assert.equal(requests.length, 2);
+          assert.equal(requests[1].params.ack, undefined);
+          assert.equal(offer.frames.length, scenario === 'ack' ? 0 : 1);
+        }
+      } finally { await mailbox.close(); ledger.close(); await wire.close(); }
+    }));
+    for (const result of lateOffers) if (result.status === 'rejected') throw result.reason;
 
     // A lost ACP reply never causes an automatic replay; a timed-out live
     // transport is poisoned so a second call cannot overlap its unknown ACK.

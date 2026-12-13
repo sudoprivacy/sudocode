@@ -9,6 +9,7 @@ import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { WebSocketServer } from 'ws';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { codexOwnerObservation } from '../src/codexOwnerObservation';
 import type { CodexAutojoin, CodexAgentClaim } from '../src/codexAutojoin';
 const root = path.resolve(__dirname,'../..');
 const {connectCodexAutojoin,sendScodeMessage,CodexEnrollmentError} = require(process.env.SCODE_AUTOJOIN_TEST_LIBRARY
@@ -106,6 +107,13 @@ async function main() {
   const originalReceiver = owner.connectionFor(ids[0]);
   process.kill(originalReceiver.pid, 'SIGTERM');
   await originalReceiver.exited;
+  const disconnected = codexOwnerObservation({
+    mode: 'codex-autojoin', state: 'observing', agents: owner.status(),
+  }).agents.find(row => row.threadId === ids[0]);
+  assert.ok(disconnected);
+  assert.equal(disconnected.receiverAttached, false);
+  assert.equal(disconnected.build, null);
+  assert.equal(disconnected.inputOwner, null, 'a closed receiver cannot claim current input ownership');
   await new Promise(resolve=>setTimeout(resolve,5100)); await owner.refresh();
   assert.notEqual(owner.connectionFor(ids[0]).pid, originalReceiver.pid);
   assert.equal(owner.connectionFor(ids[0]).sessionId, originalSession);
@@ -225,6 +233,11 @@ async function main() {
     windowsOwnerTask=prepared;
   }
   const entry=path.join(root,'dist/server.cjs');
+  const observeOwner = () => JSON.parse(execFileSync(process.execPath,
+    [entry, '--observe-codex-owner', '--config', mcpConfig],
+    {encoding: 'utf8', timeout: 12000, stdio: ['ignore','pipe','pipe']}));
+  assert.throws(observeOwner, /ECONNREFUSED/);
+  assert.equal(fs.existsSync(path.join(directory,'mcp-audit.jsonl')), false);
   firstMcpOwner=spawn(process.execPath,[entry,'--codex-owner','--config',mcpConfig],{stdio:'ignore'});
   const firstExit=once(firstMcpOwner,'exit');
   const auditPath=path.join(directory,'mcp-audit.jsonl');
@@ -246,6 +259,7 @@ async function main() {
     await new Promise(resolve=>setTimeout(resolve,25));
   }
   assert.ok(!(await mcp.listTools()).tools.some(tool=>tool.name==='scode_inbox'),'the v2 callback presents no mailbox tool');
+  assert.deepEqual(observeOwner().agents, []);
   if(process.platform!=='win32') {
     for(const client of server.clients)client.terminate();
     const deadline=Date.now()+15000;
@@ -281,6 +295,12 @@ async function main() {
   assert.equal(rows().filter(row=>row.method==='_sudocode/a2a/send').length,2,'nothing appended while attachment was held');
   holdReads=false;for(const reply of pendingReads.splice(0))reply();
   assert.equal((await sending).isError,false);
+  const observedReceivers = observeOwner().agents;
+  assert.equal(observedReceivers.length, 1);
+  assert.equal(observedReceivers[0].threadId, ids[0]);
+  assert.equal(observedReceivers[0].receiverAttached, true);
+  assert.equal(observedReceivers[0].inputOwner, 'client');
+  assert.ok(!('executable' in observedReceivers[0]) && !('error' in observedReceivers[0]));
   assert.equal(rows().filter(row=>row.method==='_sudocode/a2a/send').length,3,'resumed command appends exactly once');
   assert.ok(!rows().some(row=>['session/new','session/prompt'].includes(row.method)));
   const legacyId=randomUUID();
@@ -304,6 +324,7 @@ async function main() {
   const frontendPid=transport.pid;
   const firstAgent=snapshot.agents.find((row:{threadId:string})=>row.threadId===ids[0]);
   assert.ok(firstAgent?.actor && firstAgent.receiver?.sessionId);
+  assert.deepEqual(firstAgent.receiver.build, {version:'1.2.3',gitSha:'abc123def'});
   // Only the handle of this test's own foreground owner is signalled. Retire
   // the fixture receiver first, then reload its original binding on recovery.
   loaded=[];

@@ -494,3 +494,97 @@ fn split_reasoning_stays_contiguous_before_separated_answer() {
     assert_reasoning(&resumed);
     finish(&mut resumed);
 }
+
+/// Blank rows directly above the live area's first row: the edge between
+/// history and the live area, which the live layout owns.
+fn blank_rows_above(rows: &[String], first_live_row: usize) -> usize {
+    rows[..first_live_row]
+        .iter()
+        .rev()
+        .take_while(|row| row.trim().is_empty())
+        .count()
+}
+
+fn last_row(rows: &[String], needle: &str) -> usize {
+    rows.iter()
+        .rposition(|row| row.contains(needle))
+        .unwrap_or_else(|| panic!("missing {needle}: {rows:#?}"))
+}
+
+#[test]
+fn live_area_sits_one_blank_row_below_history() {
+    let env = TestEnv::new_mock("live-area-edge");
+    let mut sess = env.spawn_with_env(
+        &["--permission-mode", "read-only"],
+        &[("NO_COLOR", "1"), ("TERM", "xterm-256color")],
+    );
+    sess.resize(40, 100).unwrap();
+    common::expect_screen_settled(
+        &sess,
+        |screen| screen.contains("❯") && screen.contains("/help"),
+        common::DEFAULT_TIMEOUT,
+        "fresh prompt",
+    );
+    // Without colour the input box is drawn between two rules; the upper
+    // rule is the live area's first row.
+    let fresh = rows(&sess);
+    let banner_end = last_row(&fresh, "╰");
+    let upper_rule = banner_end
+        + 1
+        + fresh[banner_end + 1..]
+            .iter()
+            .position(|row| !row.is_empty() && row.trim_end().chars().all(|c| c == '─'))
+            .unwrap_or_else(|| panic!("no input rule: {fresh:#?}"));
+    assert_eq!(
+        blank_rows_above(&fresh, upper_rule),
+        1,
+        "fresh start: {fresh:#?}"
+    );
+    assert_eq!(
+        upper_rule - banner_end,
+        2,
+        "the live area follows the banner: {fresh:#?}"
+    );
+
+    let marker = common::turn_status_marker(&sess);
+    sess.send(&format!(
+        "{}\r",
+        env.prompt("Spin for a while", "spinner_activity")
+    ))
+    .unwrap();
+    common::expect_screen(
+        &sess,
+        |screen| screen.contains("Working"),
+        common::DEFAULT_TIMEOUT,
+        "spinner shown",
+    );
+    let running = rows(&sess);
+    let spinner = last_row(&running, "Working");
+    assert_eq!(
+        blank_rows_above(&running, spinner),
+        1,
+        "mid-turn: {running:#?}"
+    );
+    assert!(
+        running[spinner - 2].contains("Spin for a while"),
+        "mid-turn: {running:#?}"
+    );
+    common::expect_turn_complete_after(
+        &sess,
+        &marker,
+        common::LIVE_TURN_BUDGET,
+        "spinner turn completed",
+    );
+    let done = rows(&sess);
+    let status = last_row(&done, "turn 1 ·");
+    assert_eq!(
+        blank_rows_above(&done, status),
+        1,
+        "after the turn: {done:#?}"
+    );
+    assert!(
+        done[status - 2].contains("resumed"),
+        "after the turn: {done:#?}"
+    );
+    finish(&mut sess);
+}

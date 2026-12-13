@@ -1549,6 +1549,26 @@ async fn acp_stdio_integration() {
     workspace.cleanup();
 }
 
+#[tokio::test]
+async fn acp_stdio_reports_the_running_build() {
+    let workspace = TestWorkspace::new("stdio-build");
+    workspace.create();
+    let mut client = spawn_stdio_client(&workspace);
+    let (_, init) = client
+        .send_request("initialize", json!({ "protocolVersion": 1 }))
+        .await;
+    let implementation = &init["result"]["agentInfo"];
+    assert_eq!(implementation["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        implementation
+            .pointer("/_meta/sudocode/gitSha")
+            .and_then(Value::as_str),
+        option_env!("GIT_SHA").filter(|revision| *revision != "unknown"),
+    );
+    client.shutdown().await;
+    workspace.cleanup();
+}
+
 /// When the host closes the stdio connection (its stdin reaches EOF), the
 /// agent must exit on its own instead of lingering as an orphaned process.
 #[tokio::test]
@@ -1703,6 +1723,7 @@ async fn acp_stdio_bang_prompt_runs_shell_without_model_turn() {
 #[tokio::test]
 async fn acp_stdio_resume_restores_history_across_reconnect() {
     const HISTORY_MARKER: &str = "resume-marker-7f3a91c2";
+    const FOLLOW_UP: &str = "resumed-follow-up-f1d2";
 
     let server = MockAnthropicService::spawn()
         .await
@@ -1717,26 +1738,13 @@ async fn acp_stdio_resume_restores_history_across_reconnect() {
         scenario_initialize(&mut client).await;
         let session_id = scenario_session_new(&mut client, &workspace.root).await;
 
-        // The marker is a separate whitespace token, so detect_scenario still
-        // resolves `streaming_text`; the marker rides along into the persisted
-        // user message.
-        let first_prompt = format!("{SCENARIO_PREFIX}streaming_text {HISTORY_MARKER}");
-        let (_notifs, resp) = client
-            .send_request(
-                "session/prompt",
-                json!({
-                    "sessionId": session_id,
-                    "prompt": [{ "type": "text", "text": first_prompt }]
-                }),
-            )
-            .await;
-        assert!(
-            resp["result"].get("stopReason").is_some(),
-            "first turn should complete: {resp}"
-        );
+        run_marked_turn(&mut client, &session_id, HISTORY_MARKER).await;
         client.shutdown().await;
         session_id
     };
+
+    let prefix = read_session_transcript(&workspace.root, &session_id);
+    assert!(prefix.contains(HISTORY_MARKER));
 
     // --- Process B: a brand-new server process over the same workspace ---
     let mut client = spawn_stdio_client(&workspace);
@@ -1768,22 +1776,7 @@ async fn acp_stdio_resume_restores_history_across_reconnect() {
     // A follow-up turn on the resumed session must carry process A's message
     // upstream — that only happens if history was restored from disk.
     let before = server.captured_requests().await.len();
-    let (_n, follow_resp) = client
-        .send_request(
-            "session/prompt",
-            json!({
-                "sessionId": session_id,
-                "prompt": [{
-                    "type": "text",
-                    "text": format!("{SCENARIO_PREFIX}streaming_text follow-up")
-                }]
-            }),
-        )
-        .await;
-    assert!(
-        follow_resp["result"].get("stopReason").is_some(),
-        "resumed turn should complete: {follow_resp}"
-    );
+    run_marked_turn(&mut client, &session_id, FOLLOW_UP).await;
 
     let requests = server.captured_requests().await;
     assert!(
@@ -1809,7 +1802,174 @@ async fn acp_stdio_resume_restores_history_across_reconnect() {
     scenario_session_list(&mut client, &session_id).await;
     scenario_session_load_rejects_other_cwd(&mut client, &workspace, &session_id).await;
 
+    let (_, closed) = client
+        .send_request("session/close", json!({"sessionId":session_id}))
+        .await;
+    assert!(closed.get("result").is_some(), "{closed}");
     client.shutdown().await;
+
+    let saved = read_session_transcript(&workspace.root, &session_id);
+    let appended = saved
+        .strip_prefix(&prefix)
+        .expect("existing history retained");
+    assert!(appended.contains(FOLLOW_UP), "new turn was not persisted");
+    assert!(
+        !appended.contains(HISTORY_MARKER),
+        "resuming, appending and closing duplicated the earlier user message"
+    );
+
+    let mut readonly = spawn_stdio_client(&workspace);
+    scenario_initialize(&mut readonly).await;
+    let (_, loaded) = readonly
+        .send_request(
+            "session/load",
+            json!({"sessionId":session_id, "cwd":workspace.root, "mcpServers":[]}),
+        )
+        .await;
+    assert!(loaded.get("result").is_some(), "{loaded}");
+    let (_, closed) = readonly
+        .send_request("session/close", json!({"sessionId":session_id}))
+        .await;
+    assert!(closed.get("result").is_some(), "{closed}");
+    readonly.shutdown().await;
+    assert_eq!(read_session_transcript(&workspace.root, &session_id), saved);
+    workspace.cleanup();
+}
+
+/// Older writers copied the same messages and system prompt into every checkpoint.
+fn append_full_checkpoints(path: &Path) -> u64 {
+    use std::io::{BufWriter, Write};
+
+    // A genuine session/new supplies the original storage identity and journal.
+    let seed = fs::read_to_string(path).unwrap();
+    let mut record: Value = seed
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .rfind(|row| row["type"] == "history_checkpoint")
+        .expect("native session/new checkpoint");
+    let parent = record["id"].clone();
+    record["messages"] = json!([
+        {"role":"user","blocks":[{"type":"text","text":"HISTORICAL_QUESTION"}],
+         "history":{"id":"question","parent_id":parent}},
+        {"role":"assistant","blocks":[{"type":"text","text":"HISTORICAL_ANSWER"}],
+         "history":{"id":"answer","parent_id":"question"}}
+    ]);
+    record["view"] = json!(["question", "answer"]);
+    record["replaces_context"] = json!(true);
+    record["meta"]["prompt_snapshot"] = json!({
+        "prompt":{"static":["s".repeat(256 * 1024)], "dynamic":[], "builtin_count":0, "explicit_override":true},
+        "workspace_root":record["meta"]["workspace_root"], "agent_name":"scode", "memory_enabled":true
+    });
+    let mut file = BufWriter::new(fs::OpenOptions::new().append(true).open(path).unwrap());
+    for index in 0..128 {
+        record["parent_id"] = record["id"].clone();
+        record["id"] = json!(format!("old-checkpoint-{index}"));
+        record["meta"]["updated_at_ms"] = json!(1_700_000_000_000_u64 + index);
+        serde_json::to_writer(&mut file, &record).unwrap();
+        writeln!(file).unwrap();
+    }
+    file.flush().unwrap();
+    fs::metadata(path).unwrap().len()
+}
+
+#[cfg(target_os = "linux")]
+fn acp_peak_rss_bytes(client: &AcpTestClient) -> u64 {
+    let Transport::Stdio { child, .. } = &client.transport else {
+        unreachable!("cold recovery test uses stdio");
+    };
+    let pid = child.id().expect("live scode process");
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let line = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .unwrap();
+    line.split_whitespace()
+        .next()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap()
+        * 1024
+}
+
+#[tokio::test]
+async fn acp_cold_replay_and_load_of_repeated_full_checkpoints() {
+    let server = MockAnthropicService::spawn().await.unwrap();
+    let workspace = TestWorkspace::new("cold-full-checkpoints");
+    workspace.create();
+    workspace.write_sudocode_json(&server.base_url());
+    let spawn = || {
+        spawn_stdio_client_with_args_and_env(
+            &workspace,
+            &[],
+            &[("SUDOCODE_EXPERIMENT_SHARED_SESSION_HISTORY", "0")],
+        )
+    };
+    let mut creator = spawn();
+    initialize_task_completions(&mut creator).await;
+    let (_, created) = creator
+        .send_request(
+            "session/new",
+            json!({"cwd":workspace.root, "mcpServers":[]}),
+        )
+        .await;
+    let sid = created["result"]["sessionId"]
+        .as_str()
+        .expect("created session");
+    let storage = created["result"]["_meta"]["sudocode"]["storageRef"]
+        .as_str()
+        .expect("storage identity");
+    creator.shutdown().await;
+    let bytes = append_full_checkpoints(&find_session_transcript(&workspace.root, sid));
+    assert!(bytes >= 32 * 1024 * 1024);
+
+    // Each route starts in its own process. A warmed journal or loaded engine
+    // would hide both the prior memory peak and missing durable state.
+    for method in ["_sudocode/task/replay", "session/load"] {
+        let mut client = spawn();
+        initialize_task_completions(&mut client).await;
+        #[cfg(target_os = "linux")]
+        let initial_peak = acp_peak_rss_bytes(&client);
+        let mut params = json!({"sessionId":sid, "cwd":workspace.root});
+        if method == "session/load" {
+            params["mcpServers"] = json!([]);
+        } else {
+            params["storageRef"] = json!(storage);
+        }
+        let (_, response) = client.send_request(method, params).await;
+        assert!(response["result"].is_object(), "{method}: {response}");
+        #[cfg(target_os = "linux")]
+        {
+            let growth = acp_peak_rss_bytes(&client).saturating_sub(initial_peak);
+            assert!(growth < bytes, "{method}: peak RSS grew by {growth} bytes to recover {bytes} bytes of repeated history");
+        }
+        if method == "session/load" {
+            assert_eq!(
+                response["result"]["_meta"]["sudocode"]["storageRef"],
+                storage
+            );
+            let (_, turn) = client
+                .send_request(
+                    "session/prompt",
+                    json!({
+                        "sessionId": sid,
+                        "_meta": {"traceId": "cold-recovery"},
+                        "prompt": [{"type":"text","text":format!("{SCENARIO_PREFIX}streaming_text AFTER_RESTART")}]
+                    }),
+                )
+                .await;
+            assert!(turn["result"]["stopReason"].is_string(), "{turn}");
+            let requests = server.captured_requests().await;
+            let body = &requests.last().expect("resumed model request").raw_body;
+            for marker in ["HISTORICAL_QUESTION", "HISTORICAL_ANSWER", "AFTER_RESTART"] {
+                assert_eq!(body.matches(marker).count(), 1, "restored {marker}");
+            }
+        } else {
+            assert_eq!(response["result"]["storageRef"], storage);
+            assert_eq!(response["result"]["pending"], 0);
+            assert_eq!(server.captured_requests().await.len(), 0);
+        }
+        client.shutdown().await;
+    }
     workspace.cleanup();
 }
 
@@ -3841,6 +4001,12 @@ async fn acp_subagent_events_off_matches_pre_contract_output() {
         .expect("mock service should start");
     let fixtures =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp_subagent_events_off");
+    let version = env!("CARGO_PKG_VERSION");
+    let implementation = match option_env!("GIT_SHA").filter(|sha| *sha != "unknown") {
+        Some(sha) => json!({"_meta":{"sudocode":{"gitSha":sha}},"name":"scode","version":version}),
+        None => json!({"name":"scode","version":version}),
+    };
+    let build_field = format!(r#""agentInfo":{implementation}"#);
     for scenario in [
         "subagent_delegation_parent",
         "subagent_events_sync",
@@ -3850,7 +4016,12 @@ async fn acp_subagent_events_off_matches_pre_contract_output() {
         let workspace = subagent_events_workspace("subagent-events-off", &server.base_url());
         let mut client = spawn_stdio_client_danger(&workspace);
         scenario_initialize(&mut client).await;
-        let initialize = client.raw_lines.last().cloned().expect("initialize line");
+        let initialize = client.raw_lines.last().expect("initialize line");
+        assert!(initialize.contains(&build_field), "{initialize}");
+        let initialize = initialize.replace(
+            &build_field,
+            r#""agentInfo":{"_meta":{"sudocode":{"gitSha":"<GIT_SHA>"}},"name":"scode","version":"<VERSION>"}"#,
+        );
         let session_id = scenario_session_new(&mut client, &workspace.root).await;
         client.raw_lines.clear();
         prompt_scenario(&mut client, &session_id, scenario).await;
@@ -3864,14 +4035,7 @@ async fn acp_subagent_events_off_matches_pre_contract_output() {
                 // while checking every other field in the pre-contract wire.
                 .replace(&session_id, "session-<N>-0")
                 .replace(canonical.to_string_lossy().as_ref(), "<WS>")
-                .replace(workspace.root.to_string_lossy().as_ref(), "<WS>")
-                .replace(
-                    &format!(
-                        r#""name":"scode","version":"{}""#,
-                        env!("CARGO_PKG_VERSION")
-                    ),
-                    r#""name":"scode","version":"<VERSION>""#,
-                );
+                .replace(workspace.root.to_string_lossy().as_ref(), "<WS>");
             for color in runtime::agent_color::AGENT_COLOR_PALETTE {
                 line = line
                     .replace(&format!(r#""color":"{color}""#), r#""color":"<COLOR>""#)
@@ -8386,6 +8550,11 @@ fn peer_envelope(from: &str, to: &str, body: &str) -> runtime::agent_mailbox::Ma
     }
 }
 
+/// `text`'s size inside a JSON string, quotes excluded: what `maxBytes` bounds.
+fn json_text_len(text: &str) -> u64 {
+    u64::try_from(serde_json::to_string(text).unwrap().len() - 2).unwrap()
+}
+
 /// `⟦<label> <token>⟧` values in an offer's text, in order.
 fn offer_tokens(text: &str, label: &str) -> Vec<String> {
     let marker = format!("⟦{label} ");
@@ -8399,6 +8568,14 @@ fn offer_tokens(text: &str, label: &str) -> Vec<String> {
 
 /// Initialize as a peerInput version 3 client and open a session pinned to `agent`.
 async fn open_offer_session(workspace: &TestWorkspace, agent: &str) -> (AcpTestClient, String) {
+    open_offer_session_with(workspace, agent, json!({"version": 3})).await
+}
+
+async fn open_offer_session_with(
+    workspace: &TestWorkspace,
+    agent: &str,
+    input: Value,
+) -> (AcpTestClient, String) {
     pin_agent_name(&workspace.root, agent);
     let mut client = spawn_stdio_client(workspace);
     let (_, initialized) = client
@@ -8406,13 +8583,16 @@ async fn open_offer_session(workspace: &TestWorkspace, agent: &str) -> (AcpTestC
             "initialize",
             json!({
                 "protocolVersion": 1,
-                "clientCapabilities": {"_meta":{"sudocode":{"peerInput":{"version":3}}}},
+                "clientCapabilities": {"_meta":{"sudocode":{"peerInput":input}}},
             }),
         )
         .await;
+    let mut confirmed = input;
+    confirmed["textBytes"] = json!("json");
     assert_eq!(
-        initialized["result"]["_meta"]["sudocode"]["peerInput"]["version"], 3,
-        "scode echoes the offer version"
+        initialized["result"]["_meta"]["sudocode"]["peerInput"], confirmed,
+        "scode confirms the negotiated input policy, and that maxBytes counts \
+         JSON-encoded text, before opening the session"
     );
     let session = open_direct_session(&mut client, &workspace.root).await;
     (client, session)
@@ -8563,8 +8743,314 @@ async fn acp_peer_offers_commit_only_what_the_model_acknowledged() {
     workspace.cleanup();
 }
 
+/// The ACP error identifies the failed operation and carries only the
+/// conversation outcomes the mailbox already returned.
+#[tokio::test]
+async fn acp_peer_offer_preserves_confirmed_ranges_on_error() {
+    const AGENT: &str = "receipt-reader";
+    const PEERS: [&str; 2] = ["receipt-first", "receipt-second"];
+    const METHOD: &str = "_sudocode/session/peer_offer";
+    let server = MockAnthropicService::spawn().await.unwrap();
+    let workspace = TestWorkspace::new("stdio-peer-offer-error");
+    workspace.create();
+    workspace.write_sudocode_json(&server.base_url());
+    let (mut client, session) = open_offer_session(&workspace, AGENT).await;
+    let root = runtime::mailbox::local_pair_root_in(&workspace.config_home);
+    let reader = runtime::mailbox::Mailbox::workspace_local(&root, AGENT.into());
+    for peer in PEERS {
+        runtime::mailbox::Mailbox::workspace_local(&root, peer.into())
+            .send(peer_envelope(peer, AGENT, peer))
+            .unwrap();
+    }
+    let params = json!({"sessionId": session, "threadId": "reader", "maxBytes": 8000});
+    let (_, first) = client.send_request(METHOD, params.clone()).await;
+    let first = &first["result"];
+    assert_eq!(first["unread"], 2);
+    let tokens = offer_tokens(first["text"].as_str().unwrap(), "ack");
+    assert_eq!(tokens.len(), 2);
+    let mut ack = params.clone();
+    ack["ack"] = json!(tokens);
+
+    // An unavailable directory index stops the initial scan before any commit.
+    let index = root.join("agents").join(AGENT).join("conversations");
+    let saved = workspace.root.join("saved-peer-index");
+    fs::rename(&index, &saved).unwrap();
+    fs::write(&index, b"unavailable").unwrap();
+    let (_, failure) = client.send_request(METHOD, ack.clone()).await;
+    fs::remove_file(&index).unwrap();
+    fs::rename(&saved, &index).unwrap();
+    assert_eq!(
+        failure["error"]["data"],
+        json!({"reason":"mailbox_unavailable","phase":"read"})
+    );
+
+    // Make only the unused seat path unavailable in this private mailbox.
+    let seat = root.join("agents").join(AGENT).join("receiver.lock");
+    fs::create_dir(&seat).unwrap();
+    let (_, failure) = client.send_request(METHOD, ack.clone()).await;
+    fs::remove_dir(&seat).unwrap();
+    assert_eq!(
+        failure["error"]["data"],
+        json!({"reason":"mailbox_unavailable","phase":"commit"})
+    );
+    for peer in PEERS {
+        assert_eq!(reader.read_position(peer).unwrap().unwrap_or(0), 0);
+    }
+
+    // Both registers advance before the requested read of a retired frame,
+    // which says the frame was acknowledged rather than that it is unknown.
+    let retired = first["frames"][0]["frameId"].clone();
+    ack["read"] = json!({"frameId":retired});
+    let (_, reply) = client.send_request(METHOD, ack).await;
+    let (_, remaining) = client.send_request(METHOD, params.clone()).await;
+    assert_eq!(remaining["result"]["unread"], 0);
+    let mut expected = Vec::new();
+    for peer in PEERS {
+        let end = reader.read_position(peer).unwrap().unwrap();
+        assert!(end > 0);
+        expected.push(json!({"conversation":peer,"from":0,"to":end,"status":"committed"}));
+    }
+    assert_eq!(
+        reply["error"]["data"],
+        json!({"reason":"frame_acknowledged","phase":"present","commits":expected})
+    );
+
+    // A later call that reads it again gets the same answer, and commits nothing.
+    let mut again = params.clone();
+    again["read"] = json!({"frameId":retired});
+    let (_, reply) = client.send_request(METHOD, again).await;
+    assert_eq!(
+        reply["error"]["data"],
+        json!({"reason":"frame_acknowledged","phase":"present"})
+    );
+    // An id past the read position, or of no conversation, names nothing.
+    let end = reader.read_position(PEERS[0]).unwrap().unwrap();
+    for frame_id in [
+        format!("{}:{end}-{}", PEERS[0], end + 1),
+        format!("no-such-peer:0-{end}"),
+    ] {
+        let mut unknown = params.clone();
+        unknown["read"] = json!({"frameId":frame_id});
+        let (_, reply) = client.send_request(METHOD, unknown).await;
+        assert_eq!(
+            reply["error"]["data"],
+            json!({"reason":"unknown_frame","phase":"present"}),
+            "{frame_id}"
+        );
+    }
+    assert_eq!(server.captured_requests().await.len(), 0);
+    client.shutdown().await;
+    workspace.cleanup();
+}
+
+/// A peerInput version 3 session runs no receiver, so it retries its queued
+/// sends itself: one that is past its age is settled without any tool call.
+#[tokio::test]
+async fn acp_peer_offer_session_retries_its_queued_sends() {
+    use runtime::send_outbox::{QueuedSend, SendOutbox, SendOutcome, MAX_AGE_SECS};
+    const AGENT: &str = "acp-offer-retrier";
+    const PEER: &str = "acp-offer-retry-peer";
+    let server = MockAnthropicService::spawn().await.expect("model fixture");
+    let workspace = TestWorkspace::new("stdio-peer-offer-retry");
+    workspace.create();
+    workspace.write_sudocode_json(&server.base_url());
+
+    // Where the session's mailbox keeps its queued sends: the config home,
+    // keyed by the namespace its conversations live in.
+    let pair_root = runtime::mailbox::local_pair_root_in(&workspace.config_home);
+    let namespace =
+        runtime::mailbox::InboxConvention::new(pair_root.to_string_lossy().into_owned())
+            .agents_dir();
+    let outbox = SendOutbox::in_config_home(&workspace.config_home, &namespace, AGENT);
+    let mut stale = peer_envelope(AGENT, PEER, "never sent");
+    stale.send_id = Some("stale-send".into());
+    outbox.queue(&stale).expect("queue");
+    let queued = outbox.list().expect("list").remove(0);
+    let record = fs::read_dir(workspace.config_home.join("a2a-outbox"))
+        .expect("outbox root")
+        .next()
+        .expect("one namespace")
+        .expect("namespace entry")
+        .path()
+        .join(AGENT)
+        .join("stale-send.json");
+    assert!(record.is_file(), "{}", record.display());
+    let aged = QueuedSend {
+        first_attempt_secs: queued.first_attempt_secs - MAX_AGE_SECS,
+        ..queued
+    };
+    fs::write(&record, serde_json::to_vec(&aged).expect("record")).expect("age the record");
+
+    let (client, _session) = open_offer_session(&workspace, AGENT).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !outbox.list().expect("list").is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the session never retried its queued send"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let settled = outbox.take_settled();
+    assert_eq!(settled.len(), 1, "{settled:?}");
+    assert_eq!(settled[0].send_id, "stale-send");
+    assert_eq!(settled[0].outcome, SendOutcome::Abandoned);
+
+    client.shutdown().await;
+    workspace.cleanup();
+}
+
+#[tokio::test]
+async fn acp_peer_offers_preserve_unlisted_conversations_across_restart() {
+    const AGENT: &str = "scoped-receiver";
+    let server = MockAnthropicService::spawn().await.expect("model fixture");
+    let workspace = TestWorkspace::new("stdio-peer-allowlist");
+    workspace.create();
+    workspace.write_sudocode_json(&server.base_url());
+    let root = runtime::mailbox::local_pair_root_in(&workspace.config_home);
+    for peer in ["first-peer", "second-peer"] {
+        let sender = runtime::mailbox::Mailbox::workspace_local(&root, peer.into());
+        sender
+            .send(peer_envelope(peer, AGENT, &format!("{peer} body")))
+            .unwrap();
+    }
+    for (input, expected) in [
+        (json!({"version":3,"peers":[]}), None),
+        (
+            json!({"version":3,"peers":["first-peer"]}),
+            Some("first-peer"),
+        ),
+        (json!({"version":3}), Some("second-peer")),
+    ] {
+        let (mut client, session) = open_offer_session_with(&workspace, AGENT, input).await;
+        let (_, report) = client
+            .recv_until(Duration::from_secs(30), |m| {
+                m["method"] == "_sudocode/session/peer_unread"
+            })
+            .await
+            .expect("initial unread count");
+        let count = usize::from(expected.is_some());
+        assert_eq!(report["params"]["unread"], count);
+        let params = json!({"sessionId": session, "threadId":"root", "maxBytes":8000});
+        let (_, view) = client
+            .send_request("_sudocode/session/peer_offer", params.clone())
+            .await;
+        assert_eq!(view["result"]["unread"], count);
+        let text = view["result"]["text"].as_str().unwrap();
+        for peer in ["first-peer", "second-peer"] {
+            assert_eq!(
+                text.contains(&format!("{peer} body")),
+                expected == Some(peer)
+            );
+        }
+        if let Some(peer) = expected {
+            let mut ack = params;
+            ack["ack"] = json!(offer_tokens(text, "ack"));
+            let (_, committed) = client
+                .send_request("_sudocode/session/peer_offer", ack)
+                .await;
+            assert_eq!(committed["result"]["commits"][0]["conversation"], peer);
+            assert_eq!(committed["result"]["unread"], 0);
+        }
+        client.shutdown().await;
+    }
+    workspace.cleanup();
+}
+
 /// A frame larger than `maxBytes` is read window by window, each unlocked by
 /// the previous window's token; only the last window carries the ack token.
+/// At the budget a Codex peer reads with (its 8192-byte tool result less the
+/// result's envelope), a 6 KB message of text, Chinese and line breaks comes
+/// back whole in one offer, and one full of quotation marks and control
+/// characters, whose UTF-8 fits but whose JSON-encoded text would not, comes
+/// back in windows that each fit once encoded.
+#[tokio::test]
+async fn acp_peer_offer_bounds_the_json_encoded_text() {
+    const AGENT: &str = "acp-encoded-receiver";
+    const PEER: &str = "acp-encoded-peer";
+    const METHOD: &str = "_sudocode/session/peer_offer";
+    let server = MockAnthropicService::spawn().await.expect("model fixture");
+    let workspace = TestWorkspace::new("stdio-peer-encoded");
+    workspace.create();
+    workspace.write_sudocode_json(&server.base_url());
+    let (mut client, session) = open_offer_session(&workspace, AGENT).await;
+    let pair_root = runtime::mailbox::local_pair_root_in(&workspace.config_home);
+    let sender = runtime::mailbox::Mailbox::workspace_local(&pair_root, PEER.to_string());
+    let envelope = serde_json::to_string(&json!({"content": [{"type": "text", "text": ""}]}));
+    let max_bytes = 8192 - u64::try_from(envelope.unwrap().len()).unwrap();
+    let params = |read: Value| {
+        let mut params =
+            json!({"sessionId": session, "threadId": "thread-e", "maxBytes": max_bytes});
+        if !read.is_null() {
+            params["read"] = read;
+        }
+        params
+    };
+    let mut prose = String::new();
+    for i in 0..170 {
+        use std::fmt::Write as _;
+        let _ = writeln!(prose, "第{i}行: a peer update, 进度正常");
+    }
+    assert!(prose.len() > 6000, "{}", prose.len());
+    sender
+        .send(peer_envelope(PEER, AGENT, &prose))
+        .expect("send");
+    await_unread(&mut client, &session).await;
+    let (_, whole) = client.send_request(METHOD, params(Value::Null)).await;
+    let whole = &whole["result"];
+    assert!(whole["frames"][0]["window"].is_null(), "{whole}");
+    assert_eq!(whole["frames"][0]["complete"], true);
+    let text = whole["text"].as_str().unwrap();
+    assert!(text.contains(prose.trim_end()));
+    assert!(json_text_len(text) <= max_bytes);
+    let mut ack = params(Value::Null);
+    ack["ack"] = json!(offer_tokens(text, "ack"));
+    let (early, acked) = client.send_request(METHOD, ack).await;
+    assert_eq!(acked["result"]["unread"], 0, "{acked}");
+    // The unread report is a change: let it fall to 0 before the next message,
+    // or the next one leaves the reported count at 1 and nothing is sent.
+    let none_unread = |message: &Value| {
+        message["method"] == "_sudocode/session/peer_unread" && message["params"]["unread"] == 0
+    };
+    if !early.iter().any(none_unread) {
+        client
+            .recv_until(Duration::from_secs(30), none_unread)
+            .await
+            .expect("the unread count falls to 0");
+    }
+
+    let escaped = "\"\u{1}\n".repeat(1500);
+    assert!(u64::try_from(escaped.len()).unwrap() < max_bytes);
+    assert!(json_text_len(&escaped) > max_bytes);
+    sender
+        .send(peer_envelope(PEER, AGENT, &escaped))
+        .expect("send");
+    await_unread(&mut client, &session).await;
+    let (_, first) = client.send_request(METHOD, params(Value::Null)).await;
+    let mut result = first["result"].clone();
+    let frame_id = result["frames"][0]["frameId"].as_str().unwrap().to_string();
+    let count = result["frames"][0]["window"]["count"]
+        .as_u64()
+        .expect("windowed");
+    assert!(count > 1, "{result}");
+    for window in 1..=count {
+        let text = result["text"].as_str().unwrap().to_string();
+        assert!(
+            json_text_len(&text) <= max_bytes,
+            "window {window} of {count}"
+        );
+        if window == count {
+            break;
+        }
+        let after = offer_tokens(&text, "next").pop().expect("next token");
+        let read = json!({"frameId": frame_id, "window": window, "after": after});
+        let (_, next) = client.send_request(METHOD, params(read)).await;
+        result = next["result"].clone();
+    }
+    assert_eq!(result["frames"][0]["complete"], true);
+    client.shutdown().await;
+    workspace.cleanup();
+}
+
 #[tokio::test]
 async fn acp_peer_offers_read_a_large_frame_in_windows() {
     const AGENT: &str = "acp-window-receiver";
@@ -8603,7 +9089,7 @@ async fn acp_peer_offers_read_a_large_frame_in_windows() {
     for window in 0..count {
         let text = result["text"].as_str().unwrap().to_string();
         assert!(
-            text.len() as u64 <= max_bytes,
+            json_text_len(&text) <= max_bytes,
             "window {window} within budget"
         );
         seen.push_str(&text);
@@ -8880,7 +9366,7 @@ async fn direct_a2a_send_reaches_the_peer_without_a_model_turn() {
     let server = MockAnthropicService::spawn()
         .await
         .expect("mock service should start");
-    let workspace = TestWorkspace::new("direct-a2a-send");
+    let workspace = TestWorkspace::new("direct A2A 资料 50%");
     workspace.create();
     workspace.write_sudocode_json(&server.base_url());
     pin_agent_name(&workspace.root, AGENT);
@@ -9549,7 +10035,7 @@ async fn direct_a2a_through_a_node_appends_once_as_the_session() {
     let server = MockAnthropicService::spawn()
         .await
         .expect("mock service should start");
-    let workspace = TestWorkspace::new("direct-a2a-node");
+    let workspace = TestWorkspace::new("direct node 资料");
     workspace.create();
     workspace.write_sudocode_json(&server.base_url());
     // Once armed, the post-tool hook holds a call after its append, so a

@@ -207,8 +207,7 @@ fn host_cancel_keeps_queued_input_until_an_explicit_flush() {
     // reach the wire first. Wait for the admission unless reading the reply
     // already consumed it.
     if !admits_a_turn(&host.last_read) {
-        host.terminal
-            .expect(r#""kind":"state","state":\{"activeTurnId":[1-9]"#)
+        host.expect_line(r#""kind":"state","state":\{"activeTurnId":[1-9]"#)
             .unwrap();
     }
     let done = host.idle();
@@ -325,8 +324,7 @@ fn native_host_background_completion_wakes_an_idle_model_without_human_input() {
     assert_eq!(status["foreground"], json!({"state":"idle"}));
     assert_eq!(status["background"]["terminals"], 1, "{status}");
     fs::write(env.workspace_root().join("release-input-tool"), "release").unwrap();
-    host.terminal
-        .expect(r#""kind":"committed"[^\r\n]*"source":"background""#)
+    host.expect_line(r#""kind":"committed"[^\r\n]*"source":"background""#)
         .unwrap();
     let idle = host.idle();
     assert!(idle["pending"].as_array().unwrap().is_empty(), "{idle}");
@@ -416,8 +414,7 @@ fn native_host_background_completion_steers_into_the_running_turn() {
 
     fs::write(root.join("release-fg"), "release").unwrap();
     let before_commit = host
-        .terminal
-        .expect(r#""kind":"committed"[^\r\n]*"source":"background""#)
+        .expect_line(r#""kind":"committed"[^\r\n]*"source":"background""#)
         .unwrap();
     assert!(
         !before_commit.contains(r#""kind":"turn_complete""#),
@@ -442,8 +439,7 @@ fn native_host_queued_input_starts_after_the_current_tool_and_turn_finish() {
         "queue",
     );
     fs::write(env.workspace_root().join("release-input-tool"), "release").unwrap();
-    host.terminal
-        .expect(r#""clientId":"next-turn"[^\r\n]*"kind":"committed""#)
+    host.expect_line(r#""clientId":"next-turn"[^\r\n]*"kind":"committed""#)
         .unwrap();
     let idle = host.idle();
     assert!(idle["pending"].as_array().unwrap().is_empty(), "{idle}");

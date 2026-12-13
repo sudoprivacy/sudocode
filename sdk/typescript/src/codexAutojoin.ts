@@ -1,7 +1,7 @@
 import * as path from 'node:path';
 import { connectRecoveringCodex, CodexRequestError, type CodexConnection, type CodexConnectionConfig } from './codexConnection';
 import { createCodexCallback, createCodexNodeCallback, type CodexCallback } from './codexCallback';
-import { connectScode, ScodeCleanupUnknownError, type ScodeConnection, type ScodePeerMessage } from './scodeAcp';
+import { connectedScodeBuild, connectScode, ScodeCleanupUnknownError, type ScodeConnection, type ScodePeerMessage } from './scodeAcp';
 import { listScodeAgents, requireScodeNodeIdentity, ScodeA2aError } from './scodeA2a';
 import type { ScodeReceiveHealth } from './scodeReceiveHealth';
 import type { CodexDeliveryStatus } from './codexInbox';
@@ -87,8 +87,8 @@ export interface CodexAutojoin {
   /** Host-supplied MCP metadata selects an already loaded root, never arguments. */
   connectionFor(threadId: unknown): ScodeConnection;
   mailboxFor(threadId: unknown): ScodeMailbox | undefined;
-  status(): Array<{threadId: string; actor: string; state: string; error?: string;
-    receiver?: {pid:number; executable:string; sessionId:string; input:ScodeReceiveHealth}; delivery?:CodexDeliveryStatus;
+  status(): Array<{threadId: string; actor: string; state: string; receiverAttached: boolean; error?: string;
+    receiver?: {pid:number; executable:string; sessionId:string; input:ScodeReceiveHealth; build?:ReturnType<typeof connectedScodeBuild>}; delivery?:CodexDeliveryStatus;
     mailbox?:CodexMailboxWakeStatus}>;
   refresh(): Promise<void>;
   close(): Promise<void>;
@@ -115,7 +115,7 @@ export async function connectCodexAutojoin(config: CodexAutojoinConfig): Promise
         || !Number.isSafeInteger(config.mailbox.encodedResultBytes) || config.mailbox.encodedResultBytes < 4096
         || config.mailbox.encodedResultBytes > 65536
         || !Number.isSafeInteger(config.mailbox.encodedSubmissionBytes) || config.mailbox.encodedSubmissionBytes < 4096
-        || config.mailbox.encodedSubmissionBytes > 65536 || config.peerPolicy !== 'node-namespace'))
+        || config.mailbox.encodedSubmissionBytes > 65536))
       || typeof config.resolveAgent !== 'function'
       || (config.pollIntervalMs !== undefined && (!Number.isFinite(config.pollIntervalMs) || config.pollIntervalMs < 100))) {
     throw new Error('Invalid Codex autojoin configuration');
@@ -182,6 +182,7 @@ export async function connectCodexAutojoin(config: CodexAutojoinConfig): Promise
         SUDOCODE_CODEX_PEER_ATTACHMENT: JSON.stringify({actor:binding.actor,workspace:path.basename(thread.cwd) || 'filesystem root'}),
       }, ...(config.mailbox ? {
         peerInputVersion: 3 as const, onPeerUnread: () => { void owner.mailbox?.evaluate(); },
+        ...(config.peerPolicy === 'node-namespace' ? {} : { peerInputPeers: config.peers }),
       } : { onPeerMessage: (message: ScodePeerMessage) => {
         if (!native.connected) throw new Error('Native durable ingress unavailable; retain delivery upstream');
         if(callback) { callback.receive(message); return; }
@@ -348,6 +349,7 @@ export async function connectCodexAutojoin(config: CodexAutojoinConfig): Promise
     status: () => [...owners.values()].map(owner => {
       const input=owner.connection?.receiveHealth, delivery=owner.callback?.status(), mailbox=owner.mailbox?.status();
       return {threadId:owner.binding.threadId,actor:owner.binding.actor,
+        receiverAttached:!!owner.verified && !!owner.connection && !owner.connection.closed,
         state:owner.error?.includes('native_unqualified:') || mailbox?.state==='native_unqualified' ? 'native_unqualified'
           : owner.error ? owner.binding.state === 'pending' ? 'waiting_for_identity'
           : owner.binding.state === 'recovery_required' ? 'recovery_required' : 'disconnected'
@@ -358,7 +360,7 @@ export async function connectCodexAutojoin(config: CodexAutojoinConfig): Promise
           : input?.inputOwner==='session' && ['paused','error'].includes(input.state) ? 'input_blocked'
           : owner.verified ? 'connected' : 'connecting',error:owner.error,
         ...(owner.connection&&input?{receiver:{pid:owner.connection.pid,executable:owner.connection.executable,
-          sessionId:owner.connection.sessionId,input}}:{}),...(delivery?{delivery}:{}),...(mailbox?{mailbox}:{})};
+          sessionId:owner.connection.sessionId,input,build:connectedScodeBuild(owner.connection)}}:{}),...(delivery?{delivery}:{}),...(mailbox?{mailbox}:{})};
     }),
     close,
   };

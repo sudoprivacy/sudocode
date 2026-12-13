@@ -951,19 +951,25 @@ fn pre_admission_boundary(pause_at: &str) {
         ),
         "\r",
     );
+    // The provider holds either the first reasoning block or partial tool input.
+    // Entering the tool block commits the preceding reasoning to the transcript.
     common::expect_screen(
         &session,
-        |_| ready.exists(),
+        |view| {
+            ready.exists()
+                && match pause_at {
+                    "thinking" => view.contains("Thinking..."),
+                    "arguments" => {
+                        view.contains("Working...")
+                            && view.lines().any(|line| {
+                                line.starts_with("✻ ") && line.contains("SECOND_COMPLETE_THOUGHT")
+                            })
+                    }
+                    _ => unreachable!("unknown stream boundary {pause_at}"),
+                }
+        },
         common::DEFAULT_TIMEOUT,
-        "provider boundary is held open",
-    );
-    // A server-side write is not client consumption. Thinking activity
-    // confirms the client has entered thinking; its text may be folded in UI.
-    common::expect_screen(
-        &session,
-        |view| view.contains("Thinking..."),
-        common::DEFAULT_TIMEOUT,
-        "client entered thinking before steering",
+        "client reached the held stream boundary before steering",
     );
     submit(
         &mut session,

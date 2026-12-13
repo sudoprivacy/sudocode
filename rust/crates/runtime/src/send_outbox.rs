@@ -7,6 +7,9 @@
 //! back; a receiver drops a send it has already delivered, so retrying one that
 //! did land costs a duplicate frame and nothing more. Host-local files rather
 //! than the mailbox backend, because the backend is what is unreachable.
+//!
+//! The background retrier backs off ([`QueuedSend::due`]), so a long outage
+//! ends a send by its age rather than by its attempts.
 
 use std::path::{Path, PathBuf};
 
@@ -15,9 +18,13 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use crate::agent_mailbox::MailboxEnvelope;
 
 /// Appends after which a queued send is abandoned, the original included.
+/// The background schedule alone stays under it within [`MAX_AGE_SECS`]; it
+/// bounds the retries a new send or a recovered read makes at once.
 pub const MAX_ATTEMPTS: u32 = 50;
 /// Age after which a queued send is abandoned.
 pub const MAX_AGE_SECS: u64 = 24 * 60 * 60;
+/// The longest the background retrier waits between two attempts of a send.
+pub const MAX_RETRY_DELAY: std::time::Duration = std::time::Duration::from_hours(1);
 /// Sends one agent may have queued at once.
 pub const MAX_QUEUED: usize = 256;
 
@@ -42,6 +49,25 @@ impl QueuedSend {
     pub fn past_limits(&self, now_secs: u64) -> bool {
         self.attempts >= MAX_ATTEMPTS
             || now_secs.saturating_sub(self.first_attempt_secs) >= MAX_AGE_SECS
+    }
+
+    /// Whether the background retrier should take this send now: it is past
+    /// its limits and only has to be settled, or its next attempt has fallen
+    /// due. The first retry is due at once; the next `base` after the original
+    /// append, then twice as far apart each time up to [`MAX_RETRY_DELAY`].
+    /// Counted from the first attempt, so a restart or a second process keeps
+    /// the same schedule. An attempt that wrote nothing is not counted and
+    /// leaves the send due.
+    #[must_use]
+    pub fn due(&self, now_secs: u64, base: std::time::Duration) -> bool {
+        let mut gap = base.min(MAX_RETRY_DELAY);
+        let mut next = std::time::Duration::ZERO;
+        for _ in 1..self.attempts {
+            next = next.saturating_add(gap);
+            gap = gap.saturating_mul(2).min(MAX_RETRY_DELAY);
+        }
+        self.past_limits(now_secs)
+            || now_secs.saturating_sub(self.first_attempt_secs) >= next.as_secs()
     }
 }
 

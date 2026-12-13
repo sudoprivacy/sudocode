@@ -808,8 +808,8 @@ print(json.dumps(executor.reachable_profile_commands_hashes("HEAD", json.loads(s
         return run("git", "rev-parse", "HEAD", cwd=repository)
 
     mutations = [
-        ("OldInventoryCount", inventory_source.replace("len(native) != 16", "len(native) != 15", 1),
-         "found 1 protocol and 16 native"),
+        ("OldInventoryCount", inventory_source.replace("len(native) != 17", "len(native) != 16", 1),
+         "found 1 protocol and 17 native"),
         ("DuplicateInventory", inventory_source.replace('SOURCE / "e2e/local-acceptance/native.py"',
          'SOURCE / "e2e/local-acceptance/power_acceptance.py"', 1), "duplicate fixture scripts"),
         ("MissingInventory", inventory_source.replace('SOURCE / "e2e/local-acceptance/native.py"',

@@ -5,6 +5,8 @@
 mod common;
 #[path = "support/request_evidence.rs"]
 mod request_evidence;
+#[path = "support/wire_requests.rs"]
+mod wire_requests;
 
 use common::TestEnv;
 use pty_expect::PtySession;
@@ -40,7 +42,10 @@ fn question_requests(env: &TestEnv) -> Vec<Value> {
             .collect();
     }
     let log = env.workspace_root().join("question-requests.jsonl");
-    let requests = request_evidence::accepted_messages(&log);
+    let requests = request_evidence::accepted_requests(
+        &log,
+        &["/messages", "/chat/completions", "/responses"],
+    );
     assert!(
         !requests.is_empty(),
         "successful message requests missing from HTTP telemetry: {}",
@@ -53,10 +58,8 @@ fn tool_result(requests: &[Value], tool_id: &str) -> Value {
     requests
         .iter()
         .rev()
-        .flat_map(|request| request["messages"].as_array().into_iter().flatten())
-        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .flat_map(wire_requests::request_tool_blocks)
         .find(|block| block["type"] == "tool_result" && block["tool_use_id"] == tool_id)
-        .cloned()
         .expect("AskUserQuestion result")
 }
 
@@ -270,10 +273,10 @@ fn a_boolean_question_offers_yes_and_no() {
     assert_eq!(sess.expect_eof().unwrap(), 0);
 }
 
-/// A `multi_select` question lets the user choose several options: Space or a
-/// digit toggles one, Enter sends all of them, going back restores them, and
-/// each chosen option reaches the model as its own answer. The long list
-/// (filterable picker) supports the same choosing.
+/// A `multi_select` question lets the user choose several options: Enter,
+/// Space or a digit toggles one, and only the `[Submit]` row sends them. Going
+/// back restores them, and each chosen option reaches the model as its own
+/// answer. The long list (filterable picker) supports the same choosing.
 #[test]
 fn a_multi_select_question_sends_every_chosen_option() {
     let env = TestEnv::new("question-multi-select");
@@ -306,7 +309,7 @@ fn a_multi_select_question_sends_every_chosen_option() {
 
     let dialog = expect_question(&env, &sess, "PICK_SEVERAL");
     assert!(
-        dialog.contains("Space/1-4 choose") && dialog.contains("(0 chosen)"),
+        dialog.contains("Enter/Space/1-4 choose") && dialog.contains("[Submit] (0 chosen)"),
         "multi-select hints:\n{dialog}"
     );
     // Space chooses the highlighted option; a digit chooses its option without
@@ -317,7 +320,7 @@ fn a_multi_select_question_sends_every_chosen_option() {
     let chosen = expect_area(&env, &sess, "(2 chosen)");
     let marked: Vec<&str> = chosen
         .lines()
-        .filter(|line| line.contains('\u{25c9}'))
+        .filter(|line| line.contains('\u{2611}'))
         .map(str::trim)
         .collect();
     assert!(
@@ -326,11 +329,18 @@ fn a_multi_select_question_sends_every_chosen_option() {
             && marked[1].ends_with("OptionGamma"),
         "chosen rows are marked:\n{chosen}"
     );
-    // A typed answer goes with the chosen options, even when Enter is
-    // pressed back on an option row.
+    // Enter on an option chooses it as well, and sends nothing.
+    sess.send(DOWN).unwrap();
+    sess.send("\r").unwrap();
+    expect_area(&env, &sess, "(3 chosen)");
+    sess.send("\r").unwrap();
+    expect_area(&env, &sess, "(2 chosen)");
+    // A typed answer goes with the chosen options. Enter finishes it and moves
+    // to [Submit]; Enter there sends.
     sess.send("extra").unwrap();
     expect_area(&env, &sess, "extra");
-    sess.send(UP).unwrap();
+    sess.send("\r").unwrap();
+    expect_area(&env, &sess, "> [Submit] (2 chosen)");
     sess.send("\r").unwrap();
 
     // Going back restores the chosen options.
@@ -345,11 +355,17 @@ fn a_multi_select_question_sends_every_chosen_option() {
         "the typed answer is restored on its row:\n{restored}"
     );
     sess.send("\r").unwrap();
+    expect_area(&env, &sess, "> [Submit] (2 chosen)");
+    sess.send("\r").unwrap();
 
     // The filterable list chooses with Space too.
     let long = expect_question(&env, &sess, "PICK_FROM_MANY");
     assert!(long.contains("(0 chosen)"), "long list hints:\n{long}");
     sess.send(&format!("{DOWN} {DOWN} ")).unwrap();
+    expect_area(&env, &sess, "(2 chosen)");
+    sess.send("\r").unwrap();
+    expect_area(&env, &sess, "(1 chosen)");
+    sess.send(" ").unwrap();
     expect_area(&env, &sess, "(2 chosen)");
     // Once the filter matches nothing, a space is part of the typed answer.
     sess.send("zz top").unwrap();
@@ -400,8 +416,7 @@ fn assert_contract_exchange(env: &TestEnv, input: &Value) {
     let call = requests
         .iter()
         .rev()
-        .flat_map(|request| request["messages"].as_array().into_iter().flatten())
-        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .flat_map(wire_requests::request_tool_blocks)
         .find(|block| block["type"] == "tool_use" && block["name"] == "AskUserQuestion")
         .unwrap_or_else(|| panic!("actual model question call in HTTP requests: {requests:#?}"));
     assert_eq!(
@@ -437,9 +452,17 @@ fn assert_contract_exchange(env: &TestEnv, input: &Value) {
     let spec = requests
         .iter()
         .flat_map(|request| request["tools"].as_array().into_iter().flatten())
-        .find(|tool| tool["name"] == "AskUserQuestion")
+        .find(|tool| {
+            tool["name"] == "AskUserQuestion" || tool["function"]["name"] == "AskUserQuestion"
+        })
         .expect("advertised question schema");
-    let schema = &spec["input_schema"];
+    let schema = if spec["function"].is_object() {
+        &spec["function"]["parameters"]
+    } else if spec["parameters"].is_object() {
+        &spec["parameters"]
+    } else {
+        &spec["input_schema"]
+    };
     assert_eq!(schema["required"], json!(["questions"]));
     assert_eq!(schema["properties"]["questions"]["minItems"], 1);
     assert!(
@@ -489,7 +512,10 @@ fn question_custom_input_defaults_and_explicit_opt_out_roundtrip() {
             "--allowedTools",
             "AskUserQuestion",
         ],
-        &[("SCODE_LOG_PATH", trace.to_str().unwrap())],
+        &[
+            ("SCODE_LOG_BODIES", "1"),
+            ("SCODE_LOG_PATH", trace.to_str().unwrap()),
+        ],
     );
     common::expect_input_line_cleared(&sess, env.timeout(), "initial prompt");
     let turn = common::turn_status_marker(&sess);

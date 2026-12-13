@@ -19,13 +19,32 @@ use kernel::kernel::conditional_content::{
 };
 use kernel::kernel::convenience::KernelConvenience;
 use kernel::kernel::syscall::ReaddirOpts;
-use kernel::kernel::{Kernel, KernelError, OperationContext};
+use kernel::kernel::{Kernel, KernelError, OperationContext, StatResult};
 use kernel::meta_store::{DT_LINK, DT_STREAM};
 use kernel::Permission;
 
 mod conditional_content;
 mod record_log;
 pub use record_log::{RecordLog, RecordLogMode};
+
+/// A stable transcript view that can be rewound for format detection.
+pub trait SnapshotReader: io::Read + io::Seek {
+    /// Formats that need the complete object can consume an already materialized snapshot.
+    fn into_bytes(mut self: Box<Self>) -> io::Result<Vec<u8>> {
+        self.rewind()?;
+        let mut bytes = Vec::new();
+        self.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+}
+
+impl SnapshotReader for std::fs::File {}
+
+impl SnapshotReader for io::Cursor<Vec<u8>> {
+    fn into_bytes(self: Box<Self>) -> io::Result<Vec<u8>> {
+        Ok((*self).into_inner())
+    }
+}
 
 /// An exclusive backend lock. Dropping the handle releases ownership.
 /// Renewal returning false means ownership was lost and writes must stop.
@@ -184,7 +203,7 @@ fn managed_vfs_root(agent: Option<&str>, concern: ManagedRoot) -> Option<String>
 ///
 /// Every method mirrors a common `std::fs` operation. Implementations must be
 /// thread-safe so a single backend can be shared across the runtime.
-pub trait FsBackend: Send + Sync + 'static {
+pub trait FsBackend: Send + Sync + std::any::Any {
     /// Open complete durable records. Reopening a Nexus log requires a trusted
     /// initialization binding to a fresh WAL path with unlimited retention.
     fn record_log(&self, _path: &str, _mode: RecordLogMode) -> io::Result<Arc<dyn RecordLog>> {
@@ -246,6 +265,9 @@ pub trait FsBackend: Send + Sync + 'static {
     /// Atomic object and framed-stream backends use their ordinary read.
     fn read_snapshot(&self, path: &str) -> io::Result<Vec<u8>> {
         self.read(path)
+    }
+    fn open_snapshot(&self, path: &str) -> io::Result<Box<dyn SnapshotReader>> {
+        Ok(Box::new(io::Cursor::new(self.read_snapshot(path)?)))
     }
     fn write(&self, path: &str, data: &[u8]) -> io::Result<()>;
     fn append(&self, path: &str, data: &[u8]) -> io::Result<()>;
@@ -604,6 +626,9 @@ impl FsBackend for Arc<dyn FsBackend> {
     fn read_snapshot(&self, path: &str) -> io::Result<Vec<u8>> {
         (**self).read_snapshot(path)
     }
+    fn open_snapshot(&self, path: &str) -> io::Result<Box<dyn SnapshotReader>> {
+        (**self).open_snapshot(path)
+    }
     fn write(&self, path: &str, data: &[u8]) -> io::Result<()> {
         (**self).write(path, data)
     }
@@ -916,6 +941,9 @@ impl FsBackend for StdFsBackend {
     fn read_snapshot(&self, path: &str) -> io::Result<Vec<u8>> {
         record_log::read_native_snapshot(path)
     }
+    fn open_snapshot(&self, path: &str) -> io::Result<Box<dyn SnapshotReader>> {
+        Ok(Box::new(record_log::open_native_snapshot(path)?))
+    }
 
     /// A real OS link where the platform gives one without privilege, else a small
     /// file holding the path it points at.
@@ -1181,6 +1209,13 @@ pub struct KernelFsBackend<K: KernelConvenience> {
 /// Host operations needed by the in-process filesystem adapter.
 /// Implementations retain the caller's full identity and delegate to the kernel.
 pub trait KernelFsAccess {
+    /// List direct children under the caller's zone, preserving directory errors.
+    fn list_directory(
+        &self,
+        path: &str,
+        ctx: &OperationContext,
+    ) -> Result<Vec<(String, u8)>, KernelError>;
+
     fn read_versioned_content(
         &self,
         path: &str,
@@ -1220,6 +1255,14 @@ pub trait KernelFsAccess {
 }
 
 impl KernelFsAccess for Kernel {
+    fn list_directory(
+        &self,
+        path: &str,
+        ctx: &OperationContext,
+    ) -> Result<Vec<(String, u8)>, KernelError> {
+        self.sys_readdir_checked(path, &ctx.zone_id, false, ReaddirOpts::default())
+    }
+
     fn read_versioned_content(
         &self,
         path: &str,
@@ -1333,16 +1376,9 @@ impl<K: KernelConvenience + KernelFsAccess> KernelFsBackend<K> {
     /// the kernel's permission gates and any audit row attribute the
     /// session's writes to the agent it names.
     ///
-    /// The zone context is trusted-local by construction: a standalone
-    /// session acts for itself on a host the user booted. A standalone-local
-    /// (root, unscoped) exception applies only when hosted metadata is
-    /// genuinely absent. When the host injected a zone (the subprocess
-    /// runner env), that env shapes authorization instead: elevated to
-    /// trusted-local for the in-process kernel (the env's injector is this
-    /// process's parent — the position the `ManagedAgentService` is in for a
-    /// planted descriptor), enforced to its scope when one is present, and a
-    /// partial or invalid hosted env keeps its fail-closed shape rather than
-    /// widening into root.
+    /// With no hosted metadata, file tools address native mounts in the
+    /// local root zone. A runner-supplied context applies its resource
+    /// admission policy before the kernel call, including when incomplete.
     ///
     /// Two zones on purpose when env is present: `zone_context.zone_id`
     /// (the env zone) governs the zone contract (ResourceRef/scope
@@ -1356,20 +1392,11 @@ impl<K: KernelConvenience + KernelFsAccess> KernelFsBackend<K> {
     ) -> Self {
         let ctx = crate::agent_operation_context(agent_name, "root", agent_name);
         let env_ctx = crate::zone_context::host_zone_once().trusted_for_in_process_kernel();
-        let zone_context = if matches!(env_ctx.source(), ContextSource::Absent) {
-            HostZoneContext::from_trusted_parts(
-                &ctx.zone_id,
-                None,
-                None,
-                ContextSource::TrustedLocal,
-            )
-        } else {
-            env_ctx
-        };
+        let zone_context = (env_ctx.source() != &ContextSource::Absent).then_some(env_ctx);
         Self {
             kernel,
             ctx,
-            zone_context: Some(zone_context),
+            zone_context,
             workspace_root: workspace_root.into(),
             path_view: KernelPathView::Virtual,
         }
@@ -1395,10 +1422,21 @@ impl<K: KernelConvenience + KernelFsAccess> KernelFsBackend<K> {
     /// Admit the caller spelling and the kernel-resolved I/O target.
     /// Resolution includes ancestor directory aliases and missing creation targets.
     fn authorize_target(&self, path: &str, access_kind: ResourceAccessKind) -> io::Result<()> {
-        let Some(zone_context) = &self.zone_context else {
-            return Ok(());
-        };
         let path = self.to_kernel(path)?;
+        let Some(zone_context) = &self.zone_context else {
+            // An unhosted session operates on mounted local files. The kernel
+            // still authorizes each operation as the session's agent.
+            if path == contracts::SYSTEM_PATH_PREFIX.trim_end_matches('/')
+                || contracts::is_system_path(&path)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "kernel-owned filesystem namespace",
+                ));
+            }
+            return contracts::zone_path::validate_zone_path(&path)
+                .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error));
+        };
         admit_scope(zone_context, &path, access_kind)?;
         if zone_context.has_resource_restriction() {
             let target = self
@@ -1473,6 +1511,12 @@ impl<K: KernelConvenience + KernelFsAccess> KernelFsBackend<K> {
     fn authorize(&self, path: &str, permission: Permission) -> io::Result<()> {
         self.kernel
             .check_fs_permission(path, permission, &self.ctx)
+            .map_err(kernel_err)
+    }
+
+    fn stat_entry(&self, path: &str) -> io::Result<Option<StatResult>> {
+        self.kernel
+            .try_stat(path, &self.ctx.zone_id)
             .map_err(kernel_err)
     }
 
@@ -1760,7 +1804,7 @@ impl<K: KernelConvenience + KernelFsAccess + Send + Sync + 'static> FsBackend
         self.authorize(path, Permission::Write)?;
         // Idempotent: an existing entry (DT_STREAM to append to, or a DT_REG
         // from a prior degraded run) is left as-is.
-        if self.kernel.sys_stat(path, &self.ctx.zone_id).is_some() {
+        if self.stat_entry(path)?.is_some() {
             return Ok(());
         }
         if let Some(parent) = std::path::Path::new(path).parent() {
@@ -1909,8 +1953,7 @@ impl<K: KernelConvenience + KernelFsAccess + Send + Sync + 'static> FsBackend
         // path this alias points at. The host-FS `read_link` returns the same
         // target string, so a caller resolving a link is backend-agnostic.
         self.authorize(alias, Permission::Read)?;
-        self.kernel
-            .sys_stat(alias, &self.ctx.zone_id)
+        self.stat_entry(alias)?
             .and_then(|s| s.link_target)
             // The target was converted on the way in, so it comes back in VFS
             // spelling; a caller gets paths in the one spelling this backend
@@ -1937,8 +1980,7 @@ impl<K: KernelConvenience + KernelFsAccess + Send + Sync + 'static> FsBackend
         self.authorize_target(path, ResourceAccessKind::Read)?;
         let vfs = &self.to_kernel(path)?;
         self.authorize(vfs, Permission::Read)?;
-        self.kernel
-            .sys_stat(vfs, &self.ctx.zone_id)
+        self.stat_entry(vfs)?
             .ok_or_else(|| {
                 self.explain_not_found(
                     path,
@@ -1966,16 +2008,10 @@ impl<K: KernelConvenience + KernelFsAccess + Send + Sync + 'static> FsBackend
         self.authorize_target(path, ResourceAccessKind::Read)?;
         let path = &self.to_kernel(path)?;
         self.authorize(path, Permission::Read)?;
-        let zone = &self.ctx.zone_id;
-        // `sys_readdir` returns `Vec<(child_GLOBAL_path, entry_type)>` —
-        // full paths like `/ws/a.rs`, not basenames. The `FsBackend`
-        // contract (matching `StdFsBackend` / `NexusVfsFsBackend`) is the
-        // basename, so strip the leading directory. DT_DIR == 1.
-        // Single-level (default `ReaddirOpts`): the `FsBackend` contract is a
-        // basename listing of direct children, so no recursive descent here.
         let entries = self
             .kernel
-            .sys_readdir(path, zone, false, ReaddirOpts::default());
+            .list_directory(path, &self.ctx)
+            .map_err(kernel_err)?;
         let mut visible = Vec::with_capacity(entries.len());
         for (child, entry_type) in entries {
             match self.authorize(&child, Permission::Read) {
@@ -2011,11 +2047,7 @@ impl<K: KernelConvenience + KernelFsAccess + Send + Sync + 'static> FsBackend
             prefix.push('/');
             prefix.push_str(comp);
             // Skip if it already exists as a directory.
-            if self
-                .kernel
-                .sys_stat(&prefix, &self.ctx.zone_id)
-                .is_some_and(|s| s.is_directory)
-            {
+            if self.stat_entry(&prefix)?.is_some_and(|s| s.is_directory) {
                 continue;
             }
             self.authorize_target(&prefix, ResourceAccessKind::Write)?;
@@ -2377,18 +2409,21 @@ const IDEMPOTENT_WRITE_BUDGET: std::time::Duration = std::time::Duration::from_s
 /// Apply an idempotent write whose failure can leave its outcome open.
 ///
 /// A write sent without an answer may have landed, and one refused before it applied
-/// did not; [`nexus_vfs_client::MutationOutcome`] says which. Either open outcome is
-/// settled by reading the state back (`landed`, which reports a missing entry as
+/// did not; [`nexus_vfs_client::MutationOutcome`] says which. A node that is behind
+/// its zone says so with a receipt ([`nexus_vfs_client::metadata_visibility`]). Each
+/// is settled by reading the state back (`landed`, which reports a missing entry as
 /// `Ok(false)`): the write is there, or it is sent again with backoff, for at most
-/// `budget`. An error that carries no open outcome is a definite answer and returns
-/// at once.
+/// `budget`. A write the receipt says is committed is never sent again; only its
+/// read-back repeats until this node shows it. An error that carries neither is a
+/// definite answer and returns at once.
 ///
 /// The read-back also asks whether the node still answers, and it retries only
 /// while it does. The open outcomes worth riding out come from behind a live node:
 /// its zone leader restarting, a blip between the two. A read-back that cannot
 /// reach the node says the failure is local — the node is down or unreachable, or
 /// this client's worker is gone — so the caller hears that at once, not after the
-/// budget.
+/// budget. A read-back answered with a receipt is an answer: the entry is not
+/// visible here yet.
 ///
 /// Only for writes whose repetition is harmless — a directory, a link to a fixed
 /// target. An append or a message send must never come through here: a second copy
@@ -2399,7 +2434,6 @@ fn apply_idempotent<T>(
     mut apply: impl FnMut() -> io::Result<T>,
     mut landed: impl FnMut() -> io::Result<bool>,
 ) -> io::Result<()> {
-    use nexus_vfs_client::MutationOutcome;
     let deadline = std::time::Instant::now() + budget;
     let mut delay = std::time::Duration::from_millis(100);
     let mut attempts = 0u32;
@@ -2408,33 +2442,55 @@ fn apply_idempotent<T>(
         let Err(error) = apply() else {
             return Ok(());
         };
-        let Some(outcome) = MutationOutcome::of(&error) else {
+        let Some((committed, state)) = open_write(&error) else {
             return Err(error);
         };
-        match landed() {
-            Ok(true) => return Ok(()),
-            Ok(false) => {}
-            Err(unreachable) => {
+        loop {
+            match landed() {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(behind) if nexus_vfs_client::metadata_visibility(&behind).is_some() => {}
+                Err(unreachable) => {
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!(
+                            "{what}: the node did not answer a read-back ({unreachable}): {error}"
+                        ),
+                    ))
+                }
+            }
+            if std::time::Instant::now() + delay > deadline {
                 return Err(io::Error::new(
                     error.kind(),
-                    format!("{what}: the node did not answer a read-back ({unreachable}): {error}"),
-                ))
+                    format!(
+                        "{what}: {attempts} attempt(s) over {budget:?} failed and {state}: {error}"
+                    ),
+                ));
+            }
+            std::thread::sleep(delay);
+            delay = (delay * 2).min(std::time::Duration::from_secs(2));
+            if !committed {
+                break;
             }
         }
-        if std::time::Instant::now() + delay > deadline {
-            let state = match outcome {
-                MutationOutcome::Unknown => "its outcome is still unknown",
-                MutationOutcome::NotCommitted => "the node applied none of them",
-            };
-            return Err(io::Error::new(
-                error.kind(),
-                format!(
-                    "{what}: {attempts} attempt(s) over {budget:?} failed and {state}: {error}"
-                ),
-            ));
+    }
+}
+
+/// What a failed idempotent write left open: whether the node committed it, and
+/// what to say if it never settles. `None` for a definite answer.
+fn open_write(error: &io::Error) -> Option<(bool, &'static str)> {
+    use nexus_vfs_client::{MetadataVisibility, MutationOutcome};
+    match (
+        nexus_vfs_client::metadata_visibility(error),
+        MutationOutcome::of(error),
+    ) {
+        (Some(MetadataVisibility::CommittedNotVisible { .. }), _) => {
+            Some((true, "the node committed it but does not show it yet"))
         }
-        std::thread::sleep(delay);
-        delay = (delay * 2).min(std::time::Duration::from_secs(2));
+        (_, Some(MutationOutcome::NotCommitted)) => Some((false, "the node applied none of them")),
+        (_, Some(MutationOutcome::Unknown)) => Some((false, "its outcome is still unknown")),
+        (Some(_), None) => Some((false, "this node is behind its zone")),
+        (None, None) => None,
     }
 }
 
@@ -2474,7 +2530,10 @@ fn verify_link(
                     ))),
                 };
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    || nexus_vfs_client::metadata_visibility(&e).is_some() =>
+            {
                 if std::time::Instant::now() >= deadline {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
@@ -2572,10 +2631,18 @@ impl FsBackend for NexusVfsFsBackend {
     }
 
     fn append(&self, path: &str, data: &[u8]) -> io::Result<()> {
-        let path = &self.authorize_target(path, ResourceAccessKind::Write)?;
+        // A failure before the frame is sent wrote nothing, and only this
+        // function knows it stopped there, so the error says so.
+        let unsent = |error| nexus_vfs_client::MutationOutcome::NotCommitted.attach(&error);
+        let path = &self
+            .authorize_target(path, ResourceAccessKind::Write)
+            .map_err(unsent)?;
         // Stream identity comes from the server's entry type and uses its
         // atomic frame append. Ordinary files retain their byte append path.
-        if self.entry_type(path, ResourceAccessKind::Write)? == Some(i32::from(DT_STREAM)) {
+        let entry_type = self
+            .entry_type(path, ResourceAccessKind::Write)
+            .map_err(unsent)?;
+        if entry_type == Some(i32::from(DT_STREAM)) {
             self.client
                 .stream_write(path, data.to_vec(), &self.auth_token)
                 .map(|_offset| ())
@@ -2812,6 +2879,146 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    /// The error of a write the node committed but does not show yet.
+    fn committed_not_visible() -> io::Error {
+        nexus_vfs_client::visibility_error(
+            nexus_vfs_client::MetadataVisibility::CommittedNotVisible {
+                committed: Some(9),
+                applied: 7,
+            },
+            io::ErrorKind::Other,
+            "committed at 9, applied 7",
+        )
+    }
+
+    /// The error of an operation refused by a node that is behind its zone.
+    fn replica_behind() -> io::Error {
+        nexus_vfs_client::visibility_error(
+            nexus_vfs_client::MetadataVisibility::ReplicaBehind {
+                required: 9,
+                applied: 7,
+            },
+            io::ErrorKind::Other,
+            "requires 9, applied 7",
+        )
+    }
+
+    /// A write the node says it committed is never sent again: only its read-back
+    /// repeats, until this node shows the entry.
+    #[test]
+    fn a_write_the_node_committed_is_read_back_and_never_sent_again() {
+        use nexus_vfs_client::MutationOutcome;
+        use std::cell::Cell;
+        use std::time::Duration;
+        let budget = Duration::from_secs(5);
+
+        // Committed, not visible yet: read back until it shows, never sent again.
+        let (sent, read) = (Cell::new(0), Cell::new(0));
+        apply_idempotent(
+            "/a",
+            budget,
+            || {
+                sent.set(sent.get() + 1);
+                Err::<(), _>(committed_not_visible())
+            },
+            || {
+                read.set(read.get() + 1);
+                match read.get() {
+                    1 => Ok(false),
+                    2 => Err(replica_behind()),
+                    _ => Ok(true),
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!((sent.get(), read.get()), (1, 3));
+
+        // Committed, and the answer was lost on the way back as well: still not
+        // sent again.
+        let (sent, read) = (Cell::new(0), Cell::new(0));
+        apply_idempotent(
+            "/a",
+            budget,
+            || {
+                sent.set(sent.get() + 1);
+                Err::<(), _>(MutationOutcome::Unknown.attach(&committed_not_visible()))
+            },
+            || {
+                read.set(read.get() + 1);
+                Ok(read.get() > 1)
+            },
+        )
+        .unwrap();
+        assert_eq!(sent.get(), 1);
+
+        // Committed and never shown: said so once the budget is spent.
+        let sent = Cell::new(0);
+        let hidden = apply_idempotent(
+            "/a",
+            Duration::from_millis(250),
+            || {
+                sent.set(sent.get() + 1);
+                Err::<(), _>(committed_not_visible())
+            },
+            || Ok(false),
+        )
+        .unwrap_err();
+        assert_eq!(sent.get(), 1);
+        assert!(
+            hidden
+                .to_string()
+                .contains("committed it but does not show it yet"),
+            "{hidden}"
+        );
+    }
+
+    /// A node that is behind its zone is alive: a write it could not admit is sent
+    /// again, and a read-back it cannot serve yet does not end the write.
+    #[test]
+    fn a_write_to_a_node_that_is_behind_is_sent_again() {
+        use nexus_vfs_client::MutationOutcome;
+        use std::cell::Cell;
+        use std::time::Duration;
+        let budget = Duration::from_secs(5);
+
+        // The node could not admit the write: sent again, and the second one answers.
+        let sent = Cell::new(0);
+        apply_idempotent(
+            "/a",
+            budget,
+            || {
+                sent.set(sent.get() + 1);
+                if sent.get() == 1 {
+                    Err(replica_behind())
+                } else {
+                    Ok(())
+                }
+            },
+            || Ok(false),
+        )
+        .unwrap();
+        assert_eq!(sent.get(), 2);
+
+        // A read-back answered with a receipt is a live node that is behind, not
+        // a dead one: the write goes on.
+        let sent = Cell::new(0);
+        apply_idempotent(
+            "/a",
+            budget,
+            || {
+                sent.set(sent.get() + 1);
+                if sent.get() == 1 {
+                    Err(MutationOutcome::Unknown.error(io::ErrorKind::Other, "connection lost"))
+                } else {
+                    Ok(())
+                }
+            },
+            || Err(replica_behind()),
+        )
+        .unwrap();
+        assert_eq!(sent.get(), 2);
+    }
+
     /// An idempotent write settles an open outcome: by reading it back when it may
     /// have landed, by sending it again when it did not, and never past a definite
     /// refusal.
@@ -2951,10 +3158,11 @@ mod tests {
             std::time::Duration::from_secs(2),
             || {
                 calls += 1;
-                if calls < 3 {
-                    Err(not_found())
-                } else {
-                    Ok(link_stat(Some("/conversations/c")))
+                match calls {
+                    1 => Err(not_found()),
+                    // The node saying it is behind is the same answer, typed.
+                    2 => Err(replica_behind()),
+                    _ => Ok(link_stat(Some("/conversations/c"))),
                 }
             },
         )

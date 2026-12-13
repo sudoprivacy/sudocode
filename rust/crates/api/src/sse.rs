@@ -12,7 +12,82 @@ pub struct SseParser {
     capture_message_metadata: bool,
     message_metadata: Option<MessageMetadata>,
     message_started: bool,
+    progress: ProviderProgress,
     pending_error: Option<ApiError>,
+}
+
+/// Record activity at frame arrival even when no new notice needs rendering.
+#[derive(Debug, Default)]
+struct ProviderProgress {
+    sequence: u64,
+    migration: Option<MigrationPosition>,
+    observed_at: Option<tokio::time::Instant>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MigrationPosition {
+    completed: u32,
+    total: u32,
+    restored: bool,
+}
+
+impl MigrationPosition {
+    fn display_milestone(self) -> u64 {
+        if self.restored {
+            11
+        } else {
+            u64::from(self.completed) * 10 / u64::from(self.total)
+        }
+    }
+}
+
+impl ProviderProgress {
+    fn observe_migration(&mut self, current: MigrationPosition) -> bool {
+        let previous = self.migration;
+        if let Some(previous) = previous {
+            if previous.restored
+                || current.total != previous.total
+                || current.completed < previous.completed
+            {
+                return false;
+            }
+            if current.completed > previous.completed {
+                self.observed_at = Some(tokio::time::Instant::now());
+            }
+        }
+        self.migration = Some(current);
+        previous.is_none_or(|p| current.display_milestone() > p.display_milestone())
+    }
+
+    fn observe_ping(&mut self, data: &[&str]) {
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Notice {
+            Ping {
+                #[serde(default)]
+                sudoapi_sdk_progress: u64,
+            },
+        }
+        let joined;
+        let payload = match data {
+            [] => return,
+            [line] => *line,
+            lines => {
+                joined = lines.join("\n");
+                &joined
+            }
+        };
+        let Ok(Notice::Ping {
+            sudoapi_sdk_progress,
+        }) = serde_json::from_str(payload)
+        else {
+            return;
+        };
+        if sudoapi_sdk_progress > self.sequence {
+            self.sequence = sudoapi_sdk_progress;
+            self.observed_at = Some(tokio::time::Instant::now());
+        }
+    }
 }
 
 /// Provider diagnostics do not belong in the shared response/event contract.
@@ -111,6 +186,10 @@ impl SseParser {
         }
 
         Ok(events)
+    }
+
+    pub(crate) fn last_provider_progress(&self) -> Option<tokio::time::Instant> {
+        self.progress.observed_at
     }
 
     pub(crate) fn pending_bytes(&self) -> &[u8] {
@@ -217,11 +296,28 @@ impl SseParser {
             provider,
             model,
             self.capture_message_metadata.then_some(&mut metadata),
+            self.message_started.then_some(&mut self.progress),
         )?;
         // An invalid second start must not replace the accepted message's
         // diagnostic identity before the caller surfaces the protocol error.
         if self.message_started && matches!(&event, Some(StreamEvent::MessageStart(_))) {
             return Ok(event);
+        }
+        if let Some(StreamEvent::HistoryMigration {
+            completed,
+            total,
+            restored,
+        }) = &event
+        {
+            if self.message_started
+                || !self.progress.observe_migration(MigrationPosition {
+                    completed: *completed,
+                    total: *total,
+                    restored: *restored,
+                })
+            {
+                return Ok(None);
+            }
         }
         if let Some(metadata) = metadata {
             metadata.merge_into(&mut self.message_metadata);
@@ -366,7 +462,42 @@ pub(crate) fn parse_frame_with_provider(
     provider: &str,
     model: &str,
 ) -> Result<Option<StreamEvent>, ApiError> {
-    parse_frame_with_metadata(frame, provider, model, None)
+    parse_frame_with_metadata(frame, provider, model, None, None)
+}
+
+// Only recognized counters reach the UI. Ordinary keepalives stay silent.
+fn history_migration_ping(lines: &[&str]) -> Option<StreamEvent> {
+    #[derive(serde::Deserialize)]
+    struct Ping {
+        #[serde(rename = "type")]
+        kind: String,
+        sudoapi_history: Status,
+    }
+    #[derive(serde::Deserialize)]
+    struct Status {
+        phase: String,
+        completed_turns: u32,
+        total_turns: u32,
+    }
+    let ping: Ping = serde_json::from_str(&lines.join("\n")).ok()?;
+    let Status {
+        phase,
+        completed_turns: completed,
+        total_turns: total,
+    } = ping.sudoapi_history;
+    if ping.kind != "ping" || total == 0 || completed > total {
+        return None;
+    }
+    let restored = match phase.as_str() {
+        "replaying" => false,
+        "history_restored" if completed == total => true,
+        _ => return None,
+    };
+    Some(StreamEvent::HistoryMigration {
+        completed,
+        total,
+        restored,
+    })
 }
 
 fn parse_frame_with_metadata(
@@ -374,6 +505,7 @@ fn parse_frame_with_metadata(
     provider: &str,
     model: &str,
     metadata: Option<&mut Option<MessageMetadata>>,
+    progress: Option<&mut ProviderProgress>,
 ) -> Result<Option<StreamEvent>, ApiError> {
     let trimmed = frame.trim();
     if trimmed.is_empty() {
@@ -397,7 +529,11 @@ fn parse_frame_with_metadata(
     }
 
     if matches!(event_name, Some("ping")) {
-        return Ok(None);
+        if let Some(progress) = progress {
+            progress.observe_ping(&data_lines);
+            return Ok(None);
+        }
+        return Ok(history_migration_ping(&data_lines));
     }
 
     if data_lines.is_empty() {
@@ -768,6 +904,68 @@ mod tests {
                 }
             )]
         );
+    }
+
+    #[test]
+    fn progress_pings_follow_the_message_start_boundary() {
+        let mut parser = SseParser::new();
+        let migration = br#"event: ping
+data: {"type":"ping","sudoapi_history":{"phase":"history_restored","completed_turns":2,"total_turns":2}}
+
+"#;
+        let generation = br#"event: ping
+data: {"type":"ping","sudoapi_sdk_progress":7}
+
+"#;
+        let start = br#"event: message_start
+data: {"type":"message_start","message":{"id":"m","type":"message","role":"assistant","content":[],"model":"test","stop_reason":null,"usage":{"input_tokens":1,"output_tokens":0}}}
+
+"#;
+        assert_eq!(parser.push(generation).unwrap(), [] as [StreamEvent; 0]);
+        assert!(parser.last_provider_progress().is_none());
+        assert!(matches!(
+            parser.push(migration).unwrap().as_slice(),
+            [StreamEvent::HistoryMigration { restored: true, .. }]
+        ));
+        assert!(matches!(
+            parser.push(start).unwrap().as_slice(),
+            [StreamEvent::MessageStart(_)]
+        ));
+        assert_eq!(parser.push(migration).unwrap(), [] as [StreamEvent; 0]);
+        assert!(parser.last_provider_progress().is_none());
+        assert_eq!(parser.push(generation).unwrap(), [] as [StreamEvent; 0]);
+        assert!(parser.last_provider_progress().is_some());
+    }
+
+    #[test]
+    fn restore_activity_between_visible_milestones_renews_idle_only_on_advance() {
+        let mut parser = SseParser::new();
+        let frame = |completed, total| {
+            format!(
+                "event: ping\ndata: {}\n\n",
+                serde_json::json!({
+                    "type":"ping","sudoapi_history":{"phase":"replaying","completed_turns":completed,"total_turns":total}
+                })
+            )
+        };
+        let first = parser.push(frame(0, 800).as_bytes()).unwrap();
+        assert!(matches!(
+            first.as_slice(),
+            [StreamEvent::HistoryMigration { completed: 0, .. }]
+        ));
+        assert!(parser.last_provider_progress().is_none());
+        assert_eq!(
+            parser.push(frame(1, 800).as_bytes()).unwrap(),
+            [] as [StreamEvent; 0]
+        );
+        let advanced = parser.last_provider_progress().expect("one replayed turn");
+        for (completed, total) in [(1, 800), (0, 800), (2, 801)] {
+            assert_eq!(
+                parser.push(frame(completed, total).as_bytes()).unwrap(),
+                [] as [StreamEvent; 0]
+            );
+            assert_eq!(parser.last_provider_progress(), Some(advanced));
+        }
     }
 
     #[test]

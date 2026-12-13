@@ -3,10 +3,10 @@
 //!
 //! The model list is read from the `SCODE_COMPAT_MODELS` environment
 //! variable (comma-separated model IDs). When the variable is unset or
-//! empty, a small built-in default set (`DEFAULT_COMPAT_MODELS`) is used
-//! so a bare live run still exercises real passthrough instead of passing
-//! vacuously. CI's `model-compat.yml` overrides the default with the full
-//! model list fetched from sudorouter's `/v1/models` endpoint in bounded batches.
+//! empty, the model selected by `SCODE_LIVE_MODEL` (default `sonnet`) is used
+//! so a bare live run checks the developer's selected route instead of
+//! unrelated or retired deployments. Explicit manual compatibility acceptance
+//! can override this with a catalog list in bounded batches.
 //!
 //! These are **live-only** tests — passthrough requires a real proxy.
 //! In mock mode the test exits immediately (no mock scenario needed).
@@ -15,15 +15,14 @@
 //!
 //! ```bash
 //! # Single model
-//! SCODE_TEST_BACKEND=live SCODE_COMPAT_MODELS=o3-mini \
+//! SCODE_TEST_BACKEND=live SCODE_COMPAT_MODELS=gpt-6-luna \
 //!   cargo test --test pty_model_compat -- --test-threads=1
 //!
 //! # Multiple models
-//! SCODE_TEST_BACKEND=live SCODE_COMPAT_MODELS=o3-mini,doubao-seed-1-6-251015,gpt-4o \
+//! SCODE_TEST_BACKEND=live SCODE_COMPAT_MODELS=claude-sonnet-4-6,gpt-6-luna \
 //!   cargo test --test pty_model_compat -- --test-threads=1
 //!
-//! # CI: the model-compat.yml workflow populates SCODE_COMPAT_MODELS
-//! # from the sudorouter /v1/models endpoint automatically.
+//! # Select only models available to the chosen auth profile.
 //! ```
 
 mod common;
@@ -107,7 +106,9 @@ fn latest_provider_refusal(path: &Path) -> Option<serde_json::Value> {
         };
         match event["event"].as_str() {
             Some("provider_refusal") => return Some(event["attributes"].clone()),
-            Some("request_succeeded" | "request_failed" | "request_debug") => return None,
+            Some("request_started" | "request_succeeded" | "request_failed" | "request_debug") => {
+                return None
+            }
             _ => {}
         }
     }
@@ -124,7 +125,9 @@ fn unsupported_tool_capability(path: &Path, model: &str) -> bool {
             continue;
         };
         match event["event"].as_str() {
-            Some("request_debug" | "request_succeeded" | "request_failed") => return false,
+            Some("request_started" | "request_debug" | "request_succeeded" | "request_failed") => {
+                return false
+            }
             Some("model_capability_rejected") => {
                 let attributes = &event["attributes"];
                 rejected |= attributes["model"] == model
@@ -180,6 +183,19 @@ fn request_diagnostics(path: &Path) -> serde_json::Value {
 /// Explicit provider availability failures are `Skip`; process timeouts,
 /// incorrect answers and unexplained nonzero exits are `Fail`.
 #[allow(clippy::redundant_closure_for_method_calls)]
+/// Isolated config plus a request log that keeps full bodies, which the
+/// compatibility report reads back.
+fn capture_env<'a>(
+    config_home: &'a std::path::Path,
+    request_log: &'a std::path::Path,
+) -> [(&'static str, &'a std::path::Path); 3] {
+    [
+        ("SUDO_CODE_CONFIG_HOME", config_home),
+        ("SCODE_LOG_PATH", request_log),
+        ("SCODE_LOG_BODIES", std::path::Path::new("1")),
+    ]
+}
+
 fn test_one_model(env: &TestEnv, model: &str) -> ModelResult {
     let workspace = HarnessWorkspace::new(&format!("compat-{model}"));
     let request_log = workspace.root.join("model-requests.jsonl");
@@ -196,10 +212,7 @@ fn test_one_model(env: &TestEnv, model: &str) -> ModelResult {
             "What is 2+2? Answer with just the number.",
         ],
         MODEL_TIMEOUT,
-        &[
-            ("SUDO_CODE_CONFIG_HOME", env.config_home()),
-            ("SCODE_LOG_PATH", &request_log),
-        ],
+        &capture_env(env.config_home(), &request_log),
     );
 
     let mut sess = match spawn_result {
@@ -327,16 +340,8 @@ fn assistant_answer(root: &Path) -> Result<String, String> {
         .collect::<String>())
 }
 
-/// Model IDs exercised when `SCODE_COMPAT_MODELS` is unset or empty, so a
-/// bare `SCODE_TEST_BACKEND=live cargo test --test pty_model_compat` run
-/// verifies real passthrough instead of passing vacuously. Both are
-/// unconfigured-in-`sudocode.json` IDs that sudorouter serves (spanning two
-/// model families), so `--auth proxy` genuinely goes down the passthrough
-/// path. CI's `model-compat.yml` overrides this with the full endpoint list.
-const DEFAULT_COMPAT_MODELS: &[&str] = &["o3-mini", "doubao-seed-1-6-251015"];
-
 /// Parse the `SCODE_COMPAT_MODELS` env var into a list of model IDs,
-/// falling back to [`DEFAULT_COMPAT_MODELS`] when it is unset or empty.
+/// falling back to the selected live model when it is unset or empty.
 fn compat_models() -> Vec<String> {
     let from_env: Vec<String> = std::env::var("SCODE_COMPAT_MODELS")
         .unwrap_or_default()
@@ -346,10 +351,7 @@ fn compat_models() -> Vec<String> {
         .map(ToString::to_string)
         .collect();
     if from_env.is_empty() {
-        DEFAULT_COMPAT_MODELS
-            .iter()
-            .map(ToString::to_string)
-            .collect()
+        vec![common::live_model()]
     } else {
         from_env
     }
@@ -377,8 +379,7 @@ fn model_compat_sweep() {
         return;
     }
 
-    // Never empty: falls back to DEFAULT_COMPAT_MODELS when the env is unset,
-    // so a live run always exercises at least the built-in default set.
+    // A bare live run checks the same route as the other selected live journeys.
     let models = compat_models();
 
     eprintln!(

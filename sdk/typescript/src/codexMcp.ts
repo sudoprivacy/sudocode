@@ -6,13 +6,16 @@ import { appendFileSync, readFileSync, mkdirSync, statSync, writeFileSync } from
 import { connect, createServer, type Server, type Socket } from 'node:net';
 import * as path from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { z } from 'zod';
+import { codexOwnerObservation } from './codexOwnerObservation';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { codexMailboxAdmission } from './codexMailboxAdmission';
 import { connectCodexAutojoin, type CodexAgentClaim, type CodexAgentProfile, type CodexAutojoin } from './codexAutojoin';
 import type { CodexMailboxAdmission } from './codexMailboxOwner';
 import type { CodexMailboxPresentation } from './codexMailboxPresentation';
 import { runEnrollmentCommand } from './enrollmentCommand';
-import { readCompletedCodexEnrollment } from './codexEnrollment';
+import { completeIssuedCodexEnrollment, readCompletedCodexEnrollment } from './codexEnrollment';
 import { validateCodexConnectionConfig, CodexCleanupUnknownError, type CodexConnectionConfig } from './codexConnection';
 import { ScodeCleanupUnknownError } from './scodeAcp';
 import { registerCommandShutdown } from './lifecycle';
@@ -34,8 +37,7 @@ export interface CodexMcpConfig {
   peers: string[];
   peerPolicy?: 'allowlist' | 'node-namespace';
   /** 3 reads peer frames through `scode_inbox` and wakes an idle root with one
-   * queued turn (requires `node-namespace`); 2, the default, keeps the durable
-   * callback, which requires the native durableQueueAddOnce capability. */
+   * queued turn. Existing configs without this field use the v2 callback. */
   peerInputVersion?: 2 | 3;
   /** Explicit operator-owned adapter to the existing authorized enrollment path. */
   enrollmentArgv: string[];
@@ -65,7 +67,7 @@ function nativeCommands(file:string,codexArgv:string[],entry:string):{
  */
 export function prepareCodexMcp(file: string, nativeCommand: string | string[] | CodexConnectionConfig, enrollmentArgv: string[], peers: string[],
   entry: string, port = 23262, peerPolicy: CodexMcpConfig['peerPolicy'] = 'allowlist', commandEntry?:string,
-  peerInputVersion?: CodexMcpConfig['peerInputVersion']): {
+  peerInputVersion: CodexMcpConfig['peerInputVersion'] = 3): {
     configFile: string; registrationArgv: string[]; nativePreparationArgv: string[]; nativeProxyArgv: string[];
     ownerPreparationArgv?: string[]; userEntryArgv: string[]; installationArgv?:string[]; installed: false;
   } {
@@ -80,7 +82,7 @@ export function prepareCodexMcp(file: string, nativeCommand: string | string[] |
   mkdirSync(parent,{recursive:true,mode:0o700});
   const config: CodexMcpConfig = {version:1,mode:'codex-autojoin',native,
     stateDirectory:path.join(parent,'codex-agents'),auditLog:path.join(parent,'codex-network.jsonl'),
-    peers,peerPolicy,...(peerInputVersion===undefined?{}:{peerInputVersion}),enrollmentArgv,
+    peers,peerPolicy,peerInputVersion,enrollmentArgv,
     endpoint:{port,token:randomBytes(32).toString('hex')}};
   // Validate before publishing. This initializer neither runs the enrollment
   // command nor copies its authority into the runtime package.
@@ -143,7 +145,7 @@ export async function prepareExistingCodexBinding(file: string, existing: Existi
 }
 
 /** Settle one original binding from the configured operator's completed records. */
-export async function recoverCompletedCodexBinding(file: string, threadId: string) {
+export async function recoverCompletedCodexBinding(file: string, threadId: string, originalGrant?: string) {
   if (!identifier(threadId)) throw new Error('An original Codex thread ID is required');
   const {config} = readConfig(file);
   const argv = config.enrollmentArgv;
@@ -158,7 +160,12 @@ export async function recoverCompletedCodexBinding(file: string, threadId: strin
     }
     const {actor,operationId,workspace} = binding;
     assertWorkspace(binding, workspace);
-    const {result,profile} = readCompletedCodexEnrollment(argv[4], {version:1,actor,operationId,threadId,workspace});
+    const claim: CodexAgentClaim = {version:1,actor,operationId,threadId,workspace};
+    if (originalGrant !== undefined && binding.state === 'recovery_required'
+        && binding.configFile === undefined && binding.acp === undefined && binding.workspaceBinding === undefined) {
+      await completeIssuedCodexEnrollment(argv[4],originalGrant,claim);
+    }
+    const {result,profile} = readCompletedCodexEnrollment(argv[4],claim);
     const restored: CodexBinding = {...binding, state:'ready', configFile:result.configFile};
     bindProfile(restored, profile, result.workspaceBinding);
     if ((binding.configFile !== undefined && binding.configFile !== restored.configFile)
@@ -202,7 +209,6 @@ function validateConfig(config: CodexMcpConfig): void {
       || !Array.isArray(config.peers) || config.peers.some(peer=>typeof peer!=='string'||!peer)
       || (config.peerPolicy!==undefined && !['allowlist','node-namespace'].includes(config.peerPolicy))
       || (config.peerInputVersion!==undefined && ![2,3].includes(config.peerInputVersion))
-      || (config.peerInputVersion===3 && config.peerPolicy!=='node-namespace')
       || !Number.isInteger(config.endpoint?.port) || config.endpoint.port < 1024 || config.endpoint.port > 65535
       || !/^[0-9a-f]{64}$/.test(config.endpoint.token)) throw new Error('Invalid Codex autojoin MCP configuration');
   validateCodexConnectionConfig(config.native);
@@ -411,6 +417,11 @@ async function connectMcpOwner(config: CodexMcpConfig, sha256: string, file: str
       }
     }
   }
+  return authenticateOwner(socket, config, sha256, registrationId);
+}
+
+async function authenticateOwner(socket: Socket, config: CodexMcpConfig, sha256: string,
+  registrationId?: string): Promise<Socket> {
   socket.on('error',()=>{});
   try {
     const welcome=readHeader(socket);
@@ -419,6 +430,29 @@ async function connectMcpOwner(config: CodexMcpConfig, sha256: string, file: str
     if(reply?.ready!==true || reply.registrationId!==registrationId)throw new Error('Invalid local MCP owner or registration');
     return socket;
   } catch (error) { socket.destroy(); throw error; }
+}
+
+/** Read the existing owner without entering its election or enrollment path. */
+export async function observeCodexOwner(file: string) {
+  const {config, sha256} = readConfig(file);
+  const socket = await dial(config.endpoint.port, AbortSignal.timeout(3000));
+  const client = new Client({name: 'scode-owner-observer', version: '1'});
+  try {
+    await authenticateOwner(socket, config, sha256);
+    const transport = new StdioServerTransport(socket, socket);
+    const ready = client.connect(transport);
+    socket.resume();
+    await timeout(ready, 5000, 'Owner initialization');
+    const reply = await client.callTool({name: 'scode_status', arguments: {}}, undefined, {timeout: 5000});
+    const content = reply.content;
+    if (reply.isError || !Array.isArray(content) || content.length !== 1 || content[0]?.type !== 'text') {
+      throw new Error('Owner status unavailable');
+    }
+    return codexOwnerObservation(JSON.parse(content[0].text));
+  } finally {
+    socket.destroy();
+    await client.close();
+  }
 }
 
 /** A global Codex MCP entry. Startup performs no inference and never infers a

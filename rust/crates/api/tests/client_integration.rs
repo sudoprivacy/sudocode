@@ -542,6 +542,38 @@ async fn retries_retryable_failures_before_succeeding() {
 }
 
 #[tokio::test]
+async fn anthropic_session_backend_conflict_stops_without_retrying() {
+    for error_type in ["session_backend_conflict", "unknown_error"] {
+        let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+        let body = json!({
+            "type": "error", "error": {
+                "type": error_type,
+                "message": "This conversation is bound to a different account, key or backend."
+            }
+        })
+        .to_string();
+        let server = spawn_server(
+            state.clone(),
+            vec![http_response("409 Conflict", "application/json", &body)],
+        )
+        .await;
+        let client = ApiClient::new("test-key")
+            .with_base_url(server.base_url())
+            .with_retry_policy(2, Duration::from_millis(1), Duration::from_millis(2));
+        let err = client
+            .send_message(&sample_request(false), None)
+            .await
+            .expect_err("an unchanged request cannot repair this conflict");
+        assert!(matches!(
+            err,
+            ApiError::Api { ref error_type, retryable: false, .. }
+                if error_type.as_deref() == Some("session_backend_conflict")
+        ));
+        assert_eq!(state.lock().await.len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn honors_retry_after_header_on_rate_limit() {
     let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
     let server = spawn_server(

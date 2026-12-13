@@ -288,7 +288,7 @@ pub enum AssistantEvent {
     Usage(TokenUsage),
     PromptCache(PromptCacheEvent),
     MessageStop,
-    /// A non-thinking block starts; any preceding thinking sequence is complete.
+    /// A non-thinking block starts and closes the preceding response block.
     ResponseBlockStart,
 }
 
@@ -2008,8 +2008,8 @@ where
                         thought_signature,
                     });
                 }
-                AssistantEvent::ResponseBlockStart
-                | AssistantEvent::Model(_)
+                AssistantEvent::ResponseBlockStart => flush_text_block(&mut text, &mut blocks),
+                AssistantEvent::Model(_)
                 | AssistantEvent::Usage(_)
                 | AssistantEvent::StatusNotice(_)
                 | AssistantEvent::PromptCache(_)
@@ -3629,7 +3629,8 @@ fn build_assistant_message(
 
     for event in events {
         match event {
-            AssistantEvent::ResponseBlockStart | AssistantEvent::StatusNotice(_) => {}
+            AssistantEvent::ResponseBlockStart => flush_text_block(&mut text, &mut blocks),
+            AssistantEvent::StatusNotice(_) => {}
             AssistantEvent::ThinkingStart => start_thinking_block(&mut text, &mut blocks),
             AssistantEvent::Model(model) => {
                 response_model = Some(model);

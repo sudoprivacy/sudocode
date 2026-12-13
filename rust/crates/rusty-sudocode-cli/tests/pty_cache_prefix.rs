@@ -133,10 +133,17 @@ impl Drop for Capture {
     }
 }
 
-fn read_request(socket: &TcpStream) -> Option<(String, Vec<u8>, Vec<String>, Option<String>)> {
+struct RawRequest {
+    request_line: String,
+    body: Vec<u8>,
+    beta: Vec<String>,
+    session_affinity: Option<String>,
+}
+
+fn read_request(socket: &TcpStream) -> Option<RawRequest> {
     let mut reader = BufReader::new(socket.try_clone().unwrap());
-    let mut first = String::new();
-    if reader.read_line(&mut first).unwrap_or(0) == 0 {
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
         return None;
     }
     let mut length = 0;
@@ -162,9 +169,14 @@ fn read_request(socket: &TcpStream) -> Option<(String, Vec<u8>, Vec<String>, Opt
             }
         }
     }
-    let mut bytes = vec![0; length];
-    reader.read_exact(&mut bytes).unwrap();
-    Some((first, bytes, beta, session_affinity))
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).unwrap();
+    Some(RawRequest {
+        request_line,
+        body,
+        beta,
+        session_affinity,
+    })
 }
 
 impl CaptureState {
@@ -173,11 +185,17 @@ impl CaptureState {
         socket
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let Some((first, bytes, beta, session_affinity)) = read_request(&socket) else {
+        let Some(RawRequest {
+            request_line,
+            body,
+            beta,
+            session_affinity,
+        }) = read_request(&socket)
+        else {
             return;
         };
-        if !first.starts_with("POST ") || first.contains("count_tokens") {
-            let body = if first.contains("count_tokens") {
+        if !request_line.starts_with("POST ") || request_line.contains("count_tokens") {
+            let body = if request_line.contains("count_tokens") {
                 "{\"input_tokens\":2000}"
             } else {
                 "{\"data\":[]}"
@@ -185,7 +203,7 @@ impl CaptureState {
             respond(&mut socket, "200 OK", "application/json", body);
             return;
         }
-        let request: Value = serde_json::from_slice(&bytes).unwrap();
+        let request: Value = serde_json::from_slice(&body).unwrap();
         let binding = beta
             .iter()
             .any(|header| header.contains("thinking-binding-controls-2026-08-01"));

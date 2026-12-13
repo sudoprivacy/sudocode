@@ -101,10 +101,12 @@ pub struct MessageRequest {
 /// object into the `user_id` string.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RequestMetadata {
-    /// Stable for one conversation — the routing key.
+    /// Stable for one model conversation.
     pub session_id: String,
     /// OAuth account UUID when authenticating that way; empty otherwise.
     pub account_uuid: Option<String>,
+    /// Parent conversation's affinity hint for a `SudoRouter` request.
+    pub affinity_session_id: Option<String>,
 }
 
 impl RequestMetadata {
@@ -119,7 +121,17 @@ impl RequestMetadata {
         Self {
             session_id: session_id.into(),
             account_uuid: None,
+            affinity_session_id: None,
         }
+    }
+
+    /// Keep provider-account affinity without sharing the model conversation.
+    #[must_use]
+    pub fn with_affinity_session(mut self, session_id: Option<&str>) -> Self {
+        self.affinity_session_id = session_id
+            .filter(|value| !value.is_empty() && *value != self.session_id)
+            .map(str::to_owned);
+        self
     }
 
     /// The single place the `user_id` string is built.
@@ -132,11 +144,21 @@ impl RequestMetadata {
     #[inline]
     #[must_use]
     pub fn user_id(&self) -> String {
+        self.user_id_for_session(&self.session_id)
+    }
+
+    pub(crate) fn affinity_user_id(&self) -> Option<String> {
+        self.affinity_session_id
+            .as_deref()
+            .map(|session| self.user_id_for_session(session))
+    }
+
+    fn user_id_for_session(&self, session: &str) -> String {
         // Serialised through serde so field order and escaping are fixed; a
         // hand-built string would be a second source of truth for the shape.
         serde_json::json!({
             "device_id": device_id(),
-            "session_id": self.session_id,
+            "session_id": session,
             "account_uuid": self.account_uuid.clone().unwrap_or_default(),
         })
         .to_string()

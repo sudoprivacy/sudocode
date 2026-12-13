@@ -73,7 +73,7 @@ fn parallel_agents_preserve_active_staging_and_publish_results() {
                     "model": "claude-sonnet",
                     "auth_mode": "api-key",
                     "run_in_background": false,
-                    "prompt": "PARITY_SCENARIO:subagent_workflow_child Read evidence.txt and return its actual contents.",
+                    "prompt": format!("PARITY_SCENARIO:subagent_workflow_child Read evidence.txt and return its actual contents. Child fixture {index}."),
                 },
             })
         })
@@ -120,8 +120,30 @@ fn parallel_agents_preserve_active_staging_and_publish_results() {
     }
     let mut starts = BTreeSet::new();
     let mut results = BTreeMap::new();
+    let mut parent_sessions = BTreeSet::new();
+    let mut child_sessions = BTreeMap::<usize, BTreeSet<String>>::new();
     for body in env.captured_message_bodies() {
         let request: Value = serde_json::from_str(&body).unwrap();
+        let messages = request["messages"].as_array().unwrap();
+        let first = messages
+            .iter()
+            .find(|message| message["role"] == "user")
+            .unwrap();
+        let content = first["content"].to_string();
+        let metadata: Value =
+            serde_json::from_str(request["metadata"]["user_id"].as_str().unwrap()).unwrap();
+        let session = metadata["session_id"].as_str().unwrap();
+        if content.contains("TOOL_BATCH:") {
+            parent_sessions.insert(session.to_owned());
+        } else if content.contains("PARITY_SCENARIO:subagent_workflow_child") {
+            let index = (0..batch.len())
+                .find(|index| content.contains(&format!("Child fixture {index}.")))
+                .expect("the mock request identifies the isolated child");
+            child_sessions
+                .entry(index)
+                .or_default()
+                .insert(session.to_owned());
+        }
         for block in wire_requests::request_tool_blocks(&request) {
             if block["type"] == "tool_use"
                 && tools::canonicalize_tool_name(block["name"].as_str().unwrap()) == "agent_spawn"
@@ -133,6 +155,12 @@ fn parallel_agents_preserve_active_staging_and_publish_results() {
             }
         }
     }
+    assert_eq!(parent_sessions.len(), 1, "the parent keeps the same ID");
+    assert_eq!(child_sessions.len(), 3, "all children sent requests");
+    assert!(child_sessions.values().all(|sessions| sessions.len() == 1));
+    let sessions: BTreeSet<_> = child_sessions.into_values().flatten().collect();
+    assert_eq!(sessions.len(), 3, "siblings have independent checkpoints");
+    assert!(sessions.is_disjoint(&parent_sessions));
     assert_eq!(
         starts.len(),
         3,

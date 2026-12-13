@@ -2460,7 +2460,7 @@ dependencies = [
 [[package]]
 name = "iocraft"
 version = "0.9.7"
-source = "git+https://github.com/sudoprivacy/iocraft.git?rev=9c53fca117e278db1bf5fe0bc56bf18a4457468e#9c53fca117e278db1bf5fe0bc56bf18a4457468e"
+source = "git+https://github.com/sudoprivacy/iocraft.git?rev=409f5014658a267a1f1234784299b167c9550536#409f5014658a267a1f1234784299b167c9550536"
 dependencies = [
  "async-io",
  "bitflags 2.13.1",
@@ -2477,7 +2477,7 @@ dependencies = [
 [[package]]
 name = "iocraft-macros"
 version = "0.2.8"
-source = "git+https://github.com/sudoprivacy/iocraft.git?rev=9c53fca117e278db1bf5fe0bc56bf18a4457468e#9c53fca117e278db1bf5fe0bc56bf18a4457468e"
+source = "git+https://github.com/sudoprivacy/iocraft.git?rev=409f5014658a267a1f1234784299b167c9550536#409f5014658a267a1f1234784299b167c9550536"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",

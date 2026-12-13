@@ -126,8 +126,28 @@ impl ProviderClient {
         request: ApiRequest,
         options: TextCompletionOptions,
         tools: Option<Vec<ToolDefinition>>,
-        session: SessionRequestFields,
+        mut session: SessionRequestFields,
     ) -> Result<TextCompletion, RuntimeError> {
+        // A summary replays a different history. On SudoRouter it needs its
+        // own checkpoint identity while retaining the caller's account affinity.
+        if matches!(self, Self::Anthropic(client) if client.supports_sudorouter_affinity()) {
+            if let Some(metadata) = session
+                .metadata
+                .as_mut()
+                .filter(|m| !m.session_id.is_empty())
+            {
+                let id = match runtime::compaction_scope::current_run_id() {
+                    Some(run_id) => {
+                        let name = format!("scode:compaction\0{}\0{run_id}", metadata.session_id);
+                        uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes())
+                    }
+                    None => uuid::Uuid::new_v4(),
+                };
+                let session_id =
+                    std::mem::replace(&mut metadata.session_id, format!("compaction-{id}"));
+                metadata.affinity_session_id.get_or_insert(session_id);
+            }
+        }
         let message_request =
             self.session_message_request(model, &request, options, tools, session);
         let response = self

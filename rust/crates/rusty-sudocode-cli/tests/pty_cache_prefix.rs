@@ -1,6 +1,8 @@
 //! Capture the actual HTTP payload after provider conversion while driving the
 //! real CLI through a PTY. No assertion treats mock usage as a real cache hit.
 mod common;
+#[path = "support/https_gateway.rs"]
+mod https_gateway;
 #[path = "support/request_evidence.rs"]
 mod request_evidence;
 
@@ -42,6 +44,7 @@ fn response_body_paths(directory: &std::path::Path) -> Vec<std::path::PathBuf> {
 struct CapturedRequest {
     body: Value,
     beta: Vec<String>,
+    session_affinity: Option<String>,
 }
 
 struct Capture {
@@ -130,7 +133,7 @@ impl Drop for Capture {
     }
 }
 
-fn read_request(socket: &TcpStream) -> Option<(String, Vec<u8>, Vec<String>)> {
+fn read_request(socket: &TcpStream) -> Option<(String, Vec<u8>, Vec<String>, Option<String>)> {
     let mut reader = BufReader::new(socket.try_clone().unwrap());
     let mut first = String::new();
     if reader.read_line(&mut first).unwrap_or(0) == 0 {
@@ -138,6 +141,7 @@ fn read_request(socket: &TcpStream) -> Option<(String, Vec<u8>, Vec<String>)> {
     }
     let mut length = 0;
     let mut beta = Vec::new();
+    let mut session_affinity = None;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).unwrap() == 0 {
@@ -153,11 +157,14 @@ fn read_request(socket: &TcpStream) -> Option<(String, Vec<u8>, Vec<String>)> {
             if key.eq_ignore_ascii_case("anthropic-beta") {
                 beta.push(value.trim().to_string());
             }
+            if key.eq_ignore_ascii_case("x-sudorouter-session-affinity") {
+                session_affinity = Some(value.trim().to_owned());
+            }
         }
     }
     let mut bytes = vec![0; length];
     reader.read_exact(&mut bytes).unwrap();
-    Some((first, bytes, beta))
+    Some((first, bytes, beta, session_affinity))
 }
 
 impl CaptureState {
@@ -166,7 +173,7 @@ impl CaptureState {
         socket
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let Some((first, bytes, beta)) = read_request(&socket) else {
+        let Some((first, bytes, beta, session_affinity)) = read_request(&socket) else {
             return;
         };
         if !first.starts_with("POST ") || first.contains("count_tokens") {
@@ -187,6 +194,7 @@ impl CaptureState {
             all.push(CapturedRequest {
                 body: request.clone(),
                 beta,
+                session_affinity,
             });
             all.len()
         };
@@ -2606,6 +2614,82 @@ fn turns_compaction_and_resume_preserve_the_wire_prefix() {
     assert!(!requests.last().unwrap()["system"]
         .to_string()
         .contains("PREFIX_CHANGED"));
+}
+
+#[test]
+fn sudorouter_compaction_has_its_own_checkpoint_identity() {
+    let env = TestEnv::new_mock("cache-prefix-compaction-checkpoint");
+    let capture = Capture::new();
+    let transcript = fixture(&env, &capture);
+    // The fixture terminates TLS after CONNECT and never resolves this hostname.
+    let host = "compaction-checkpoint-fixture.sudorouter.ai";
+    let gateway = https_gateway::HttpsGateway::start(&env, &capture.url, Some(host));
+    let config_path = env.config_home().join("sudocode.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    config["auth_modes"]["api-key"]["anthropic"]["baseUrl"] = format!("https://{host}").into();
+    std::fs::write(config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let proxy = format!("http://127.0.0.1:{}", gateway.port);
+    let transport = [
+        ("SSL_CERT_FILE", gateway.ca.to_str().unwrap()),
+        ("SSL_CERT_DIR", ""),
+        ("HTTPS_PROXY", proxy.as_str()),
+        ("https_proxy", proxy.as_str()),
+        ("NO_PROXY", ""),
+        ("no_proxy", ""),
+    ];
+    let mut cli = spawn_with_env(&env, &transcript, &transport);
+    turn(&mut cli, "Continue before the maintenance request.");
+    capture.retry_next.store(true, Ordering::Relaxed);
+    cli.send("/compact\r").unwrap();
+    cli.expect("Messages removed").unwrap();
+    common::expect_input_line_cleared(&cli, WAIT, "compaction finished");
+    turn(&mut cli, "Continue in the original conversation.");
+    exit(&mut cli);
+    let mut resumed = spawn_with_env(&env, &transcript, &transport);
+    turn(
+        &mut resumed,
+        "Continue after resuming the compacted conversation.",
+    );
+    exit(&mut resumed);
+
+    let requests = capture.requests.lock().unwrap();
+    let parent = requests.first().unwrap();
+    let parent_identity = parent.body["metadata"]["user_id"].as_str().unwrap();
+    let summaries: Vec<_> = requests
+        .iter()
+        .filter(|r| r.body.to_string().contains(COMPACT))
+        .collect();
+    assert_eq!(
+        summaries.len(),
+        2,
+        "the first summary request should retry once"
+    );
+    let summary = summaries[0];
+    let summary_identity = summary.body["metadata"]["user_id"].as_str().unwrap();
+    assert_ne!(
+        parent_identity, summary_identity,
+        "a summary must not replace the parent checkpoint"
+    );
+    assert_eq!(
+        summary.body, summaries[1].body,
+        "a retry keeps the maintenance identity"
+    );
+    for request in summaries {
+        assert_eq!(request.session_affinity.as_deref(), Some(parent_identity));
+    }
+    let mut original_prefix = summary.body.clone();
+    original_prefix["metadata"] = parent.body["metadata"].clone();
+    fixed_prefix(&parent.body, &original_prefix);
+    original_prefix["messages"]
+        .as_array_mut()
+        .unwrap()
+        .pop()
+        .unwrap();
+    history_prefix(&original_prefix, &parent.body);
+    for continuation in requests.iter().rev().take(2) {
+        assert_eq!(continuation.body["metadata"]["user_id"], parent_identity);
+        assert!(continuation.session_affinity.is_none());
+    }
 }
 
 #[test]

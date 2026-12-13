@@ -696,6 +696,21 @@ def policy_fixture_scope(paths, event_name, details):
         return True
 
 
+def managed_terminal_inputs(paths, policy):
+    """The authenticated daemon suite launches these PTYs and both terminal measurement drivers."""
+    cli = "rust/crates/rusty-sudocode-cli/tests/"
+    tests = {"pty_managed_native.rs", "pty_managed_native_live.rs", "acp_managed_child.rs",
+             "pty_hyperlinks.rs", "pty_render_performance.rs"}
+    if any(path.startswith(cli) and (path[len(cli):] in tests or path.startswith(cli + "common/"))
+           for path in paths):
+        return True
+    terminal = [path for path in paths if path.startswith("e2e/terminal-resize/")]
+    if any(path in {"e2e/terminal-resize/managed-benchmark.py", "e2e/terminal-resize/resource-scope-acceptance.cjs"}
+           for path in terminal):
+        return True
+    return bool(terminal and {"rendering", "browser"}.intersection(selected(policy, terminal)))
+
+
 def main():
     nextest_scope = {}
     scheduling_scope = {}
@@ -751,7 +766,8 @@ def main():
             # The native policy owns their scope and its metadata exclusions;
             # reuse that decision for the actual integrated queue tree.
             spec_paths = [path for path in relevant if path.startswith("spec/")]
-            policy = json.loads(git("show", f"{head}:{POLICY}")) if spec_paths else None
+            needs_policy = spec_paths or any(path.startswith("e2e/terminal-resize/") for path in paths)
+            policy = json.loads(git("show", f"{head}:{POLICY}")) if needs_policy else None
             native_specs = [path for path in spec_paths
                             if "native-workspace" in selected(policy, [path])]
             # Test modules remain part of all-feature linting even
@@ -783,7 +799,7 @@ def main():
                 daemon_paths.append(executor_path)
             # These helpers only prepare the separate fixed search driver.
             # They cannot change the CLI, its pinned daemon or A2A harness.
-            a2a = any(path not in {".github/scripts/vfs_search_cache.py", ".github/scripts/vfs_search_publication.py",
+            a2a = managed_terminal_inputs(paths, policy) or any(path not in {".github/scripts/vfs_search_cache.py", ".github/scripts/vfs_search_publication.py",
                                   ".github/workflows/ci-vfs-search-cache.yml"}
                       and not path.startswith(".github/actions/vfs-search-cache/")
                       for path in daemon_paths)

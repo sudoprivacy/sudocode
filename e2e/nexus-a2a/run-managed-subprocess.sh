@@ -167,25 +167,7 @@ if [ -n "${NEXUS_A2A_NATIVE_BENCHMARK_DIR:-}" ]; then
   export NEXUS_A2A_DAEMON_PID="$AUTHON_DAEMON_PID"
   RELEASE_BIN="$MANAGED_TARGET_DIR/release/scode"
   [ -x "$RELEASE_BIN" ] || RELEASE_BIN="$RELEASE_BIN.exe"
-  BENCHMARK_FAILED=0
-  for CONTROL in passive observed; do
-    OBSERVE=()
-    if [ "$CONTROL" = observed ]; then OBSERVE=(--observe-control); fi
-    # Retain each independent workload's result, including when another
-    # metric fails. Any failure still fails this entire acceptance command.
-    for PROFILE in core stress; do
-      if ! "$PYTHON" ../terminal-resize/benchmark.py --compare-hosting "${OBSERVE[@]}" \
-        --driver "$(driver_artifact benchmark_render_performance)" \
-        --base "$RELEASE_BIN" --candidate "$RELEASE_BIN" --profile "$PROFILE" \
-        --output "$NEXUS_A2A_NATIVE_BENCHMARK_DIR/$CONTROL/rendering-$PROFILE"; then
-        BENCHMARK_FAILED=1
-      fi
-    done
-    if ! "$PYTHON" ../terminal-resize/managed-benchmark.py "${OBSERVE[@]}" \
-      --driver "$(driver_artifact benchmark_hyperlinks)" --candidate "$RELEASE_BIN" \
-      --output "$NEXUS_A2A_NATIVE_BENCHMARK_DIR/$CONTROL/browser"; then
-      BENCHMARK_FAILED=1
-    fi
-  done
-  [ "$BENCHMARK_FAILED" -eq 0 ] || exit 1
+  "$PYTHON" ./managed-comparisons.py --render-driver "$(driver_artifact benchmark_render_performance)" \
+    --browser-driver "$(driver_artifact benchmark_hyperlinks)" --candidate "$RELEASE_BIN" \
+    --output "$NEXUS_A2A_NATIVE_BENCHMARK_DIR"
 fi

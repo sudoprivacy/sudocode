@@ -159,6 +159,11 @@ notifications. The browser journey also requires an actual question and its
 dismissal after the terminal answers. The frontend retains
 counts, not an accumulating output history; its own process is an observer,
 outside application accounting.
+Each profile first compares two direct launches. If this calibration is too
+noisy, the runner keeps its report next to the profile directory and allows up
+to two fresh calibrations. A measured direct/managed failure ends that profile
+on its first attempt. The remaining profiles still run.
+
 The shared terminal and browser observers retain their existing sampling,
 noise checks and budgets, including actual typing and mouse selection.
 Application resources include the CLI, descendants and the daemon's

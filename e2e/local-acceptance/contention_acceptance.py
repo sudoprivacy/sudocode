@@ -155,7 +155,8 @@ def matrix(directory, name):
     plan = {"unjudged_warmups": 0, "policy_sha256": hashlib.sha256(policy_path.read_bytes()).hexdigest(),
             "cases": ["short"], "total_samples": 2, "samples": {"short": 2}, "pairs": {"short": pairs}}
     outcomes = {"matrix-noisy-then-pass": ["noisy", "passed"], "matrix-failed": ["failed"],
-                "matrix-always-noisy": ["noisy", "noisy", "noisy"], "matrix-invalid": [None]}[name]
+                "matrix-always-noisy": ["noisy", "noisy", "noisy"], "matrix-after-candidate": ["noisy"],
+                "matrix-invalid": [None]}[name]
     calls = []
 
     def command(*args):
@@ -165,11 +166,12 @@ def matrix(directory, name):
         if status is None:
             raise RuntimeError("Local acceptance failed (23); no scenario report")
         output.mkdir(parents=True)
+        sampled = [dict(pair, stage="ab") for pair in pairs] if name == "matrix-after-candidate" else pairs
         (output / "report.json").write_text(json.dumps({
             "policy": json.loads(selected.read_text()), "policy_sha256": hashlib.sha256(selected.read_bytes()).hexdigest(),
             "status": status, "metrics": [], "calibration": [],
             "samples": [{**pair, "path": f"{pair['side']}.json", "data": {"metadata": {"observer": "fixture"}}}
-                        for pair in pairs] if status == "passed" else [],
+                        for pair in sampled] if status in {"passed", "noisy"} else [],
             "base_sha256": "base", "candidate_sha256": "candidate", "driver_sha256": "driver", "harness_sha256": "harness",
             "failures": [] if status == "passed" else [f"short/resize_ms: {status} fixture"]}))
         if status != "passed":
@@ -191,6 +193,8 @@ def matrix(directory, name):
         assert len(report["samples"]) == 2 and all(row["path"].startswith("short/") for row in report["samples"])
     elif name == "matrix-failed":
         assert failed and calls == ["failed"] and report["status"] == "failed" and not noisy, (calls, report)
+    elif name == "matrix-after-candidate":
+        assert failed and calls == ["noisy"] and not noisy, (calls, report)
     elif name == "matrix-always-noisy":
         assert failed and calls == ["noisy"] * 3 and report["status"] == "noisy", (calls, report)
         assert [row["path"] for row in noisy] == ["short.noisy-1", "short.noisy-2"]
@@ -211,7 +215,7 @@ def main():
         (gate if args.scenario.startswith("gate-") else matrix)(output, args.scenario)
         return
     output.mkdir(parents=True, exist_ok=False)
-    names = ["matrix-noisy-then-pass", "matrix-failed", "matrix-always-noisy", "matrix-invalid",
+    names = ["matrix-noisy-then-pass", "matrix-failed", "matrix-always-noisy", "matrix-after-candidate", "matrix-invalid",
              "gate-other-platform", "gate-unanswered"]
     # The host gate serves macOS only; its native process and load probes need POSIX.
     if os.name == "posix":

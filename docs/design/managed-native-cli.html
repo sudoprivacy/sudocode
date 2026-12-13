@@ -281,13 +281,14 @@ needs its own full validation.</p>
 <p>The resident launcher has since been removed. Its historical measurements
 do not qualify the current control thread, runtime and connection. An active
 ACP client still requires event encoding and delivery; the newer measurements
-below retain that cost. Development uses a private unified Nexus patch;
-production requires a published unified tag.</p>
+below retain that cost. The two-process prototype used a development patch.
+The <a href="../../rust/Cargo.toml">workspace manifest</a> selects the
+published Nexus dependency for the single-process implementation.</p>
 
-<h2>Current implementation status</h2>
+<h2>Implementation milestones</h2>
 <table>
-<tr><th>Layer</th><th>Implemented locally</th><th>Validation and remaining work</th></tr>
-<tr><td>Nexus host transport</td><td>Generic one-use local host offer and registered grant. Child bootstrap, terminal supervisor and synthetic OS exit receipts removed. Daemon-owned children retain real kill/wait.</td><td>Nexus PR #512 merged as 00c92ae13 after all 30 checks passed on its final head dde6bce7b. The v0.8.29-rc.11 release then passed all ten publication jobs; its macOS artifact matches the producer checkout and published checksums. The scode workspace pins that published tag. Complete companion performance qualification and signed acceptance remain pending.</td></tr>
+<tr><th>Layer</th><th>Implementation</th><th>Validation at the time</th></tr>
+<tr><td>Nexus host transport</td><td>Generic one-use local host offer and registered grant. Child bootstrap, terminal supervisor and synthetic OS exit receipts removed. Daemon-owned children retain real kill/wait.</td><td>Nexus PR #512 merged as 00c92ae13 after all 30 checks passed on its final head dde6bce7b. The v0.8.29-rc.11 release then passed all ten publication jobs; its macOS artifact matches the producer checkout and published checksums. That tag was the first published version used for native-host validation.</td></tr>
 <tr><td>scode entry and interaction</td><td>Normal startup and rendering in one process. One engine queue serves terminal and ACP, with request-ID answer arbitration, queued model changes and truthful joined teardown.</td><td>The integrated real-daemon run passed 20 cases: peer control, subprocess recovery, remote-host resources, private child bootstrap, three native lifecycle/retention cases and thirteen dual-input PTYs. Separate live-provider child workflows passed. Subsequent UI changes passed 40 actual native PTYs; canonical acceptance remains required.</td></tr>
 <tr><td>Peer receiver</td><td>Filtered ACP records stay within the original peer polling deadline. Real peer mail returns immediately; durable acknowledgement and lease semantics are unchanged.</td><td>Real authenticated daemon regression fails on the old implementation and passes with the correction. The same case is part of the managed-subprocess CI harness.</td></tr>
 <tr><td>Measurement fixtures</td><td>Direct and managed cases receive distinct, valid native/controller identities. The ACP observer drains through actual reader EOF after terminal exit.</td><td>Same-binary controls demonstrate the observer corrections. Cross-process prompt, session-ID and JSON payloads are published atomically so file existence cannot expose partial content. Real browser link, drag, input, resize and idle assertions pass in focused probes.</td></tr>

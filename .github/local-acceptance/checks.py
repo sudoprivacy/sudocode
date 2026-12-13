@@ -1514,7 +1514,7 @@ def native_guard_files():
         ".github/workflows/release.yml": "cab35f221abe2bee92c9f05830005b48dea27121b98baf7f86436f90769ac127",
         "e2e/local-acceptance/release_artifact_acceptance.py": "88aec2bbaaf500d3acdbbd5a6edd28d85ad55a689e66dd1b9646831199b9d4dc",
         "rust/crates/rusty-sudocode-cli/build.rs": "0a9aaa8ba5a8a72c802b8df16f9b8a017f2ff5641167078983517794221f916b",
-        ".github/scripts/ci_input_scope.py": "c4bd592809b27ab79b7888441a2edc7b9012cb2ee8c482b99d2b33ab8ef7a66c",
+        ".github/scripts/ci_input_scope.py": "153314de94fbcd404b26401a21427514108c44fa675b0e3c861d86f0ebd35ba2",
         ".github/workflows/rust-ci.yml": "906c9396c4b3a746ac4c2232577d83e048e250baf47fca9dffee043f42655443",
         "e2e/terminal-resize/setup_windows.py": "f10420a57c46d3c673c8120316a5a5dc4cc1a234cbbac94c96831fb85ee4bf4e",
         ".github/actions/vfs-search-cache/functional.toml": "b18466ab7343e44325977e3eb4cf49e8abb744a758aadd9bd1c91519ad871f42",
@@ -1541,7 +1541,7 @@ def native_guard_files():
         "e2e/local-acceptance/cohost_acceptance.py": "39cd3a272fdcc7aab3d1434911238924edd208fd247db80ae7cb90e6abb80dc0",
         "e2e/local-acceptance/contract_reads_acceptance.py": "0334d86aff40b82a03fc7dd1c668b2f15ab5606e252096819a05d72059c8ebf1",
         "e2e/local-acceptance/deferred_push_acceptance.py": "336686a3ebec10e1dce88c10090dc0192e1d31326e60a072ab7a84dd97975f06",
-        "e2e/local-acceptance/dependency_scope_acceptance.py": "132da73e0a1d37ca4b442f86a8c3efa2ce4f32c841752573f336ed6c629725a9",
+        "e2e/local-acceptance/dependency_scope_acceptance.py": "6a0a89918b704116c507facb1f03b7a77b476b01df379e7927f7d77e033cb7eb",
         "e2e/local-acceptance/docker_health_acceptance.py": "2d03be855f74aeeabe04db9fd2aceccaf2b68936eb6e7d5c2e212e100397e99a",
         "e2e/local-acceptance/examples_acceptance.py": "0c681b8cde0f60c773cfb0eee82f6b0262dd3f7f79d437591cca0daaaae7f581",
         "e2e/local-acceptance/fixture_environment.py": "8b6985281d33187318caa091aea0947f8f6b45ac1c66de65f85f7893a8a444a1",
@@ -1554,7 +1554,7 @@ def native_guard_files():
         "e2e/local-acceptance/parallel_acceptance.py": "bac9a257cb0daac0bfe91920dd8f23552bfc98567ded9aa2fd6e340de704fd9a",
         "e2e/local-acceptance/policy_guard_acceptance.py": "242045ab62ef54ce11c1d5424e824ddfe94460569133e7c651795aa2e5427b29",
         "e2e/local-acceptance/power_acceptance.py": "47344bcd5a9d4910d091355629f19f3f8263ec40aa806740fba26354b7d1b945",
-        "e2e/local-acceptance/contention_acceptance.py": "210781a636baa4252b156e13bdd18426f74561f8ee5577745a7c9a82c5a002fe",
+        "e2e/local-acceptance/contention_acceptance.py": "6ee4d9510ce683ac7fc3299c1a68b0a8d5f931ff9f46b2ea26473f5d4945bdd1",
         "e2e/local-acceptance/profile_compat_acceptance.py": "97bbd63bcd0739daa689def0b48f41fb1aba466d40df109b45636df90b839408",
         "e2e/local-acceptance/publication_acceptance.py": "90fc1d40c278561b73d02dde102fa661ff093e355b44e7f6afb29b796d8fbb3c",
         "e2e/local-acceptance/release_acceptance.py": "be2826c6e67261e77ccaf7465f9f0e0930de19c84bd069d7ee001f9e7c798d38",
@@ -1605,7 +1605,7 @@ def stage_profile_executor(root, policy_ref, name, policy_root):
     selection = {key: policy[key] for key in ["version", "repository", "checks"]}
     data = json.dumps(selection, sort_keys=True, separators=(",", ":")).encode()
     actual_scope = hashlib.sha256(data).hexdigest()
-    if actual_scope != "c6c1d5e3a6bd79558005d11d9a6c1f16842021c221963f3c03ef513ad6d002ec":
+    if actual_scope != "8679ddfbda5cb62ae550019d13071d3e91aa7ef155583c23c522031ec46c7e18":
         raise RuntimeError(f"Native grouping scope policy changed: SHA256 {actual_scope}. "
                            "Update the selection digest in .github/local-acceptance/checks.py stage_profile_executor, "
                            "then rerun contract-update through the installed hook. No grouping guard has started.")
@@ -2292,6 +2292,36 @@ def rendering_profile():
     return profile
 
 
+def run_calibrated(directory, case, measure, record):
+    """Repeat only a failed direct-versus-direct calibration, retaining every attempt."""
+    if directory.exists() and (not directory.is_dir() or any(directory.iterdir())):
+        raise FileExistsError(f"Choose an empty measurement directory: {directory}")
+    attempts = 3
+    for attempt in range(1, attempts + 1):
+        gate = timing_gate_wait(case, attempt)
+        if gate is not None:
+            record("timing_gates", gate)
+        try:
+            measure()
+            return
+        except Exception:
+            # A missing or malformed receipt cannot qualify for a retry.
+            try:
+                report = json.loads((directory / "report.json").read_text(encoding="utf-8"))
+                calibration_only = (report["status"] == "noisy" and bool(report["samples"])
+                                    and all(row["stage"] == "aa" for row in report["samples"]))
+            except (OSError, ValueError, KeyError, TypeError):
+                calibration_only = False
+            if not calibration_only or attempt == attempts:
+                raise
+            aside = directory.with_name(f"{directory.name}.noisy-{attempt}")
+            directory.rename(aside)
+            record("noisy_attempts", {"case": case, "attempt": attempt, "path": aside.name,
+                                      "failures": report.get("failures", [])})
+            print(f"Calibration for {case} was noisy. Retained {aside}. "
+                  f"Starting attempt {attempt + 1} of {attempts}.", flush=True)
+
+
 def rendering_cases(terminal, arguments, output, command, plan):
     """Finish and judge each complete scenario before admitting the next one."""
     policy_path = terminal / "performance-policy.json"
@@ -2330,6 +2360,10 @@ def rendering_cases(terminal, arguments, output, command, plan):
     def save():
         (output / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
+    def record_attempt(key, observation):
+        report.setdefault(key, []).append(observation)
+        save()
+
     for case in cases:
         # Partition the declared scenarios without changing their workloads,
         # paired round policy, interaction samples or budgets.
@@ -2343,41 +2377,14 @@ def rendering_cases(terminal, arguments, output, command, plan):
               f"Paired rounds: {policy.get('case_rounds', {}).get(case, policy['rounds'])}; no unjudged warm-ups. "
               f"Complete paired result: {output / case / 'report.json'}. "
               "A failed scenario stops this matrix and releases the benchmark lease.", flush=True)
-        # A noisy result comes from the base-versus-base calibration alone, so
-        # it says nothing about the candidate: measure again once the host is
-        # quiet, keeping each noisy attempt. Failed and invalid results still
-        # stop at once.
-        attempts = 3
-        for attempt in range(1, attempts + 1):
-            gate = timing_gate_wait(case, attempt)
-            if gate is not None:
-                report.setdefault("timing_gates", []).append(gate)
-                save()
-            succeeded, failure = False, None
-            try:
-                command(*arguments, "--output", str(output / case), "--policy", str(selected_path),
-                        "--profile", profile)
-                succeeded = True
-            except Exception as error:
-                failure = error
-            try:
-                noisy = json.loads((output / case / "report.json").read_text(encoding="utf-8"))["status"] == "noisy"
-            except (OSError, ValueError, KeyError, TypeError):
-                noisy = False
-            if succeeded or not noisy or attempt == attempts:
-                break
-            aside = output / f"{case}.noisy-{attempt}"
-            (output / case).rename(aside)
-            report.setdefault("noisy_attempts", []).append({
-                "case": case, "attempt": attempt, "path": aside.name,
-                "failures": json.loads((aside / "report.json").read_text(encoding="utf-8")).get("failures", [])})
-            save()
-            print(f"Rendering scenario {case}, attempt {attempt}, was noisy: its base-versus-base calibration "
-                  f"varied too much to judge the candidate. Measuring again ({attempt + 1}/{attempts}); "
-                  f"the noisy attempt is kept in {aside}.", flush=True)
+        def measure():
+            command(*arguments, "--output", str(output / case), "--policy", str(selected_path),
+                    "--profile", profile)
+
+        succeeded = False
         try:
-            if failure is not None:
-                raise failure
+            run_calibrated(output / case, case, measure, record_attempt)
+            succeeded = True
         finally:
             child_path = output / case / "report.json"
             try:

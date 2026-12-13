@@ -2104,16 +2104,16 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
 
     // Output and controls wake the UI immediately. The timer drives animation and deadlines.
     hooks.use_future(async move {
-        let mut todo_hide_deadline: Option<Instant> = None;
-        let mut stderr_text = Utf8Stream::default();
-        let mut history = initial_history;
-        let mut task_clock_tick = Instant::now();
-        let mut background_tick = Instant::now();
         enum Wake {
             Output(OutputMsg),
             Control(UiCommand),
             Tick,
         }
+        let mut todo_hide_deadline: Option<Instant> = None;
+        let mut stderr_text = Utf8Stream::default();
+        let mut history = initial_history;
+        let mut task_clock_tick = Instant::now();
+        let mut background_tick = Instant::now();
         let ticks = smol::stream::unfold((), |()| async {
             smol::Timer::after(Duration::from_millis(80)).await;
             Some((Wake::Tick, ()))

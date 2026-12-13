@@ -161,7 +161,11 @@ fn question_journey(late: bool) {
         );
         if round == 4 {
             expect_question(&env, &terminal, header);
-            terminal.send("12\r").unwrap();
+            terminal.send("12").unwrap();
+            expect_question(&env, &terminal, "[Submit] (2 chosen)");
+            terminal.send("\x1b[B\x1b[B").unwrap();
+            expect_question(&env, &terminal, "> [Submit] (2 chosen)");
+            terminal.send("\r").unwrap();
         } else if matches!(round, 1 | 2) {
             // The late answer from round 0 and malformed round-2 payload must
             // leave this actual terminal question available to its human.

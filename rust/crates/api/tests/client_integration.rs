@@ -520,6 +520,11 @@ async fn retries_retryable_failures_before_succeeding() {
                 "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"slow down\"}}",
             ),
             http_response(
+                "409 Conflict",
+                "application/json",
+                "{\"type\":\"error\",\"error\":{\"type\":\"conversation_in_progress\",\"message\":\"This conversation already has a turn in progress\"}}",
+            ),
+            http_response(
                 "200 OK",
                 "application/json",
                 "{\"id\":\"msg_retry\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Recovered\"}],\"model\":\"claude-3-7-sonnet-latest\",\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}",
@@ -538,7 +543,7 @@ async fn retries_retryable_failures_before_succeeding() {
         .expect("retry should eventually succeed");
 
     assert_eq!(response.total_tokens(), 5);
-    assert_eq!(state.lock().await.len(), 2);
+    assert_eq!(state.lock().await.len(), 3);
 }
 
 #[tokio::test]

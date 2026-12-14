@@ -12,6 +12,9 @@ mod common;
 #[cfg(unix)]
 #[path = "support/freeze.rs"]
 mod freeze;
+#[path = "support/status_command.rs"]
+mod status_command;
+
 use common::node_home;
 
 use std::net::{TcpListener, TcpStream};
@@ -333,16 +336,7 @@ fn read_receiver_status(session: &mut pty_expect::PtySession) -> String {
     // runs to ~440 characters each: at 24x80 that scrolled the first two lines
     // off and the wait below could never succeed.
     session.resize(60, 80).unwrap();
-    session
-        .send("/status")
-        .expect("type receiver status command");
-    common::expect_screen_settled(
-        session,
-        |screen| common::input_line_of(screen) == "/status",
-        Duration::from_secs(30),
-        "receiver status command reached the input",
-    );
-    session.send("\r").expect("inspect receiver status");
+    status_command::run(session, Duration::from_secs(30));
     let screen = common::expect_screen_settled(
         session,
         |screen| {

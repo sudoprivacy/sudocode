@@ -4303,33 +4303,32 @@ async fn acp_subagent_events_nested() {
     dump_subagent_events("nested", &notifs);
 
     let requests = server.captured_requests().await;
-    let parent = requests
-        .iter()
-        .find(|request| request.scenario == "subagent_events_nested")
-        .expect("the parent calls the provider");
-    let parent_body: Value = serde_json::from_str(&parent.raw_body).unwrap();
-    let routing_key = parent_body["metadata"]["user_id"]
-        .as_str()
-        .filter(|key| !key.is_empty())
-        .expect("the parent carries a routing identity");
+    let mut conversation_ids = std::collections::BTreeSet::new();
     for scenario in [
         "subagent_events_nested",
         "subagent_nest_child",
         "subagent_tool_child",
     ] {
-        let turns: Vec<_> = requests
+        let ids: std::collections::BTreeSet<_> = requests
             .iter()
             .filter(|request| request.scenario == scenario)
+            .map(|request| {
+                let body: Value = serde_json::from_str(&request.raw_body).unwrap();
+                let metadata: Value =
+                    serde_json::from_str(body["metadata"]["user_id"].as_str().unwrap()).unwrap();
+                metadata["session_id"].as_str().unwrap().to_owned()
+            })
             .collect();
-        assert!(!turns.is_empty(), "{scenario} must call the provider");
-        for turn in turns {
-            let body: Value = serde_json::from_str(&turn.raw_body).unwrap();
-            assert_eq!(
-                body["metadata"]["user_id"].as_str(),
-                Some(routing_key),
-                "{scenario} must retain the parent's routing identity",
-            );
-        }
+        assert_eq!(
+            ids.len(),
+            1,
+            "{scenario} must use one stable conversation ID"
+        );
+        let id = ids.into_iter().next().unwrap();
+        assert!(
+            conversation_ids.insert(id),
+            "{scenario} must use its own ID"
+        );
     }
 
     let traces = assert_subagent_invariants(&notifs);

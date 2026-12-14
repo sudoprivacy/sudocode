@@ -98,6 +98,21 @@ pub fn is_active() -> bool {
     ACTIVE_SCOPE.try_with(|_| ()).is_ok()
 }
 
+/// The run ID also identifies its temporary model conversation across retries.
+#[must_use]
+pub fn current_run_id() -> Option<String> {
+    ACTIVE_SCOPE
+        .try_with(|scope| {
+            scope
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .run_id
+                .clone()
+        })
+        .ok()
+}
+
 /// Reserve immediately before a model HTTP send, after local preflight. A
 /// failed reservation does not count as a request attempt.
 pub fn reserve_request_attempt() -> Result<Option<u32>, CompactionBudgetExceeded> {

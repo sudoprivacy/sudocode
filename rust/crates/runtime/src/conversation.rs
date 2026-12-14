@@ -362,9 +362,8 @@ pub trait ApiClient: Send {
         false
     }
 
-    /// The routing key this client sends as `metadata.user_id`. Subagents
-    /// inherit it so a conversation and the agents it spawns stay pinned to
-    /// one upstream account, which is what keeps the prompt cache warm.
+    /// The routing affinity a subagent may inherit from this client. An agent
+    /// still identifies its own model conversation in its request metadata.
     fn routing_session_id(&self) -> Option<&str> {
         None
     }

@@ -6124,6 +6124,7 @@ fn run_agent_summarizer(job: &AgentJob, final_text: &str) -> Result<String, Stri
         .clone()
         .ok_or_else(|| "subagent has no resolved model".to_string())?;
     let empty_tools: BTreeSet<String> = BTreeSet::new();
+    let session = Session::new();
     let api_client = ProviderRuntimeClient::new_with_config(
         model,
         empty_tools.clone(),
@@ -6135,7 +6136,11 @@ fn run_agent_summarizer(job: &AgentJob, final_text: &str) -> Result<String, Stri
             require_mount: job.execution.require_model_mount,
         },
     )?
-    .with_parent_execution(job.execution.clone());
+    .with_parent_execution(
+        job.execution
+            .clone()
+            .with_conversation_session(&session.session_id),
+    );
     let permission_policy = agent_permission_policy(job.permission_mode);
     let tool_executor = SubagentToolExecutor::new(empty_tools);
     let mut system_prompt = SystemPrompt::default();
@@ -6147,7 +6152,7 @@ fn run_agent_summarizer(job: &AgentJob, final_text: &str) -> Result<String, Stri
          chain-of-thought. Reply with ONLY the summary, no preamble.",
     ));
     let mut summarizer = ConversationRuntime::new(
-        Session::new(),
+        session,
         api_client,
         tool_executor,
         permission_policy,
@@ -6285,6 +6290,11 @@ fn build_agent_runtime(
         .clone()
         .ok_or_else(|| "subagent has no resolved model".to_string())?;
     let allowed_tools = job.allowed_tools.clone();
+    // Persist the child's own transcript using the parent's filesystem; it
+    // may live in a store that has no path on the host filesystem.
+    let session = Session::new()
+        .with_messages(job.inherited_messages.clone())
+        .with_fs_backend(Arc::clone(&job.fs));
     // Use the config captured at spawn time instead of re-loading from disk.
     // This ensures the subagent thread inherits the parent's auth tokens and
     // provider configuration, preventing 401 Unauthorized errors when the CWD
@@ -6300,7 +6310,11 @@ fn build_agent_runtime(
             require_mount: job.execution.require_model_mount,
         },
     )?
-    .with_parent_execution(job.execution.clone());
+    .with_parent_execution(
+        job.execution
+            .clone()
+            .with_conversation_session(&session.session_id),
+    );
     let permission_policy = agent_permission_policy(job.permission_mode);
     // ConversationRuntime authorizes every child call against the inherited
     // policy before dispatch, including the parent's one-call approval. A
@@ -6308,12 +6322,7 @@ fn build_agent_runtime(
     // commands even after the parent explicitly allowed them.
     let tool_executor = SubagentToolExecutor::new(allowed_tools).with_fs(Arc::clone(&job.fs));
     Ok(ConversationRuntime::new(
-        // The parent's filesystem, so the transcript `persist_agent_session`
-        // writes lands in the store it was told about rather than on the host at
-        // a path only the VFS can hold.
-        Session::new()
-            .with_messages(job.inherited_messages.clone())
-            .with_fs_backend(Arc::clone(&job.fs)),
+        session,
         api_client,
         tool_executor,
         permission_policy,
@@ -7352,11 +7361,10 @@ pub(crate) struct ParentExecution {
     reasoning_effort: Option<String>,
     /// Extended thinking. True only for a fork child; see [`Self::for_child`].
     thinking_enabled: bool,
-    /// The parent's `metadata.user_id` routing key. A pooling upstream uses it
-    /// to pin a conversation to one account, and Anthropic's prompt cache is
-    /// per-account — so a subagent that invents its own key lands on a
-    /// different account and starts from a cold cache.
+    /// Account affinity inherited from the spawning conversation.
     routing_session_id: Option<String>,
+    /// This runtime's model conversation, independent of its parent's affinity.
+    conversation_session_id: Option<String>,
 }
 
 impl ParentExecution {
@@ -7367,6 +7375,7 @@ impl ParentExecution {
             reasoning_effort: ctx.and_then(|c| c.parent_reasoning_effort.clone()),
             thinking_enabled: ctx.is_some_and(|c| c.parent_thinking_enabled),
             routing_session_id: ctx.and_then(|c| c.parent_routing_session_id.clone()),
+            conversation_session_id: None,
             require_model_mount: ctx.is_some_and(|c| c.parent_requires_model_mount),
         }
     }
@@ -7379,7 +7388,7 @@ impl ParentExecution {
     /// thinking: useExactTools ? parent.thinkingConfig : { type: 'disabled' }
     /// ```
     ///
-    /// Effort and the routing key are inherited by every subagent. Thinking is
+    /// Effort and account affinity are inherited by every subagent. Thinking is
     /// not: CC turns it off for ordinary subagents "to control output token
     /// costs", and inherits it for forks "to match the parent's API request
     /// prefix for prompt cache hits". `inherited_messages` is populated only by
@@ -7390,13 +7399,18 @@ impl ParentExecution {
         self
     }
 
-    /// The identity a child's requests carry, built from the same constructor
-    /// the main loop uses so both keys are byte-identical for one conversation.
+    fn with_conversation_session(mut self, session_id: &str) -> Self {
+        self.conversation_session_id = Some(session_id.to_owned());
+        self
+    }
+
+    /// A child can share its parent's account preference while keeping its own
+    /// conversation checkpoint.
     #[inline]
     fn request_metadata(&self) -> Option<api::RequestMetadata> {
-        self.routing_session_id
-            .as_deref()
-            .map(api::RequestMetadata::for_session)
+        let affinity = self.routing_session_id.as_deref();
+        let conversation = self.conversation_session_id.as_deref()?;
+        Some(api::RequestMetadata::for_session(conversation).with_affinity_session(affinity))
     }
 }
 
@@ -7539,19 +7553,13 @@ impl ApiClient for ProviderRuntimeClient {
         self.chain.first().map(|entry| entry.model.as_str())
     }
 
-    /// The routing key this sub-agent's own requests carry, so anything it
-    /// spawns keeps it.
-    ///
-    /// Left to the trait default this returned `None`, which is not merely a
-    /// missing convenience: `ConversationRuntime` reads it to fill
-    /// `parent_routing_session_id` on every tool dispatch, so a sub-agent that
-    /// spawned a further agent handed the child nothing, and the grandchild's
-    /// requests went out with no `metadata.user_id` at all. A pooled upstream
-    /// then has no stable session key for them and re-picks an account per
-    /// turn — the grandchild pays a full prefix rebuild each time, on a family
-    /// of requests whose whole point is that they share the parent's prefix.
+    /// Pass the root account preference to nested agents. With no inherited
+    /// preference, this conversation provides the affinity for its children.
     fn routing_session_id(&self) -> Option<&str> {
-        self.execution.routing_session_id.as_deref()
+        self.execution
+            .routing_session_id
+            .as_deref()
+            .or(self.execution.conversation_session_id.as_deref())
     }
 
     /// The runtime's default cannot see the tool definitions attached to
@@ -9542,6 +9550,7 @@ mod tests {
                 reasoning_effort: Some("high".to_string()),
                 thinking_enabled: parent_thinking,
                 routing_session_id: Some("sess-1".to_string()),
+                conversation_session_id: None,
                 require_model_mount: true,
             }
             .for_child(is_fork)
@@ -9568,6 +9577,7 @@ mod tests {
             reasoning_effort: Some("high".to_string()),
             thinking_enabled: true,
             routing_session_id: Some("sess-1".to_string()),
+            conversation_session_id: None,
             require_model_mount: true,
         }
         .for_child(false);
@@ -9585,6 +9595,7 @@ mod tests {
             reasoning_effort: Some("high".to_string()),
             thinking_enabled: true,
             routing_session_id: Some("sess-1".to_string()),
+            conversation_session_id: None,
             require_model_mount: true,
         };
         let client = super::ProviderRuntimeClient {
@@ -9600,14 +9611,8 @@ mod tests {
         assert_eq!(cleared.execution, super::ParentExecution::default());
     }
 
-    /// A subagent must route on the SAME key as the turn that spawned it.
-    ///
-    /// An upstream that pools Anthropic accounts pins a conversation to one
-    /// of them by `metadata.user_id`, and the prompt cache is per-account. A
-    /// child that routes anywhere else pays full price for its own prefix —
-    /// and this is invisible locally, because the request still succeeds.
     #[test]
-    fn a_subagent_routes_on_the_parents_key() {
+    fn each_subagent_has_its_own_conversation_with_parent_affinity() {
         let parent = runtime::ToolDispatchContext {
             parent_reasoning_effort: Some("high".to_string()),
             parent_thinking_enabled: true,
@@ -9615,33 +9620,30 @@ mod tests {
             ..Default::default()
         };
 
-        // Fork or ordinary subagent: thinking differs between them, the
-        // routing key never does.
-        for is_fork in [false, true] {
-            let child = super::ParentExecution::from_dispatch(Some(&parent)).for_child(is_fork);
+        for (id, is_fork) in [("ordinary-child", false), ("fork-child", true)] {
+            let child = super::ParentExecution::from_dispatch(Some(&parent))
+                .for_child(is_fork)
+                .with_conversation_session(id);
             let metadata = child
                 .request_metadata()
-                .expect("a child of a routed parent must carry the key");
-            assert_eq!(
-                metadata.user_id(),
-                api::RequestMetadata::for_session("session-abc").user_id(),
-                "child and parent must produce a byte-identical routing key",
-            );
+                .expect("a child runtime must carry its conversation ID");
+            assert_eq!(metadata.session_id, id);
+            assert_eq!(metadata.affinity_session_id.as_deref(), Some("session-abc"));
             assert_eq!(child.reasoning_effort.as_deref(), Some("high"));
         }
     }
 
-    /// With no parent key, send none. A fabricated id would be worse than
-    /// silence: it routes the request to an account that has never seen this
-    /// conversation, guaranteeing a cold prefix.
     #[test]
-    fn a_subagent_without_a_parent_key_sends_no_metadata() {
+    fn a_subagent_without_a_parent_key_uses_its_own_conversation_id() {
         assert!(super::ParentExecution::default()
             .request_metadata()
             .is_none());
-        assert!(super::ParentExecution::from_dispatch(None)
+        let metadata = super::ParentExecution::from_dispatch(None)
+            .with_conversation_session("standalone-child")
             .request_metadata()
-            .is_none());
+            .unwrap();
+        assert_eq!(metadata.session_id, "standalone-child");
+        assert!(metadata.affinity_session_id.is_none());
     }
 
     /// A subagent's requests must carry cache hints, exactly like the main

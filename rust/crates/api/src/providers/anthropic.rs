@@ -24,7 +24,8 @@ use super::{anthropic_missing_credentials, Provider, ProviderFuture};
 use crate::sse::SseParser;
 use crate::stream_diagnostics::StreamProgress;
 use crate::types::{
-    MessageDeltaEvent, MessageRequest, MessageResponse, MessageStopEvent, StreamEvent, Usage,
+    MessageDeltaEvent, MessageRequest, MessageResponse, MessageStopEvent, RequestMetadata,
+    StreamEvent, Usage,
 };
 
 mod cache_diagnostics;
@@ -382,6 +383,11 @@ impl AnthropicClient {
         &self.base_url
     }
 
+    pub(crate) fn supports_sudorouter_affinity(&self) -> bool {
+        reqwest::Url::parse(self.base_url())
+            .is_ok_and(|url| url.scheme() == "https" && is_sudorouter(&url))
+    }
+
     #[must_use]
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         // OAuth subscription tokens must always use the direct Anthropic API.
@@ -691,7 +697,7 @@ impl AnthropicClient {
         let mut body = self.request_profile.render_json_body(request)?;
         strip_unsupported_beta_body_fields(&mut body, request);
         apply_cache_hints(&mut body, request, self.cache_ttl.one_hour());
-        apply_request_metadata(&mut body, request);
+        let uses_session_metadata = apply_request_metadata(&mut body, request);
         self.prepend_oauth_system_prefix(&mut body);
         let diagnose_cache = cache_diagnostics_enabled();
         if diagnose_cache {
@@ -715,15 +721,7 @@ impl AnthropicClient {
             headers.push(("authorization".to_string(), format!("Bearer {token}")));
         }
         headers.extend(self.request_profile.header_pairs());
-        if request.stream
-            && request.messages.len() > 1
-            && reqwest::Url::parse(&url).is_ok_and(|url| {
-                url.host_str()
-                    .is_some_and(|host| host == "sudorouter.ai" || host.ends_with(".sudorouter.ai"))
-            })
-        {
-            headers.push(("x-sudoapi-history-progress".into(), "stream".into()));
-        }
+        add_sudorouter_headers(&mut headers, &url, request, uses_session_metadata);
         if diagnose_cache {
             // Merge into the existing opt-in list rather than adding a second
             // `anthropic-beta` header, which some proxies forward as only one.
@@ -1875,30 +1873,57 @@ fn write_request_dump(
     Some(path)
 }
 
-/// Attach `metadata.user_id` when the request carries identity.
-///
-/// Separate from `apply_cache_hints` because it is not a caching *hint* — it
-/// is what lets a pooling upstream route every turn of one conversation to the
-/// same account, which is the precondition for the hints to hit at all.
-fn apply_request_metadata(body: &mut Value, request: &MessageRequest) {
-    let Some(metadata) = &request.metadata else {
+fn add_sudorouter_headers(
+    headers: &mut Vec<(String, String)>,
+    url: &str,
+    request: &MessageRequest,
+    uses_session_metadata: bool,
+) {
+    let Ok(url) = reqwest::Url::parse(url) else {
         return;
     };
-    if metadata.session_id.is_empty() {
+    if !is_sudorouter(&url) {
         return;
     }
+    if request.stream && request.messages.len() > 1 {
+        headers.push(("x-sudoapi-history-progress".into(), "stream".into()));
+    }
+    if let Some(affinity) = request
+        .metadata
+        .as_ref()
+        .filter(|_| uses_session_metadata && url.scheme() == "https")
+        .and_then(RequestMetadata::affinity_user_id)
+    {
+        headers.push(("x-sudorouter-session-affinity".into(), affinity));
+    }
+}
+
+fn is_sudorouter(url: &reqwest::Url) -> bool {
+    url.host_str()
+        .is_some_and(|host| host == "sudorouter.ai" || host.ends_with(".sudorouter.ai"))
+}
+
+/// Attach the model conversation ID if the caller did not provide metadata.
+fn apply_request_metadata(body: &mut Value, request: &MessageRequest) -> bool {
+    let Some(metadata) = &request.metadata else {
+        return false;
+    };
+    if metadata.session_id.is_empty() {
+        return false;
+    }
     let Some(object) = body.as_object_mut() else {
-        return;
+        return false;
     };
     // Never clobber a metadata object the caller built deliberately — a
     // per-model `extraBody.metadata` in sudocode.json lands here first.
     if object.contains_key("metadata") {
-        return;
+        return false;
     }
     object.insert(
         "metadata".to_string(),
         serde_json::json!({ "user_id": metadata.user_id() }),
     );
+    true
 }
 
 /// Translate provider-agnostic [`CacheHints`] into Anthropic-specific
@@ -3031,13 +3056,8 @@ mod tests {
         assert_eq!(last_block["cache_control"]["type"], "ephemeral");
     }
 
-    /// The routing key has to reach the wire, not just the request struct.
-    /// `metadata` is `#[serde(skip)]`, so if this injection is ever dropped
-    /// the body simply has no `metadata` key and nothing fails — which is
-    /// precisely how we shipped without one and lost half the cache reuse
-    /// on any upstream that pools accounts.
     #[test]
-    fn request_metadata_reaches_the_wire_body() {
+    fn conversation_identity_and_account_affinity_use_separate_wire_fields() {
         use crate::types::{InputMessage, RequestMetadata};
         use telemetry::AnthropicRequestProfile;
 
@@ -3046,7 +3066,9 @@ mod tests {
             max_tokens: 1024,
             messages: vec![InputMessage::user_text("hello")],
             stream: true,
-            metadata: Some(RequestMetadata::for_session("session-abc")),
+            metadata: Some(
+                RequestMetadata::for_session("session-abc").with_affinity_session(Some("parent")),
+            ),
             ..Default::default()
         };
 
@@ -3055,7 +3077,8 @@ mod tests {
             .expect("render body");
         assert!(body.get("metadata").is_none(), "serde must skip the field");
 
-        super::apply_request_metadata(&mut body, &request);
+        let injected = super::apply_request_metadata(&mut body, &request);
+        assert!(injected);
 
         let user_id = body["metadata"]["user_id"]
             .as_str()
@@ -3064,6 +3087,30 @@ mod tests {
             serde_json::from_str(user_id).expect("user_id carries a JSON object, like CC");
         assert_eq!(decoded["session_id"], "session-abc");
         assert_eq!(decoded["account_uuid"], "");
+
+        let mut headers = Vec::new();
+        super::add_sudorouter_headers(
+            &mut headers,
+            "https://api.sudorouter.ai/v1/messages",
+            &request,
+            injected,
+        );
+        assert_eq!(
+            headers,
+            vec![(
+                "x-sudorouter-session-affinity".to_owned(),
+                RequestMetadata::for_session("parent").user_id(),
+            )]
+        );
+
+        for url in [
+            "https://api.anthropic.com/v1/messages",
+            "http://api.sudorouter.ai/v1/messages",
+        ] {
+            headers.clear();
+            super::add_sudorouter_headers(&mut headers, url, &request, injected);
+            assert_eq!(headers, [] as [(String, String); 0]);
+        }
     }
 
     /// Three ways this must stay quiet. An empty or absent session id would
@@ -3103,12 +3150,23 @@ mod tests {
 
         // A metadata object the caller built deliberately is never clobbered.
         let explicit = MessageRequest {
-            metadata: Some(RequestMetadata::for_session("session-abc")),
+            metadata: Some(
+                RequestMetadata::for_session("session-abc").with_affinity_session(Some("parent")),
+            ),
             ..base
         };
         let mut body = render(&explicit);
         body["metadata"] = serde_json::json!({ "user_id": "caller-supplied" });
-        super::apply_request_metadata(&mut body, &explicit);
+        let injected = super::apply_request_metadata(&mut body, &explicit);
+        assert!(!injected);
         assert_eq!(body["metadata"]["user_id"], "caller-supplied");
+        let mut headers = Vec::new();
+        super::add_sudorouter_headers(
+            &mut headers,
+            "https://api.sudorouter.ai/v1/messages",
+            &explicit,
+            injected,
+        );
+        assert_eq!(headers, [] as [(String, String); 0]);
     }
 }

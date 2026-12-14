@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 const METHOD: &str = "_sudocode/session/interactions";
 const ENABLED: &[(&str, &str)] = &[("SUDOCODE_EXPERIMENT_NONBLOCKING_INTERACTIONS", "1")];
+const CAPTURE_REQUEST_BODIES: (&str, &str) = (telemetry::LOG_BODIES_ENV, "1");
 
 #[test]
 fn questions_command_uses_help_completion_and_explicit_cancellation() {
@@ -113,7 +114,7 @@ fn questions_command_uses_help_completion_and_explicit_cancellation() {
 fn pending_multi_select_restores_choices_and_delivers_each_value() {
     let env = TestEnv::new_mock("interaction-multi-select");
     let fields = json!([
-        {"id":"scope", "kind":"multi_select", "prompt":"Choose scopes", "allow_custom_input":false, "options":[
+        {"id":"scope", "kind":"multi_select", "prompt":"Choose scopes", "allowCustomInput":false, "options":[
             {"value":"cli", "label":"Terminal"}, {"value":"web", "label":"Dashboard"}
         ]},
         {"id":"when", "kind":"single_select", "prompt":"Choose timing", "options":[
@@ -256,6 +257,7 @@ fn delegated_interaction(permission: bool, close_before_reply: bool) {
             ENABLED[0],
             ("SUDOCODE_AGENT_AUTO_BG_SECS", "0"),
             ("SUDOCODE_AGENT_STORE", store.to_str().unwrap()),
+            CAPTURE_REQUEST_BODIES,
             ("SCODE_LOG_PATH", log.to_str().unwrap()),
         ],
     );
@@ -420,7 +422,11 @@ fn direct_approval(approved: bool) {
     let mut host = Host::with_options(
         &env,
         false,
-        &[ENABLED[0], ("SCODE_LOG_PATH", log.to_str().unwrap())],
+        &[
+            ENABLED[0],
+            CAPTURE_REQUEST_BODIES,
+            ("SCODE_LOG_PATH", log.to_str().unwrap()),
+        ],
     );
     control(&mut host, json!({"action":"configure", "enabled":true}));
     host.request(
@@ -488,7 +494,11 @@ fn direct_approval(approved: bool) {
     let mut host = Host::with_options(
         &env,
         false,
-        &[ENABLED[0], ("SCODE_LOG_PATH", log.to_str().unwrap())],
+        &[
+            ENABLED[0],
+            CAPTURE_REQUEST_BODIES,
+            ("SCODE_LOG_PATH", log.to_str().unwrap()),
+        ],
     );
     host.close();
     host.request(
@@ -718,6 +728,7 @@ fn plan_review(action: &str) {
         &[
             ENABLED[0],
             ("SUDOCODE_PLAN_FILE", plan_file.to_str().unwrap()),
+            CAPTURE_REQUEST_BODIES,
             ("SCODE_LOG_PATH", log.to_str().unwrap()),
         ],
     );
@@ -1101,7 +1112,11 @@ fn terminal_cancel_before_reply_commit_retains_it_without_repeating_the_operatio
         .join("cancelled-approval-requests.jsonl");
     let mut terminal = env.spawn_with_env(
         &["--permission-mode", "workspace-write"],
-        &[ENABLED[0], ("SCODE_LOG_PATH", log.to_str().unwrap())],
+        &[
+            ENABLED[0],
+            CAPTURE_REQUEST_BODIES,
+            ("SCODE_LOG_PATH", log.to_str().unwrap()),
+        ],
     );
     terminal.resize(60, 140).unwrap();
     common::expect_input_line_cleared(&terminal, env.timeout(), "permission chat ready");
@@ -1202,7 +1217,11 @@ fn terminal_question_preserves_chat_draft_and_cursor_until_explicit_review() {
     let log = env.workspace_root().join("interaction-requests.jsonl");
     let mut terminal = env.spawn_with_env(
         &["--permission-mode", "danger-full-access"],
-        &[ENABLED[0], ("SCODE_LOG_PATH", log.to_str().unwrap())],
+        &[
+            ENABLED[0],
+            CAPTURE_REQUEST_BODIES,
+            ("SCODE_LOG_PATH", log.to_str().unwrap()),
+        ],
     );
     terminal.resize(60, 140).unwrap();
     common::expect_input_line_cleared(&terminal, env.timeout(), "initial chat input");
@@ -2242,6 +2261,7 @@ fn independently_loaded_context_checks_the_current_plan_before_writing() {
         ENABLED[0],
         ("SUDOCODE_EXPERIMENT_SHARED_SESSION_HISTORY", "1"),
         ("SUDOCODE_PLAN_FILE", plan_path.to_str().unwrap()),
+        CAPTURE_REQUEST_BODIES,
         ("SCODE_LOG_PATH", log.to_str().unwrap()),
     ];
     std::fs::write(
@@ -2510,6 +2530,7 @@ fn dismissed_plan_keeps_write_gate(cancel: bool) {
     let flags = [
         ENABLED[0],
         ("SUDOCODE_PLAN_FILE", plan.to_str().unwrap()),
+        CAPTURE_REQUEST_BODIES,
         ("SCODE_LOG_PATH", log.to_str().unwrap()),
     ];
     let mut host = Host::with_options(&env, true, &flags);
@@ -2582,6 +2603,7 @@ fn superseded_plan_preserves_later_chat(prune: bool) {
         ENABLED[0],
         ("SUDOCODE_EXPERIMENT_SHARED_SESSION_HISTORY", "1"),
         ("SUDOCODE_PLAN_FILE", plan.to_str().unwrap()),
+        CAPTURE_REQUEST_BODIES,
         ("SCODE_LOG_PATH", log.to_str().unwrap()),
     ];
     let mut first = Host::with_options(&env, true, &flags);
@@ -2804,7 +2826,11 @@ fn deferred_approval_uses_current_policy_and_hooks(case: ApprovalFreshnessCase) 
     let mut host = Host::with_options(
         &env,
         false,
-        &[ENABLED[0], ("SCODE_LOG_PATH", log.to_str().unwrap())],
+        &[
+            ENABLED[0],
+            CAPTURE_REQUEST_BODIES,
+            ("SCODE_LOG_PATH", log.to_str().unwrap()),
+        ],
     );
     let pending = request_permission(&env, &mut host);
     let expected = match case {

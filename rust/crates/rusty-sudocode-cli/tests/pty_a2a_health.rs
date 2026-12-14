@@ -10,6 +10,8 @@
 //! cannot be claimed.
 
 mod common;
+#[path = "support/status_command.rs"]
+mod status_command;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -112,23 +114,8 @@ struct Status {
     footer: String,
 }
 
-/// Wait for this command's report and resumed prompt before reading the screen.
-/// A cleared input beside the previous report can settle before the queued
-/// terminal handoff starts, so screen stillness alone cannot identify this run.
 fn status(session: &mut PtySession) -> Status {
-    session.send("/status").unwrap();
-    common::expect_screen_settled(
-        session,
-        |screen| common::input_line_of(screen) == "/status",
-        common::DEFAULT_TIMEOUT,
-        "status command typed",
-    );
-    // Discard earlier output only after the current command is visibly typed.
-    // Peers is written by the report, never by an ordinary input/footer repaint.
-    session.expect("(?s).*").unwrap();
-    session.send("\r").unwrap();
-    session.expect("Peers").unwrap();
-    session.expect("❯").unwrap();
+    status_command::run(session, common::DEFAULT_TIMEOUT);
     let screen = common::expect_screen_settled(
         session,
         |screen| {

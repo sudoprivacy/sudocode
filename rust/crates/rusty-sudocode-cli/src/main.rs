@@ -3766,16 +3766,8 @@ fn run_repl_iocraft_dispatch(
                     // The turn owns LiveCli while awaiting its answer. Pager
                     // inspection needs only terminal ownership, never that lock
                     // or an engine command. Resume the same question and draft.
-                    match repl_output.suspend() {
-                        Ok(mut suspension) => {
-                            print_with_pager(&document);
-                            if let Err(error) = suspension.finish() {
-                                repl_output.println(&format!("Could not restore review: {error}"));
-                            }
-                        }
-                        Err(error) => {
-                            repl_output.println(&format!("Could not open review: {error}"));
-                        }
+                    if let Err(error) = print_with_pager(&document, Some(&repl_output)) {
+                        repl_output.println(&format!("Could not display review: {error}"));
                     }
                 }
                 event
@@ -5774,7 +5766,7 @@ impl LiveCli {
                 false
             }
             SlashCommand::Diff => {
-                self.out_suspend(Self::print_diff)??;
+                print_with_pager(&render_diff_report()?, self.iocraft_output.as_ref())?;
                 false
             }
             SlashCommand::Undo => {
@@ -5997,7 +5989,7 @@ impl LiveCli {
             None, // #148: REPL /status doesn't carry flag provenance
             &self.lifecycle.current_billing_account().describe(),
         );
-        self.out_suspend(|| print_with_pager(&report))
+        print_with_pager(&report, self.iocraft_output.as_ref())
     }
 
     /// Record every posted prompt in the session's prompt history, in order.
@@ -6604,11 +6596,6 @@ impl LiveCli {
                 println!("{}", serde_json::to_string_pretty(&envelope)?);
             }
         }
-        Ok(())
-    }
-
-    fn print_diff() -> Result<(), Box<dyn std::error::Error>> {
-        print_with_pager(&render_diff_report()?);
         Ok(())
     }
 

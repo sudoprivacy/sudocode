@@ -6,7 +6,8 @@ import * as path from 'node:path';
 import { promisify } from 'node:util';
 import { atomicWrite, attachedHome, attachmentEnvironment, journalLine, notAttached, prepareSharedSetup, recordAttachedHome,
   setupConfigRoot, setupFailure, SetupStop, shellWord, splitShellWords, type SetupOptions, type SetupResult, type SetupStep } from './a2aSetup';
-import { codexMcpInstallationCommands, prepareCodexMcp, type CodexMcpConfig } from './codexMcp';
+import { readBindings } from './codexBindings';
+import { codexMcpInstallationCommands, observeCodexOwner, prepareCodexMcp, type CodexMcpConfig } from './codexMcp';
 import { checkCodexNative } from './codexSetup';
 
 const execute = promisify(execFile);
@@ -81,6 +82,48 @@ function portInUse(port: number): Promise<boolean> {
     socket.once('connect', () => done(true));
     socket.once('error', () => done(false));
   });
+}
+
+/** Why a move has to wait: what the running bridge of the other package still
+ * serves, asked of that bridge itself. Nothing is stopped here. */
+async function bridgeInUse(configFile: string, stateDirectory: string, serverRunning: boolean, callerArgv: string[]): Promise<SetupStop> {
+  const resume = 'Then run this command again, and resume the conversations afterwards. They keep their agent names.';
+  let owner: Awaited<ReturnType<typeof observeCodexOwner>> | undefined;
+  try { owner = await observeCodexOwner(configFile); } catch { /* It does not answer; say so. */ }
+  if (!owner) {
+    return new SetupStop('refused', 'Codex sessions are still open on the old bridge', [
+      'The bridge that serves the open Codex sessions is still running, and it cannot be replaced while any session uses it.',
+      'Close every Codex session. Wait about two minutes: Codex unloads the conversations and the bridge stops by itself.',
+      resume,
+      'The running bridge did not answer a status request, so the conversations that are still loaded cannot be named here.'],
+    [{ why: 'Run again once every Codex session is closed', argv: callerArgv }]);
+  }
+  const again: SetupStep = { why: 'Run again once the old bridge has stopped', argv: callerArgv };
+  if (!serverRunning) {
+    // Rows the bridge still holds are its last reading of a server that is gone.
+    return new SetupStop('refused', 'The old bridge is still running without Codex\'s background server', [
+      'The old bridge is still running, but Codex\'s background server is not. Without that server no conversation is loaded, and the bridge cannot confirm this by itself, so it keeps waiting.',
+      owner.ownerPid === null ? 'Close every Codex session that is still open, then end the bridge process.'
+        : 'Close every Codex session that is still open. Then stop the bridge with the first command under "next"; it ends cleanly.',
+      resume],
+    [...(owner.ownerPid === null ? [] : [{ why: `Stop the old bridge (process ${owner.ownerPid})`, argv: ['kill', '-TERM', String(owner.ownerPid)] }]), again]);
+  }
+  if (!owner.agents.length) {
+    return new SetupStop('refused', 'A Codex session is still open on the old bridge', [
+      'The old bridge is still running, but no conversation is loaded in it. That happens while a Codex session is open without a conversation of its own.',
+      'Close every Codex session. The bridge then stops by itself within a few seconds.',
+      resume], [again]);
+  }
+  let bindings: ReturnType<typeof readBindings> | undefined;
+  try { bindings = readBindings(stateDirectory); } catch { /* The names alone still help. */ }
+  const loaded = owner.agents.map(agent => `${agent.actor || 'a conversation without an agent name yet'} (${bindings?.get(agent.threadId)?.workspace ?? 'folder unknown'})`);
+  const one = loaded.length === 1;
+  return new SetupStop('refused', `Codex still has ${one ? 'a conversation' : `${loaded.length} conversations`} loaded on the old bridge`, [
+    `The old bridge is still running because Codex has ${one ? 'a conversation' : `${loaded.length} conversations`} loaded, and it cannot be replaced before ${one ? 'that one is' : 'they are'} unloaded.`,
+    `Still loaded: ${loaded.join('; ')}.`,
+    'A conversation stays loaded while a Codex session has it open, and after that until its running turn ends. Close those sessions, and let the turns finish or interrupt them.',
+    'About two minutes later Codex unloads the conversations and the bridge stops by itself.',
+    resume], [again]);
 }
 
 /** The tools of ours that Codex's config already lets it call without asking. */
@@ -225,12 +268,17 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
         verified: [`the "${SERVER}" MCP entry, read back through codex mcp get`], notVerified: [],
         instructions: ['Codex is already attached through this SDK; nothing was changed.'], next: [], journal };
     }
+    // Codex's own background server is what the bridge reads the open conversations from.
+    const serverSocket = async (env: NodeJS.ProcessEnv): Promise<string | undefined> => {
+      try {
+        const report = JSON.parse((await execute(codex![0], [...codex!.slice(1), 'app-server', 'daemon', 'version'],
+          { env, encoding: 'utf8', timeout: 60000, windowsHide: true })).stdout) as { status?: unknown; socketPath?: unknown };
+        return report.status === 'running' && typeof report.socketPath === 'string' ? report.socketPath : undefined;
+      } catch { return undefined; }
+    };
     if ((moving || registered === 'absent') && await portInUse(port)) {
-      throw moving ? new SetupStop('refused', 'Codex sessions are still open on the old bridge', [
-        'The bridge that serves the open Codex sessions is still running, and it cannot be replaced while any session uses it.',
-        'Close every Codex session. Wait about two minutes: Codex unloads the conversations and the bridge stops by itself.',
-        'Then run this command again, and resume the conversations afterwards. They keep their agent names.'],
-      [{ why: 'Run again once every Codex session is closed', argv: callerArgv }])
+      throw moving && existing
+        ? await bridgeInUse(configFile, existing.stateDirectory, await serverSocket(environment) !== undefined, callerArgv)
         : new SetupStop('needs_input', `Port ${port} on this machine is already in use`, [
           `The bridge needs a free local port and ${port} is taken by another program.`, 'Pass another port with --port.'],
         [{ why: 'Run again with a free port', argv: [...callerArgv, '--port', String(port + 1)] }]);
@@ -265,14 +313,6 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
     }
     const commands = codexMcpInstallationCommands(configFile, options.entry);
 
-    // Codex's own background server is what the bridge reads the open conversations from.
-    const serverSocket = async (env: NodeJS.ProcessEnv): Promise<string | undefined> => {
-      try {
-        const report = JSON.parse((await execute(codex![0], [...codex!.slice(1), 'app-server', 'daemon', 'version'],
-          { env, encoding: 'utf8', timeout: 60000, windowsHide: true })).stdout) as { status?: unknown; socketPath?: unknown };
-        return report.status === 'running' && typeof report.socketPath === 'string' ? report.socketPath : undefined;
-      } catch { return undefined; }
-    };
     let socket = await serverSocket(environment);
     if (socket === undefined) {
       await run(commands.nativePreparationArgv);

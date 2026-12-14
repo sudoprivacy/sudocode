@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { WebSocketServer } from 'ws';
 
@@ -50,6 +50,38 @@ async function main(): Promise<void> {
     return listener;
   };
   const release = async (listener: net.Server): Promise<void> => { listener.close(); await once(listener, 'close'); };
+  // Every process and Codex stand-in a case starts, for the same reason.
+  const children: ChildProcess[] = [];
+  const servers: WebSocketServer[] = [];
+  /** Stands in for a Codex server that has `threads` loaded. The list may change while it runs. */
+  const codexServer = async (threads: Array<{ id: string; cwd: string }>): Promise<WebSocketServer> => {
+    const fake = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+    servers.push(fake);
+    await once(fake, 'listening');
+    fake.on('connection', socket => socket.on('message', bytes => {
+      const call = JSON.parse(bytes.toString()) as { id?: number; method: string; params?: { threadId?: string } };
+      if (call.id === undefined) return;
+      const thread = threads.find(candidate => candidate.id === call.params?.threadId);
+      const result = call.method === 'initialize' ? { userAgent: 'codex-a2a-setup-fixture' }
+        : call.method === 'thread/loaded/list' ? { data: threads.map(loaded => loaded.id), nextCursor: null }
+          : call.method === 'thread/read' && thread ? { thread: { ...thread, parentThreadId: null, threadSource: 'user', ephemeral: false,
+            canAcceptDirectInput: true, status: { type: 'idle' } } } : undefined;
+      socket.send(JSON.stringify(result ? { id: call.id, result } : { id: call.id, error: { code: -32601, message: 'not in this fixture' } }));
+    }));
+    return fake;
+  };
+  /** A process of the installed package, as Codex would start it, reading the Codex stand-in at `codexPort`. */
+  const bridge = (target: Home, mode: '--codex-owner' | '--codex', codexPort: number): ChildProcess => {
+    const child = spawn(process.execPath, [server, mode, '--config', target.config],
+      { env: { ...target.env, SCODE_SETUP_PROXY_PORT: String(codexPort) }, shell: false, windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'] });
+    children.push(child);
+    return child;
+  };
+  const exited = async (child: ChildProcess, what: string): Promise<number | null> => {
+    if (child.exitCode !== null || child.signalCode !== null) return child.exitCode;
+    const timer = setTimeout(() => child.emit('error', new Error(`${what} did not exit in time`)), 30000);
+    try { return ((await once(child, 'exit')) as [number | null])[0]; } finally { clearTimeout(timer); }
+  };
   native.on('connection', socket => socket.on('message', bytes => {
     const call = JSON.parse(bytes.toString()) as { id?: number; method: string };
     if (call.method === 'initialize') socket.send(JSON.stringify({ id: call.id, result: { userAgent: 'codex-a2a-setup-fixture' } }));
@@ -190,6 +222,7 @@ async function main(): Promise<void> {
     assert.equal(busy.state, 'refused');
     assert.equal(busy.changedAnything, false);
     assert.match(busy.instructions.join(' '), /Close every Codex session\. Wait about two minutes/);
+    assert.match(busy.instructions.join(' '), /did not answer a status request, so the conversations that are still loaded cannot be named/);
     assertRegistered(fresh, server);
     await release(owner);
 
@@ -363,6 +396,86 @@ async function main(): Promise<void> {
     assert.deepEqual(taken.next[0].argv.slice(-2), ['--port', String(crowded.port + 1)]);
     assert(!fs.existsSync(crowded.configRoot));
 
+    // A move that has to wait says what holds the old bridge. Asked of the bridge
+    // itself: here the installed package's own process, serving one conversation.
+    const held = await home('held');
+    assert.equal((await setup(held, ['--issuer', 'https://founder.example:2126'])).state, 'installed');
+    const project = path.join(held.home, 'project folder');
+    fs.mkdirSync(project);
+    const conversations = [{ id: '6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d', cwd: project }];
+    const codexWithOne = await codexServer(conversations);
+    const oldBridge = bridge(held, '--codex-owner', (codexWithOne.address() as net.AddressInfo).port);
+    let waiting: Update | undefined;
+    for (const deadline = Date.now() + 30000; ;) {
+      waiting = await update(held, { entry: newerServer });
+      if (waiting.instructions.join(' ').includes(project)) break;
+      assert.equal(oldBridge.exitCode, null, 'the old bridge keeps running while a conversation is loaded');
+      assert(Date.now() < deadline, 'the old bridge never reported its conversation: ' + JSON.stringify(waiting));
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    assert.equal(waiting.state, 'needs_action');
+    assert.equal(waiting.frontends[0].state, 'refused');
+    assert.equal(waiting.frontends[0].error, 'Codex still has a conversation loaded on the old bridge');
+    const observed = JSON.parse(execFileSync(process.execPath, [server, '--observe-codex-owner', '--config', held.config],
+      { encoding: 'utf8', timeout: 15000 })) as { ownerPid: number; agents: Array<{ actor: string }> };
+    assert.equal(observed.ownerPid, oldBridge.pid);
+    assert(waiting.instructions.includes(`Codex: Still loaded: ${observed.agents[0].actor} (${project}).`), waiting.instructions.join(' '));
+    assert.match(waiting.instructions.join(' '), /stays loaded while a Codex session has it open, and after that until its running turn ends/);
+    assert.deepEqual(waiting.next.map(step => step.argv[0]), [process.execPath], 'nothing is offered to stop while a conversation is loaded');
+    assertRegistered(held, server);
+
+    // Codex's own server is gone: no conversation is loaded any more, but the bridge cannot
+    // confirm that and waits. The refusal says so and holds the command that ends it.
+    for (const client of codexWithOne.clients) client.terminate();
+    codexWithOne.close();
+    fs.rmSync(path.join(held.codexHome, 'fixture-daemon-running'));
+    const orphaned = await update(held, { entry: newerServer });
+    assert.equal(orphaned.frontends[0].state, 'refused');
+    assert.equal(orphaned.frontends[0].error, 'The old bridge is still running without Codex\'s background server');
+    assert(!orphaned.instructions.join(' ').includes('Still loaded'), 'what the bridge last read from a server that is gone is not reported as loaded');
+    assert.deepEqual(orphaned.next[0], { why: `Stop the old bridge (process ${oldBridge.pid})`, argv: ['kill', '-TERM', String(oldBridge.pid)] });
+    assert.equal(orphaned.next.length, 2);
+    assertRegistered(held, server);
+    assert.equal(oldBridge.exitCode, null, 'the command itself stops nothing');
+    assert.equal(spawnSync(orphaned.next[0].argv[0], orphaned.next[0].argv.slice(1)).status, 0);
+    assert.equal(await exited(oldBridge, 'the old bridge'), 143, 'the bridge ends through its own shutdown');
+    const freed = await update(held, { entry: newerServer });
+    assert.equal(freed.state, 'moved', JSON.stringify(freed));
+    assertRegistered(held, newerServer);
+
+    // A Codex session that is open without a conversation of its own also keeps the bridge.
+    const idle = await home('idle-session');
+    assert.equal((await setup(idle, ['--issuer', 'https://founder.example:2126'])).state, 'installed');
+    const emptyCodex = (await codexServer([])).address() as net.AddressInfo;
+    const idleBridge = bridge(idle, '--codex-owner', emptyCodex.port);
+    for (const deadline = Date.now() + 15000; !await new Promise<boolean>(resolve => {
+      const probe = net.createConnection({ host: '127.0.0.1', port: idle.port });
+      probe.once('connect', () => { probe.destroy(); resolve(true); });
+      probe.once('error', () => resolve(false));
+    });) {
+      assert(Date.now() < deadline && idleBridge.exitCode === null, 'the bridge did not start listening');
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    const session = bridge(idle, '--codex', emptyCodex.port);
+    let open: Update | undefined;
+    for (const deadline = Date.now() + 30000; ;) {
+      open = await update(idle, { entry: newerServer });
+      if (open.frontends[0].error === 'A Codex session is still open on the old bridge') break;
+      assert(Date.now() < deadline, 'the old bridge never reported an empty inventory: ' + JSON.stringify(open));
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    assert.equal(open.frontends[0].state, 'refused');
+    assert.match(open.instructions.join(' '), /no conversation is loaded in it.*Close every Codex session\. The bridge then stops by itself within a few seconds/);
+    assert.deepEqual(open.next.map(step => step.argv[0]), [process.execPath]);
+    assertRegistered(idle, server);
+    // The session closes, the bridge retires by itself, and the same command moves the attachment.
+    session.kill();
+    await exited(session, 'the session\'s bridge process');
+    assert.equal(await exited(idleBridge, 'the idle bridge'), 0);
+    const afterClose = await update(idle, { entry: newerServer });
+    assert.equal(afterClose.state, 'moved', JSON.stringify(afterClose));
+    assertRegistered(idle, newerServer);
+
     // Codex's background server does not come up: stopped before anything is registered.
     const broken = await home('daemon-broken');
     const failed = await setup(broken, ['--issuer', 'https://founder.example:2126'], { env: { CODEX_FIXTURE_DAEMON_BROKEN: '1' } });
@@ -375,6 +488,8 @@ async function main(): Promise<void> {
     assert.equal(resumed.state, 'installed', JSON.stringify(resumed));
     assertRegistered(broken, server);
   } finally {
+    for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    for (const fake of servers) { for (const client of fake.clients) client.terminate(); fake.close(); }
     for (const listener of listeners) if (listener.listening) listener.close();
     for (const client of native.clients) client.terminate();
     native.close();

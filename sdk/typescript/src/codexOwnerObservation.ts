@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
 const ownerObservation = z.object({
-  mode: z.literal('codex-autojoin'), state: z.string().min(1),
+  mode: z.literal('codex-autojoin'), state: z.string().min(1), ownerPid: z.number().int().positive().optional(),
   agents: z.array(z.object({
     actor: z.string(), threadId: z.string().min(1), state: z.string().min(1),
     receiverAttached: z.boolean().optional(),
@@ -27,5 +27,5 @@ export function codexOwnerObservation(raw: unknown) {
       build: receiver?.build ?? null,
     };
   });
-  return {observedAt: new Date().toISOString(), state: status.state, agents};
+  return {observedAt: new Date().toISOString(), state: status.state, ownerPid: status.ownerPid ?? null, agents};
 }

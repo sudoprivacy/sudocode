@@ -104,8 +104,9 @@ async function main(): Promise<void> {
     return { home: dir, codexHome, configRoot, bin, port: await freePort(), env, toml: path.join(codexHome, 'config.toml'),
       config: path.join(configRoot, 'codex', 'runtime.json') };
   };
-  const setup = async (target: Home, extra: string[] = [], options: { entry?: string; env?: Record<string, string>; port?: boolean } = {}): Promise<Result> => {
-    const argv = [options.entry ?? server, '--setup-codex', '--config-root', target.configRoot, '--codex-argv', JSON.stringify(codexArgv),
+  const setup = async (target: Home, extra: string[] = [], options: { entry?: string; env?: Record<string, string>; port?: boolean; codex?: boolean } = {}): Promise<Result> => {
+    const argv = [options.entry ?? server, '--setup-codex', '--config-root', target.configRoot,
+      ...(options.codex === false ? [] : ['--codex-argv', JSON.stringify(codexArgv)]),
       '--nexus-enroll-argv', JSON.stringify(enrollArgv), '--scode', process.execPath,
       ...(options.port === false ? [] : ['--port', String(target.port)]), ...extra];
     const child = spawn(process.execPath, argv, { env: { ...target.env, ...options.env }, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -279,6 +280,10 @@ async function main(): Promise<void> {
     const unnamed = await update(updating, { entry: newerServer, seams: false, unset: ['CODEX_HOME'] });
     assert.equal(unnamed.state, 'moved', JSON.stringify(unnamed));
     assertRegistered(updating, newerServer);
+    // Setup itself still asks for it: only an update works from what the attachment names.
+    const asked = await setup(updating, [], { entry: newerServer, codex: false });
+    assert.equal(asked.state, 'needs_input');
+    assert.deepEqual(asked.next[0].argv.slice(-2), ['--codex-command', '/ABSOLUTE/PATH/codex']);
 
     // An update has no flags, so it offers none: no approval and no launcher is suggested.
     const bare = await home('update-bare');

@@ -109,9 +109,10 @@ was moved or needs action. Run it by hand after any other way of updating.
   background server is gone while the bridge still waits, `next` holds the
   command that ends the bridge. Then run `scode a2a update` again.
 - Setup records which Claude folder (`CLAUDE_CONFIG_DIR`) or Codex home
-  (`CODEX_HOME`) it attached, so the update finds it from any shell. For an
-  attachment made by an earlier version, run the first update with the same
-  variable set.
+  (`CODEX_HOME`) it attached, and the `claude` command it registered through,
+  so the update works from any shell. For an attachment made by an earlier
+  version, run the first update with the same variable set, and with
+  `--claude-command` if `claude` is not on PATH.
 
 ## Undo
 

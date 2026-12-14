@@ -4,7 +4,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'n
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
-import { atomicWrite, attachedHome, attachmentEnvironment, findOnPath, journalLine, notAttached, prepareSharedSetup, recordAttachedHome,
+import { atomicWrite, attachment, attachmentEnvironment, findOnPath, journalLine, notAttached, prepareSharedSetup, recordAttachment,
   setupConfigRoot, setupFailure, SetupStop, shellWord, splitShellWords, type SetupOptions, type SetupResult } from './a2aSetup';
 import { validateClaudeAutojoinConfig, type ClaudeAutojoinConfig } from './claudeAutojoin';
 
@@ -112,7 +112,7 @@ export async function setupClaude(options: ClaudeSetupOptions): Promise<SetupRes
     if (options.update && (registered === 'absent' || registered === 'foreign')) {
       return notAttached('claude', registered === 'absent' ? [
         `Claude Code has no "${SERVER}" entry in ${files.global}, so there is nothing to move.`,
-        ...(attachedHome(root, 'claude') === undefined ? ['If Claude Code was attached with CLAUDE_CONFIG_DIR set, run this command with the same variable.'] : []),
+        ...(attachment(root, 'claude') === undefined ? ['If Claude Code was attached with CLAUDE_CONFIG_DIR set, run this command with the same variable.'] : []),
         'To attach Claude Code, run the setup command for it.'] : [
         `The "${SERVER}" entry in ${files.global} was not made by this command, so it was left as it is.`]);
     }
@@ -120,13 +120,15 @@ export async function setupClaude(options: ClaudeSetupOptions): Promise<SetupRes
     let claude = options.claudeArgv;
     if (claude === undefined) {
       const command = options.claudeCommand ?? findOnPath('claude', environment);
-      if (command === undefined || !path.isAbsolute(command) || !existsSync(command) || /\.(cmd|bat)$/i.test(command)) {
+      // An update may run from a shell without claude on PATH: the attachment names the command it was made through.
+      const recorded = options.update && command === undefined ? attachment(root, 'claude')?.command : undefined;
+      if (recorded && existsSync(recorded[0])) claude = recorded;
+      else if (command === undefined || !path.isAbsolute(command) || !existsSync(command) || /\.(cmd|bat)$/i.test(command)) {
         throw new SetupStop('needs_input', 'The claude command was not found', [
           'Claude Code\'s command-line program "claude" was not found on PATH as a directly runnable file.',
           'Install Claude Code first, or pass the absolute path of its executable with --claude-command.'],
         [{ why: 'Run again naming the claude executable', argv: [...callerArgv, '--claude-command', '/ABSOLUTE/PATH/claude'] }]);
-      }
-      claude = [command];
+      } else claude = [command];
     }
 
     if (registered === 'foreign' || hooksBefore.some(hook => hook.standing === 'foreign')) {
@@ -229,7 +231,7 @@ export async function setupClaude(options: ClaudeSetupOptions): Promise<SetupRes
 
     // Which installation this is, for a later update run from another shell.
     const home = environment.CLAUDE_CONFIG_DIR || null;
-    recordAttachedHome(root, 'claude', home);
+    recordAttachment(root, 'claude', { home, command: claude });
     const state = !changed.length ? 'already_installed' : moved ? 'moved_to_this_sdk' : 'installed';
     journalLine(journal, { frontend: 'claude', step: 'done', state, entry: options.entry, home });
     return {

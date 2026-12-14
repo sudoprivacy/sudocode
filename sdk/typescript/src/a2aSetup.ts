@@ -134,23 +134,31 @@ export function setupConfigRoot(options: Pick<SetupOptions, 'configRoot'>): stri
   return root;
 }
 
-/** Which installation of the frontend this config root attached: the home it
- * was selected with (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`), or null for the
- * frontend's default. Undefined for an attachment made before this record. */
-export function attachedHome(root: string, frontend: 'claude' | 'codex'): string | null | undefined {
+/** Which installation of the frontend this config root attached, for a later
+ * update: the home it was selected with (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`;
+ * null for the frontend's default) and, where nothing else keeps it, the
+ * command it was registered through. */
+export interface Attachment { home: string | null; command?: string[] }
+
+/** The record setup left, or undefined for an attachment made before it existed. */
+export function attachment(root: string, frontend: 'claude' | 'codex'): Attachment | undefined {
   try {
-    const record = JSON.parse(readFileSync(path.join(root, frontend, 'attachment.json'), 'utf8')) as { version?: unknown; home?: unknown };
-    if (record.version === 1 && (record.home === null || (typeof record.home === 'string' && path.isAbsolute(record.home)))) return record.home;
-  } catch { /* No usable record. */ }
-  return undefined;
+    const record = JSON.parse(readFileSync(path.join(root, frontend, 'attachment.json'), 'utf8')) as
+      { version?: unknown; home?: unknown; command?: unknown };
+    if (record.version !== 1 || !(record.home === null || (typeof record.home === 'string' && path.isAbsolute(record.home)))) return undefined;
+    const command = Array.isArray(record.command) && record.command.length && record.command.every(word => typeof word === 'string' && word)
+      ? record.command as string[] : undefined;
+    return { home: record.home, ...(command ? { command } : {}) };
+  } catch { return undefined; }
 }
 
 /** Keep the record in step with what setup just attached. True when it was written. */
-export function recordAttachedHome(root: string, frontend: 'claude' | 'codex', home: string | null): boolean {
-  if (attachedHome(root, frontend) === home) return false;
+export function recordAttachment(root: string, frontend: 'claude' | 'codex', attached: Attachment): boolean {
+  const wanted: Attachment = { home: attached.home, ...(attached.command ? { command: attached.command } : {}) };
+  if (JSON.stringify(attachment(root, frontend)) === JSON.stringify(wanted)) return false;
   const directory = path.join(root, frontend);
   mkdirSync(directory, { recursive: true, mode: 0o700 });
-  atomicWrite(path.join(directory, 'attachment.json'), JSON.stringify({ version: 1, home }, null, 2) + '\n', 0o600);
+  atomicWrite(path.join(directory, 'attachment.json'), JSON.stringify({ version: 1, ...wanted }, null, 2) + '\n', 0o600);
   return true;
 }
 
@@ -159,7 +167,7 @@ export function recordAttachedHome(root: string, frontend: 'claude' | 'codex', h
  * installation that was attached whatever the caller's shell selects. */
 export function attachmentEnvironment(options: SetupOptions, frontend: 'claude' | 'codex', variable: string): NodeJS.ProcessEnv {
   const environment = options.environment ?? process.env;
-  const home = options.update ? attachedHome(setupConfigRoot(options), frontend) : undefined;
+  const home = options.update ? attachment(setupConfigRoot(options), frontend)?.home : undefined;
   if (home === undefined) return environment;
   const selected = { ...environment };
   if (home === null) delete selected[variable]; else selected[variable] = home;

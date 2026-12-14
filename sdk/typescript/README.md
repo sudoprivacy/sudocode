@@ -106,8 +106,9 @@ instead of requested again. It prints one object with `ok`, `state`
 result each), `instructions` and `next`. Given `--scode FILE`, it moves nothing
 unless the operator record names that scode, because the bridge has to match
 the scode the attached agents run. Setup records the Claude folder or Codex
-home it attached in `<config root>/<frontend>/attachment.json`, so the update
-works on that one whatever the caller's shell selects.
+home it attached in `<config root>/<frontend>/attachment.json`, and for Claude
+Code the command it registered through, so the update works on that one
+whatever the caller's shell selects or has on PATH.
 
 The rest of this section describes what the command installs.
 

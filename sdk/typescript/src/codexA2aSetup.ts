@@ -4,7 +4,7 @@ import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
-import { atomicWrite, attachedHome, attachmentEnvironment, journalLine, notAttached, prepareSharedSetup, recordAttachedHome,
+import { atomicWrite, attachment, attachmentEnvironment, journalLine, notAttached, prepareSharedSetup, recordAttachment,
   setupConfigRoot, setupFailure, SetupStop, shellWord, splitShellWords, type SetupOptions, type SetupResult, type SetupStep } from './a2aSetup';
 import { readBindings } from './codexBindings';
 import { codexMcpInstallationCommands, observeCodexOwner, prepareCodexMcp, type CodexMcpConfig } from './codexMcp';
@@ -182,7 +182,7 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
       [{ why: 'Run again naming the codex executable', argv: [...callerArgv, '--codex-command', '/ABSOLUTE/PATH/codex'] }]);
     }
     const codexHome = environment.CODEX_HOME || path.join(os.homedir(), '.codex');
-    const hint = (): string[] => attachedHome(setupConfigRoot(options), 'codex') === undefined
+    const hint = (): string[] => attachment(setupConfigRoot(options), 'codex') === undefined
       ? ['If Codex was attached with CODEX_HOME set, run this command with the same variable.'] : [];
     if (options.update && path.isAbsolute(codexHome) && !existsSync(codexHome)) {
       return notAttached('codex', [`Codex's settings folder ${codexHome} does not exist, so there is nothing to move.`, ...hint(),
@@ -373,8 +373,8 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
     }
     const hasLauncher = launcherStanding(launcher) === 'current';
 
-    // Which installation this is, for a later update run from another shell.
-    recordAttachedHome(root, 'codex', pinnedHome ?? null);
+    // Which installation this is, for a later update run from another shell. The bridge config keeps the codex command.
+    recordAttachment(root, 'codex', { home: pinnedHome ?? null });
     const state = !changed.length ? 'already_installed' : moving ? 'moved_to_this_sdk' : 'installed';
     journalLine(journal, { frontend: 'codex', step: 'done', state, entry: options.entry, home: pinnedHome ?? null });
     const next: SetupStep[] = [];

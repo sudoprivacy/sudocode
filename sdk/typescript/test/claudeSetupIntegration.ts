@@ -193,9 +193,10 @@ async function main(): Promise<void> {
     const identity = path.join(updating.configRoot, 'claude', 'sessions', 'bindings', 'session.json');
     fs.mkdirSync(path.dirname(identity), { recursive: true });
     fs.writeFileSync(identity, '{"actor":"claude-kept"}');
-    // Setup recorded which Claude folder it attached, so the update finds it from a shell that selects none.
+    // Setup recorded which Claude folder it attached and through which command, so the update
+    // finds both from a shell that selects neither.
     const record = path.join(updating.configRoot, 'claude', 'attachment.json');
-    assert.deepEqual(JSON.parse(fs.readFileSync(record, 'utf8')), { version: 1, home: updating.claude });
+    assert.deepEqual(JSON.parse(fs.readFileSync(record, 'utf8')), { version: 1, home: updating.claude, command: claudeArgv });
     const updated = await update(updating, { entry: newerServer, unset: ['CLAUDE_CONFIG_DIR'] });
     assert.equal(updated.state, 'moved', JSON.stringify(updated));
     assert(!fs.existsSync(path.join(updating.home, '.claude.json')) && !fs.existsSync(path.join(updating.home, '.claude')),
@@ -220,15 +221,23 @@ async function main(): Promise<void> {
     const backfilled = await update(updating, { entry: newestServer });
     assert.equal(backfilled.state, 'moved', JSON.stringify(backfilled));
     assertInstalled(updating, newestServer);
-    assert.deepEqual(JSON.parse(fs.readFileSync(record, 'utf8')), { version: 1, home: updating.claude });
+    assert.deepEqual(JSON.parse(fs.readFileSync(record, 'utf8')), { version: 1, home: updating.claude, command: claudeArgv });
 
-    // An update from a shell without claude on PATH asks for it by the update command's own flag.
-    const unreachable = await update(updating, { entry: server, seams: false, env: { PATH: updating.home, Path: updating.home } });
+    // An update from a shell without claude on PATH uses the command the attachment was made through.
+    const offPath = { seams: false, env: { PATH: updating.home, Path: updating.home } };
+    const remembered = await update(updating, { ...offPath, entry: server });
+    assert.equal(remembered.state, 'moved', JSON.stringify(remembered));
+    assertInstalled(updating, server);
+    // Setup itself still asks for it: only an update works from what was recorded.
+    assert.equal((await setup(updating, [], offPath)).result.state, 'needs_input');
+    // An attachment made before the command was recorded asks for it, by the update command's own flag.
+    fs.writeFileSync(record, JSON.stringify({ version: 1, home: updating.claude }));
+    const unreachable = await update(updating, { ...offPath, entry: newestServer });
     assert.equal(unreachable.state, 'needs_action');
     assert.equal(unreachable.frontends[0].state, 'needs_input');
     assert.deepEqual(unreachable.next[0].argv.slice(-2), ['--claude-command', '/ABSOLUTE/PATH/claude']);
-    assert.deepEqual(unreachable.next[0].argv.slice(0, 3), [process.execPath, server, '--update-attachments']);
-    assertInstalled(updating, newestServer);
+    assert.deepEqual(unreachable.next[0].argv.slice(0, 3), [process.execPath, newestServer, '--update-attachments']);
+    assertInstalled(updating, server);
 
     // The bridge has to match the scode the attached agents run. Another scode on
     // the machine leaves the attachment alone and names the one to update.

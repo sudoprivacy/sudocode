@@ -242,7 +242,10 @@ export async function setupClaude(options: ClaudeSetupOptions): Promise<SetupRes
       notVerified: ['No Claude Code session was started and no agent name was issued by this command.'],
       instructions: state === 'already_installed' ? [
         'Claude Code is already attached through this SDK; nothing was changed.',
-        'To check a live session, call the tool scode_agent_list inside Claude Code: a list of agents means that session has joined.'] : [
+        'To check a live session, call the tool scode_agent_list inside Claude Code: a list of agents means that session has joined.']
+        // An update moved an attachment that was already in use: only what changes for its sessions is worth saying.
+        : options.update ? ['Restart the Claude Code sessions that are open: until then they keep the bridge they started with. '
+          + 'New sessions use this one, and every session keeps its agent name.'] : [
         'Start a new Claude Code session in any project folder. Sessions that are already open keep what they started with until they are restarted.',
         'Inside that session, call the tool scode_agent_list. A list of agents means the session has joined. An answer of "not_submitted" names what is still missing, and the bridge keeps retrying by itself.',
         'Other agents then see the session in their agent list as "Claude Code · <machine> · <folder>", under a name starting with "claude-".',

@@ -381,10 +381,11 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
     const instructions: string[] = state === 'already_installed' ? ['Codex is already attached through this SDK; nothing was changed.']
       : state === 'moved_to_this_sdk' ? ['Start or resume your Codex conversations. They use this bridge now and keep their agent names.']
         : ['Close every Codex session that is open now, then start or resume them. A session opened before this setup does not have the bridge\'s tools.'];
-    instructions.push(
+    // An update moved an attachment that was already in use: only what changes for its sessions is worth
+    // saying, and it has no flags to grant approvals or install a launcher.
+    if (!options.update) instructions.push(
       'In a Codex session, call the tool scode_agent_list. A list of agents means the session has joined. An answer of "not_submitted" names what is still missing, and the bridge keeps retrying by itself.',
       'Other agents then see the session in their agent list as "Codex · <machine> · <folder>".');
-    // An update moves what is there; it has no flags to grant approvals or install a launcher.
     if (unapproved.length && !options.update) {
       instructions.push(`Codex asks before it calls ${unapproved.join(', ')}. Until those are allowed, a message cannot wake an idle session: choose "always allow" the first time each is asked, or run the command under "next".`);
       next.push({ why: 'Allow the bridge\'s four tools now, so messages can wake an idle session', argv: [...callerArgv.filter(arg => arg !== '--approve-tools'), '--approve-tools'] });
@@ -392,7 +393,7 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
     if (!hasLauncher && !options.update) {
       instructions.push('If you start Codex with "-c approvals_reviewer=user", Codex runs a private server the bridge cannot see. Start it without that option, or run this command again with --command-entry PATH to install a launcher that removes it.');
     }
-    if (state !== 'already_installed') instructions.push('Running this same command again is safe and reports the current state.');
+    if (state !== 'already_installed' && !options.update) instructions.push('Running this same command again is safe and reports the current state.');
     return {
       ok: true, frontend: 'codex', state, changed,
       verified: [...shared.verified, `bridge config ${configFile} (port ${port})`,

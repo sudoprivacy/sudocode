@@ -203,7 +203,8 @@ async function main(): Promise<void> {
       'the default Claude folder of the caller\'s shell is not touched');
     assert.equal(updated.frontends.length, 1);
     assert.equal(updated.frontends[0].state, 'moved_to_this_sdk');
-    assert.match(updated.instructions[0], /^Claude Code: Start a new Claude Code session/, 'one list of what to do, naming the program');
+    assert.deepEqual(updated.instructions, ['Claude Code: Restart the Claude Code sessions that are open: until then they keep the bridge they started with. '
+      + 'New sessions use this one, and every session keeps its agent name.'], 'one line, naming the program: this attachment was already in use');
     assertInstalled(updating, newerServer);
     assert.equal(fs.readFileSync(identity, 'utf8'), '{"actor":"claude-kept"}');
     assert.deepEqual(calls(updating).slice(1).map(call => call.slice(0, 2)), [['mcp', 'remove'], ['mcp', 'add-json']]);

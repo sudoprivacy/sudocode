@@ -290,8 +290,8 @@ async function main(): Promise<void> {
     assert.equal((await setup(bare, ['--issuer', 'https://founder.example:2126'])).state, 'installed');
     const unasked = await update(bare, { entry: newerServer });
     assert.equal(unasked.state, 'moved', JSON.stringify(unasked));
-    assert.equal(unasked.instructions[0], 'Codex: Start or resume your Codex conversations. They use this bridge now and keep their agent names.');
-    assert(!/asks before it calls|approvals_reviewer/.test(unasked.instructions.join(' ')), unasked.instructions.join(' '));
+    assert.deepEqual(unasked.instructions, ['Codex: Start or resume your Codex conversations. They use this bridge now and keep their agent names.'],
+      'one line: no approval or launcher is suggested, and no first-time guidance is repeated');
     assert.deepEqual(unasked.next, []);
     assert.deepEqual(approved(bare), [], 'and it grants none');
 

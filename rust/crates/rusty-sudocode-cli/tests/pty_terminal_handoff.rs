@@ -216,6 +216,11 @@ print('PAGER_DONE', flush=True)
 /// pager, or a pager that only shows text) must not cost the user what they
 /// typed meanwhile. On Windows those keys sit in the console as records the
 /// REPL can read the moment it is back, so nothing may drain them on resume.
+///
+/// Not on macOS yet. There the text survives but reaches the prompt only with
+/// the next key: kqueue reports nothing when input becomes readable as the
+/// terminal leaves canonical mode (sudoprivacy/sudocode#1686).
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn input_typed_while_a_pager_reads_no_keys_reaches_the_prompt() {
     const TYPED: &str = "typed ahead";

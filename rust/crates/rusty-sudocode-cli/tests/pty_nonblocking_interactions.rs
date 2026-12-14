@@ -370,22 +370,24 @@ fn delegated_interaction(permission: bool, close_before_reply: bool) {
 }
 
 fn captured_tool_result_contains(log: &std::path::Path, marker: &str) -> bool {
-    request_evidence::accepted_messages(log).iter().any(|body| {
-        body["messages"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|message| {
-                message["content"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|block| {
-                        block["type"] == "tool_result"
-                            && block["content"].to_string().contains(marker)
-                    })
-            })
-    })
+    request_evidence::accepted_requests(log, &["/messages"])
+        .iter()
+        .any(|body| {
+            body["messages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|message| {
+                    message["content"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|block| {
+                            block["type"] == "tool_result"
+                                && block["content"].to_string().contains(marker)
+                        })
+                })
+        })
 }
 
 #[test]
@@ -769,7 +771,7 @@ fn plan_review(action: &str) {
     let requests = if env.is_mock() {
         env.captured_message_bodies()
     } else {
-        request_evidence::accepted_messages(&log)
+        request_evidence::accepted_requests(&log, &["/messages"])
             .iter()
             .map(Value::to_string)
             .collect()
@@ -804,7 +806,7 @@ fn plan_review(action: &str) {
             .map(|body| serde_json::from_str(body).unwrap())
             .collect()
     } else {
-        request_evidence::accepted_messages(&log)
+        request_evidence::accepted_requests(&log, &["/messages"])
     };
     let messages = requests.last().unwrap()["messages"].to_string();
     assert!(
@@ -1170,7 +1172,7 @@ fn terminal_cancel_before_reply_commit_retains_it_without_repeating_the_operatio
             .map(|body| serde_json::from_str(body).unwrap())
             .collect()
     } else {
-        request_evidence::accepted_messages(&log)
+        request_evidence::accepted_requests(&log, &["/messages"])
     };
     assert!(requests.last().unwrap()["messages"]
         .to_string()
@@ -1323,7 +1325,7 @@ fn terminal_question_preserves_chat_draft_and_cursor_until_explicit_review() {
             .map(|body| serde_json::from_str(body).unwrap())
             .collect()
     } else {
-        request_evidence::accepted_messages(&log)
+        request_evidence::accepted_requests(&log, &["/messages"])
     };
     assert!(
         requests.len() >= 4,
@@ -2714,7 +2716,7 @@ fn superseded_plan_preserves_later_chat(prune: bool) {
         std::thread::sleep(Duration::from_millis(30));
     }
     assert!(!env.workspace_root().join("superseded-effect.txt").exists());
-    let requests = request_evidence::accepted_messages(&log);
+    let requests = request_evidence::accepted_requests(&log, &["/messages"]);
     let last = requests.last().unwrap()["messages"].to_string();
     assert!(
         last.contains("RetainedAfterPlanRevision"),
@@ -2840,7 +2842,7 @@ fn deferred_approval_uses_current_policy_and_hooks(case: ApprovalFreshnessCase) 
         .workspace_root()
         .join("mutated-permission-count.txt")
         .exists());
-    let requests = request_evidence::accepted_messages(&log);
+    let requests = request_evidence::accepted_requests(&log, &["/messages"]);
     let last = requests.last().unwrap()["messages"].to_string();
     assert!(
         last.contains("approved_operation_result"),

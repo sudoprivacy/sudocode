@@ -67,18 +67,51 @@ macOS and Linux. On Windows use the documented manual steps
   `--command-entry PATH` to write a `codex` launcher that removes it. `PATH`
   must come before the real `codex` on PATH; a real program is never replaced.
 - All open Codex sessions share one bridge process. A fresh setup reaches only
-  sessions started afterwards, and a move to a newer package is refused until
-  every Codex session is closed (the bridge stops by itself about two minutes
-  later). Conversations keep their agent names when resumed.
+  sessions started afterwards, and a move to a newer package is refused while
+  the old bridge process runs. The result then says what keeps it running (see
+  "After updating scode"). Conversations keep their agent names when resumed.
 - Then, in a Codex session, call `scode_agent_list`. Other agents see the
   session as `Codex · <machine> · <folder>`.
 
-## After an SDK update
+## After updating scode
 
-Run the same command with the new scode. It writes the new package beside the
-old one, moves the registration and hooks to it, and keeps every session's
-identity. Sessions that are already open keep the old package until they are
-restarted, so the old version folder is left in place.
+```sh
+scode a2a update
+```
+
+Claude Code and Codex start the bridge of one scode version, so an update of
+scode has to move them. From this version on, `scode update` runs this command
+by itself after installing, and prints a few plain lines only when something
+was moved or needs action. Run it by hand after any other way of updating.
+
+- It moves every attachment that `scode a2a setup` made on this machine: it
+  writes the new package beside the old one, moves the registration and hooks
+  to it, and keeps every session's identity. It attaches nothing new, needs no
+  flags and is safe to run again. With nothing attached it prints nothing and
+  does not need Node.js.
+- It prints one JSON object. `state` is `up_to_date`, `moved`, `other_scode`
+  or `needs_action`; `frontends` holds one setup result per attached program;
+  `instructions` and `next` say what is left to do.
+- Only the scode that the attached agents run moves them, because the bridge
+  has to match that scode. Another scode on the machine reports `other_scode`
+  and names the one to update.
+- An attachment that was removed, or made by something else, is reported as
+  `not_attached` and left alone.
+- Run it as the user who owns the attachments. Started as another user, for
+  example through `sudo scode update` where sudo keeps the caller's home, it
+  moves nothing and says so.
+- Claude Code sessions that are already open keep the old package until they
+  are restarted, so old version folders are left in place.
+- Codex cannot be moved while its old bridge process runs. The result names the
+  conversations that are still loaded, with their folders. A conversation stays
+  loaded while a Codex session has it open, and after that until its running
+  turn ends; about two minutes later the bridge stops by itself. If Codex's own
+  background server is gone while the bridge still waits, `next` holds the
+  command that ends the bridge. Then run `scode a2a update` again.
+- Setup records which Claude folder (`CLAUDE_CONFIG_DIR`) or Codex home
+  (`CODEX_HOME`) it attached, so the update finds it from any shell. For an
+  attachment made by an earlier version, run the first update with the same
+  variable set.
 
 ## Undo
 

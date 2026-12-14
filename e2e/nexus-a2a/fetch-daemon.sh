@@ -106,8 +106,12 @@ curl -fsSL --retry 3 --retry-delay 2 --max-time 300 -o "$tmp" "$URL" \
 The release publishes six targets; if this one is missing for $TAG the harness
 can still run against a locally built daemon via NEXUS_DAEMON_IMAGE / NEXUSD_BIN."
 
+# Only the Windows target is a zip. Windows ships bsdtar in its system folder,
+# and bsdtar reads zip. `unzip` is an optional Git Bash tool that hosted runner
+# images no longer carry, and the `tar` on Git Bash's PATH is GNU tar, which
+# does not read zip.
 case "$archive" in
-    *.zip)    unzip -oq "$tmp" -d "$DEST" ;;
+    *.zip)    "$(cygpath -S)/tar.exe" -xf "$(cygpath -w "$tmp")" -C "$(cygpath -w "$DEST")" ;;
     *.tar.gz) tar -xzf "$tmp" -C "$DEST" ;;
 esac
 rm -f "$tmp"

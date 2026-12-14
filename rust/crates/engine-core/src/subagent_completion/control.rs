@@ -235,7 +235,7 @@ impl CompletionState {
             delivery.flight = None;
             delivery.retry_at = None;
         }
-        self.wake.notify_one();
+        self.notify_delivery();
         result
     }
 
@@ -320,6 +320,20 @@ impl CompletionState {
         }
         // Persistence errors leave the frozen payload pending for the next attempt.
         Ok(())
+    }
+
+    /// Volatile completions go straight to the event stream. With no storage
+    /// binding or connected receiver, there is nothing for the delivery worker to do.
+    pub(super) fn notify_delivery(&self) {
+        if self.binding.is_some()
+            || self
+                .delivery
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .connected
+        {
+            self.wake.notify_one();
+        }
     }
 
     pub(crate) async fn delivery_changed(&self) {

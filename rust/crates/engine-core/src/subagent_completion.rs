@@ -225,7 +225,8 @@ impl CompletionState {
         } else {
             output.insert(0, event);
         }
-        self.wake.notify_one();
+        drop(turn);
+        self.notify_delivery();
         output
     }
 }

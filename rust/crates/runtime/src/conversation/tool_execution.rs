@@ -81,8 +81,8 @@ pub(super) struct ToolScheduler<'a, T> {
     limit: usize,
     context: Option<ToolDispatchContext>,
     context_action: Option<ToolContextAction>,
-    approval: Option<ApprovedInvocation>,
-    pending: Option<crate::session_interactions::Interaction>,
+    approval: Option<Box<ApprovedInvocation>>,
+    pending: Option<Box<crate::session_interactions::Interaction>>,
 }
 
 pub(super) struct ApprovedInvocation {
@@ -117,12 +117,12 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
     }
 
     pub(super) fn with_approval(mut self, approval: ApprovedInvocation) -> Self {
-        self.approval = Some(approval);
+        self.approval = Some(Box::new(approval));
         self
     }
 
     pub(super) fn pending_interaction(&self) -> Option<&crate::session_interactions::Interaction> {
-        self.pending.as_ref()
+        self.pending.as_deref()
     }
 
     /// Pure text responses never need a cloned tool history. Capture it once,
@@ -403,7 +403,7 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
                     "revision": interaction.revision,
                     "message": "This operation has not run. Continue independent work; the engine will resume the captured operation if approved. Do not submit it again while approval is pending."
                 }).to_string());
-                self.pending = Some(*interaction);
+                self.pending = Some(interaction);
                 self.complete(index, output, false, None);
             }
             Stage::Executed(result) => {

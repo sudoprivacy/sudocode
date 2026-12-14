@@ -4,8 +4,8 @@ import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
-import { atomicWrite, journalLine, prepareSharedSetup, setupConfigRoot, setupFailure, SetupStop, shellWord, splitShellWords,
-  type SetupOptions, type SetupResult, type SetupStep } from './a2aSetup';
+import { atomicWrite, attachedHome, attachmentEnvironment, journalLine, notAttached, prepareSharedSetup, recordAttachedHome,
+  setupConfigRoot, setupFailure, SetupStop, shellWord, splitShellWords, type SetupOptions, type SetupResult, type SetupStep } from './a2aSetup';
 import { codexMcpInstallationCommands, prepareCodexMcp, type CodexMcpConfig } from './codexMcp';
 import { checkCodexNative } from './codexSetup';
 
@@ -27,6 +27,11 @@ export interface CodexSetupOptions extends SetupOptions {
 }
 
 type Standing = 'absent' | 'current' | 'ours_other_sdk' | 'foreign';
+
+/** The bridge config setup keeps for Codex under its config root. */
+export function codexBridgeConfig(root: string): string {
+  return path.join(root, 'codex', 'runtime.json');
+}
 
 function smallText(file: string): string | undefined {
   try {
@@ -98,7 +103,7 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
   const changed: string[] = [];
   let journal: string | undefined;
   try {
-    const environment = options.environment ?? process.env;
+    const environment = attachmentEnvironment(options, 'codex', 'CODEX_HOME');
     const callerArgv = options.callerArgv ?? [process.execPath, options.entry, '--setup-codex'];
     if (!path.isAbsolute(options.entry) || !existsSync(options.entry)) throw new Error('The bridge entry must be an existing absolute path');
     if (process.platform === 'win32') {
@@ -109,7 +114,8 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
     const root = setupConfigRoot(options);
     journal = path.join(root, 'setup.jsonl');
     const codexDirectory = path.join(root, 'codex');
-    const configFile = path.join(codexDirectory, 'runtime.json');
+    const configFile = codexBridgeConfig(root);
+    const existing = existsSync(configFile) ? JSON.parse(readFileSync(configFile, 'utf8')) as CodexMcpConfig : undefined;
     const node = process.execPath;
     const run = async (argv: string[], record = true): Promise<{ stdout: string; stderr: string }> => {
       if (record) journalLine(journal!, { frontend: 'codex', step: 'codex-cli', argv });
@@ -122,6 +128,10 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
     if (codex === undefined && options.codexCommand !== undefined && path.isAbsolute(options.codexCommand)
         && existsSync(options.codexCommand) && !launcherWords(options.codexCommand)) codex = nativeArgv(options.codexCommand);
     codex ??= found.argv;
+    // An update may run from a shell without codex on PATH: the attachment names the command it uses.
+    if (codex === undefined && options.update && existing?.native?.codexArgv?.length && existsSync(existing.native.codexArgv[0])) {
+      codex = existing.native.codexArgv;
+    }
     if (!codex || !codex.length || !path.isAbsolute(codex[0])) {
       throw new SetupStop('needs_input', 'The codex command was not found', [
         'The Codex command-line program "codex" was not found on PATH.',
@@ -129,6 +139,12 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
       [{ why: 'Run again naming the codex executable', argv: [...callerArgv, '--codex-command', '/ABSOLUTE/PATH/codex'] }]);
     }
     const codexHome = environment.CODEX_HOME || path.join(os.homedir(), '.codex');
+    const hint = (): string[] => attachedHome(setupConfigRoot(options), 'codex') === undefined
+      ? ['If Codex was attached with CODEX_HOME set, run this command with the same variable.'] : [];
+    if (options.update && path.isAbsolute(codexHome) && !existsSync(codexHome)) {
+      return notAttached('codex', [`Codex's settings folder ${codexHome} does not exist, so there is nothing to move.`, ...hint(),
+        'To attach Codex, run the setup command for it.']);
+    }
     if (!path.isAbsolute(codexHome) || !existsSync(codexHome) || !statSync(codexHome).isDirectory()) {
       throw new SetupStop('needs_input', 'Codex has not been used on this machine yet', [
         `Codex keeps its settings in ${codexHome}, which does not exist.`,
@@ -168,6 +184,12 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
       return words[0] === node && words[1] === options.entry ? 'current' : 'ours_other_sdk';
     };
     const registered = await registration();
+    if (options.update && (registered === 'absent' || registered === 'foreign')) {
+      return notAttached('codex', registered === 'absent' ? [
+        `Codex has no "${SERVER}" entry in ${codexConfig}, so there is nothing to move.`, ...hint(),
+        'To attach Codex, run the setup command for it.'] : [
+        `The "${SERVER}" entry in ${codexConfig} was not made by this command, so it was left as it is.`]);
+    }
     const launcher = options.commandEntry ?? found.launcher;
     const launched = launcherStanding(launcher);
     if (registered === 'foreign' || launched === 'foreign') {
@@ -184,7 +206,6 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
     }
 
     // The bridge's owner serves every open session. Nothing of it is replaced while it runs.
-    const existing = existsSync(configFile) ? JSON.parse(readFileSync(configFile, 'utf8')) as CodexMcpConfig : undefined;
     if (existing && (existing.mode !== 'codex-autojoin' || existing.stateDirectory !== path.join(codexDirectory, 'codex-agents'))) {
       throw new SetupStop('refused', 'The Codex bridge config in the config root is not one this command wrote', [
         `${configFile} exists but does not keep its state under ${codexDirectory}.`,
@@ -199,6 +220,11 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
       throw new SetupStop('needs_input', '--port must be a number from 1024 to 65535', []);
     }
     const moving = registered === 'ours_other_sdk' || launched === 'ours_other_sdk';
+    if (options.update && !moving) {
+      return { ok: true, frontend: 'codex', state: 'already_installed', changed,
+        verified: [`the "${SERVER}" MCP entry, read back through codex mcp get`], notVerified: [],
+        instructions: ['Codex is already attached through this SDK; nothing was changed.'], next: [], journal };
+    }
     if ((moving || registered === 'absent') && await portInUse(port)) {
       throw moving ? new SetupStop('refused', 'Codex sessions are still open on the old bridge', [
         'The bridge that serves the open Codex sessions is still running, and it cannot be replaced while any session uses it.',
@@ -254,7 +280,8 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
       if (socket === undefined) throw new Error('Codex reported that its background server did not start ("codex app-server daemon version" is not "running")');
       changed.push('started Codex\'s background server (codex app-server daemon start)');
     }
-    await checkCodexNative(configFile, options.entry);
+    // The same installation as every other call here, also when an update follows the record.
+    await checkCodexNative(configFile, options.entry, environment === process.env ? undefined : environment);
     // The bridge must read the same server this command just checked. If it
     // reached another one, it would enroll agents for that server's sessions.
     const reached = await serverSocket(bridgeEnvironment);
@@ -306,19 +333,23 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
     }
     const hasLauncher = launcherStanding(launcher) === 'current';
 
+    // Which installation this is, for a later update run from another shell.
+    recordAttachedHome(root, 'codex', pinnedHome ?? null);
     const state = !changed.length ? 'already_installed' : moving ? 'moved_to_this_sdk' : 'installed';
-    journalLine(journal, { frontend: 'codex', step: 'done', state, entry: options.entry });
+    journalLine(journal, { frontend: 'codex', step: 'done', state, entry: options.entry, home: pinnedHome ?? null });
     const next: SetupStep[] = [];
-    const instructions: string[] = state === 'already_installed' ? ['Codex is already attached through this SDK; nothing was changed.'] : [
-      'Close every Codex session that is open now, then start or resume them. A session opened before this setup does not have the bridge\'s tools.'];
+    const instructions: string[] = state === 'already_installed' ? ['Codex is already attached through this SDK; nothing was changed.']
+      : state === 'moved_to_this_sdk' ? ['Start or resume your Codex conversations. They use this bridge now and keep their agent names.']
+        : ['Close every Codex session that is open now, then start or resume them. A session opened before this setup does not have the bridge\'s tools.'];
     instructions.push(
       'In a Codex session, call the tool scode_agent_list. A list of agents means the session has joined. An answer of "not_submitted" names what is still missing, and the bridge keeps retrying by itself.',
       'Other agents then see the session in their agent list as "Codex · <machine> · <folder>".');
-    if (unapproved.length) {
+    // An update moves what is there; it has no flags to grant approvals or install a launcher.
+    if (unapproved.length && !options.update) {
       instructions.push(`Codex asks before it calls ${unapproved.join(', ')}. Until those are allowed, a message cannot wake an idle session: choose "always allow" the first time each is asked, or run the command under "next".`);
       next.push({ why: 'Allow the bridge\'s four tools now, so messages can wake an idle session', argv: [...callerArgv.filter(arg => arg !== '--approve-tools'), '--approve-tools'] });
     }
-    if (!hasLauncher) {
+    if (!hasLauncher && !options.update) {
       instructions.push('If you start Codex with "-c approvals_reviewer=user", Codex runs a private server the bridge cannot see. Start it without that option, or run this command again with --command-entry PATH to install a launcher that removes it.');
     }
     if (state !== 'already_installed') instructions.push('Running this same command again is safe and reports the current state.');

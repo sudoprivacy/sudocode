@@ -4,8 +4,8 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'n
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
-import { atomicWrite, findOnPath, journalLine, prepareSharedSetup, setupConfigRoot, setupFailure, SetupStop, shellWord,
-  splitShellWords, type SetupOptions, type SetupResult } from './a2aSetup';
+import { atomicWrite, attachedHome, attachmentEnvironment, findOnPath, journalLine, notAttached, prepareSharedSetup, recordAttachedHome,
+  setupConfigRoot, setupFailure, SetupStop, shellWord, splitShellWords, type SetupOptions, type SetupResult } from './a2aSetup';
 import { validateClaudeAutojoinConfig, type ClaudeAutojoinConfig } from './claudeAutojoin';
 
 const execute = promisify(execFile);
@@ -25,6 +25,11 @@ interface HookCommand { type?: unknown; command?: unknown; timeout?: unknown; as
 interface HookGroup { hooks?: HookCommand[] }
 type Settings = { hooks?: Record<string, HookGroup[]> } & Record<string, unknown>;
 type Standing = 'current' | 'ours_other_sdk' | 'foreign';
+
+/** The bridge config setup keeps for Claude Code under its config root. */
+export function claudeBridgeConfig(root: string): string {
+  return path.join(root, 'claude', 'autojoin.json');
+}
 
 /** Where Claude Code keeps its user-scope configuration. */
 export function claudeUserFiles(environment: NodeJS.ProcessEnv = process.env): { global: string; settings: string } {
@@ -88,16 +93,29 @@ export async function setupClaude(options: ClaudeSetupOptions): Promise<SetupRes
   const changed: string[] = [];
   let journal: string | undefined;
   try {
-    const environment = options.environment ?? process.env;
+    const environment = attachmentEnvironment(options, 'claude', 'CLAUDE_CONFIG_DIR');
     const callerArgv = options.callerArgv ?? [process.execPath, options.entry, '--setup-claude'];
     if (!path.isAbsolute(options.entry) || !existsSync(options.entry)) throw new Error('The bridge entry must be an existing absolute path');
     const root = setupConfigRoot(options);
     journal = path.join(root, 'setup.jsonl');
     const files = claudeUserFiles(environment);
     const claudeDirectory = path.join(root, 'claude');
-    const configFile = path.join(claudeDirectory, 'autojoin.json');
+    const configFile = claudeBridgeConfig(root);
     const node = process.execPath;
     const expected = { type: 'stdio', command: node, args: [options.entry, '--claude', '--config', configFile], env: {} };
+
+    // Look before writing anything: an attachment this command did not make is never edited.
+    const before = readJson<{ mcpServers?: Record<string, unknown> }>(files.global);
+    const settingsBefore = readJson<Settings>(files.settings);
+    const registered = registrationStanding(before?.value.mcpServers?.[SERVER], expected, configFile);
+    const hooksBefore = bridgeHooks(settingsBefore?.value ?? {}, node, options.entry, configFile);
+    if (options.update && (registered === 'absent' || registered === 'foreign')) {
+      return notAttached('claude', registered === 'absent' ? [
+        `Claude Code has no "${SERVER}" entry in ${files.global}, so there is nothing to move.`,
+        ...(attachedHome(root, 'claude') === undefined ? ['If Claude Code was attached with CLAUDE_CONFIG_DIR set, run this command with the same variable.'] : []),
+        'To attach Claude Code, run the setup command for it.'] : [
+        `The "${SERVER}" entry in ${files.global} was not made by this command, so it was left as it is.`]);
+    }
 
     let claude = options.claudeArgv;
     if (claude === undefined) {
@@ -111,11 +129,6 @@ export async function setupClaude(options: ClaudeSetupOptions): Promise<SetupRes
       claude = [command];
     }
 
-    // Look before writing anything: an attachment this command did not make is never edited.
-    const before = readJson<{ mcpServers?: Record<string, unknown> }>(files.global);
-    const settingsBefore = readJson<Settings>(files.settings);
-    const registered = registrationStanding(before?.value.mcpServers?.[SERVER], expected, configFile);
-    const hooksBefore = bridgeHooks(settingsBefore?.value ?? {}, node, options.entry, configFile);
     if (registered === 'foreign' || hooksBefore.some(hook => hook.standing === 'foreign')) {
       throw new SetupStop('refused', 'Claude Code already has a different A2A attachment', [
         'Claude Code is already attached to the agent network by something this command did not install'
@@ -214,8 +227,11 @@ export async function setupClaude(options: ClaudeSetupOptions): Promise<SetupRes
       throw new Error(`The hooks read back from ${files.settings} are not the three this command installs`);
     }
 
+    // Which installation this is, for a later update run from another shell.
+    const home = environment.CLAUDE_CONFIG_DIR || null;
+    recordAttachedHome(root, 'claude', home);
     const state = !changed.length ? 'already_installed' : moved ? 'moved_to_this_sdk' : 'installed';
-    journalLine(journal, { frontend: 'claude', step: 'done', state, entry: options.entry });
+    journalLine(journal, { frontend: 'claude', step: 'done', state, entry: options.entry, home });
     return {
       ok: true, frontend: 'claude', state, changed,
       verified: [...shared.verified, `bridge config ${configFile}`,

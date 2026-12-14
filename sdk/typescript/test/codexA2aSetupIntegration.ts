@@ -19,6 +19,8 @@ interface Result {
   instructions: string[]; next: Array<{ why: string; argv: string[] }>; changedAnything?: boolean; journal?: string; error?: string;
 }
 
+interface Update { ok: boolean; state: string; frontends: Result[]; instructions: string[]; next: Array<{ why: string; argv: string[] }>; error?: string }
+
 interface Home { home: string; codexHome: string; configRoot: string; bin: string; port: number; env: Record<string, string>; toml: string; config: string }
 
 async function freePort(): Promise<number> {
@@ -83,6 +85,22 @@ async function main(): Promise<void> {
     try { result = JSON.parse(stdout) as Result; } catch { throw new Error(`setup did not print one JSON object (exit ${code}): ${stdout}\n${stderr}`); }
     assert.equal(code, result.ok ? 0 : 1, 'the exit code follows ok');
     assert.equal(result.frontend, 'codex');
+    return result;
+  };
+  /** What `scode a2a update` runs: move what setup attached, attach nothing new. */
+  const update = async (target: Home, options: { entry?: string; env?: Record<string, string>; unset?: string[]; seams?: boolean } = {}): Promise<Update> => {
+    const argv = [options.entry ?? server, '--update-attachments', '--config-root', target.configRoot,
+      ...(options.seams === false ? [] : ['--codex-argv', JSON.stringify(codexArgv)])];
+    const env: Record<string, string> = { ...target.env, ...options.env };
+    for (const name of options.unset ?? []) delete env[name];
+    const child = spawn(process.execPath, argv, { env, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', bytes => stdout += String(bytes));
+    child.stderr.on('data', bytes => stderr += String(bytes));
+    const [code] = await once(child, 'close');
+    let result: Update;
+    try { result = JSON.parse(stdout) as Update; } catch { throw new Error(`update did not print one JSON object (exit ${code}): ${stdout}\n${stderr}`); }
+    assert.equal(code, result.ok ? 0 : 1, 'the exit code follows ok');
     return result;
   };
   const toml = (target: Home): string => fs.existsSync(target.toml) ? fs.readFileSync(target.toml, 'utf8') : '';
@@ -186,6 +204,80 @@ async function main(): Promise<void> {
     assert.equal(after.enrollmentArgv[1], newerServer);
     assert.equal((await setup(fresh, [], { entry: newerServer, port: false })).state, 'already_installed');
 
+    // After an scode update: the attachment an older package made is moved, with its
+    // approvals and identities, and without the flags only setup has.
+    const updating = await home('updating');
+    assert.equal((await setup(updating, ['--issuer', 'https://founder.example:2126', '--approve-tools'])).state, 'installed');
+    const identity = path.join(updating.configRoot, 'codex', 'codex-agents', 'thread.json');
+    fs.mkdirSync(path.dirname(identity), { recursive: true });
+    fs.writeFileSync(identity, '{"actor":"codex-kept"}');
+    // Setup recorded which Codex home it attached, so the update finds it from a shell that selects none.
+    const record = path.join(updating.configRoot, 'codex', 'attachment.json');
+    assert.deepEqual(JSON.parse(fs.readFileSync(record, 'utf8')), { version: 1, home: updating.codexHome });
+    const updated = await update(updating, { entry: newerServer, unset: ['CODEX_HOME'] });
+    assert.equal(updated.state, 'moved', JSON.stringify(updated));
+    assert.equal(updated.frontends.length, 1);
+    assert.equal(updated.frontends[0].state, 'moved_to_this_sdk');
+    assertRegistered(updating, newerServer);
+    assert(!fs.existsSync(path.join(updating.home, '.codex')), 'the default Codex home of the caller\'s shell is not touched');
+    assert.deepEqual(approved(updating), TOOLS, 'approvals survive the update');
+    assert.equal(fs.readFileSync(identity, 'utf8'), '{"actor":"codex-kept"}');
+    assert.match(updated.instructions[0], /^Codex: Start or resume your Codex conversations/);
+    assert.deepEqual(updated.next, []);
+    assert(!updated.instructions.join(' ').includes('approvals_reviewer'), 'an update offers no flag it does not have');
+    const quiet = calls(updating).length;
+    const settled = await update(updating, { entry: newerServer });
+    assert.equal(settled.state, 'up_to_date');
+    assert.equal(settled.frontends[0].state, 'already_installed');
+    assert.equal(calls(updating).length, quiet, 'an update with nothing to move starts nothing and asks the server nothing');
+
+    // An attachment made before that record existed is found through the caller's shell, and recorded then.
+    fs.rmSync(record);
+    const newest = path.join(base, 'newest sdk', 'dist');
+    fs.mkdirSync(newest, { recursive: true });
+    for (const name of ['server.cjs', 'index.cjs']) fs.copyFileSync(path.join(root, 'dist', name), path.join(newest, name));
+    const newestServer = path.join(newest, 'server.cjs');
+    const backfilled = await update(updating, { entry: newestServer });
+    assert.equal(backfilled.state, 'moved', JSON.stringify(backfilled));
+    assertRegistered(updating, newestServer);
+    assert.deepEqual(JSON.parse(fs.readFileSync(record, 'utf8')), { version: 1, home: updating.codexHome });
+
+    // An update from a shell without codex on PATH uses the command the attachment names.
+    const unnamed = await update(updating, { entry: newerServer, seams: false, unset: ['CODEX_HOME'] });
+    assert.equal(unnamed.state, 'moved', JSON.stringify(unnamed));
+    assertRegistered(updating, newerServer);
+
+    // An update has no flags, so it offers none: no approval and no launcher is suggested.
+    const bare = await home('update-bare');
+    assert.equal((await setup(bare, ['--issuer', 'https://founder.example:2126'])).state, 'installed');
+    const unasked = await update(bare, { entry: newerServer });
+    assert.equal(unasked.state, 'moved', JSON.stringify(unasked));
+    assert.equal(unasked.instructions[0], 'Codex: Start or resume your Codex conversations. They use this bridge now and keep their agent names.');
+    assert(!/asks before it calls|approvals_reviewer/.test(unasked.instructions.join(' ')), unasked.instructions.join(' '));
+    assert.deepEqual(unasked.next, []);
+    assert.deepEqual(approved(bare), [], 'and it grants none');
+
+    // An attachment the user removed is not put back, one replaced by hand is left alone,
+    // and a Codex that is gone from the machine is not asked for.
+    for (const kind of ['removed', 'replaced', 'uninstalled'] as const) {
+      const gone = await home('update-' + kind);
+      assert.equal((await setup(gone, ['--issuer', 'https://founder.example:2126'])).state, 'installed');
+      if (kind === 'uninstalled') fs.rmSync(gone.codexHome, { recursive: true });
+      else fs.writeFileSync(gone.toml, kind === 'removed' ? '' :
+        '[mcp_servers.nexus_scode]\ncommand = "/usr/bin/node"\nargs = ["/old/server.cjs","--codex","--config","/hand/made/runtime.json"]\n');
+      const text = toml(gone);
+      const before = calls(gone).length;
+      const left = await update(gone, { entry: newerServer });
+      assert.equal(left.ok, true);
+      assert.equal(left.state, 'up_to_date', JSON.stringify(left));
+      assert.equal(left.frontends[0].state, 'not_attached');
+      assert.match(left.instructions.join(' '), kind === 'removed' ? /has no "nexus_scode" entry .* nothing to move/
+        : kind === 'replaced' ? /was not made by this command, so it was left as it is/ : /does not exist, so there is nothing to move/);
+      assert.equal(toml(gone), text);
+      assert.equal(calls(gone).length, before);
+      assert.equal(fs.existsSync(gone.codexHome), kind !== 'uninstalled');
+    }
+
     // A launcher is written only where the caller names it, and moves with the package.
     const launching = await home('launcher');
     const real = path.join(launching.home, 'real-codex.js');
@@ -216,6 +308,13 @@ async function main(): Promise<void> {
     assert.equal(defaulted.state, 'installed', JSON.stringify(defaulted));
     assertRegistered(plain, server, false);
     assert.equal((await setup(plain)).state, 'already_installed');
+    // An update moves the default home also from a shell that selects another one.
+    const unselected = path.join(plain.home, 'another codex home');
+    fs.mkdirSync(unselected);
+    const defaultMoved = await update(plain, { entry: newerServer, env: { CODEX_HOME: unselected } });
+    assert.equal(defaultMoved.state, 'moved', JSON.stringify(defaultMoved));
+    assertRegistered(plain, newerServer, false);
+    assert.deepEqual(fs.readdirSync(unselected), [], 'the home the caller\'s shell selects is not touched');
 
     // Codex selected in a way a bridge started by Codex cannot follow: the bridge would read
     // another server, and enroll agents for that server's sessions. Refused before registering.

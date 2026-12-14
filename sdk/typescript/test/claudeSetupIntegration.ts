@@ -57,6 +57,26 @@ async function setup(target: Home, extra: string[] = [], options: { entry?: stri
   return { code, result };
 }
 
+interface Update { ok: boolean; state: string; frontends: Result[]; instructions: string[]; next: Array<{ why: string; argv: string[] }>; error?: string }
+
+/** What `scode a2a update` runs: move what setup attached, attach nothing new. */
+async function update(target: Home, options: { entry?: string; env?: Record<string, string>; unset?: string[]; seams?: boolean; scode?: string } = {}): Promise<Update> {
+  const argv = [options.entry ?? server, '--update-attachments', '--config-root', target.configRoot,
+    ...(options.seams === false ? [] : ['--claude-argv', JSON.stringify(claudeArgv)]), ...(options.scode ? ['--scode', options.scode] : [])];
+  const env: Record<string, string> = { ...target.env, ...options.env };
+  for (const name of options.unset ?? []) delete env[name];
+  const child = spawn(process.execPath, argv, { env, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  let stdout = '', stderr = '';
+  child.stdout.on('data', bytes => stdout += String(bytes));
+  child.stderr.on('data', bytes => stderr += String(bytes));
+  const [code] = await once(child, 'close');
+  let result: Update;
+  try { result = JSON.parse(stdout) as Update; } catch { throw new Error(`update did not print one JSON object (exit ${code}): ${stdout}\n${stderr}`); }
+  assert.equal(code, result.ok ? 0 : 1, 'the exit code follows ok');
+  assert.equal(result.ok, result.frontends.every(frontend => frontend.ok), 'ok means every attachment is in order');
+  return result;
+}
+
 const calls = (target: Home): string[][] => fs.existsSync(target.log)
   ? fs.readFileSync(target.log, 'utf8').trim().split('\n').map(line => JSON.parse(line) as string[]) : [];
 
@@ -157,6 +177,119 @@ async function main(): Promise<void> {
     assertInstalled(fresh, newerServer);
     assert.deepEqual(calls(fresh).slice(1).map(call => call.slice(0, 2)), [['mcp', 'remove'], ['mcp', 'add-json']]);
     assert.equal((await setup(fresh, [], { entry: newerServer })).result.state, 'already_installed');
+
+    // An update moves what setup attached, and nothing else. On a machine where
+    // nothing was set up it creates nothing.
+    const clean = home(base, 'never-set-up');
+    const nothing = await update(clean);
+    assert.equal(nothing.state, 'up_to_date');
+    assert.deepEqual(nothing.frontends, []);
+    assert.match(nothing.instructions.join(' '), /Nothing is attached/);
+    assert(!fs.existsSync(clean.configRoot) && !fs.existsSync(clean.global) && !fs.existsSync(clean.settings) && !calls(clean).length);
+
+    // After an scode update: the attachment an older package made is moved, and its identities stay.
+    const updating = home(base, 'updating');
+    assert.equal((await setup(updating, ['--issuer', 'https://founder.example:2126'])).result.state, 'installed');
+    const identity = path.join(updating.configRoot, 'claude', 'sessions', 'bindings', 'session.json');
+    fs.mkdirSync(path.dirname(identity), { recursive: true });
+    fs.writeFileSync(identity, '{"actor":"claude-kept"}');
+    // Setup recorded which Claude folder it attached, so the update finds it from a shell that selects none.
+    const record = path.join(updating.configRoot, 'claude', 'attachment.json');
+    assert.deepEqual(JSON.parse(fs.readFileSync(record, 'utf8')), { version: 1, home: updating.claude });
+    const updated = await update(updating, { entry: newerServer, unset: ['CLAUDE_CONFIG_DIR'] });
+    assert.equal(updated.state, 'moved', JSON.stringify(updated));
+    assert(!fs.existsSync(path.join(updating.home, '.claude.json')) && !fs.existsSync(path.join(updating.home, '.claude')),
+      'the default Claude folder of the caller\'s shell is not touched');
+    assert.equal(updated.frontends.length, 1);
+    assert.equal(updated.frontends[0].state, 'moved_to_this_sdk');
+    assert.match(updated.instructions[0], /^Claude Code: Start a new Claude Code session/, 'one list of what to do, naming the program');
+    assertInstalled(updating, newerServer);
+    assert.equal(fs.readFileSync(identity, 'utf8'), '{"actor":"claude-kept"}');
+    assert.deepEqual(calls(updating).slice(1).map(call => call.slice(0, 2)), [['mcp', 'remove'], ['mcp', 'add-json']]);
+    const settled = await update(updating, { entry: newerServer });
+    assert.equal(settled.state, 'up_to_date');
+    assert.equal(settled.frontends[0].state, 'already_installed');
+    assert.equal(calls(updating).length, 3, 'an update with nothing to move calls nothing');
+
+    // An attachment made before that record existed is found through the caller's shell, and recorded then.
+    fs.rmSync(record);
+    const newest = path.join(base, 'newest sdk', 'dist');
+    fs.mkdirSync(newest, { recursive: true });
+    for (const name of ['server.cjs', 'index.cjs']) fs.copyFileSync(path.join(root, 'dist', name), path.join(newest, name));
+    const newestServer = path.join(newest, 'server.cjs');
+    const backfilled = await update(updating, { entry: newestServer });
+    assert.equal(backfilled.state, 'moved', JSON.stringify(backfilled));
+    assertInstalled(updating, newestServer);
+    assert.deepEqual(JSON.parse(fs.readFileSync(record, 'utf8')), { version: 1, home: updating.claude });
+
+    // An update from a shell without claude on PATH asks for it by the update command's own flag.
+    const unreachable = await update(updating, { entry: server, seams: false, env: { PATH: updating.home, Path: updating.home } });
+    assert.equal(unreachable.state, 'needs_action');
+    assert.equal(unreachable.frontends[0].state, 'needs_input');
+    assert.deepEqual(unreachable.next[0].argv.slice(-2), ['--claude-command', '/ABSOLUTE/PATH/claude']);
+    assert.deepEqual(unreachable.next[0].argv.slice(0, 3), [process.execPath, server, '--update-attachments']);
+    assertInstalled(updating, newestServer);
+
+    // The bridge has to match the scode the attached agents run. Another scode on
+    // the machine leaves the attachment alone and names the one to update.
+    const twoScodes = home(base, 'update-other-scode');
+    assert.equal((await setup(twoScodes, ['--issuer', 'https://founder.example:2126'])).result.state, 'installed');
+    const attachedBefore = [twoScodes.global, twoScodes.settings, path.join(twoScodes.configRoot, 'claude', 'autojoin.json')].map(digest);
+    const foreignScode = await update(twoScodes, { entry: newerServer, scode: claudeArgv[1] });
+    assert.equal(foreignScode.ok, true);
+    assert.equal(foreignScode.state, 'other_scode', JSON.stringify(foreignScode));
+    assert.deepEqual(foreignScode.frontends, []);
+    assert.deepEqual(foreignScode.next, [{ why: 'Update the scode the attached agents run', argv: [process.execPath, 'update'] }]);
+    assert.deepEqual([twoScodes.global, twoScodes.settings, path.join(twoScodes.configRoot, 'claude', 'autojoin.json')].map(digest), attachedBefore);
+    assert.equal(calls(twoScodes).length, 1);
+    // The same scode under another name is the same scode.
+    const alias = path.join(twoScodes.home, posix ? 'scode-alias' : 'scode-alias.exe');
+    if (posix) fs.symlinkSync(process.execPath, alias);
+    const sameScode = await update(twoScodes, { entry: newerServer, scode: posix ? alias : process.execPath });
+    assert.equal(sameScode.state, 'moved', JSON.stringify(sameScode));
+    assertInstalled(twoScodes, newerServer);
+
+    // A scode that is gone is named, with the way to choose another.
+    const agentRecordFile = path.join(twoScodes.configRoot, 'operator', 'operator.json');
+    const agentRecord = JSON.parse(fs.readFileSync(agentRecordFile, 'utf8')) as { scode: { scodeArgv: string[] } };
+    agentRecord.scode.scodeArgv[0] = path.join(twoScodes.home, 'removed-scode');
+    fs.writeFileSync(agentRecordFile, JSON.stringify(agentRecord));
+    const missingScode = await update(twoScodes, { entry: server, scode: process.execPath });
+    assert.equal(missingScode.state, 'other_scode');
+    assert.deepEqual(missingScode.next, []);
+    assert.match(missingScode.instructions.join(' '), /That file does not exist\. To choose another scode, move .*operator\.json aside and run the setup command again/);
+    assertInstalled(twoScodes, newerServer);
+
+    // An attachment the user removed is not put back, and one replaced by hand is left alone.
+    for (const kind of ['removed', 'replaced'] as const) {
+      const gone = home(base, 'update-' + kind);
+      assert.equal((await setup(gone, ['--issuer', 'https://founder.example:2126'])).result.state, 'installed');
+      fs.writeFileSync(gone.global, JSON.stringify(kind === 'removed' ? { mcpServers: {} } : { mcpServers: { nexus_scode: { type: 'stdio',
+        command: '/usr/bin/node', args: ['/old/server.cjs', '--claude', '--config', '/hand/made/autojoin.json'], env: {} } } }));
+      fs.writeFileSync(gone.settings, JSON.stringify({ theme: 'dark' }));
+      const kept = [gone.global, gone.settings, path.join(gone.configRoot, 'claude', 'autojoin.json')].map(digest);
+      const left = await update(gone, { entry: newerServer });
+      assert.equal(left.ok, true);
+      assert.equal(left.state, 'up_to_date', JSON.stringify(left));
+      assert.equal(left.frontends[0].state, 'not_attached');
+      assert.match(left.instructions.join(' '), kind === 'removed' ? /nothing to move/ : /was not made by this command, so it was left as it is/);
+      assert.deepEqual([gone.global, gone.settings, path.join(gone.configRoot, 'claude', 'autojoin.json')].map(digest), kept);
+      assert.equal(calls(gone).length, 1, 'only the original registration ever called claude');
+    }
+
+    // An update recreates nothing: a missing grant is reported with the command that restores it.
+    const damaged = home(base, 'update-no-grant');
+    assert.equal((await setup(damaged, ['--issuer', 'https://founder.example:2126'])).result.state, 'installed');
+    const grantFile = path.join(damaged.configRoot, 'operator', 'node-grant.json');
+    fs.rmSync(grantFile);
+    const untouched = [damaged.global, damaged.settings].map(digest);
+    const stopped = await update(damaged, { entry: newerServer });
+    assert.equal(stopped.state, 'needs_action');
+    assert.equal(stopped.frontends[0].state, 'needs_input');
+    assert.match(stopped.frontends[0].error!, /enrollment grant or operator record of this attachment is missing/);
+    assert.match(stopped.instructions.join(' '), /Run the setup command for Claude Code again/);
+    assert(!fs.existsSync(grantFile), 'no grant was requested');
+    assert.deepEqual([damaged.global, damaged.settings].map(digest), untouched);
 
     // The user's own settings and hooks are kept, with their indentation and mode.
     const lived = home(base, 'lived-in');

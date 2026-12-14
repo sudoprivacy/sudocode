@@ -32,6 +32,25 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         observer: &mut Option<&mut dyn RuntimeObserver>,
         prompter: &mut Option<&mut dyn PermissionPrompter>,
     ) -> Result<PromptInputCommit, RuntimeError> {
+        if !inputs
+            .iter()
+            .any(|input| matches!(input.source, crate::turn_input::InputSource::Interaction(_)))
+        {
+            let action = Self::validated_input_action(&inputs, observer.as_deref())?;
+            self.store_prompt_input(blocks, inputs, action, observer)?;
+            return Ok(PromptInputCommit::Committed);
+        }
+        // Ordinary turns and steering never need the saved tool's execution future.
+        Box::pin(self.commit_interaction_input(blocks, inputs, observer, prompter)).await
+    }
+
+    async fn commit_interaction_input(
+        &mut self,
+        blocks: Vec<crate::ContentBlock>,
+        inputs: Vec<crate::turn_input::InputEcho>,
+        observer: &mut Option<&mut dyn RuntimeObserver>,
+        prompter: &mut Option<&mut dyn PermissionPrompter>,
+    ) -> Result<PromptInputCommit, RuntimeError> {
         if Self::prompt_already_committed(&inputs, observer)? {
             return Ok(PromptInputCommit::PreviouslyCommitted);
         }
@@ -156,14 +175,31 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         observer: &mut Option<&mut dyn RuntimeObserver>,
         prompter: &mut Option<&mut dyn PermissionPrompter>,
     ) -> Result<(), RuntimeError> {
-        let action = if let Some(observer) = observer.as_deref() {
-            observer.validate_input_echoes(&inputs)?;
-            observer.input_context_action(&inputs)?
-        } else {
-            None
-        };
+        let action = Self::validated_input_action(&inputs, observer.as_deref())?;
         self.continue_interactions(&mut blocks, &inputs, observer, prompter)
             .await?;
+        self.store_prompt_input(blocks, inputs, action, observer)
+    }
+
+    fn validated_input_action(
+        inputs: &[crate::turn_input::InputEcho],
+        observer: Option<&dyn RuntimeObserver>,
+    ) -> Result<Option<ToolContextAction>, RuntimeError> {
+        if let Some(observer) = observer {
+            observer.validate_input_echoes(inputs)?;
+            observer.input_context_action(inputs)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn store_prompt_input(
+        &mut self,
+        blocks: Vec<crate::ContentBlock>,
+        inputs: Vec<crate::turn_input::InputEcho>,
+        action: Option<ToolContextAction>,
+        observer: &mut Option<&mut dyn RuntimeObserver>,
+    ) -> Result<(), RuntimeError> {
         if let Some(action) = action {
             let mut prompt = ConversationMessage::user_text("");
             prompt.blocks = blocks;

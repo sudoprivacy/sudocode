@@ -735,131 +735,122 @@ enum TurnOutcome {
     Finished(Result<Box<TurnComplete>, RuntimeError>),
 }
 
-fn report_turn_worker_result(
-    evt_tx: &EventSink,
-    result: Result<TurnOutcome, tokio::task::JoinError>,
-    admitted: bool,
-) {
+fn report_turn_worker_result(evt_tx: &EventSink, result: TurnOutcome) {
     match result {
-        Ok(TurnOutcome::Rejected(message)) => {
+        TurnOutcome::Rejected(message) => {
             let _ = evt_tx.reject_prompt(message);
         }
-        Ok(TurnOutcome::Finished(Ok(complete))) => {
+        TurnOutcome::Finished(Ok(complete)) => {
             let _ = evt_tx.send(EngineEvent::TurnComplete(*complete));
         }
-        Ok(TurnOutcome::Finished(Err(error))) => {
+        TurnOutcome::Finished(Err(error)) => {
             let _ = evt_tx.send(EngineEvent::TurnFailed {
                 message: error.to_string(),
                 context_window: error.is_context_window_blocked(),
             });
         }
-        Err(join_error) if !admitted => {
-            let _ = evt_tx.reject_prompt(format!("engine admission panicked: {join_error}"));
-        }
-        Err(join_error) => {
-            let _ = evt_tx.send(EngineEvent::TurnFailed {
-                message: format!("engine turn panicked: {join_error}"),
-                context_window: false,
-            });
-        }
     }
 }
 
-fn spawn_turn_worker(
-    delegate: &Arc<dyn EngineDelegate>,
-    input: TurnInput,
-    evt_tx: &EventSink,
-    table: &RequestTable,
-    tasks: &runtime::background_tasks::BackgroundTasks,
-    admitted: Arc<std::sync::atomic::AtomicBool>,
-) -> tokio::task::JoinHandle<TurnOutcome> {
-    let worker = delegate.clone();
-    let turn_tx = evt_tx.clone();
-    let turn_table = table.clone();
-    let subagents = SubagentRelay::new(evt_tx.clone());
-    let turn_tasks = tasks.clone();
-    tokio::task::spawn_blocking(move || {
-        if let Err(message) = turn_tx.completions.begin(input.context.as_ref()) {
-            return TurnOutcome::Rejected(message);
+fn execute_turn_worker(
+    worker: &dyn EngineDelegate,
+    mut input: TurnInput,
+    turn_tx: &EventSink,
+    turn_table: &RequestTable,
+    turn_tasks: runtime::background_tasks::BackgroundTasks,
+    admitted: &mut bool,
+) -> TurnOutcome {
+    if let Err(message) = turn_tx.completions.begin(input.context.as_ref()) {
+        return TurnOutcome::Rejected(message);
+    }
+    *admitted = true;
+    let result = (|| {
+        if let Some(context) = &input.context {
+            if !context.trace_id.is_empty() {
+                worker.set_trace_id(&context.trace_id);
+            }
         }
-        admitted.store(true, Ordering::Release);
-        let result = (|| {
-            if let Some(context) = &input.context {
-                if !context.trace_id.is_empty() {
-                    worker.set_trace_id(&context.trace_id);
-                }
-            }
-            let label = input.management.as_ref().map_or_else(
-                || turn_label(&input.blocks),
-                |(line, _)| line.chars().take(80).collect(),
+        let label = input.management.as_ref().map_or_else(
+            || turn_label(&input.blocks),
+            |(line, _)| line.chars().take(80).collect(),
+        );
+        let _ = turn_tx.send(EngineEvent::TurnStarted { label });
+        let mut observer = ObserverAdapter::with_sink(turn_tx.clone())
+            .with_subagent_relay(SubagentRelay::new(turn_tx.clone()))
+            .with_background_tasks(turn_tasks);
+        observer.initial_inputs = std::mem::take(&mut input.input_views);
+        observer.shown = std::mem::take(&mut input.shown);
+        let mut prompter = PrompterAdapter {
+            tx: turn_tx.clone(),
+            table: turn_table.clone(),
+        };
+        if input.management.is_none() && worker.requires_host_context() {
+            let (answer_tx, answer_rx) = oneshot::channel();
+            let _lease = prompter.table.begin_request(
+                &prompter.tx,
+                PendingAnswer::HostContext(answer_tx),
+                |id| EngineEvent::HostContextRequest { id },
             );
-            let _ = turn_tx.send(EngineEvent::TurnStarted { label });
-            let mut input = input;
-            let mut observer = ObserverAdapter::with_sink(turn_tx.clone())
-                .with_subagent_relay(subagents)
-                .with_background_tasks(turn_tasks);
-            observer.initial_inputs = std::mem::take(&mut input.input_views);
-            observer.shown = std::mem::take(&mut input.shown);
-            let mut prompter = PrompterAdapter {
-                tx: turn_tx,
-                table: turn_table,
-            };
-            if input.management.is_none() && worker.requires_host_context() {
-                let (answer_tx, answer_rx) = oneshot::channel();
-                let _lease = prompter.table.begin_request(
-                    &prompter.tx,
-                    PendingAnswer::HostContext(answer_tx),
-                    |id| EngineEvent::HostContextRequest { id },
-                );
-                let context = futures::executor::block_on(answer_rx)
-                    .map_err(|_| RuntimeError::new("host context resolution was cancelled"))?
-                    .map_err(RuntimeError::new)?;
-                worker.apply_host_context(context)?;
+            let context = futures::executor::block_on(answer_rx)
+                .map_err(|_| RuntimeError::new("host context resolution was cancelled"))?
+                .map_err(RuntimeError::new)?;
+            worker.apply_host_context(context)?;
+        }
+        execute_input(worker, input, &mut observer, &mut prompter)
+    })();
+    TurnOutcome::Finished(result.map(Box::new))
+}
+
+fn spawn_turn_worker(
+    delegate: Arc<dyn EngineDelegate>,
+    input: TurnInput,
+    sink: EventSink,
+    table: RequestTable,
+    inbox: Option<runtime::turn_input::TurnInputInbox>,
+    tasks: runtime::background_tasks::BackgroundTasks,
+) -> tokio::task::JoinHandle<()> {
+    // The same blocking worker owns admission, execution and durable completion.
+    // The command pump remains available through all three stages.
+    tokio::task::spawn_blocking(move || {
+        let mut admitted = false;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            execute_turn_worker(
+                delegate.as_ref(),
+                input,
+                &sink,
+                &table,
+                tasks,
+                &mut admitted,
+            )
+        }))
+        .unwrap_or_else(|panic| {
+            let message = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or("unknown panic");
+            if admitted {
+                TurnOutcome::Finished(Err(RuntimeError::new(format!(
+                    "engine turn panicked: {message}"
+                ))))
+            } else {
+                TurnOutcome::Rejected(format!("engine admission panicked: {message}"))
             }
-            execute_input(worker.as_ref(), input, &mut observer, &mut prompter)
-        })();
-        TurnOutcome::Finished(result.map(Box::new))
+        });
+        table.close_turn(&sink);
+        if let Some(inbox) = inbox {
+            let unapplied = inbox.finish();
+            if !unapplied.is_empty() {
+                let _ = sink.send(EngineEvent::InputDeferred(unapplied));
+            }
+        }
+        report_turn_worker_result(&sink, result);
+        let _ = sink.send(EngineEvent::State(EngineState::Idle));
     })
 }
 
-fn finish_turn_worker(
-    turn: tokio::task::JoinHandle<TurnOutcome>,
-    evt_tx: &EventSink,
-    table: &RequestTable,
-    inbox: Option<&runtime::turn_input::TurnInputInbox>,
-    admitted: Arc<std::sync::atomic::AtomicBool>,
-) -> tokio::task::JoinHandle<Result<(), tokio::task::JoinError>> {
-    let finish_sink = evt_tx.clone();
-    let finish_table = table.clone();
-    let finish_inbox = inbox.cloned();
-    // The terminal event is a durable completion barrier. Await it without
-    // occupying the command pump, just as for the execution worker itself.
-    tokio::spawn(async move {
-        let result = turn.await;
-        tokio::task::spawn_blocking(move || {
-            finish_table.close_turn(&finish_sink);
-            if let Some(inbox) = &finish_inbox {
-                let unapplied = inbox.finish();
-                if !unapplied.is_empty() {
-                    let _ = finish_sink.send(EngineEvent::InputDeferred(unapplied));
-                }
-            }
-            report_turn_worker_result(&finish_sink, result, admitted.load(Ordering::Acquire));
-            let _ = finish_sink.send(EngineEvent::State(EngineState::Idle));
-        })
-        .await
-    })
-}
-
-fn report_finalizer_result(
-    result: Result<Result<(), tokio::task::JoinError>, tokio::task::JoinError>,
-    evt_tx: &EventSink,
-) {
-    let failure = match result {
-        Ok(Ok(())) => None,
-        Ok(Err(error)) | Err(error) => Some(error.to_string()),
-    };
-    if let Some(error) = failure {
+fn report_finalizer_result(result: Result<(), tokio::task::JoinError>, evt_tx: &EventSink) {
+    if let Err(error) = result {
         // A panicked finalizer does not prove that its durable completion
         // failed. Preserve that uncertainty for recovery.
         let _ = evt_tx.reject_prompt(format!(
@@ -895,9 +886,14 @@ async fn run_one_turn(
     }
     let _ = evt_tx.send(EngineEvent::State(EngineState::Running));
 
-    let admitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let turn = spawn_turn_worker(delegate, input, evt_tx, &table, tasks, admitted.clone());
-    let mut handle = finish_turn_worker(turn, evt_tx, &table, inbox.as_ref(), admitted);
+    let mut handle = spawn_turn_worker(
+        delegate.clone(),
+        input,
+        evt_tx.clone(),
+        table.clone(),
+        inbox.clone(),
+        tasks.clone(),
+    );
 
     let mut shutdown = None;
     let mut deferred = None;

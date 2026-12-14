@@ -284,12 +284,15 @@ impl<R> TurnInputCoordinator<R> {
             Phase::Idle
         };
     }
-    /// Retain uncommitted input after failure without overwriting a user's
-    /// explicit resume that arrived while cancellation was still settling.
-    pub fn finish_failed_turn(&mut self) {
+    /// Start holding follow-ups as soon as a terminal failure is observable.
+    /// Repeated notices for one failure must preserve an explicit resume.
+    pub fn turn_failing(&mut self) {
         if !matches!(self.phase, Phase::Cancelling { .. } | Phase::Paused) {
             self.cancel_turn();
         }
+    }
+    pub fn finish_failed_turn(&mut self) {
+        self.turn_failing();
         self.finish_turn();
     }
     pub fn resume(&mut self) {

@@ -2496,6 +2496,7 @@ enum CoordinatorEvent {
     InteractionDeliveryReturned(engine_events::InteractionReceipt),
     PumpQueue,
     TurnStarted,
+    TurnFailing,
     TurnComplete(ReplTurnOutcome),
 }
 
@@ -3299,7 +3300,20 @@ fn run_repl_iocraft_dispatch(
                         continue;
                     }
                     EngineEvent::State(state) => activity.observe_engine_state(*state),
-                    EngineEvent::Compaction(progress) => activity.observe_compaction(progress),
+                    EngineEvent::Compaction(progress) => {
+                        if progress.trigger == "manual"
+                            && progress.status == engine_events::CompactionStatus::Failed
+                        {
+                            // This report is visible before the terminal error and Idle.
+                            let _ = completion_tx.send(CoordinatorEvent::TurnFailing);
+                        }
+                        activity.observe_compaction(progress);
+                    }
+                    EngineEvent::TurnFailed { .. }
+                    | EngineEvent::PromptRejected { .. }
+                    | EngineEvent::Error { .. } => {
+                        let _ = completion_tx.send(CoordinatorEvent::TurnFailing);
+                    }
                     EngineEvent::TurnStarted { .. } => {
                         let _ = completion_tx.send(CoordinatorEvent::TurnStarted);
                     }
@@ -3485,6 +3499,12 @@ fn run_repl_iocraft_dispatch(
                 let command = coord.lock().unwrap().turn_started();
                 if let Some(command) = command {
                     let _ = commands.send(command);
+                }
+            }
+            CoordinatorEvent::TurnFailing => {
+                let mut queue = coord.lock().unwrap();
+                if queue.is_running() {
+                    queue.turn_failing();
                 }
             }
             CoordinatorEvent::InputCommitted(id) => {
@@ -4358,6 +4378,7 @@ fn spawn_iocraft_turn(
             let outcome = match cli.run_turn_iocraft(&work, &output, &ui, &spinner) {
                 Ok(outcome) => outcome,
                 Err(error) => {
+                    let _ = done_tx.send(CoordinatorEvent::TurnFailing);
                     output.println(&format!(
                         "{}{error}{}",
                         theme().fg_seq(TextRole::Error),

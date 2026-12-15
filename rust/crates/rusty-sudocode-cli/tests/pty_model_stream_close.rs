@@ -2316,6 +2316,17 @@ impl ResponseCheck<'_> {
                 "a refusal must never be retried"
             );
             assert_refusal_trace(log_path);
+            if !matches!(kind, ResponseKind::RefusedAfterText) {
+                let (path, _) = capture_session_paths(self.env);
+                let session = runtime::Session::load_from_path(&path).unwrap();
+                assert!(
+                    session
+                        .messages()
+                        .iter()
+                        .all(|message| message.role != runtime::MessageRole::Assistant),
+                    "a refusal before output must leave the user turn unanswered"
+                );
+            }
         } else if matches!(
             kind,
             ResponseKind::AlwaysEmpty | ResponseKind::AlwaysEmptyThinking

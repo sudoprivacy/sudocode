@@ -1420,7 +1420,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: "write_plan",
             description: concat!(
-                "Write an implementation plan and present it to the user for approval before you start changing code.\n\n",
+                "Write an implementation plan and present it to the user for approval. While review is pending, continue relevant read-only investigation. Start implementation only after explicit approval.\n\n",
                 "Use this proactively before a non-trivial implementation task — getting sign-off on the approach first prevents wasted effort. Prefer it when ANY of these apply: a new feature, several valid approaches, changes to existing behavior, an architectural choice, edits spanning more than 2-3 files, unclear scope you must explore first, or when the approach could reasonably go multiple ways (if you'd ask a clarifying question about the approach, write a plan instead).\n\n",
                 "Skip it for simple work: one-line or obvious fixes, a single function with clear requirements, tasks the user already specified in detail, or pure research/read-only exploration.\n\n",
                 "Fill every field: `context`, `constraints`, and `acceptance` frame the task; `content` is the plan body (the chosen approach and the ordered, file-level steps). Explore first so the plan is concrete enough to execute directly. The saved plan is the source of truth.\n\n",
@@ -1466,7 +1466,12 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "AskUserQuestion",
-            description: "Ask the user structured questions and wait for their response. Use this tool whenever you need user preferences, configuration values, first-run setup answers, or any other structured input. Use questions[] with id and prompt for every question. Custom answers are allowed by default; set allowCustomInput to false for a closed choice. Do not ask numbered setup questions directly in plain assistant text when this tool is available.",
+            description: concat!(
+                "Use this tool whenever you need user preferences, configuration values, first-run setup answers, or other structured input. ",
+                "If the result is `pending`, the answer will arrive separately. Continue independent work and defer only steps that require the answer. ",
+                "Use questions[] with id and prompt for every question. Custom answers are allowed by default; set allowCustomInput to false for a closed choice. ",
+                "Do not ask numbered setup questions directly in plain assistant text when this tool is available."
+            ),
             input_schema: ask_user_question::input_schema(),
             required_permission: PermissionMode::ReadOnly,
         },

@@ -661,7 +661,7 @@ fn question_prompt(env: &TestEnv) -> String {
     )
     .unwrap();
     if env.is_live() {
-        return "Use AskUserQuestion exactly once to ask 'Which colour?' with field id q1 and red then blue as options and values. Then independently read interaction-reference.txt and report its contents. Do not wait for my colour choice or guess it. Do not ask another question. Acknowledge later chat and interaction_reply inputs briefly without further tools.".into();
+        return "Use AskUserQuestion exactly once to ask 'Which colour?' with field id q1 and red then blue as options and values. Also read interaction-reference.txt and report its contents. Acknowledge later chat and interaction_reply inputs briefly without further tools.".into();
     }
     let calls = env.workspace_root().join("interaction-calls.json");
     std::fs::write(&calls, json!([
@@ -1350,6 +1350,21 @@ fn terminal_question_preserves_chat_draft_and_cursor_until_explicit_review() {
         requests.len() >= 4,
         "question, independent continuation, chat, and answer reached the model"
     );
+    let tools = requests[0]["tools"]
+        .as_array()
+        .expect("initial tool definitions");
+    let description = |name: &str| {
+        tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .and_then(|tool| tool["description"].as_str())
+            .unwrap_or_else(|| panic!("missing initial description for {name}"))
+    };
+    let question = description("AskUserQuestion");
+    assert!(question.contains("pending") && question.contains("Continue independent work"));
+    assert!(!question.contains("wait for their response"));
+    let plan = description("write_plan");
+    assert!(plan.contains("read-only investigation") && plan.contains("explicit approval"));
     let messages = requests.last().unwrap()["messages"].to_string();
     assert!(
         messages.contains("Independent work is available."),

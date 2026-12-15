@@ -1084,7 +1084,21 @@ impl TestEnv {
 
     /// Like [`spawn`] but with additional environment variables.
     pub fn spawn_with_env(&self, extra_args: &[&str], env_vars: &[(&str, &str)]) -> PtySession {
-        self.spawn_with_initial_size(extra_args, env_vars, None)
+        self.spawn_with_initial_size(extra_args, env_vars, None, TerminalInput::Echoed)
+    }
+
+    /// Like [`spawn_with_env`], for a caller that exchanges protocol lines with
+    /// the child instead of typing at it: the terminal does not echo what is sent.
+    ///
+    /// An echo is terminal output too. Once the terminal's queues are full
+    /// (1024 bytes each on macOS) the kernel writes it between the bytes of the
+    /// child's own lines, and no reader can take the two apart again.
+    pub fn spawn_protocol_with_env(
+        &self,
+        extra_args: &[&str],
+        env_vars: &[(&str, &str)],
+    ) -> PtySession {
+        self.spawn_with_initial_size(extra_args, env_vars, None, TerminalInput::Silent)
     }
 
     /// Establish initial geometry before the CLI can query or render it.
@@ -1096,7 +1110,12 @@ impl TestEnv {
         rows: u16,
         columns: u16,
     ) -> PtySession {
-        self.spawn_with_initial_size(extra_args, env_vars, Some((rows, columns)))
+        self.spawn_with_initial_size(
+            extra_args,
+            env_vars,
+            Some((rows, columns)),
+            TerminalInput::Echoed,
+        )
     }
 
     fn spawn_with_initial_size(
@@ -1104,6 +1123,7 @@ impl TestEnv {
         extra_args: &[&str],
         env_vars: &[(&str, &str)],
         initial_size: Option<(u16, u16)>,
+        input: TerminalInput,
     ) -> PtySession {
         let backend_args = self.backend_args();
         let args: Vec<_> = backend_args
@@ -1122,6 +1142,7 @@ impl TestEnv {
             self.timeout(),
             env_vars,
             initial_size,
+            input,
         )
     }
 
@@ -1158,6 +1179,7 @@ impl TestEnv {
             self.timeout(),
             env_vars,
             None,
+            TerminalInput::Echoed,
         )
     }
 
@@ -1327,7 +1349,19 @@ pub fn read_file_with_retry(
         .filter(|s| !s.trim().is_empty())
 }
 
+/// Whether the terminal repeats what the test sends in its output, as it shows
+/// a person their typing, or carries it silently for a protocol.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TerminalInput {
+    Echoed,
+    Silent,
+}
+
 /// Apply one isolation and terminal contract to both built and installed executables.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "One private launch path keeps every caller's isolation identical."
+)]
 fn spawn_binary_with_workspace(
     workspace: &HarnessWorkspace,
     config_home_override: Option<&std::path::Path>,
@@ -1336,6 +1370,7 @@ fn spawn_binary_with_workspace(
     timeout: Duration,
     env_vars: &[(&str, &str)],
     initial_size: Option<(u16, u16)>,
+    input: TerminalInput,
 ) -> PtySession {
     let bin_str = bin.to_string_lossy().to_string();
     #[cfg(not(windows))]
@@ -1417,6 +1452,15 @@ fn spawn_binary_with_workspace(
     for arg in args {
         write!(cmd, " {}", shell_quote(arg)).unwrap();
     }
+
+    // The shell changes its own terminal before it becomes the child. ConPTY
+    // has no such mode to change; the console there keeps its own behaviour.
+    #[cfg(not(windows))]
+    if input == TerminalInput::Silent {
+        cmd.insert_str(0, "stty -echo && ");
+    }
+    #[cfg(windows)]
+    let _ = input;
 
     let sh = resolve_sh();
     let mut sess = match initial_size {

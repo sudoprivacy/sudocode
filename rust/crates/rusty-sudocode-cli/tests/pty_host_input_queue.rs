@@ -12,6 +12,46 @@ use acp_pty::Host;
 const PNG: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkAAIAAAoAAv/lxKUAAAAASUVORK5CYII=";
 
+/// The reply stream holds only what the process wrote. An echo of the host's
+/// own requests would be written by the terminal between the bytes of a reply
+/// as soon as its queues fill, as they do on macOS after 1024 bytes.
+#[cfg(unix)]
+#[test]
+fn the_terminal_does_not_echo_a_hosts_requests_into_the_reply_stream() {
+    let env = TestEnv::new_mock("host-requests-not-echoed");
+    let mut host = Host::new(&env);
+    assert_eq!(host.runtime_status()["foreground"]["state"], "idle");
+    assert!(
+        host.last_read.contains(r#""foreground""#),
+        "the reply was read: {}",
+        host.last_read
+    );
+    assert!(
+        !host.last_read.contains("_sudocode/session/status"),
+        "only the request names its method, so the terminal echoed it: {}",
+        host.last_read
+    );
+    host.close();
+}
+
+/// A carriage return in the output and the one the terminal adds give the
+/// line ending a busy macOS terminal produces by itself.
+#[cfg(unix)]
+#[test]
+fn a_line_that_ends_in_two_carriage_returns_is_one_line() {
+    let mut terminal =
+        pty_expect::PtySession::spawn("/bin/sh", &["-c", r"printf 'reply\r\nnext\n'"]).unwrap();
+    terminal.set_default_timeout(Duration::from_secs(10));
+    let line = terminal
+        .expect(&acp_pty::through_line_end("reply"))
+        .unwrap();
+    assert!(line.ends_with("reply\r\r\n"), "{line:?}");
+    assert_eq!(
+        terminal.expect(&acp_pty::through_line_end("next")).unwrap(),
+        "next\r\n"
+    );
+}
+
 #[test]
 fn completion_connection_setup_precedes_prompts_management_and_resume() {
     let env = TestEnv::new_mock("completion-connection-order");

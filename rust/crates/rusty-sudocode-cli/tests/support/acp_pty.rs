@@ -56,7 +56,7 @@ impl Host {
         if !variables.iter().any(|(key, _)| *key == "SCODE_LOG_PATH") {
             variables.push(("SCODE_LOG_PATH", trace_text.as_ref()));
         }
-        let mut terminal = env.spawn_with_env(args, &variables);
+        let mut terminal = env.spawn_protocol_with_env(args, &variables);
         terminal.resize(40, 4096).unwrap();
         terminal.set_default_timeout(common::LIVE_TURN_BUDGET);
         let mut host = Self {
@@ -150,7 +150,7 @@ impl Host {
     /// Consume through the line break so a partial JSON object cannot match.
     /// Keep every request and reply read on the way for its waiting caller.
     pub(crate) fn expect_line(&mut self, pattern: &str) -> pty_expect::Result<String> {
-        let text = self.terminal.expect(&format!(r"{pattern}[^\r\n]*\r?\n"))?;
+        let text = self.terminal.expect(&through_line_end(pattern))?;
         self.retain_messages(&text);
         Ok(text)
     }
@@ -266,6 +266,15 @@ impl Host {
     pub(crate) fn close(&mut self) {
         self.request("session/close", &json!({"sessionId":self.session}));
     }
+}
+
+/// `pattern`, the rest of its line and the line's end.
+///
+/// A line may end in more than one carriage return. The terminal writes one
+/// before each line feed, and a BSD terminal whose output queue fills between
+/// the two writes the pair again from the start.
+pub(crate) fn through_line_end(pattern: &str) -> String {
+    format!(r"{pattern}[^\r\n]*\r*\n")
 }
 
 impl Drop for Host {

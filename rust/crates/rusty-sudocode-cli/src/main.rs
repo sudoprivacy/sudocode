@@ -998,6 +998,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(code);
             }
         }
+        CliAction::A2aUpdate(args) => {
+            let typed: Vec<String> = env::args().collect();
+            let code = cli::a2a::run_update(&args, &typed);
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
         CliAction::Doctor { fix, output_format } => {
             // Repair before reporting, so the report a user reads is the state
             // they are actually left in rather than the one just replaced.

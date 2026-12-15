@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { WebSocketServer } from 'ws';
 
@@ -18,6 +18,8 @@ interface Result {
   ok: boolean; frontend: string; state: string; changed: string[]; verified: string[]; notVerified: string[];
   instructions: string[]; next: Array<{ why: string; argv: string[] }>; changedAnything?: boolean; journal?: string; error?: string;
 }
+
+interface Update { ok: boolean; state: string; frontends: Result[]; instructions: string[]; next: Array<{ why: string; argv: string[] }>; error?: string }
 
 interface Home { home: string; codexHome: string; configRoot: string; bin: string; port: number; env: Record<string, string>; toml: string; config: string }
 
@@ -48,6 +50,38 @@ async function main(): Promise<void> {
     return listener;
   };
   const release = async (listener: net.Server): Promise<void> => { listener.close(); await once(listener, 'close'); };
+  // Every process and Codex stand-in a case starts, for the same reason.
+  const children: ChildProcess[] = [];
+  const servers: WebSocketServer[] = [];
+  /** Stands in for a Codex server that has `threads` loaded. The list may change while it runs. */
+  const codexServer = async (threads: Array<{ id: string; cwd: string }>): Promise<WebSocketServer> => {
+    const fake = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+    servers.push(fake);
+    await once(fake, 'listening');
+    fake.on('connection', socket => socket.on('message', bytes => {
+      const call = JSON.parse(bytes.toString()) as { id?: number; method: string; params?: { threadId?: string } };
+      if (call.id === undefined) return;
+      const thread = threads.find(candidate => candidate.id === call.params?.threadId);
+      const result = call.method === 'initialize' ? { userAgent: 'codex-a2a-setup-fixture' }
+        : call.method === 'thread/loaded/list' ? { data: threads.map(loaded => loaded.id), nextCursor: null }
+          : call.method === 'thread/read' && thread ? { thread: { ...thread, parentThreadId: null, threadSource: 'user', ephemeral: false,
+            canAcceptDirectInput: true, status: { type: 'idle' } } } : undefined;
+      socket.send(JSON.stringify(result ? { id: call.id, result } : { id: call.id, error: { code: -32601, message: 'not in this fixture' } }));
+    }));
+    return fake;
+  };
+  /** A process of the installed package, as Codex would start it, reading the Codex stand-in at `codexPort`. */
+  const bridge = (target: Home, mode: '--codex-owner' | '--codex', codexPort: number): ChildProcess => {
+    const child = spawn(process.execPath, [server, mode, '--config', target.config],
+      { env: { ...target.env, SCODE_SETUP_PROXY_PORT: String(codexPort) }, shell: false, windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'] });
+    children.push(child);
+    return child;
+  };
+  const exited = async (child: ChildProcess, what: string): Promise<number | null> => {
+    if (child.exitCode !== null || child.signalCode !== null) return child.exitCode;
+    const timer = setTimeout(() => child.emit('error', new Error(`${what} did not exit in time`)), 30000);
+    try { return ((await once(child, 'exit')) as [number | null])[0]; } finally { clearTimeout(timer); }
+  };
   native.on('connection', socket => socket.on('message', bytes => {
     const call = JSON.parse(bytes.toString()) as { id?: number; method: string };
     if (call.method === 'initialize') socket.send(JSON.stringify({ id: call.id, result: { userAgent: 'codex-a2a-setup-fixture' } }));
@@ -70,8 +104,9 @@ async function main(): Promise<void> {
     return { home: dir, codexHome, configRoot, bin, port: await freePort(), env, toml: path.join(codexHome, 'config.toml'),
       config: path.join(configRoot, 'codex', 'runtime.json') };
   };
-  const setup = async (target: Home, extra: string[] = [], options: { entry?: string; env?: Record<string, string>; port?: boolean } = {}): Promise<Result> => {
-    const argv = [options.entry ?? server, '--setup-codex', '--config-root', target.configRoot, '--codex-argv', JSON.stringify(codexArgv),
+  const setup = async (target: Home, extra: string[] = [], options: { entry?: string; env?: Record<string, string>; port?: boolean; codex?: boolean } = {}): Promise<Result> => {
+    const argv = [options.entry ?? server, '--setup-codex', '--config-root', target.configRoot,
+      ...(options.codex === false ? [] : ['--codex-argv', JSON.stringify(codexArgv)]),
       '--nexus-enroll-argv', JSON.stringify(enrollArgv), '--scode', process.execPath,
       ...(options.port === false ? [] : ['--port', String(target.port)]), ...extra];
     const child = spawn(process.execPath, argv, { env: { ...target.env, ...options.env }, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -83,6 +118,22 @@ async function main(): Promise<void> {
     try { result = JSON.parse(stdout) as Result; } catch { throw new Error(`setup did not print one JSON object (exit ${code}): ${stdout}\n${stderr}`); }
     assert.equal(code, result.ok ? 0 : 1, 'the exit code follows ok');
     assert.equal(result.frontend, 'codex');
+    return result;
+  };
+  /** What `scode a2a update` runs: move what setup attached, attach nothing new. */
+  const update = async (target: Home, options: { entry?: string; env?: Record<string, string>; unset?: string[]; seams?: boolean } = {}): Promise<Update> => {
+    const argv = [options.entry ?? server, '--update-attachments', '--config-root', target.configRoot,
+      ...(options.seams === false ? [] : ['--codex-argv', JSON.stringify(codexArgv)])];
+    const env: Record<string, string> = { ...target.env, ...options.env };
+    for (const name of options.unset ?? []) delete env[name];
+    const child = spawn(process.execPath, argv, { env, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', bytes => stdout += String(bytes));
+    child.stderr.on('data', bytes => stderr += String(bytes));
+    const [code] = await once(child, 'close');
+    let result: Update;
+    try { result = JSON.parse(stdout) as Update; } catch { throw new Error(`update did not print one JSON object (exit ${code}): ${stdout}\n${stderr}`); }
+    assert.equal(code, result.ok ? 0 : 1, 'the exit code follows ok');
     return result;
   };
   const toml = (target: Home): string => fs.existsSync(target.toml) ? fs.readFileSync(target.toml, 'utf8') : '';
@@ -172,6 +223,7 @@ async function main(): Promise<void> {
     assert.equal(busy.state, 'refused');
     assert.equal(busy.changedAnything, false);
     assert.match(busy.instructions.join(' '), /Close every Codex session\. Wait about two minutes/);
+    assert.match(busy.instructions.join(' '), /did not answer a status request, so the conversations that are still loaded cannot be named/);
     assertRegistered(fresh, server);
     await release(owner);
 
@@ -185,6 +237,84 @@ async function main(): Promise<void> {
     assert.deepEqual(after.endpoint, runtime.endpoint);
     assert.equal(after.enrollmentArgv[1], newerServer);
     assert.equal((await setup(fresh, [], { entry: newerServer, port: false })).state, 'already_installed');
+
+    // After an scode update: the attachment an older package made is moved, with its
+    // approvals and identities, and without the flags only setup has.
+    const updating = await home('updating');
+    assert.equal((await setup(updating, ['--issuer', 'https://founder.example:2126', '--approve-tools'])).state, 'installed');
+    const identity = path.join(updating.configRoot, 'codex', 'codex-agents', 'thread.json');
+    fs.mkdirSync(path.dirname(identity), { recursive: true });
+    fs.writeFileSync(identity, '{"actor":"codex-kept"}');
+    // Setup recorded which Codex home it attached, so the update finds it from a shell that selects none.
+    const record = path.join(updating.configRoot, 'codex', 'attachment.json');
+    assert.deepEqual(JSON.parse(fs.readFileSync(record, 'utf8')), { version: 1, home: updating.codexHome });
+    const updated = await update(updating, { entry: newerServer, unset: ['CODEX_HOME'] });
+    assert.equal(updated.state, 'moved', JSON.stringify(updated));
+    assert.equal(updated.frontends.length, 1);
+    assert.equal(updated.frontends[0].state, 'moved_to_this_sdk');
+    assertRegistered(updating, newerServer);
+    assert(!fs.existsSync(path.join(updating.home, '.codex')), 'the default Codex home of the caller\'s shell is not touched');
+    assert.deepEqual(approved(updating), TOOLS, 'approvals survive the update');
+    assert.equal(fs.readFileSync(identity, 'utf8'), '{"actor":"codex-kept"}');
+    assert.match(updated.instructions[0], /^Codex: Start or resume your Codex conversations/);
+    assert.deepEqual(updated.next, []);
+    assert(!updated.instructions.join(' ').includes('approvals_reviewer'), 'an update offers no flag it does not have');
+    const quiet = calls(updating).length;
+    const settled = await update(updating, { entry: newerServer });
+    assert.equal(settled.state, 'up_to_date');
+    assert.equal(settled.frontends[0].state, 'already_installed');
+    assert.equal(calls(updating).length, quiet, 'an update with nothing to move starts nothing and asks the server nothing');
+
+    // An attachment made before that record existed is found through the caller's shell, and recorded then.
+    fs.rmSync(record);
+    const newest = path.join(base, 'newest sdk', 'dist');
+    fs.mkdirSync(newest, { recursive: true });
+    for (const name of ['server.cjs', 'index.cjs']) fs.copyFileSync(path.join(root, 'dist', name), path.join(newest, name));
+    const newestServer = path.join(newest, 'server.cjs');
+    const backfilled = await update(updating, { entry: newestServer });
+    assert.equal(backfilled.state, 'moved', JSON.stringify(backfilled));
+    assertRegistered(updating, newestServer);
+    assert.deepEqual(JSON.parse(fs.readFileSync(record, 'utf8')), { version: 1, home: updating.codexHome });
+
+    // An update from a shell without codex on PATH uses the command the attachment names.
+    const unnamed = await update(updating, { entry: newerServer, seams: false, unset: ['CODEX_HOME'] });
+    assert.equal(unnamed.state, 'moved', JSON.stringify(unnamed));
+    assertRegistered(updating, newerServer);
+    // Setup itself still asks for it: only an update works from what the attachment names.
+    const asked = await setup(updating, [], { entry: newerServer, codex: false });
+    assert.equal(asked.state, 'needs_input');
+    assert.deepEqual(asked.next[0].argv.slice(-2), ['--codex-command', '/ABSOLUTE/PATH/codex']);
+
+    // An update has no flags, so it offers none: no approval and no launcher is suggested.
+    const bare = await home('update-bare');
+    assert.equal((await setup(bare, ['--issuer', 'https://founder.example:2126'])).state, 'installed');
+    const unasked = await update(bare, { entry: newerServer });
+    assert.equal(unasked.state, 'moved', JSON.stringify(unasked));
+    assert.deepEqual(unasked.instructions, ['Codex: Start or resume your Codex conversations. They use this bridge now and keep their agent names.'],
+      'one line: no approval or launcher is suggested, and no first-time guidance is repeated');
+    assert.deepEqual(unasked.next, []);
+    assert.deepEqual(approved(bare), [], 'and it grants none');
+
+    // An attachment the user removed is not put back, one replaced by hand is left alone,
+    // and a Codex that is gone from the machine is not asked for.
+    for (const kind of ['removed', 'replaced', 'uninstalled'] as const) {
+      const gone = await home('update-' + kind);
+      assert.equal((await setup(gone, ['--issuer', 'https://founder.example:2126'])).state, 'installed');
+      if (kind === 'uninstalled') fs.rmSync(gone.codexHome, { recursive: true });
+      else fs.writeFileSync(gone.toml, kind === 'removed' ? '' :
+        '[mcp_servers.nexus_scode]\ncommand = "/usr/bin/node"\nargs = ["/old/server.cjs","--codex","--config","/hand/made/runtime.json"]\n');
+      const text = toml(gone);
+      const before = calls(gone).length;
+      const left = await update(gone, { entry: newerServer });
+      assert.equal(left.ok, true);
+      assert.equal(left.state, 'up_to_date', JSON.stringify(left));
+      assert.equal(left.frontends[0].state, 'not_attached');
+      assert.match(left.instructions.join(' '), kind === 'removed' ? /has no "nexus_scode" entry .* nothing to move/
+        : kind === 'replaced' ? /was not made by this command, so it was left as it is/ : /does not exist, so there is nothing to move/);
+      assert.equal(toml(gone), text);
+      assert.equal(calls(gone).length, before);
+      assert.equal(fs.existsSync(gone.codexHome), kind !== 'uninstalled');
+    }
 
     // A launcher is written only where the caller names it, and moves with the package.
     const launching = await home('launcher');
@@ -216,6 +346,13 @@ async function main(): Promise<void> {
     assert.equal(defaulted.state, 'installed', JSON.stringify(defaulted));
     assertRegistered(plain, server, false);
     assert.equal((await setup(plain)).state, 'already_installed');
+    // An update moves the default home also from a shell that selects another one.
+    const unselected = path.join(plain.home, 'another codex home');
+    fs.mkdirSync(unselected);
+    const defaultMoved = await update(plain, { entry: newerServer, env: { CODEX_HOME: unselected } });
+    assert.equal(defaultMoved.state, 'moved', JSON.stringify(defaultMoved));
+    assertRegistered(plain, newerServer, false);
+    assert.deepEqual(fs.readdirSync(unselected), [], 'the home the caller\'s shell selects is not touched');
 
     // Codex selected in a way a bridge started by Codex cannot follow: the bridge would read
     // another server, and enroll agents for that server's sessions. Refused before registering.
@@ -264,6 +401,86 @@ async function main(): Promise<void> {
     assert.deepEqual(taken.next[0].argv.slice(-2), ['--port', String(crowded.port + 1)]);
     assert(!fs.existsSync(crowded.configRoot));
 
+    // A move that has to wait says what holds the old bridge. Asked of the bridge
+    // itself: here the installed package's own process, serving one conversation.
+    const held = await home('held');
+    assert.equal((await setup(held, ['--issuer', 'https://founder.example:2126'])).state, 'installed');
+    const project = path.join(held.home, 'project folder');
+    fs.mkdirSync(project);
+    const conversations = [{ id: '6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d', cwd: project }];
+    const codexWithOne = await codexServer(conversations);
+    const oldBridge = bridge(held, '--codex-owner', (codexWithOne.address() as net.AddressInfo).port);
+    let waiting: Update | undefined;
+    for (const deadline = Date.now() + 30000; ;) {
+      waiting = await update(held, { entry: newerServer });
+      if (waiting.instructions.join(' ').includes(project)) break;
+      assert.equal(oldBridge.exitCode, null, 'the old bridge keeps running while a conversation is loaded');
+      assert(Date.now() < deadline, 'the old bridge never reported its conversation: ' + JSON.stringify(waiting));
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    assert.equal(waiting.state, 'needs_action');
+    assert.equal(waiting.frontends[0].state, 'refused');
+    assert.equal(waiting.frontends[0].error, 'Codex still has a conversation loaded on the old bridge');
+    const observed = JSON.parse(execFileSync(process.execPath, [server, '--observe-codex-owner', '--config', held.config],
+      { encoding: 'utf8', timeout: 15000 })) as { ownerPid: number; agents: Array<{ actor: string }> };
+    assert.equal(observed.ownerPid, oldBridge.pid);
+    assert(waiting.instructions.includes(`Codex: Still loaded: ${observed.agents[0].actor} (${project}).`), waiting.instructions.join(' '));
+    assert.match(waiting.instructions.join(' '), /stays loaded while a Codex session has it open, and after that until its running turn ends/);
+    assert.deepEqual(waiting.next.map(step => step.argv[0]), [process.execPath], 'nothing is offered to stop while a conversation is loaded');
+    assertRegistered(held, server);
+
+    // Codex's own server is gone: no conversation is loaded any more, but the bridge cannot
+    // confirm that and waits. The refusal says so and holds the command that ends it.
+    for (const client of codexWithOne.clients) client.terminate();
+    codexWithOne.close();
+    fs.rmSync(path.join(held.codexHome, 'fixture-daemon-running'));
+    const orphaned = await update(held, { entry: newerServer });
+    assert.equal(orphaned.frontends[0].state, 'refused');
+    assert.equal(orphaned.frontends[0].error, 'The old bridge is still running without Codex\'s background server');
+    assert(!orphaned.instructions.join(' ').includes('Still loaded'), 'what the bridge last read from a server that is gone is not reported as loaded');
+    assert.deepEqual(orphaned.next[0], { why: `Stop the old bridge (process ${oldBridge.pid})`, argv: ['kill', '-TERM', String(oldBridge.pid)] });
+    assert.equal(orphaned.next.length, 2);
+    assertRegistered(held, server);
+    assert.equal(oldBridge.exitCode, null, 'the command itself stops nothing');
+    assert.equal(spawnSync(orphaned.next[0].argv[0], orphaned.next[0].argv.slice(1)).status, 0);
+    assert.equal(await exited(oldBridge, 'the old bridge'), 143, 'the bridge ends through its own shutdown');
+    const freed = await update(held, { entry: newerServer });
+    assert.equal(freed.state, 'moved', JSON.stringify(freed));
+    assertRegistered(held, newerServer);
+
+    // A Codex session that is open without a conversation of its own also keeps the bridge.
+    const idle = await home('idle-session');
+    assert.equal((await setup(idle, ['--issuer', 'https://founder.example:2126'])).state, 'installed');
+    const emptyCodex = (await codexServer([])).address() as net.AddressInfo;
+    const idleBridge = bridge(idle, '--codex-owner', emptyCodex.port);
+    for (const deadline = Date.now() + 15000; !await new Promise<boolean>(resolve => {
+      const probe = net.createConnection({ host: '127.0.0.1', port: idle.port });
+      probe.once('connect', () => { probe.destroy(); resolve(true); });
+      probe.once('error', () => resolve(false));
+    });) {
+      assert(Date.now() < deadline && idleBridge.exitCode === null, 'the bridge did not start listening');
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    const session = bridge(idle, '--codex', emptyCodex.port);
+    let open: Update | undefined;
+    for (const deadline = Date.now() + 30000; ;) {
+      open = await update(idle, { entry: newerServer });
+      if (open.frontends[0].error === 'A Codex session is still open on the old bridge') break;
+      assert(Date.now() < deadline, 'the old bridge never reported an empty inventory: ' + JSON.stringify(open));
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    assert.equal(open.frontends[0].state, 'refused');
+    assert.match(open.instructions.join(' '), /no conversation is loaded in it.*Close every Codex session\. The bridge then stops by itself within a few seconds/);
+    assert.deepEqual(open.next.map(step => step.argv[0]), [process.execPath]);
+    assertRegistered(idle, server);
+    // The session closes, the bridge retires by itself, and the same command moves the attachment.
+    session.kill();
+    await exited(session, 'the session\'s bridge process');
+    assert.equal(await exited(idleBridge, 'the idle bridge'), 0);
+    const afterClose = await update(idle, { entry: newerServer });
+    assert.equal(afterClose.state, 'moved', JSON.stringify(afterClose));
+    assertRegistered(idle, newerServer);
+
     // Codex's background server does not come up: stopped before anything is registered.
     const broken = await home('daemon-broken');
     const failed = await setup(broken, ['--issuer', 'https://founder.example:2126'], { env: { CODEX_FIXTURE_DAEMON_BROKEN: '1' } });
@@ -276,6 +493,8 @@ async function main(): Promise<void> {
     assert.equal(resumed.state, 'installed', JSON.stringify(resumed));
     assertRegistered(broken, server);
   } finally {
+    for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    for (const fake of servers) { for (const client of fake.clients) client.terminate(); fake.close(); }
     for (const listener of listeners) if (listener.listening) listener.close();
     for (const client of native.clients) client.terminate();
     native.close();

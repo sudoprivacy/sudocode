@@ -97,6 +97,19 @@ edits one. Everything it writes lives under the config root (default
 `~/.config/sudocode/acp/a2a`), with a `setup.jsonl` journal and a copy of
 `settings.json` as it was before the hooks were added.
 
+`--update-attachments` (`scode a2a update`) is what an updater runs. It calls
+the same setup for each frontend that has a bridge config in the config root,
+in a mode that only moves: an attachment that is absent, removed or made by
+something else is reported as `not_attached`, and a missing grant is reported
+instead of requested again. It prints one object with `ok`, `state`
+(`up_to_date`, `moved`, `other_scode`, `needs_action`), `frontends` (one setup
+result each), `instructions` and `next`. Given `--scode FILE`, it moves nothing
+unless the operator record names that scode, because the bridge has to match
+the scode the attached agents run. Setup records the Claude folder or Codex
+home it attached in `<config root>/<frontend>/attachment.json`, and for Claude
+Code the command it registered through, so the update works on that one
+whatever the caller's shell selects or has on PATH.
+
 The rest of this section describes what the command installs.
 
 `--claude --config FILE` is a user-scope MCP entry that needs no launch flag.
@@ -286,7 +299,11 @@ four tools in Codex's `config.toml`; `--command-entry PATH` writes the
 launcher described above; `--port N` selects the owner's port. A move to a
 newer package keeps the port, the token and existing tool approvals (which
 `codex mcp add` would otherwise drop), and is refused while an owner is
-listening. Codex starts an MCP server without `CODEX_HOME`, so a home
+listening. The refusal is built from that owner's own status: it names the
+loaded conversations with their folders, or says that a session is open
+without one, or, when Codex's server is gone and the owner still waits, holds
+the command that ends the owner (`kill -TERM`, its ordinary shutdown). Setup
+stops nothing itself. Codex starts an MCP server without `CODEX_HOME`, so a home
 selected that way is stored in the registration (`--env CODEX_HOME=…`), and
 setup refuses to register unless `codex app-server daemon version` names the
 same server socket in the environment the bridge will get. An attachment it did not make is refused with the steps to remove

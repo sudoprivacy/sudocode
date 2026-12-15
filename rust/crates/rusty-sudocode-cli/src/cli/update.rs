@@ -204,6 +204,9 @@ fn install_release(release: &Release, restart_args: &[std::ffi::OsString]) -> R<
     let exe = current_exe()?;
     install_over(&exe, &new_binary)?;
     println!("installed {} → {}", release.tag, exe.display());
+    // Claude Code and Codex start the bridge of one scode version. Bring what
+    // is attached along, so the update is one step.
+    super::a2a::after_update(&exe);
 
     restart(&exe, restart_args)
 }

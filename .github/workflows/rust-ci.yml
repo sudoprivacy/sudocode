@@ -899,7 +899,7 @@ jobs:
       PROXY_BASE_URL: https://api.sudorouter.ai/v1
       SCODE_TEST_BACKEND: live
       SUDOCODE_API_READ_TIMEOUT: *live_idle_seconds
-      SCODE_LIVE_MODEL: gpt-5.4-mini
+      SCODE_LIVE_MODEL: *live_model
       SCODE_AZURE_MODEL: *azure_model
       SCODE_LIVE_AUTH_PROFILE: sudorouter
       SCODE_AZURE_CHANNEL: ${{ vars.SUDOROUTER_AZURE_CHANNEL }}
@@ -920,6 +920,16 @@ jobs:
           shared-key: ci-dependencies
           env-vars: ImageOS
           save-if: false
+      - name: Install the pinned ConPTY host for Windows live tests
+        if: runner.os == 'Windows'
+        shell: pwsh
+        working-directory: .
+        run: |
+          $target = Join-Path $env:GITHUB_WORKSPACE 'rust/target'
+          python e2e/terminal-resize/setup_windows.py (Join-Path $env:RUNNER_TEMP 'scode-terminal-host') --native-target $target
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "CARGO_TARGET_DIR=$target" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          (Join-Path $target 'debug/deps') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Configure the live provider profiles
         shell: bash
         env:

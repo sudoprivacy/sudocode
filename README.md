@@ -129,7 +129,9 @@ curl -fsSL https://raw.githubusercontent.com/sudoprivacy/sudocode/main/install.s
 
 The installer selects the host architecture and verifies the archive's SHA-256
 against the release checksum manifest. To inspect it first, download
-[`install.sh`](install.sh); `sh install.sh --help` lists its options.
+[`install.sh`](install.sh); `sh install.sh --help` lists its options. Running it
+again updates scode, and from 0.2.47 on also moves Claude Code and Codex
+sessions that are [attached to the agent network](docs/a2a-join-a-machine.md#after-updating-scode).
 
 | Platform | Release architectures | Installation options |
 | --- | --- | --- |

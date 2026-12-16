@@ -354,6 +354,59 @@ fn an_update_brings_the_attachments_along_and_does_not_fail_on_them() {
 }
 
 #[test]
+fn an_older_release_is_never_given_words_it_would_read_as_a_prompt() {
+    use sha2::{Digest, Sha256};
+    let env = common::TestEnv::new("release-older");
+    let root = env.workspace_root();
+    let installed = root.join(if cfg!(windows) { "scode.exe" } else { "scode" });
+    prepare_installed(&env, &installed);
+    // A release from before `a2a update` existed: whatever it is given, it runs.
+    let payload = replacement_release(
+        root,
+        r#"fn main() {
+        let args = std::env::args().skip(1).collect::<Vec<_>>().join("|");
+        let record = std::path::PathBuf::from(std::env::var("SCODE_UPDATE_RECORD").unwrap());
+        let earlier = std::fs::read_to_string(&record).unwrap_or_default();
+        std::fs::write(&record, format!("{earlier}{args}\n")).unwrap();
+        println!("older scode fixture");
+    }"#,
+    );
+    let (name, archive) = payload_archive(&payload);
+    let checksum = format!("{:x}  {name}\n", Sha256::digest(&archive));
+    let mirror = Mirror::with_files(
+        "v999.0.0",
+        true,
+        HashMap::from([
+            (format!("/release/v0.2.44/{name}"), archive),
+            (
+                "/release/v0.2.44/SHA256SUMS.txt".into(),
+                checksum.into_bytes(),
+            ),
+        ]),
+    );
+    let mut child = spawn_installed(
+        &env,
+        &installed,
+        &mirror.base,
+        &["update", "--version", "v0.2.44", "--yes"],
+    );
+    child.expect("older scode fixture").unwrap_or_else(|error| {
+        panic!(
+            "update: {error}; requests={}\n{}",
+            mirror.requests.load(Ordering::SeqCst),
+            child.render(screen_contents)
+        )
+    });
+    assert_eq!(child.expect_eof().unwrap(), 0);
+    assert_eq!(std::fs::read(&installed).unwrap(), payload);
+    assert_eq!(
+        std::fs::read_to_string(root.join("restart arguments.txt")).unwrap(),
+        "--version\n",
+        "the older scode is started once, to show its version"
+    );
+}
+
+#[test]
 fn a_bad_checksum_preserves_the_installed_executable() {
     let env = common::TestEnv::new("release-tampered");
     let installed = env

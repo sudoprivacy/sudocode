@@ -96,6 +96,10 @@ pub(crate) struct A2aUpdateArgs {
     /// Use this bridge package folder instead of the one built into scode
     #[arg(long, value_name = "DIR")]
     pub(crate) sdk: Option<PathBuf>,
+    /// For a person: print a few plain lines instead of the JSON object, and
+    /// nothing when all is in order
+    #[arg(long)]
+    pub(crate) plain: bool,
 }
 
 /// Why a command stopped before the bridge package could take over, in the
@@ -131,16 +135,22 @@ impl Stop {
         }));
     }
 
-    /// As the result of an update, which names no single frontend.
-    fn print_update(&self) {
-        print_report(&json!({
+    /// As the result of an update, which names no single frontend: the report
+    /// for a program, or for a person the lines `scode update` shows.
+    fn tell_update(&self, plain: bool) {
+        let report = json!({
             "ok": false,
             "state": "needs_action",
             "frontends": [],
             "instructions": self.instructions,
             "next": self.next(),
             "error": self.error,
-        }));
+        });
+        if !plain {
+            print_report(&report);
+        } else if let Some(summary) = update_summary(report.to_string().as_bytes()) {
+            println!("{summary}");
+        }
     }
 }
 
@@ -456,12 +466,16 @@ fn verified_bridge(
 fn hand_over(node: &Path, entry: &Path, forwarded: &[String]) -> Result<i32, Stop> {
     match Command::new(node).arg(entry).args(forwarded).status() {
         Ok(status) => Ok(status.code().unwrap_or(1)),
-        Err(error) => Err(Stop {
-            state: "failed",
-            error: format!("could not start {}: {error}", node.display()),
-            instructions: vec!["Node.js could not be started; nothing was changed.".into()],
-            next: Vec::new(),
-        }),
+        Err(error) => Err(could_not_start(node, &error)),
+    }
+}
+
+fn could_not_start(node: &Path, error: &std::io::Error) -> Stop {
+    Stop {
+        state: "failed",
+        error: format!("could not start {}: {error}", node.display()),
+        instructions: vec!["Node.js could not be started; nothing was changed.".into()],
+        next: Vec::new(),
     }
 }
 
@@ -511,7 +525,7 @@ pub(crate) fn run_update(args: &A2aUpdateArgs, typed: &[String]) -> i32 {
                 typed.to_vec(),
             )],
         }
-        .print_update();
+        .tell_update(args.plain);
         return 1;
     }
     let handed =
@@ -537,12 +551,50 @@ pub(crate) fn run_update(args: &A2aUpdateArgs, typed: &[String]) -> i32 {
                 "--caller-argv",
                 Some(serde_json::to_string(typed).expect("strings serialize")),
             );
-            hand_over(&node, &entry, &forwarded)
+            if args.plain {
+                tell_plainly(&node, &entry, &forwarded, typed)
+            } else {
+                hand_over(&node, &entry, &forwarded)
+            }
         });
     handed.unwrap_or_else(|stop| {
-        stop.print_update();
+        stop.tell_update(args.plain);
         1
     })
+}
+
+/// Let the package do the work and tell a person what it reported. Its exit
+/// code is this command's.
+fn tell_plainly(
+    node: &Path,
+    entry: &Path,
+    forwarded: &[String],
+    typed: &[String],
+) -> Result<i32, Stop> {
+    let output = Command::new(node)
+        .arg(entry)
+        .args(forwarded)
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|error| could_not_start(node, &error))?;
+    let code = output.status.code().unwrap_or(1);
+    match update_summary(&output.stdout) {
+        Some(summary) => println!("{summary}"),
+        // A failure that reported nothing a person can read is still told.
+        None if code != 0 => {
+            let report: Vec<String> = typed
+                .iter()
+                .filter(|word| *word != "--plain")
+                .map(|word| shell_word(word))
+                .collect();
+            println!(
+                "agent network attachments: result unknown\n  The update ended without a readable result (exit {code}). For its report: {}",
+                report.join(" ")
+            );
+        }
+        None => {}
+    }
+    Ok(code)
 }
 
 /// Quote one word for a POSIX shell; plain paths stay readable.
@@ -585,10 +637,25 @@ fn update_summary(report: &[u8]) -> Option<String> {
     Some(lines.join("\n"))
 }
 
-/// After scode replaced itself with `exe`: let the new executable move what is
-/// attached, and say what a person has to know. The update itself has already
-/// succeeded, so nothing here is an error of it.
-pub(crate) fn after_update(exe: &Path) {
+/// The first release whose scode has `a2a update`. `install.sh` carries the
+/// same number; a test holds the two together.
+const UPDATE_SINCE: (u64, u64, u64) = (0, 2, 47);
+
+/// Whether the release `tag` installs an scode that has `a2a update`. An older
+/// scode reads those words as a prompt, so it must never be given them. A
+/// pre-release counts as its version; a tag that names no version does not.
+fn has_update(tag: &str) -> bool {
+    let version = tag.split(['-', '+']).next().unwrap_or_default();
+    super::update::parse_semver(version).is_some_and(|version| version >= UPDATE_SINCE)
+}
+
+/// After scode replaced itself with the release `tag` at `exe`: let the new
+/// executable move what is attached, and say what a person has to know. The
+/// update itself has already succeeded, so nothing here is an error of it.
+pub(crate) fn after_update(exe: &Path, tag: &str) {
+    if !has_update(tag) {
+        return;
+    }
     let moved = Command::new(exe)
         .args(["a2a", "update"])
         .stdin(Stdio::null())
@@ -768,6 +835,44 @@ mod tests {
                 "  Update the scode the attached agents run: /usr/local/bin/scode update"
             ),
             "{other}"
+        );
+    }
+
+    #[test]
+    fn only_a_release_that_has_the_command_is_asked_to_move_attachments() {
+        for tag in [
+            "v0.2.47",
+            "0.2.47",
+            "v0.2.47-rc.1",
+            "v0.2.100",
+            "v0.10.0",
+            "v1.0.0",
+        ] {
+            assert!(has_update(tag), "{tag}");
+        }
+        for tag in [
+            "v0.2.46",
+            "v0.2.46-rc.2",
+            "v0.2.9",
+            "v0.1.99",
+            "nightly",
+            "v0.2",
+            "",
+        ] {
+            assert!(!has_update(tag), "{tag}");
+        }
+    }
+
+    #[test]
+    fn the_installer_asks_the_same_releases() {
+        let installer = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../install.sh");
+        let source = fs::read_to_string(&installer).expect("the installer");
+        let (major, minor, patch) = UPDATE_SINCE;
+        let named = format!("A2A_UPDATE_SINCE=\"{major}.{minor}.{patch}\"");
+        assert!(
+            source.lines().any(|line| line == named),
+            "{} and UPDATE_SINCE name different first releases with `a2a update`",
+            installer.display()
         );
     }
 

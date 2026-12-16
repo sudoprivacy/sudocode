@@ -4,14 +4,23 @@ on:
   push:
     branches: [main]
     paths:
-      - 'rust/**'
+      # Only dependency inputs and build configuration change what this cache
+      # can supply. Workspace executables are discarded by rust-cache.
+      - 'rust/**/Cargo.toml'
+      - 'rust/**/Cargo.lock'
+      - 'rust/**/.cargo/**'
+      - 'rust/**/rust-toolchain*'
+      - 'rust/**/build.rs'
+      - 'rust/vendor/**'
+      - 'rust/.cargo/**'
       # A toolchain bump changes every key; publish its caches when it lands.
       - 'rust-toolchain.toml'
       - '.github/actions/rust-toolchain/**'
-      # Other workflow edits change neither Cargo inputs nor this cache's
-      # environment. Rust pushes still warm a new runner image key.
       - '.github/workflows/ci-dependency-cache.yml'
       - '.github/local-acceptance/cache_layout.py'
+  schedule:
+    # Hosted runner image refreshes can change keys without a source change.
+    - cron: '37 4 * * 1'
   workflow_call:
     inputs:
       linux_only:

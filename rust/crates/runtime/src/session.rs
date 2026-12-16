@@ -783,6 +783,28 @@ impl Session {
         if !self.backend().fenced_locks() {
             return Err("completion_storage_exclusion_unavailable".into());
         }
+        // A runtime rebuild may already have staged a new model or prompt.
+        // Admit the durable checkpoint under the writer lock before a sidecar
+        // can accidentally commit those edits and invalidate its own journal.
+        if let Some(binding) = self.persistence.as_ref().filter(|binding| {
+            !binding.rebound
+                && self.restored_history_head.is_some()
+                && self.restored_digest.is_some()
+        }) {
+            let writer = self.writer_for(&binding.path).map_err(|e| e.to_string())?;
+            if !writer.has_history()? {
+                let _write = writer.write()?;
+                let length = self
+                    .transcript_length(&binding.path.to_string_lossy())
+                    .map_err(|e| e.to_string())?;
+                if length == 0 {
+                    return Err("source_context_unconfirmed".into());
+                }
+                self.admit_replayed_checkpoint(&binding.path, &writer, length)
+                    .map_err(|e| e.to_string())?;
+            }
+            return Ok(writer);
+        }
         self.persisted_writer()
     }
 

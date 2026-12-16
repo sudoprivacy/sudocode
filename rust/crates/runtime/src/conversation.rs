@@ -958,6 +958,12 @@ impl ToolDispatchContext {
     reason = "Tool futures are polled on the owning thread and deliberately do not require Send."
 )]
 pub trait ToolExecutor: Send {
+    /// The turn-scoped dispatcher owns authorization and rejection of attempts
+    /// to access a managed server, including via a generic MCP wrapper.
+    fn is_managed_mcp(&self, _name: &str, _input: &str) -> bool {
+        false
+    }
+
     /// Tool selection only; this does not grant dispatch-time permission.
     fn is_tool_enabled(&self, _tool_name: &str) -> bool {
         true

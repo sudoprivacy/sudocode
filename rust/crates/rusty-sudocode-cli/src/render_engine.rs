@@ -617,7 +617,7 @@ impl EngineEventRenderer {
             // No transcript output: the REPL event bridge projects lifecycle
             // into live chrome; deltas above update response progress and phase.
             EngineEvent::PermissionDenied { .. }
-            | EngineEvent::HostContextRequest { .. }
+            | EngineEvent::ManagedMcpUpdate { .. } | EngineEvent::ManagedMcpRequest { .. } | EngineEvent::HostContextRequest { .. }
             | EngineEvent::TurnStarted { .. }
             | EngineEvent::State(_)
             | EngineEvent::Attention(_)

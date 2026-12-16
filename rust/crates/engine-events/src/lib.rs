@@ -130,6 +130,8 @@ pub struct PromptContext {
     pub trace_id: String,
     pub expected_context: Option<ContextRef>,
     pub image_policy: ImageInputPolicy,
+    /// Explicitly scoped to this foreground prompt, never a session setting.
+    pub managed_mcp: Option<runtime::managed_tools::Binding>,
     /// Inputs acknowledged only after the initial prompt has been persisted.
     pub input_views: Vec<InputView>,
 }
@@ -284,6 +286,16 @@ pub enum EngineEvent {
     /// Resolve caller-owned context at execution time, including queued turns.
     HostContextRequest {
         id: RequestId,
+    },
+    ManagedMcpRequest {
+        id: RequestId,
+        operation: runtime::managed_tools::Operation,
+        params: serde_json::Value,
+    },
+    /// Only the projected summary reaches the renderer.
+    ManagedMcpUpdate {
+        id: String,
+        summary: serde_json::Value,
     },
     InputState(InputState),
     /// One request-derived projection for every frontend; no transcript parsing.
@@ -502,6 +514,10 @@ pub enum EngineCommand {
     HostContextAnswer {
         id: RequestId,
         context: Result<String, String>,
+    },
+    ManagedMcpAnswer {
+        id: RequestId,
+        reply: Option<runtime::managed_tools::Reply>,
     },
     /// Read current runtime metadata without starting or interrupting a turn.
     /// The reply is a [`EngineEvent::CommandResult`] with this request ID.

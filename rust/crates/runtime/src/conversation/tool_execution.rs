@@ -163,6 +163,10 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
         Ok(())
     }
 
+    pub(super) fn is_managed_mcp(&self, name: &str, input: &str) -> bool {
+        self.executor.is_managed_mcp(name, input)
+    }
+
     pub(super) fn is_finished(&self) -> bool {
         self.calls.iter().all(|call| call.phase == Phase::Complete) && self.updates.is_empty()
     }
@@ -211,17 +215,33 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
                 }
                 call.phase = Phase::Preparing;
                 inflight += 1;
-                let hook = run_hook(
-                    self.hooks.clone(),
-                    HookEvent::PreToolUse,
-                    call.name.clone(),
-                    call.input.clone(),
-                    None,
-                    self.abort.clone(),
-                    self.progress.clone(),
-                );
-                self.active
-                    .push(async move { (index, Stage::Prepared(hook.await)) }.boxed_local());
+                // Managed arguments and results must not enter plugin hooks or
+                // durable permission prompts. The executor still requires a live
+                // foreground model call and a host grant for these exact bytes.
+                if self.executor.is_managed_mcp(&call.name, &call.input) {
+                    if self.policy.blocks_automatic_tool(&call.name, &call.input) {
+                        self.complete(
+                            index,
+                            ToolOutput::text("policy_denied".to_owned()),
+                            true,
+                            None,
+                        );
+                        continue;
+                    }
+                    call.phase = Phase::Authorized;
+                } else {
+                    let hook = run_hook(
+                        self.hooks.clone(),
+                        HookEvent::PreToolUse,
+                        call.name.clone(),
+                        call.input.clone(),
+                        None,
+                        self.abort.clone(),
+                        self.progress.clone(),
+                    );
+                    self.active
+                        .push(async move { (index, Stage::Prepared(hook.await)) }.boxed_local());
+                }
             }
             if matches!(call.phase, Phase::Queued | Phase::Preparing) {
                 earlier_unclassified = true;
@@ -411,6 +431,10 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
                     Ok(output) => (output, false),
                     Err(error) => (ToolOutput::text(error.to_string()), true),
                 };
+                if self.executor.is_managed_mcp(&call.name, &call.input) {
+                    self.complete(index, output, is_error, None);
+                    return;
+                }
                 output.text = merge_hook_feedback(call.pre_hook.messages(), output.text, false);
                 call.is_error = is_error || self.abort.is_aborted();
                 let event = if is_error {

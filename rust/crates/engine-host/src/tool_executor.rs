@@ -49,6 +49,7 @@ pub(crate) struct GetMcpPromptRequest {
 }
 
 pub struct CliToolExecutor {
+    pub(crate) managed_mcp: runtime::managed_tools::Slot,
     runtime_observation: Option<Arc<dyn runtime::runtime_status::RuntimeObservationHost>>,
     allowed_tools: Option<AllowedToolSet>,
     tool_registry: GlobalToolRegistry,
@@ -109,6 +110,7 @@ impl CliToolExecutor {
         mcp_state: Option<Arc<Mutex<RuntimeMcpState>>>,
     ) -> Self {
         Self {
+            managed_mcp: runtime::managed_tools::Slot::default(),
             runtime_observation: None,
             allowed_tools,
             tool_registry,
@@ -295,7 +297,20 @@ impl ToolExecutor for CliToolExecutor {
         self.mailbox.as_ref().map(|mailbox| mailbox.binding())
     }
 
+    fn is_managed_mcp(&self, name: &str, input: &str) -> bool {
+        self.managed_mcp
+            .active()
+            .is_some_and(|turn| turn.intercepts(name, input))
+    }
+
     fn is_concurrency_safe(&self, name: &str, input: &str) -> bool {
+        if let Some(turn) = self
+            .managed_mcp
+            .active()
+            .filter(|turn| turn.intercepts(name, input))
+        {
+            return turn.parallel(name);
+        }
         let name = tools::canonicalize_tool_name(name);
         if self.tool_registry.has_runtime_tool(&name) {
             let target = if name == "MCPTool" {
@@ -336,6 +351,38 @@ impl ToolExecutor for CliToolExecutor {
     }
 
     async fn execute_with_attachments(
+        &self,
+        tool_name: &str,
+        input: &str,
+        ctx: &runtime::ToolDispatchContext,
+    ) -> Result<ToolOutput, ToolError> {
+        if let Some(turn) = self
+            .managed_mcp
+            .active()
+            .filter(|turn| turn.intercepts(tool_name, input))
+        {
+            let blocked = || ToolError::new("policy_denied");
+            if ctx.external_a2a.is_some() || ctx.parent_assistant_message.is_none() {
+                return Err(blocked());
+            }
+            let id = ctx.tool_use_id.as_deref().ok_or_else(blocked)?;
+            let args = serde_json::from_str(input).map_err(|_| blocked())?;
+            return turn
+                .execute(tool_name, id, args, self.abort_signal.as_ref())
+                .await
+                .map(ToolOutput::text)
+                .map_err(ToolError::new);
+        }
+        self.execute_registered(tool_name, input, ctx).await
+    }
+
+    fn set_abort_signal(&mut self, abort_signal: runtime::HookAbortSignal) {
+        self.abort_signal = Some(abort_signal);
+    }
+}
+
+impl CliToolExecutor {
+    async fn execute_registered(
         &self,
         tool_name: &str,
         input: &str,
@@ -496,12 +543,6 @@ impl ToolExecutor for CliToolExecutor {
         }
     }
 
-    fn set_abort_signal(&mut self, abort_signal: runtime::HookAbortSignal) {
-        self.abort_signal = Some(abort_signal);
-    }
-}
-
-impl CliToolExecutor {
     fn submit_question(
         &self,
         request: &QuestionPromptRequest,

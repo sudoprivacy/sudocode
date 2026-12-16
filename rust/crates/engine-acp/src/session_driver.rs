@@ -397,6 +397,7 @@ impl SessionDriver {
         let turn_event = matches!(
             &event,
             EngineEvent::TextDelta { .. }
+                | EngineEvent::ManagedMcpRequest { .. }
                 | EngineEvent::State(_)
                 | EngineEvent::PermissionRequest { .. }
                 | EngineEvent::QuestionRequest { .. }

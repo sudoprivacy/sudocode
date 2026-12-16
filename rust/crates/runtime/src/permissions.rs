@@ -873,6 +873,13 @@ impl PermissionPolicy {
         }
     }
 
+    /// A managed tool cannot use interactive approval. An explicit local
+    /// refusal or mandatory human review disallows automatic dispatch.
+    pub(crate) fn blocks_automatic_tool(&self, name: &str, input: &str) -> bool {
+        Self::find_matching_rule(&self.deny_rules, name, input).is_some()
+            || Self::find_matching_rule(&self.ask_rules, name, input).is_some()
+    }
+
     #[allow(clippy::too_many_lines)]
     fn evaluate(
         &self,

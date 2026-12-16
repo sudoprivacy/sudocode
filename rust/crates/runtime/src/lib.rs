@@ -42,6 +42,8 @@ mod kernel_context;
 mod lane_events;
 pub mod lsp_client;
 pub mod mailbox;
+pub mod managed_mcp;
+pub mod managed_tools;
 mod mcp;
 mod mcp_client;
 mod mcp_connection;

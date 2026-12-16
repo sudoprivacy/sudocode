@@ -46,6 +46,7 @@ pub struct McpSseConnection {
     client: Client,
     endpoint: Url,
     headers: BTreeMap<String, String>,
+    emit_progress: bool,
     events: mpsc::Receiver<SseEvent>,
     closed: Arc<AtomicBool>,
     read_task: tokio::task::JoinHandle<()>,
@@ -123,6 +124,19 @@ impl McpSseConnection {
             )
         })?;
 
+        Self::open(client, base_url, headers, true).await
+    }
+
+    pub(crate) fn endpoint(&self) -> &Url {
+        &self.endpoint
+    }
+
+    pub(crate) async fn open(
+        client: Client,
+        base_url: Url,
+        headers: BTreeMap<String, String>,
+        emit_progress: bool,
+    ) -> io::Result<Self> {
         let get_headers = build_header_map(&headers)?;
         let response = client
             .get(base_url.clone())
@@ -134,8 +148,7 @@ impl McpSseConnection {
         let status = response.status();
         if !status.is_success() {
             return Err(io::Error::other(format!(
-                "MCP SSE GET `{}` returned HTTP {status}",
-                transport.url
+                "MCP SSE GET `{base_url}` returned HTTP {status}"
             )));
         }
 
@@ -192,6 +205,7 @@ impl McpSseConnection {
             client,
             endpoint,
             headers,
+            emit_progress,
             events: receiver,
             closed,
             read_task,
@@ -216,6 +230,42 @@ impl McpSseConnection {
         let body = serde_json::to_vec(&request)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
 
+        self.post(body).await?;
+        loop {
+            let event = self.events.recv().await.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "MCP SSE stream closed before response",
+                )
+            })?;
+            let response: JsonRpcResponse<TResult> = if let Ok(response) =
+                serde_json::from_str(&event.data)
+            {
+                response
+            } else {
+                if let Ok(notification) = serde_json::from_str::<JsonRpcNotification>(&event.data) {
+                    if self.emit_progress && notification.method == "notifications/progress" {
+                        if let Some(params) = notification.params {
+                            if let Ok(progress) =
+                                serde_json::from_value::<McpProgressNotification>(params)
+                            {
+                                crate::mcp_server_manager::emit_mcp_progress(progress);
+                            }
+                        }
+                    }
+                }
+                continue;
+            };
+            if response.id == id {
+                return Ok(response);
+            }
+        }
+    }
+    pub(crate) async fn initialized(&mut self) -> io::Result<()> {
+        self.post(crate::managed_mcp::INITIALIZED.to_vec()).await
+    }
+
+    async fn post(&self, body: Vec<u8>) -> io::Result<()> {
         let post_headers = build_header_map(&self.headers)?;
         let response = self
             .client
@@ -235,35 +285,7 @@ impl McpSseConnection {
             )));
         }
 
-        loop {
-            let event = self.events.recv().await.ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "MCP SSE stream closed before response",
-                )
-            })?;
-            let response: JsonRpcResponse<TResult> = if let Ok(response) =
-                serde_json::from_str(&event.data)
-            {
-                response
-            } else {
-                if let Ok(notification) = serde_json::from_str::<JsonRpcNotification>(&event.data) {
-                    if notification.method == "notifications/progress" {
-                        if let Some(params) = notification.params {
-                            if let Ok(progress) =
-                                serde_json::from_value::<McpProgressNotification>(params)
-                            {
-                                crate::mcp_server_manager::emit_mcp_progress(progress);
-                            }
-                        }
-                    }
-                }
-                continue;
-            };
-            if response.id == id {
-                return Ok(response);
-            }
-        }
+        Ok(())
     }
 }
 
@@ -373,9 +395,7 @@ fn build_header_map(headers: &BTreeMap<String, String>) -> io::Result<HeaderMap>
     Ok(map)
 }
 
-fn reqwest_error_to_io(error: &reqwest::Error) -> io::Error {
-    io::Error::other(format!("MCP SSE HTTP error: {error}"))
-}
+use crate::mcp_http::reqwest_error_to_io;
 
 #[cfg(test)]
 mod tests {

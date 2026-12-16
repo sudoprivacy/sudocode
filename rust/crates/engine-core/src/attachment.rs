@@ -248,6 +248,12 @@ impl EngineDelegate for DeferredDelegate {
         ))))
     }
 
+    fn bind_managed_mcp(&self, turn: &Arc<runtime::managed_tools::Turn>) {
+        if let Ok(delegate) = self.get() {
+            delegate.bind_managed_mcp(turn);
+        }
+    }
+
     fn requires_host_context(&self) -> bool {
         self.get()
             .is_ok_and(|delegate| delegate.requires_host_context())

@@ -76,6 +76,8 @@ impl Provider {
                                     "actual local file contents must reach the provider"
                                 );
                                 answer(&model, &case, &nonce)
+                            } else if case == "interleaved" {
+                                ("text/event-stream", interleaved_calls(&model))
                             } else if case == "anthropic-error" {
                                 let frames = [
                                     json!({"type":"message_start","message":{"id":"read-fixture","type":"message","model":model,"role":"assistant","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":0}}}),
@@ -427,6 +429,59 @@ fn azure_envelopes_preserve_file_answers_and_literal_text() {
                 .collect::<Vec<_>>()
         );
         assert!(requests.iter().all(|r| r["model"] == model));
+    }
+}
+
+// One finish_reason can close several outstanding calls. Reverse the order of
+// their argument tails so ignoring the provider's block index crosses the IDs.
+fn interleaved_calls(model: &str) -> String {
+    let mut body = String::new();
+    for delta in [
+        json!({"tool_calls":[
+            {"index":0,"id":"left","type":"function","function":{"name":"read_file","arguments":r#"{"path":""#}},
+            {"index":1,"id":"right","type":"function","function":{"name":"read_file","arguments":r#"{"path":""#}}
+        ]}),
+        json!({"tool_calls":[{"index":1,"function":{"arguments":r#"right.txt"}"#}}]}),
+        json!({"tool_calls":[{"index":0,"function":{"arguments":r#"left.txt"}"#}}]}),
+        json!({}),
+    ] {
+        let finish = delta.get("tool_calls").is_none().then_some("tool_calls");
+        let chunk = json!({"id":"interleaved","model":model,"choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
+        writeln!(body, "data: {chunk}\n").unwrap();
+    }
+    body.push_str("data: [DONE]\n\n");
+    body
+}
+
+#[test]
+fn interleaved_tool_arguments_stay_bound_to_their_own_call_ids() {
+    let env = common::TestEnv::new_mock("interleaved-calls");
+    let model = "gpt-fixture";
+    let provider = Provider::new(model, "interleaved", "LEFT_PAYLOAD");
+    configure_provider(&env, &provider, model, "openai-completions");
+    std::fs::write(env.workspace_root().join("left.txt"), "LEFT_PAYLOAD").unwrap();
+    std::fs::write(env.workspace_root().join("right.txt"), "RIGHT_PAYLOAD").unwrap();
+    let mut cli = env.spawn(&[
+        "-p",
+        "Read the two local files.",
+        "--permission-mode",
+        "read-only",
+        "--output-format",
+        "json",
+    ]);
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let messages = requests[1]["messages"].as_array().unwrap();
+    for (id, payload) in [("left", "LEFT_PAYLOAD"), ("right", "RIGHT_PAYLOAD")] {
+        let result = messages
+            .iter()
+            .find(|m| m["role"] == "tool" && m["tool_call_id"] == id)
+            .expect("both invocations must run");
+        assert!(
+            result["content"].to_string().contains(payload),
+            "{id}: {result}"
+        );
     }
 }
 

@@ -604,9 +604,9 @@ async fn drive_prompt(
     registry: SharedSessionRegistry,
     config: SdkAcpConfig,
     cx: ConnectionTo<Client>,
+    managed: bool,
 ) -> Result<(PromptResponse, String), AcpError> {
     let (prompt_text, images) = extract_content_from_blocks(&req.prompt)?;
-    let trace_id = prompt_trace_id(&req);
     let sid = req.session_id.to_string();
     let admitted_engine = registry
         .engine(&sid)
@@ -617,25 +617,24 @@ async fn drive_prompt(
             "Tool execution is paused by the user",
         ));
     }
-    let cx_inner = cx.clone();
-    let _ = cx;
+    let is_slash_command = prompt_text.starts_with('/');
+    // Bang mode skips host system reminders before looking for the command.
+    let is_management =
+        is_slash_command || commands::bash_mode::parse_bang_prompt(&prompt_text).is_some();
     // Same-session ordering: wait (asynchronously) for this
     // session's lane; other sessions are unaffected.
     let _lane = registry.enter_lane(&sid).await;
     let _lifecycle = registry
         .driver(&sid)
         .ok_or_else(|| AcpError::invalid_params("Unknown session"))?
-        .lifecycle(
-            !prompt_text.starts_with('/')
-                && commands::bash_mode::parse_bang_prompt(&prompt_text).is_none(),
-        )
+        .lifecycle(!is_management)
         .await
         .map_err(AcpError::invalid_params)?;
     let session_cwd = registry.cwd(&sid);
     let cwd_lease = registry.cwd_lease();
     let subagents = registry.subagents(&sid);
     if let Some(subagents) = &subagents {
-        subagents.set_connection(cx_inner.clone()).await?;
+        subagents.set_connection(cx.clone()).await?;
     }
     // Connection setup can yield. Stop or replacement during that wait must
     // still invalidate the original prompt admission.
@@ -650,21 +649,13 @@ async fn drive_prompt(
             "Session control changed while the prompt was queued",
         ));
     }
-    let expected = expected_prompt_context(&req)?;
-    let is_slash_command = prompt_text.starts_with('/');
+    let context = Some(prompt_context(&req, managed && !is_management)?);
     let holds_cwd_lease =
         is_slash_command && session_ops::slash_command_holds_cwd_lease(&prompt_text);
-    // `!<cmd>` bash mode: runs in the session workspace, no
-    // model turn — same contract as the REPL. Hosts may
-    // prepend `<system-reminder>` notes to the user's text;
-    // those are skipped before looking for the `!`.
-    let bang_command = commands::bash_mode::parse_bang_prompt(&prompt_text).map(str::to_string);
-
-    let is_management = is_slash_command || bang_command.is_some();
     let driver = registry
         .driver(&sid)
         .ok_or_else(|| AcpError::internal("missing engine session driver"))?;
-    let (_listener, mut events) = driver.listen(cx_inner.clone());
+    let (_listener, mut events) = driver.listen(cx.clone());
     let _cwd_guard = if holds_cwd_lease {
         let cwd = session_cwd.clone().unwrap_or_else(|| PathBuf::from("."));
         Some(
@@ -677,15 +668,9 @@ async fn drive_prompt(
         None
     };
     let progress = {
-        let context = Some(engine_core::PromptContext {
-            trace_id: trace_id.clone().unwrap_or_default(),
-            expected_context: expected,
-            image_policy: engine_core::engine_events::ImageInputPolicy::DescribeUnsupported,
-            input_views: Vec::new(),
-        });
         let command = prompt_engine_command(prompt_text, images, context, is_management, &config);
         driver.send(command).map_err(AcpError::internal)?;
-        collect_prompt_events(&mut events, &engine, is_management).await
+        collect_prompt_events(&mut events, &engine, is_management, &driver, &cx, &sid).await
     };
     let PromptEventResult {
         result,
@@ -708,30 +693,35 @@ async fn drive_prompt(
                     TextContent::new(&user_message),
                 ))),
             );
-            let _ = cx_inner.send_notification(error_notification);
+            let _ = cx.send_notification(error_notification);
             Err(error)
         }
     }
 }
 
-fn prompt_trace_id(req: &PromptRequest) -> Option<String> {
-    req.meta
-        .as_ref()
-        .and_then(|m| m.get("traceId").and_then(|v| v.as_str().map(String::from)))
-}
-
-fn expected_prompt_context(
+fn prompt_context(
     req: &PromptRequest,
-) -> Result<Option<engine_core::engine_events::ContextRef>, AcpError> {
-    req.meta
-        .as_ref()
-        .and_then(|m| m.get("sudocode"))
+    managed: bool,
+) -> Result<engine_core::PromptContext, AcpError> {
+    let meta = req.meta.as_ref();
+    let trace = meta.and_then(|m| m.get("traceId")?.as_str());
+    let namespace = meta.and_then(|m| m.get("sudocode"));
+    let expected_context = namespace
         .and_then(|m| m.get("expectedContext"))
-        .map(|value| {
-            serde_json::from_value::<engine_core::engine_events::ContextRef>(value.clone())
-        })
+        .map(|value| serde_json::from_value(value.clone()))
         .transpose()
-        .map_err(|e| AcpError::invalid_params(e.to_string()))
+        .map_err(|e| AcpError::invalid_params(e.to_string()))?;
+    let managed_mcp = namespace
+        .filter(|_| managed)
+        .and_then(|m| m.get("managedMcp"))
+        .and_then(|v| runtime::managed_tools::Binding::parse(v.clone(), trace));
+    Ok(engine_core::PromptContext {
+        trace_id: trace.unwrap_or_default().to_owned(),
+        expected_context,
+        managed_mcp,
+        image_policy: engine_core::engine_events::ImageInputPolicy::DescribeUnsupported,
+        input_views: Vec::new(),
+    })
 }
 
 fn prompt_engine_command(
@@ -774,17 +764,65 @@ struct PromptEventResult {
     context: Option<engine_core::engine_events::ContextRef>,
 }
 
+#[derive(Clone, Serialize, Deserialize, JsonRpcRequest)]
+#[request(method = "_sudocode/mcp/probe", response = ProbeResponse)]
+struct ProbeRequest(serde_json::Value);
+
+impl std::fmt::Debug for ProbeRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProbeRequest([redacted])")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcResponse)]
+struct ProbeResponse(serde_json::Value);
+
+async fn managed_request(
+    cx: ConnectionTo<Client>,
+    operation: runtime::managed_tools::Operation,
+    params: serde_json::Value,
+) -> Option<runtime::managed_tools::Reply> {
+    let method = match operation {
+        runtime::managed_tools::Operation::Resolve => "_sudocode/mcp/resolve",
+        runtime::managed_tools::Operation::Authorize => "_sudocode/mcp/authorize",
+    };
+    let request = ClientRequest::ExtMethodRequest(ExtRequest::new(
+        method,
+        StdArc::from(serde_json::value::to_raw_value(&params).ok()?),
+    ));
+    cx.send_request(request)
+        .block_task()
+        .await
+        .ok()
+        .map(runtime::managed_tools::Reply)
+}
+
 async fn collect_prompt_events(
     events: &mut tokio::sync::mpsc::UnboundedReceiver<EngineEvent>,
     engine: &SessionEngine,
     is_management: bool,
+    driver: &Arc<Delivery>,
+    connection: &ConnectionTo<Client>,
+    session_id: &str,
 ) -> PromptEventResult {
+    // Use only the connection that actually submitted this prompt. Rebinding
+    // delivery for a hot session cannot redirect a credential request.
+    let mut requests = tokio::task::JoinSet::new();
     let mut assistant_text = String::new();
     let mut committed_context = None;
     let result = loop {
         tokio::select! {
             biased;
             event = events.recv() => match event {
+                Some(EngineEvent::ManagedMcpRequest{id, operation,mut params}) => {
+                    params["sessionId"] = json!(session_id);
+                    let driver = Arc::clone(driver);
+                    let connection = connection.clone();
+                    requests.spawn(async move {
+                        let reply = managed_request(connection,operation,params).await;
+                        let _ = driver.send(engine_core::EngineCommand::ManagedMcpAnswer { id,reply });
+                    });
+                }
                 Some(EngineEvent::TextDelta { text }) => assistant_text.push_str(&text),
                 Some(EngineEvent::ContextCommitted(context)) => committed_context = Some(context),
                 Some(EngineEvent::TurnComplete(complete)) => {
@@ -3236,6 +3274,7 @@ pub(crate) async fn run_acp_on_transport(
     let peer_offers = Arc::new(PeerOffers::default());
     let subagent_completions = Arc::new(AtomicBool::new(false));
     let task_completions = Arc::new(AtomicBool::new(false));
+    let managed_mcp = Arc::new(AtomicBool::new(false));
 
     Agent
         .builder()
@@ -3243,6 +3282,7 @@ pub(crate) async fn run_acp_on_transport(
         // --- initialize ---
         .on_receive_request(
             {
+                let managed_mcp = Arc::clone(&managed_mcp);
                 let subagent_events = Arc::clone(&subagent_events);
                 let subagent_completions = Arc::clone(&subagent_completions);
                 let task_completions = Arc::clone(&task_completions);
@@ -3286,6 +3326,15 @@ pub(crate) async fn run_acp_on_transport(
                             ));
                     subagent_completions.store(completion_version, Ordering::SeqCst);
                     let mut meta = initialize_meta(subagent_version);
+                    let managed = !hosted
+                        && subagent_completions::negotiated(
+                            req.client_capabilities.meta.as_ref(),
+                            "managedMcp",
+                        );
+                    managed_mcp.store(managed, Ordering::SeqCst);
+                    if managed {
+                        meta.get_mut("sudocode").unwrap()["managedMcp"] = json!({"version":1});
+                    }
                     // Hosted sessions have no client of their own to own peer
                     // input; their host already routes it.
                     let input = peer_offers.input.get().expect("initialized above");
@@ -3505,19 +3554,42 @@ pub(crate) async fn run_acp_on_transport(
             },
             on_receive_request!(),
         )
+        // A probe neither creates a session nor invokes the model.
+        .on_receive_request(
+            {
+                let enabled = Arc::clone(&managed_mcp);
+                async move |req: ProbeRequest,
+                            responder: Responder<ProbeResponse>,
+                            cx: ConnectionTo<Client>| {
+                    if !enabled.load(Ordering::SeqCst) {
+                        responder.respond_with_error(Error::method_not_found())?;
+                        return Ok(());
+                    }
+                    cx.spawn(async move {
+                        let result = runtime::managed_tools::probe(req.0).await;
+                        responder.respond(ProbeResponse(result))?;
+                        Ok(())
+                    })?;
+                    Ok(())
+                }
+            },
+            on_receive_request!(),
+        )
         // --- session/prompt (with permission-prompt bridging) ---
         .on_receive_request(
             {
                 let registry = Arc::clone(&registry);
                 let config = config.clone();
+                let managed_mcp = Arc::clone(&managed_mcp);
                 async move |req: PromptRequest,
                             responder: Responder<PromptResponse>,
                             cx: ConnectionTo<Client>| {
                     let registry = Arc::clone(&registry);
                     let config = config.clone();
                     let connection = cx.clone();
+                    let managed = managed_mcp.load(Ordering::SeqCst);
                     cx.spawn(async move {
-                        match drive_prompt(req, registry, config, connection).await {
+                        match drive_prompt(req, registry, config, connection, managed).await {
                             Ok((response, _)) => responder.respond(response)?,
                             Err(error) => responder.respond_with_error(acp_error_to_sdk(&error))?,
                         }

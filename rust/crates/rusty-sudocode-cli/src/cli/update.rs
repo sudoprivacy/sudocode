@@ -206,7 +206,7 @@ fn install_release(release: &Release, restart_args: &[std::ffi::OsString]) -> R<
     println!("installed {} → {}", release.tag, exe.display());
     // Claude Code and Codex start the bridge of one scode version. Bring what
     // is attached along, so the update is one step.
-    super::a2a::after_update(&exe);
+    super::a2a::after_update(&exe, &release.tag);
 
     restart(&exe, restart_args)
 }
@@ -251,7 +251,7 @@ fn is_newer(candidate: &str, current: &str) -> bool {
     }
 }
 
-fn parse_semver(tag: &str) -> Option<(u64, u64, u64)> {
+pub(super) fn parse_semver(tag: &str) -> Option<(u64, u64, u64)> {
     let t = tag.strip_prefix('v').unwrap_or(tag);
     let mut it = t.split('.').map(|part| {
         if !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()) {

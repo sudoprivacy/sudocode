@@ -523,7 +523,7 @@ POLICY_FIXTURE_INPUTS = {
     "e2e/release-mirror/run.py": [
         "100644",
         "blob",
-        "90041be55afaa9c6a87aa74908b481816e5ba967"
+        "2a7bedb6a03c7364ed16c90556aa35d2c8502eb8"
     ],
     "scripts/publish_release_mirror.py": [
         "100644",
@@ -533,7 +533,7 @@ POLICY_FIXTURE_INPUTS = {
     "install.sh": [
         "100755",
         "blob",
-        "5aeaae3a447d1e3857b069f7e56dffbcc8cb5d36"
+        "4462d375f60171738f2417a92c794812bc5966d7"
     ],
     ".github/scripts/probe_live_usage.test.cjs": [
         "100644",
@@ -573,7 +573,7 @@ POLICY_FIXTURE_INPUTS = {
     ".github/workflows/rust-ci.yml": [
         "100644",
         "blob",
-        "d9d074e3bd8f422d8ec01c8a0a0c141ede1718cf"
+        "0d532931de3513f4c8a3693194833bd25e4b54d3"
     ],
     ".github/workflows/model-compat.yml": [
         "100644",
@@ -613,7 +613,7 @@ POLICY_FIXTURE_INPUTS = {
     ".github/workflows/ci-dependency-cache.yml": [
         "100644",
         "blob",
-        "f59429f771e84f2e1c9b55eec5d35851aeb51575"
+        "42f6ae0a9d915a18ff6bcad340b31e94e2305c3f"
     ],
     ".gitignore": [
         "100644",

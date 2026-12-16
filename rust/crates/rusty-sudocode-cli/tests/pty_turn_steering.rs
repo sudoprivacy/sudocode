@@ -71,6 +71,14 @@ fn requests(env: &TestEnv) -> Vec<Value> {
         .collect()
 }
 
+/// Whether the result line counts `responses` model responses, which says
+/// which turn has ended. An idle screen does not: it also shows between sending
+/// queued input and starting its turn. A live model decides how many responses
+/// its turns take, so only the fixture's count is known.
+fn shows_responses(env: &TestEnv, view: &str, responses: usize) -> bool {
+    !env.is_mock() || common::turn_status_identity(view) == responses.to_string()
+}
+
 fn expect_controls(session: &PtySession, text: &str) {
     common::expect_screen(
         session,
@@ -366,6 +374,8 @@ fn tab_queues_for_the_next_turn_without_affecting_the_current_tool_continuation(
         "explicit queue",
     );
     fs::write(env.workspace_root().join("release-tool"), "release").unwrap();
+    // The held turn's tool call and continuation, then the queued turn.
+    let responses = 3;
     common::expect_screen_settled(
         &session,
         |view| {
@@ -373,13 +383,14 @@ fn tab_queues_for_the_next_turn_without_affecting_the_current_tool_continuation(
                 && view.contains("ctx ")
                 && view.contains("/help")
                 && !view.contains("queued: NEXT_TURN_ONLY")
+                && shows_responses(&env, view, responses)
         },
         common::LIVE_TURN_BUDGET,
         "queued input starts a separate turn",
     );
     if env.is_mock() {
         let captured = requests(&env);
-        assert_eq!(captured.len(), 3);
+        assert_eq!(captured.len(), responses);
         assert!(!captured[1]["messages"]
             .to_string()
             .contains("NEXT_TURN_ONLY"));

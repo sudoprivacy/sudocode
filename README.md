@@ -11,8 +11,8 @@
   <a href="docs/acp.md"><img alt="Protocol: ACP" src="https://img.shields.io/badge/protocol-ACP-purple"></a>
 </p>
 
-**The hacker features of Claude Code and Codex CLI, in one Rust agent that
-spends as little memory, CPU and tokens as possible.**
+**A Rust coding agent built for hackers, that spends as little memory, CPU and
+tokens as possible.**
 
 Sudo Code (`scode`) reads your codebase, edits files and runs commands with the
 model, account and permissions you choose. Use it in a terminal, from a script,
@@ -32,30 +32,31 @@ share one agent engine.
 
 Sudo Code follows two rules. Every feature and every change is judged by both.
 
-1. **Take the hacker features from Claude Code and Codex CLI.**
+1. **Build for hackers.**
 2. **Keep performance and cost efficient to the extreme.**
 
-### 1. Hacker features from Claude Code and Codex CLI
+### 1. Built for hackers
 
-Sudo Code takes the power-user features of both tools and runs them on any
-model provider. You stay in control: you choose the model, account, permissions
-and version, and you can interrupt any work. No feature is hidden because
+You see and control everything the agent does: the model, the account, the
+permissions, the version and the work in progress. No feature is hidden because
 someone might misuse it.
 
-| Feature | From |
+| You control | How |
 | --- | --- |
-| Skills, plugins, hooks and MCP servers; reads `.claude-plugin` manifests | Claude Code |
-| Sub-agents, background tasks, context inspection, compaction and resume | Claude Code |
-| `!` shell commands whose output becomes part of the conversation | Claude Code |
-| Enter steers a running turn; Tab queues the next message | Codex CLI |
-| `read-only`, `workspace-write` and `danger-full-access` permission modes | Codex CLI |
-| Markdown, table, code-color and Mermaid rendering | Codex CLI |
-| `AGENTS.md` project instructions; reads `.codex-plugin` manifests | Codex CLI |
+| The running turn | Enter steers it, Tab queues the next message, Esc or Ctrl+C cancels it |
+| The shell | `!` commands run directly, and their output joins the conversation |
+| What the agent may touch | `read-only`, `workspace-write` and `danger-full-access` permission modes |
+| Context and cost | Context inspection, compaction, resume, and the cache share of every turn |
+| Model and account | A provider, account or proxy per project |
+| Extensions | Skills, plugins, hooks, MCP servers and CLI packages |
+| Parallel work | Sub-agents, background tasks, and peer Agents through Nexus |
+| Where it runs | Inline in your terminal, from scripts, or in editors and apps through ACP |
 
-On top of these, Sudo Code adds a provider, account or proxy per project; an
-ACP server with a browser UI for editors and apps; and peer Agents through
-Nexus. Output stays inline in your terminal, so native scrollback, pipes and
-tmux keep working. There is no telemetry unless you opt in.
+Output stays inline in your terminal, so native scrollback, pipes and tmux keep
+working. Plugins written for Claude Code or Codex are read through their
+`.claude-plugin` and `.codex-plugin` manifests; the
+[plugin guide](docs/plugins.md) lists what carries over. There is no telemetry
+unless you opt in.
 
 ### 2. Efficiency to the extreme
 

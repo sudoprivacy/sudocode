@@ -1700,6 +1700,85 @@ fn lock_interaction_writer(
 }
 
 #[test]
+fn chat_sent_while_a_reply_is_being_saved_waits_and_runs() {
+    let env = TestEnv::new_mock("interaction-chat-waits-for-reply");
+    let mut terminal = env.spawn_with_env(&["--permission-mode", "danger-full-access"], ENABLED);
+    terminal.resize(60, 140).unwrap();
+    common::expect_input_line_cleared(&terminal, env.timeout(), "initial chat input");
+    let marker = common::turn_status_marker(&terminal);
+    submit(&mut terminal, &question_prompt(&env));
+    common::expect_turn_complete_after(
+        &terminal,
+        &marker,
+        common::LIVE_TURN_BUDGET,
+        "the turn ends with the question unanswered",
+    );
+    finish_mock_question(&env);
+    let journals = interaction_journals(&env);
+    let journal: Value = serde_json::from_slice(&std::fs::read(&journals[0]).unwrap()).unwrap();
+    terminal.send("\x1bq").unwrap();
+    common::expect_screen(
+        &terminal,
+        |view| view.contains("Which colour?") && view.contains("[2] blue"),
+        env.timeout(),
+        "question review",
+    );
+
+    // Slow storage: the reply cannot be saved while this lock is held.
+    let lock = lock_interaction_writer(&env, journal["session_id"].as_str().unwrap());
+    terminal.send("2").unwrap();
+    common::expect_screen(
+        &terminal,
+        |view| !view.contains("[2] blue"),
+        env.timeout(),
+        "the answer is on its way to storage",
+    );
+    let marker = common::turn_status_marker(&terminal);
+    submit(&mut terminal, "ChatWhileTheReplyIsSaved");
+    // The engine reports nothing for a prompt it holds. A terminal that has
+    // stopped changing has said all it had to say about this chat.
+    let held = common::expect_screen_settled(
+        &terminal,
+        |view| {
+            view.contains("❯ ChatWhileTheReplyIsSaved") && common::input_line_of(view).is_empty()
+        },
+        env.timeout(),
+        "the chat was taken while the reply is still being saved",
+    );
+    assert!(
+        !held.contains("retry this operation") && !held.contains("queued: "),
+        "the chat must wait for the reply, not come back to the user:\n{held}"
+    );
+    drop(lock);
+    common::expect_turn_complete_after(
+        &terminal,
+        &marker,
+        common::LIVE_TURN_BUDGET,
+        "the chat runs once the reply is saved",
+    );
+    common::expect_screen(
+        &terminal,
+        |_| {
+            let saved: Value =
+                serde_json::from_slice(&std::fs::read(&journals[0]).unwrap()).unwrap();
+            saved["records"][0]["status"] == "delivered"
+        },
+        common::LIVE_TURN_BUDGET,
+        "the reply is delivered as well",
+    );
+    let bodies = env.captured_message_bodies();
+    assert!(bodies
+        .iter()
+        .any(|body| body.contains("ChatWhileTheReplyIsSaved")));
+    assert!(bodies
+        .iter()
+        .any(|body| body.contains("interaction_reply") && body.contains("blue")));
+    common::expect_input_line_cleared(&terminal, env.timeout(), "idle before exit");
+    submit(&mut terminal, "/exit");
+    assert_eq!(terminal.expect_eof().unwrap(), 0);
+}
+
+#[test]
 fn contended_interaction_storage_keeps_status_and_chat_responsive_with_bounded_controls() {
     let env = TestEnv::new_mock("interaction-storage-contention");
     let mut host = Host::with_options(&env, true, ENABLED);

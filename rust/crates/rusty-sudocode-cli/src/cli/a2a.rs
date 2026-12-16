@@ -637,7 +637,8 @@ fn update_summary(report: &[u8]) -> Option<String> {
     Some(lines.join("\n"))
 }
 
-/// The first release whose scode has `a2a update`.
+/// The first release whose scode has `a2a update`. `install.sh` carries the
+/// same number; a test holds the two together.
 const UPDATE_SINCE: (u64, u64, u64) = (0, 2, 47);
 
 /// Whether the release `tag` installs an scode that has `a2a update`. An older
@@ -860,6 +861,19 @@ mod tests {
         ] {
             assert!(!has_update(tag), "{tag}");
         }
+    }
+
+    #[test]
+    fn the_installer_asks_the_same_releases() {
+        let installer = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../install.sh");
+        let source = fs::read_to_string(&installer).expect("the installer");
+        let (major, minor, patch) = UPDATE_SINCE;
+        let named = format!("A2A_UPDATE_SINCE=\"{major}.{minor}.{patch}\"");
+        assert!(
+            source.lines().any(|line| line == named),
+            "{} and UPDATE_SINCE name different first releases with `a2a update`",
+            installer.display()
+        );
     }
 
     #[test]

@@ -37,6 +37,8 @@ CHECKSUM_FILE="SHA256SUMS.txt"
 API_BASE="https://api.github.com/repos/${REPO}/releases"
 DOWNLOAD_BASE="https://github.com/${REPO}/releases/download"
 RELEASES_PAGE="https://github.com/${REPO}/releases"
+# The first release whose scode has `a2a update`.
+A2A_UPDATE_SINCE="0.2.47"
 
 # ----- output helpers --------------------------------------------------------
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
@@ -159,6 +161,24 @@ fi
 
 # ----- tool detection --------------------------------------------------------
 have() { command -v "$1" >/dev/null 2>&1; }
+
+# version_at_least TAG X.Y.Z: TAG names version X.Y.Z or a later one. A
+# pre-release counts as its version; a tag that names no version does not.
+version_at_least() {
+    _tag=${1#v}
+    _tag=${_tag%%[-+]*}
+    case "$_tag" in
+        ""|*[!0-9.]*|.*|*.|*..*) return 1 ;;
+    esac
+    _old_ifs=$IFS
+    IFS=.
+    set -- $_tag $2
+    IFS=$_old_ifs
+    [ $# -eq 6 ] || return 1
+    [ "$1" -ne "$4" ] && { [ "$1" -gt "$4" ]; return; }
+    [ "$2" -ne "$5" ] && { [ "$2" -gt "$5" ]; return; }
+    [ "$3" -ge "$6" ]
+}
 
 HAS_CURL=""
 if have curl; then
@@ -485,4 +505,14 @@ else
     warn "ran '$DEST --version' but it exited non-zero:"
     printf '%s\n' "$v_out" >&2
     exit 1
+fi
+
+# ----- agent network attachments ---------------------------------------------
+# Claude Code and Codex start the bridge of one scode version. Move what
+# `scode a2a setup` attached to the version just installed; it prints a few
+# lines only when something was moved or needs action. An scode older than
+# A2A_UPDATE_SINCE reads these words as a prompt, so it is never given them.
+# The install has succeeded: nothing here fails it or reads this script.
+if version_at_least "$VERSION" "$A2A_UPDATE_SINCE"; then
+    "$DEST" a2a update --plain </dev/null 2>/dev/null || true
 fi

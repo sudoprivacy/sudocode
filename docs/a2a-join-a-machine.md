@@ -80,9 +80,17 @@ scode a2a update
 ```
 
 Claude Code and Codex start the bridge of one scode version, so an update of
-scode has to move them. From this version on, `scode update` runs this command
-by itself after installing, and prints a few plain lines only when something
-was moved or needs action. Run it by hand after any other way of updating.
+scode has to move them. From 0.2.47 on, `scode update` and the shell installer
+(`install.sh`) run this command by themselves after installing, and print a
+few plain lines only when something was moved or needs action. Run it by hand
+after any other way of updating, such as a release archive or the Debian
+package.
+
+An update made by scode 0.2.46 or older does not run it, because that scode
+does the updating. After such an update run the command once, or update
+through the installer instead. Neither `scode update` nor the installer runs
+it when the version they install is older than 0.2.47: that scode does not
+have the command.
 
 - It moves every attachment that `scode a2a setup` made on this machine: it
   writes the new package beside the old one, moves the registration and hooks
@@ -91,7 +99,8 @@ was moved or needs action. Run it by hand after any other way of updating.
   does not need Node.js.
 - It prints one JSON object. `state` is `up_to_date`, `moved`, `other_scode`
   or `needs_action`; `frontends` holds one setup result per attached program;
-  `instructions` and `next` say what is left to do.
+  `instructions` and `next` say what is left to do. With `--plain` it prints
+  the few lines for a person instead, and nothing when all is in order.
 - Only the scode that the attached agents run moves them, because the bridge
   has to match that scode. Another scode on the machine reports `other_scode`
   and names the one to update.

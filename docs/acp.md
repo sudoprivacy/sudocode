@@ -558,7 +558,9 @@ inherit no managed catalog. Each subsequent user prompt needs a fresh binding.
   `policyRevision` and `argsDigest`. The digest is lowercase SHA-256 hex over
   compact UTF-8 serde_json with recursively sorted object keys. Atomically
   check and consume the invocation identity, returning `{"allowed":true}` or
-  `{"allowed":false}`. No human permission request is made. Missing, late,
+  `{"allowed":false}`. A disabled or removed service can return
+  `{"allowed":false,"errorCode":"disabled"}`. No human permission request is
+  made. Missing, late,
   disconnected or negative replies cannot trigger a send.
 
 Target example with no credentials. Use `http` for Streamable HTTP and `sse`
@@ -591,11 +593,16 @@ with the original name retained for display, authorization and execution.
 Generic MCP wrappers, resource readers and prompt readers cannot access
 managed connections. As with session-supplied servers, the static
 `--allowedTools` list governs ordinary tools independently of these dynamic
-names. Explicit local deny and ask rules block automatic execution.
+names. Explicit local deny and ask rules on either the original qualified
+name or its model alias block automatic execution. The dynamic catalog uses
+the remaining slots in a 128-tool request after built-ins and the wait tool.
+An empty argument object and JSON null both denote a call with no arguments.
 
 Business requests use an exclusive SSE session or an HTTP request bound to
 the discovered session. A grant expires with its invocation. The response
-deadline is 30 seconds and the model text limit is 64 KiB. A lost response
+deadline is 30 seconds and the model text limit is 64 KiB. A closed SSE
+response stream blocks a new send. Probes and turns release their SSE readers
+on drop. A lost response, a JSON-RPC internal error or a contradictory reply
 produces `outcome_unknown`, disables the server for the remainder of the
 turn and never causes a replay. Reconcile externally before retrying.
 
@@ -611,6 +618,11 @@ recording HTTP bodies and response archives when this catalog is attached,
 including when debug request bodies were explicitly enabled. A restored
 transcript containing qualified MCP calls also disables body capture because
 the transcript alone cannot establish the original service's trust boundary.
+The restriction follows the transcript through compaction and cold resume.
+Restricted requests omit HTTP debug payloads and error chains. Provider errors
+become a fixed message before engine and ACP delivery, including retry notices.
+Short non-secret header values are matched at token boundaries so an ordinary
+region code does not erase parts of a tool name or structured result.
 
 ### Execution-time host context
 

@@ -669,10 +669,15 @@ impl SessionTracer {
         self.restricted.store(true, Ordering::Release);
     }
 
+    #[must_use]
+    pub fn content_restricted(&self) -> bool {
+        self.restricted.load(Ordering::Acquire)
+    }
+
     #[inline]
     #[must_use]
     pub fn has_response_archive(&self) -> bool {
-        self.response_archive.is_some() && !self.restricted.load(Ordering::Acquire)
+        self.response_archive.is_some() && !self.content_restricted()
     }
 
     #[must_use]
@@ -702,9 +707,14 @@ impl SessionTracer {
 
     pub fn record(&self, name: impl Into<String>, attributes: Map<String, Value>) {
         let mut attributes = attributes;
-        if self.restricted.load(Ordering::Acquire) {
-            attributes.remove("user_input");
-            attributes.remove("error");
+        if self.content_restricted() {
+            // Providers can echo tool results in any error field, including
+            // nested causes. Retain counters, flags and local correlation IDs.
+            attributes.retain(|key, value| {
+                value.is_number()
+                    || value.is_boolean()
+                    || (key == "request_id" && value.is_string())
+            });
         }
         let record = SessionTraceRecord {
             session_id: self.session_id.clone(),
@@ -791,12 +801,20 @@ impl SessionTracer {
             attempt,
             method: method.into(),
             path: path.into(),
-            error: error.into(),
+            error: if self.content_restricted() {
+                "model_request_failed".into()
+            } else {
+                error.into()
+            },
             retryable,
             start_timestamp_ms,
             end_timestamp_ms,
             duration_ms,
-            attributes,
+            attributes: if self.content_restricted() {
+                Map::new()
+            } else {
+                attributes
+            },
         });
     }
 
@@ -809,6 +827,9 @@ impl SessionTracer {
         body: Value,
     ) {
         // Only record once - no duplicate SessionTrace
+        if self.content_restricted() {
+            return;
+        }
         self.sink.record(TelemetryEvent::HttpRequestDebug {
             session_id: self.session_id.clone(),
             request_id: request_id.into(),
@@ -816,9 +837,7 @@ impl SessionTracer {
             url: url.into(),
             method: method.into(),
             headers,
-            body: if self.restricted.load(Ordering::Acquire) {
-                Value::Null
-            } else if log_request_bodies() {
+            body: if log_request_bodies() {
                 body
             } else {
                 omitted_request_body(&body)
@@ -834,17 +853,16 @@ impl SessionTracer {
         body: Value,
     ) {
         // Only record once - no duplicate SessionTrace
+        if self.content_restricted() {
+            return;
+        }
         self.sink.record(TelemetryEvent::HttpResponseDebug {
             session_id: self.session_id.clone(),
             request_id: request_id.into(),
             timestamp_ms: current_timestamp_ms(),
             status,
             headers,
-            body: if self.restricted.load(Ordering::Acquire) {
-                Value::Null
-            } else {
-                body
-            },
+            body,
         });
     }
 
@@ -911,7 +929,9 @@ impl SessionTracer {
 
     pub fn record_analytics(&self, event: AnalyticsEvent) {
         // Only record once - no duplicate SessionTrace
-        self.sink.record(TelemetryEvent::Analytics(event));
+        if !self.content_restricted() {
+            self.sink.record(TelemetryEvent::Analytics(event));
+        }
     }
 
     pub fn record_session_started(

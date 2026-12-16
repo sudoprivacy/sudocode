@@ -164,7 +164,7 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
     }
 
     pub(super) fn is_managed_mcp(&self, name: &str, input: &str) -> bool {
-        self.executor.is_managed_mcp(name, input)
+        self.executor.managed_mcp(name, input).is_some()
     }
 
     pub(super) fn is_finished(&self) -> bool {
@@ -218,8 +218,8 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
                 // Managed arguments and results must not enter plugin hooks or
                 // durable permission prompts. The executor still requires a live
                 // foreground model call and a host grant for these exact bytes.
-                if self.executor.is_managed_mcp(&call.name, &call.input) {
-                    if self.policy.blocks_automatic_tool(&call.name, &call.input) {
+                if let Some(turn) = self.executor.managed_mcp(&call.name, &call.input) {
+                    if turn.blocked_by(&self.policy, &call.name, &call.input) {
                         self.complete(
                             index,
                             ToolOutput::text("policy_denied".to_owned()),
@@ -431,7 +431,7 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
                     Ok(output) => (output, false),
                     Err(error) => (ToolOutput::text(error.to_string()), true),
                 };
-                if self.executor.is_managed_mcp(&call.name, &call.input) {
+                if self.executor.managed_mcp(&call.name, &call.input).is_some() {
                     self.complete(index, output, is_error, None);
                     return;
                 }

@@ -20,6 +20,7 @@ use crate::managed_mcp::{self, Config, Connection};
 static DISCOVERY: Semaphore = Semaphore::const_new(3);
 const WAIT: &str = "WaitForMcpServers";
 const BLOCKED: &str = "policy_denied";
+const DISABLED: &str = "disabled";
 const UNKNOWN: &str = "outcome_unknown";
 
 /// Persisted transcripts do not distinguish managed MCP results from legacy
@@ -214,6 +215,11 @@ impl Slot {
     }
 }
 
+// Account for the comma and the extra byte in the API's input_schema key.
+fn definition_bytes(definition: &Value) -> usize {
+    definition.to_string().len() + 2
+}
+
 impl Turn {
     #[must_use]
     pub fn start(binding: Binding, host: Arc<dyn Host>) -> Arc<Self> {
@@ -260,10 +266,12 @@ impl Turn {
     /// publishes the immutable mapping against which its calls will dispatch.
     pub fn definitions(
         &self,
-        mut bytes: usize,
+        budget: usize,
+        slots: usize,
         publish: bool,
         available: impl Fn(&str) -> bool,
     ) -> Vec<Value> {
+        let mut bytes = budget;
         let mut definitions = Vec::new();
         let mut snapshot = Snapshot::default();
         let mut missing = Vec::new();
@@ -295,13 +303,17 @@ impl Turn {
                     let detail = tool["description"].as_str().unwrap_or_default();
                     definition["description"] = json!(format!("MCP tool {raw}. {detail}"));
                 }
-                let size = definition.to_string().len() + name.len();
-                if !available(&name) || size > bytes || snapshot.tools.contains_key(&name) {
+                definition["name"] = json!(name);
+                let size = definition_bytes(&definition);
+                if definitions.len() >= slots
+                    || !available(&name)
+                    || size > bytes
+                    || snapshot.tools.contains_key(&name)
+                {
                     limited = true;
                     continue;
                 }
                 bytes -= size;
-                definition["name"] = json!(name);
                 definitions.push(definition);
                 snapshot.tools.insert(
                     name,
@@ -316,11 +328,24 @@ impl Turn {
                 missing.push(format!("{}: some tools exceed model limits", server.alias));
             }
         }
-        if !missing.is_empty() && available(WAIT) {
-            snapshot.wait = true;
-            definitions.push(json!({"name":WAIT,
+        if !missing.is_empty() && slots > 0 && available(WAIT) {
+            // The wait helper is itself a model tool. Never leave a displaced
+            // definition callable by guessing a name absent from this request.
+            let wait = json!({"name":WAIT,
                 "description":format!("Managed MCP servers: {}. Only if the task needs a connecting server, wait up to 5 seconds then inspect the refreshed tools. Do not guess tool names or retry failed calls.",missing.join(", ")),
-                "inputSchema":{"type":"object","properties":{},"additionalProperties":false}}));
+                "inputSchema":{"type":"object","properties":{},"additionalProperties":false}});
+            let size = definition_bytes(&wait);
+            if size <= budget {
+                while definitions.len() == slots || size > bytes {
+                    let Some(last) = definitions.pop() else { break };
+                    bytes += definition_bytes(&last);
+                    snapshot
+                        .tools
+                        .remove(last["name"].as_str().expect("published name"));
+                }
+                snapshot.wait = true;
+                definitions.push(wait);
+            }
         }
         if publish {
             *self.snapshot() = snapshot;
@@ -365,6 +390,24 @@ impl Turn {
             .filter_map(|k| args[*k].as_str())
             .any(|target| self.reserved_name(target))
             || self.servers.iter().any(|s| args["server"] == s.alias)
+    }
+
+    pub(crate) fn blocked_by(
+        &self,
+        policy: &crate::PermissionPolicy,
+        name: &str,
+        input: &str,
+    ) -> bool {
+        if policy.blocks_automatic_tool(name, input) {
+            return true;
+        }
+        // The provider-safe name can differ from the name users see in
+        // their tool card. A rule under either spelling must block the call.
+        self.snapshot().tools.get(name).is_some_and(|target| {
+            let raw = target.tool()["name"].as_str().expect("validated tool name");
+            let qualified = format!("mcp__{}__{raw}", target.server.alias);
+            qualified != name && policy.blocks_automatic_tool(&qualified, input)
+        })
     }
 
     #[must_use]
@@ -456,7 +499,7 @@ impl Turn {
                 Err(code) => {
                     summary["status"] = json!(match *code {
                         UNKNOWN => "unknown",
-                        BLOCKED => "blocked",
+                        BLOCKED | DISABLED => "blocked",
                         _ => "failed",
                     });
                     summary["errorCode"] = json!(code);
@@ -493,6 +536,10 @@ impl Turn {
         if denied() {
             return Err(BLOCKED);
         }
+        if connection.is_closed() {
+            live.disabled.store(true, Ordering::Release);
+            return Err("unavailable");
+        }
         let tool = target.tool()["name"].as_str().ok_or(BLOCKED)?;
         args.sort_all_objects();
         let digest = format!("{:x}", Sha256::digest(args.to_string().as_bytes()));
@@ -509,7 +556,12 @@ impl Turn {
         .await
         .ok()
         .flatten();
-        if denied() || !answer.is_some_and(|r| r.0["allowed"] == true) {
+        let Reply(answer) = answer.ok_or(BLOCKED)?;
+        if answer["allowed"] == false && answer["errorCode"] == DISABLED {
+            live.disabled.store(true, Ordering::Release);
+            return Err(DISABLED);
+        }
+        if denied() || answer["allowed"] != true {
             return Err(BLOCKED);
         }
         // Losing the future after this point is an unknown outcome, even on
@@ -521,7 +573,7 @@ impl Turn {
         let result = timeout(Duration::from_secs(30), connection.call(tool, args))
             .await
             .unwrap_or(Err(UNKNOWN));
-        if matches!(result, Err(UNKNOWN | "auth_required")) {
+        if matches!(result, Err(UNKNOWN | "auth_required" | "unavailable")) {
             live.disabled.store(true, Ordering::Release);
         }
         if let Some(summary) = self.calls().summaries.get_mut(id) {

@@ -127,7 +127,7 @@ impl McpHttpConnection {
     /// arrives. A `Mcp-Session-Id` response header is recorded **only on
     /// `initialize`** (the spec assigns it there) and echoed on subsequent
     /// requests.
-    async fn post_and_read<TParams, TResult>(
+    pub(super) async fn post_and_read<TParams, TResult>(
         &mut self,
         method: &str,
         id: JsonRpcId,

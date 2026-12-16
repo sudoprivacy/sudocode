@@ -759,10 +759,8 @@ fn configure_response_archive(
 ) -> EngineApiClient {
     // A restored model may replay protected tool results even if the new
     // prompt has no managed services. History never restores dispatch rights.
-    if session.messages().iter().flat_map(|m| &m.blocks).any(|block| matches!(block,
-        runtime::ContentBlock::ToolUse {name,..} if runtime::managed_tools::protected_history(name)
-    )) {
-        if let Some(tracer)=client.session_tracer() {
+    if session.restricted_history() {
+        if let Some(tracer) = client.session_tracer() {
             tracer.restrict_content();
         }
         return client;

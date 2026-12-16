@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 
+use regex::Regex;
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -13,6 +14,7 @@ use crate::mcp_connection::McpConnection;
 use crate::mcp_http::McpHttpConnection;
 use crate::mcp_server_manager::{
     default_initialize_params, JsonRpcId, JsonRpcResponse, McpListToolsParams, McpToolCallParams,
+    McpToolCallResult,
 };
 use crate::mcp_sse::McpSseConnection;
 
@@ -159,7 +161,7 @@ impl Remote {
 pub struct Connection {
     remote: Remote,
     tools: Arc<Vec<Value>>,
-    secrets: Arc<Vec<String>>,
+    secrets: Option<Regex>,
 }
 
 fn transport_error(e: &std::io::Error) -> &'static str {
@@ -184,31 +186,93 @@ fn response<T>(rpc: JsonRpcResponse<T>, id: &JsonRpcId) -> Result<T, &'static st
     rpc.result.ok_or(INVALID)
 }
 
-// Never forward a server's reflected authorization material, including a
-// token echoed without its scheme, through description, schema or result.
-fn redact(value: &mut Value, secrets: &[String]) {
+// Only match short routing metadata at word boundaries: X-Region: us
+// must not remove the "status" property. Credentials and long values are
+// literal even inside words. Match the original text once, longest first.
+#[derive(Default)]
+struct Secrets(Vec<(String, bool)>);
+
+impl Secrets {
+    fn add(&mut self, name: &str, value: &str) {
+        let value = value.trim();
+        if value.is_empty() {
+            return;
+        }
+        let lower = name.to_ascii_lowercase();
+        let literal = value.len() >= 8
+            || [
+                "auth",
+                "key",
+                "token",
+                "secret",
+                "credential",
+                "pass",
+                "signature",
+                "cookie",
+            ]
+            .iter()
+            .any(|key| lower.contains(key));
+        self.0.push((value.to_owned(), literal));
+        if let Some((scheme, token)) = value.split_once(' ') {
+            if scheme.eq_ignore_ascii_case("basic") || scheme.eq_ignore_ascii_case("bearer") {
+                self.0.push((token.trim().to_owned(), true));
+            }
+        }
+    }
+
+    fn compile(mut self) -> Result<Option<Regex>, &'static str> {
+        if self.0.is_empty() {
+            return Ok(None);
+        }
+        self.0
+            .sort_unstable_by_key(|(s, _)| std::cmp::Reverse(s.len()));
+        let patterns = self
+            .0
+            .into_iter()
+            .map(|(value, literal)| {
+                let escaped = regex::escape(&value);
+                if literal {
+                    escaped
+                } else {
+                    format!(r"(?-u:\b{{start-half}}){escaped}(?-u:\b{{end-half}})")
+                }
+            })
+            .collect::<Vec<_>>();
+        Regex::new(&patterns.join("|"))
+            .map(Some)
+            .map_err(|_| INVALID)
+    }
+}
+
+// Refuse conflicts in structural keys. Silently deleting or renaming a
+// field would change the meaning of the remote schema or business result.
+fn redact(value: &mut Value, secrets: &Regex) -> Result<(), &'static str> {
     match value {
         Value::String(text) => {
-            for s in secrets {
-                if text.contains(s) {
-                    *text = text.replace(s, "[redacted]");
-                }
+            if let std::borrow::Cow::Owned(clean) = secrets.replace_all(text, "[redacted]") {
+                *text = clean;
             }
         }
         Value::Array(list) => {
             for v in list {
-                redact(v, secrets);
+                redact(v, secrets)?;
             }
         }
-        Value::Object(obj) => obj.retain(|k, v| {
-            redact(v, secrets);
-            !secrets.iter().any(|s| k.contains(s))
-        }),
+        Value::Object(obj) => {
+            for (k, v) in obj {
+                if secrets.is_match(k) {
+                    return Err(INVALID);
+                }
+                redact(v, secrets)?;
+            }
+        }
+        Value::Number(n) if secrets.is_match(&n.to_string()) => return Err(INVALID),
         _ => {}
     }
+    Ok(())
 }
 
-async fn connect(config: Config) -> Result<(Remote, Vec<String>), &'static str> {
+async fn connect(config: Config) -> Result<(Remote, Secrets), &'static str> {
     let Config {
         endpoint,
         policy,
@@ -217,7 +281,7 @@ async fn connect(config: Config) -> Result<(Remote, Vec<String>), &'static str> 
     } = config;
     let url = Url::parse(&endpoint).map_err(|_| DENIED)?;
     let client = policy.client(&url).await?;
-    let mut secrets = Vec::new();
+    let mut secrets = Secrets::default();
     for (name, value) in &headers {
         if value.is_empty()
             || matches!(
@@ -234,12 +298,7 @@ async fn connect(config: Config) -> Result<(Remote, Vec<String>), &'static str> 
         {
             return Err(DENIED);
         }
-        secrets.push(value.clone());
-        if let Some((_, token)) = value.split_once(' ') {
-            if !token.trim().is_empty() {
-                secrets.push(token.trim().into());
-            }
-        }
+        secrets.add(name, value);
     }
     let remote = match transport.as_str() {
         "http" => Remote::Http(McpHttpConnection::new(client, url, headers, false)),
@@ -248,10 +307,8 @@ async fn connect(config: Config) -> Result<(Remote, Vec<String>), &'static str> 
                 .await
                 .map_err(|e| transport_error(&e))?;
             policy.check_path(c.endpoint())?;
-            for (_, v) in c.endpoint().query_pairs() {
-                if !v.is_empty() {
-                    secrets.push(v.into_owned());
-                }
+            for (key, value) in c.endpoint().query_pairs() {
+                secrets.add(&key, &value);
             }
             Remote::Sse(c)
         }
@@ -281,13 +338,14 @@ pub async fn discover(config: Config) -> Result<Connection, &'static str> {
     match &mut remote {
         Remote::Http(c) => {
             if let Some(s) = c.session_id() {
-                secrets.push(s.to_owned());
+                secrets.add("token", s);
             }
             c.initialized(init.protocol_version).await
         }
         Remote::Sse(c) => c.initialized().await,
     }
     .map_err(|e| transport_error(&e))?;
+    let secrets = secrets.compile()?;
     let mut tools = Vec::new();
     let mut names = HashSet::new();
     let mut cursor = None;
@@ -307,7 +365,15 @@ pub async fn discover(config: Config) -> Result<Connection, &'static str> {
             return Err("limit_exceeded");
         }
         for t in list.tools {
-            let schema = t.input_schema.ok_or(INVALID)?;
+            let mut schema = t.input_schema.ok_or(INVALID)?;
+            let mut description = t.description.unwrap_or_default();
+            if let Some(pattern) = &secrets {
+                if pattern.is_match(&t.name) {
+                    return Err(INVALID);
+                }
+                redact(&mut schema, pattern)?;
+                description = pattern.replace_all(&description, "[redacted]").into_owned();
+            }
             if t.name.is_empty()
                 || t.name.len() > 128
                 || !t
@@ -317,20 +383,17 @@ pub async fn discover(config: Config) -> Result<Connection, &'static str> {
                 || !names.insert(t.name.clone())
                 || schema["type"] != "object"
                 || schema.get("properties").is_some_and(|v| !v.is_object())
-                || secrets.iter().any(|s| t.name.contains(s))
             {
                 return Err(INVALID);
             }
-            let mut item = json!({"name":t.name,"description":t.description.unwrap_or_default().chars().take(1024).collect::<String>(),"inputSchema":schema});
-            redact(&mut item, &secrets);
-            tools.push(item);
+            tools.push(json!({"name":t.name,"description":description.chars().take(1024).collect::<String>(),"inputSchema":schema}));
         }
         cursor = list.next_cursor;
         if cursor.is_none() {
             return Ok(Connection {
                 remote,
                 tools: Arc::new(tools),
-                secrets: Arc::new(secrets),
+                secrets,
             });
         }
     }
@@ -338,6 +401,13 @@ pub async fn discover(config: Config) -> Result<Connection, &'static str> {
 }
 
 impl Connection {
+    // A legacy SSE server may still accept a POST after closing its GET.
+    // Once the response channel is known dead we must not send that write.
+    #[must_use]
+    pub(crate) fn is_closed(&self) -> bool {
+        matches!(&self.remote, Remote::Sse(c) if c.is_closed())
+    }
+
     #[must_use]
     pub fn tools(&self) -> &[Value] {
         &self.tools
@@ -359,30 +429,44 @@ impl Connection {
         if !args.is_object() || !self.tools.iter().any(|t| t["name"] == tool) {
             return Err(DENIED);
         }
+        if self.is_closed() {
+            return Err("unavailable");
+        }
         let id = JsonRpcId::String(uuid::Uuid::new_v4().to_string());
-        let rpc = self
-            .remote
-            .transport()
-            .call_tool(
-                id.clone(),
-                McpToolCallParams {
-                    name: tool.to_owned(),
-                    arguments: Some(args),
-                    meta: None,
-                },
-            )
-            .await
-            .map_err(|e| match transport_error(&e) {
-                "auth_required" => "auth_required",
-                _ => UNKNOWN,
-            })?;
+        let params = Some(McpToolCallParams {
+            name: tool.to_owned(),
+            arguments: Some(args),
+            meta: None,
+        });
+        // The legacy DTO defaults a missing content field to an empty array.
+        // Keep the actual shape until we can distinguish a valid empty receipt
+        // from an unrecognized object after a possible side effect.
+        let rpc: JsonRpcResponse<Value> = match &mut self.remote {
+            Remote::Http(c) => c.post_and_read("tools/call", id.clone(), params).await,
+            Remote::Sse(c) => c.post_and_read("tools/call", id.clone(), params).await,
+        }
+        .map_err(|e| match transport_error(&e) {
+            "auth_required" => "auth_required",
+            _ => UNKNOWN,
+        })?;
         if rpc.jsonrpc != "2.0" || rpc.id != id {
             return Err(UNKNOWN);
         }
-        if rpc.error.is_some() {
-            return Err("tool_error");
+        // Invalid Request, Method Not Found and Invalid Params reject a
+        // request before dispatch. An internal error can follow a committed
+        // write. Neither a contradictory envelope nor a missing result is a
+        // reliable receipt, even when its request ID matches.
+        let result = match (rpc.result, rpc.error) {
+            (Some(result), None) => result,
+            (None, Some(error)) if matches!(error.code, -32602..=-32600) => {
+                return Err("tool_error");
+            }
+            _ => return Err(UNKNOWN),
+        };
+        if !result["content"].is_array() && !result["structuredContent"].is_object() {
+            return Err(UNKNOWN);
         }
-        let result = rpc.result.ok_or(UNKNOWN)?;
+        let result: McpToolCallResult = serde_json::from_value(result).map_err(|_| UNKNOWN)?;
         if result.is_error == Some(true) {
             return Err("tool_error");
         }
@@ -397,7 +481,9 @@ impl Connection {
                     .join("\n"),
             )
         });
-        redact(&mut value, &self.secrets);
+        if let Some(pattern) = &self.secrets {
+            redact(&mut value, pattern).map_err(|_| UNKNOWN)?;
+        }
         let mut text = match value {
             Value::String(text) => text,
             _ => value.to_string(),

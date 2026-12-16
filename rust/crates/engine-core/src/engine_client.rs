@@ -166,10 +166,15 @@ impl EngineApiClient {
         if let Some(turn) = self.managed_mcp.active() {
             // Bound dynamic schemas relative to this model. The normal request
             // preflight also includes these definitions in the context budget.
-            let bytes =
+            let budget =
                 (runtime::model_capabilities::context_window_or_default(&self.model) as usize / 4)
                     .min(128 * 1024);
-            let definitions = turn.definitions(bytes, publish, |name| {
+            let bytes = serde_json::to_vec(&tools)
+                .map_or(0, |builtins| budget.saturating_sub(builtins.len()));
+            // The Chat Completions function limit counts built-ins and
+            // WaitForMcpServers as well as the remote definitions.
+            let slots = 128_usize.saturating_sub(tools.len());
+            let definitions = turn.definitions(bytes, slots, publish, |name| {
                 // Like session-injected MCP, these dynamic names cannot be
                 // present when the CLI validates its static allow list.
                 !self.tool_registry.has_runtime_tool(name) && !tools.iter().any(|t| t.name == name)
@@ -334,6 +339,7 @@ impl EngineApiClient {
             &self.session_id,
             self.account.as_deref(),
             &self.model,
+            self.session_tracer(),
             error,
         )
     }
@@ -446,14 +452,22 @@ impl EngineApiClient {
 /// `api` cannot name a runtime sink and the renderer cannot name an `api`
 /// notifier — the compiler gate exists precisely to keep it that way — so the
 /// translation happens here, in the crate that legitimately sees both.
-struct RetrySinkNotifier(runtime::RetrySink);
+struct RetrySinkNotifier(runtime::RetrySink, Option<SessionTracer>);
 
 impl api::RetryNotifier for RetrySinkNotifier {
     fn on_retry(&self, attempt: u32, max_retries: u32, reason: &str) {
         self.0.emit(runtime::RetryEvent::Waiting {
             attempt,
             max_retries,
-            reason: reason.to_string(),
+            reason: if self
+                .1
+                .as_ref()
+                .is_some_and(SessionTracer::content_restricted)
+            {
+                "模型请求暂时失败".into()
+            } else {
+                reason.to_string()
+            },
         });
     }
 
@@ -476,8 +490,10 @@ impl ApiClient for EngineApiClient {
     }
 
     fn set_retry_sink(&mut self, sink: Option<runtime::RetrySink>) {
+        let tracer = self.session_tracer().cloned();
         self.client.set_retry_notifier(sink.map(|sink| {
-            std::sync::Arc::new(RetrySinkNotifier(sink)) as std::sync::Arc<dyn api::RetryNotifier>
+            std::sync::Arc::new(RetrySinkNotifier(sink, tracer))
+                as std::sync::Arc<dyn api::RetryNotifier>
         }));
     }
 
@@ -702,9 +718,16 @@ fn runtime_error_from_api(
     session_id: &str,
     account: Option<&str>,
     model: &str,
+    tracer: Option<&SessionTracer>,
     error: &api::ApiError,
 ) -> RuntimeError {
-    let message = user_visible_error(session_id, account, model, error);
+    // Strip upstream diagnostics before creating engine events. Both ACP
+    // listeners and the RPC error data can otherwise replay provider echoes.
+    let message = if tracer.is_some_and(SessionTracer::content_restricted) {
+        "模型请求失败。若本轮有写入操作，请先核对执行结果。".into()
+    } else {
+        user_visible_error(session_id, account, model, error)
+    };
     if error.is_context_window_failure() {
         RuntimeError::context_window_blocked(message)
     } else if error.is_thinking_replay_rejected() {
@@ -777,6 +800,7 @@ impl StreamState {
                     &self.session_id,
                     self.account.as_deref(),
                     &self.model,
+                    self.client.session_tracer(),
                     &error,
                 )
             })?;
@@ -816,6 +840,7 @@ impl StreamState {
                                     &self.session_id,
                                     self.account.as_deref(),
                                     &self.model,
+                                    self.client.session_tracer(),
                                     &error,
                                 )
                             })?;

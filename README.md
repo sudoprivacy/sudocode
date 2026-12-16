@@ -98,9 +98,8 @@ Markdown reply, foreground and background tasks, and a 30-turn session
 | Resize redraw (P95) | 41 ms | 100 ms |
 | Paste (P95) | 2–3 ms | 100 ms |
 
-Startup: `scode --version` takes a median 16 ms on an Intel Mac, against 5 ms
-for a minimal Rust binary. Every release candidate must start in under 100 ms
-on Linux, macOS and Windows. Downloads are 11–17 MB per platform.
+Every release build must also start in under 100 ms on Linux, macOS and
+Windows. Downloads are 10–15 MB per platform.
 
 Prompt cache in real use: on one maintainer's machine, 49 Anthropic sessions
 (6,887 requests) read 88.5% of their cached prompt tokens back from the cache
@@ -113,6 +112,29 @@ defines the workloads, and
 [`performance-policy.json`](e2e/terminal-resize/performance-policy.json) holds
 the budgets. [`scode cache stats`](CONTRIBUTING.md#measuring-prompt-cache-behaviour)
 shows your own prompt-cache numbers.
+
+### Next to Claude Code and Codex CLI
+
+One Intel Mac, one empty folder and one prompt for all three, each with no
+extensions loaded: no MCP servers, plugins, apps or hooks. Values are medians
+of five sessions per tool, three of them with one model reply
+([method and raw data](docs/research/agent-footprint-2026-12-17/README.md)).
+
+| | Sudo Code 0.2.46 | Claude Code 2.1.348 | Codex CLI 0.177.4 |
+| --- | ---: | ---: | ---: |
+| Memory idle at the prompt (RSS) | 21 MiB | 107 MiB | 107 MiB |
+| The same, as macOS memory footprint | 10 MB | 39 MB | 47 MB |
+| Peak memory during one reply (RSS) | 26 MiB | 125 MiB | 126 MiB |
+| CPU for one reply | 0.24 s | 0.41 s | 1.75 s |
+| CPU while idle at the prompt | 3.4 ms per second | 1.2 ms per second | 1.5 ms per second |
+| Startup, `--version` | 18 ms | 31 ms | 32 ms |
+| Binary on disk | 41 MB | 307 MB | 306 MB |
+
+Sudo Code holds a fifth to a quarter of the memory of either. It uses the most
+CPU while idle, though all three stay under 0.5% of one core. Each tool ran its
+own default model (Opus 5.5 for Sudo Code and Claude Code, GPT-6.2-Sol for
+Codex), so CPU per reply also depends on the model's stream. This is one
+machine and one short prompt: a snapshot, not a ranking.
 
 <a id="quick-start"></a>
 

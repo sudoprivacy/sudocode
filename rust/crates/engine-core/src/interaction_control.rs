@@ -147,6 +147,12 @@ impl InteractionControls {
         self.refresh
     }
 
+    /// A requested binding that `start_next` could not start: a host lifecycle
+    /// owns the session until its holder releases it.
+    pub(crate) fn binding_blocked(&self) -> bool {
+        self.refresh && self.active.is_none()
+    }
+
     pub(crate) fn scan(&mut self) {
         self.scan = true;
     }

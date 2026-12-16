@@ -329,6 +329,9 @@ enum ShutdownReason {
 struct SessionCommands {
     receiver: tokio_mpsc::UnboundedReceiver<EngineCommand>,
     pending: Option<EngineCommand>,
+    /// A direct prompt that arrived while an interaction binding was in flight.
+    /// The idle pump dispatches it once the binding is done.
+    waiting: Option<EngineCommand>,
 }
 
 impl SessionCommands {
@@ -363,6 +366,24 @@ fn forward_engine_commands(cmd_rx: std_mpsc::Receiver<EngineCommand>) -> Session
     SessionCommands {
         receiver: tcmd_rx,
         pending: None,
+        waiting: None,
+    }
+}
+
+const CONTROL_BUSY: &str =
+    "Interaction control is still changing the session; retry this operation";
+
+/// Whether an interaction binding is requested or in flight. Until its storage
+/// work is done, a binding holds model execution.
+fn binding_holds_execution(controls: &InteractionControls, sink: &EventSink) -> bool {
+    controls.binding_pending() || sink.inputs.interaction_binding_pending()
+}
+
+/// A cancel reaches a prompt that still waits for a binding: it never runs,
+/// and its sender gets the answer a prompt that did not run always gets.
+fn cancel_waiting(commands: &mut SessionCommands, sink: &EventSink) {
+    if commands.waiting.take().is_some() {
+        let _ = sink.reject_prompt("Cancelled before it started; nothing was run".into());
     }
 }
 
@@ -378,7 +399,19 @@ async fn next_session_command(
         if let Ok(command) = tcmd_rx.try_recv() {
             return Some(command);
         }
+        // The binding is done. The prompt it held back runs before the next
+        // control starts, or a management command would be refused for
+        // arriving beside that control.
+        if tcmd_rx.waiting.is_some() && !binding_holds_execution(controls, evt_tx) {
+            return tcmd_rx.waiting.take();
+        }
         controls.start_next(delegate, evt_tx);
+        // A host lifecycle keeps the binding from starting, and its holder
+        // may be the sender of the waiting prompt: neither would end. The
+        // prompt is refused, as it was before it could wait.
+        if controls.binding_blocked() && tcmd_rx.waiting.take().is_some() {
+            let _ = evt_tx.reject_prompt(CONTROL_BUSY.into());
+        }
         if let Some((command, state)) = evt_tx.inputs.next_prompt() {
             let _ = evt_tx.send(EngineEvent::InputState(state));
             return Some(command);
@@ -489,6 +522,7 @@ async fn drive(
             // Cancellation also reaches a lifecycle operation, such as manual
             // compaction, that holds the session's shared abort signal.
             EngineCommand::Cancel => {
+                cancel_waiting(&mut tcmd_rx, &evt_tx);
                 if let Some(state) = evt_tx.inputs.cancel() {
                     let _ = evt_tx.send(EngineEvent::InputState(state));
                 }
@@ -512,6 +546,7 @@ async fn drive(
     finish_engine_session(delegate.as_ref(), shutdown);
 }
 
+/// Run a prompt or management command, or keep it until a binding is done.
 async fn run_prompt_command(
     delegate: &Arc<dyn EngineDelegate>,
     command: EngineCommand,
@@ -521,14 +556,24 @@ async fn run_prompt_command(
     tasks: &runtime::background_tasks::BackgroundTasks,
     controls: &mut InteractionControls,
 ) -> Option<ShutdownReason> {
-    if controls.binding_pending()
-        || evt_tx.inputs.interaction_binding_pending()
-        || (matches!(command, EngineCommand::Management { .. })
-            && evt_tx.inputs.has_interaction_controls())
+    if tcmd_rx.waiting.is_some() {
+        // One prompt waits. A sender that stacks another behind it is told
+        // so, and the first keeps its place.
+        let _ = evt_tx.reject_prompt(CONTROL_BUSY.into());
+        return None;
+    }
+    if binding_holds_execution(controls, evt_tx) {
+        // As `next_prompt` does for queued input: the sender sees a turn that
+        // starts a moment later, not a refusal to retry.
+        tcmd_rx.waiting = Some(command);
+        return None;
+    }
+    // A management command does not run beside a control that is no binding,
+    // such as a scan for replies. That one is refused, not held.
+    if matches!(command, EngineCommand::Management { .. })
+        && evt_tx.inputs.has_interaction_controls()
     {
-        let _ = evt_tx.reject_prompt(
-            "Interaction control is still changing the session; retry this operation".into(),
-        );
+        let _ = evt_tx.reject_prompt(CONTROL_BUSY.into());
         return None;
     }
     let input = TurnInput::from_command(command);

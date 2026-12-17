@@ -46,7 +46,7 @@ use tokio::sync::mpsc as tokio_mpsc;
 use tokio::sync::oneshot;
 
 use engine_events::{
-    ContentBlock, EngineCommand, EngineEvent, EngineState, PermissionMode,
+    ContentBlock, EngineCommand, EngineEvent, EngineState, InputAction, PermissionMode,
     PermissionPromptDecision, PermissionRequest, QuestionPromptAnswer, QuestionPromptRequest,
     TurnComplete,
 };
@@ -329,11 +329,65 @@ enum ShutdownReason {
 /// A command received just after the terminal event still belongs to the
 /// next idle dispatch, even if the finalizer task has not returned yet.
 struct SessionCommands {
+    // Only the admission request waits. No management command has run yet.
+    after_delivery: Option<(u64, u64)>,
     receiver: tokio_mpsc::UnboundedReceiver<EngineCommand>,
     pending: Option<EngineCommand>,
 }
 
 impl SessionCommands {
+    // Turn completion wakes a delivery scan before the host receives its
+    // reply. A following /compact may race that scan. Wait for just this
+    // worker, then submit the original request to the full lifecycle fence.
+    async fn next_idle(
+        &mut self,
+        delegate: &Arc<dyn EngineDelegate>,
+        sink: &EventSink,
+        controls: &mut InteractionControls,
+    ) -> Option<EngineCommand> {
+        let (id, token) = match self.after_delivery.take() {
+            Some(waiting) => waiting,
+            None => match next_session_command(delegate, self, sink, controls).await? {
+                EngineCommand::Input {
+                    id,
+                    action:
+                        InputAction::AcquireLifecycle {
+                            token,
+                            allow_inputs: false,
+                        },
+                } if controls.delivering_only() => (id, token),
+                command => return Some(command),
+            },
+        };
+        if controls.is_active() {
+            tokio::select! {
+                biased;
+                cmd = self.recv() => {
+                    // A timed-out host releases its token even without a reply.
+                    let released = matches!(&cmd, Some(EngineCommand::Input {
+                        action: InputAction::ReleaseLifecycle { token: released }, ..
+                    }) if *released == token);
+                    if released || matches!(cmd, None | Some(EngineCommand::Cancel | EngineCommand::Close)) {
+                        let _ = sink.send(EngineEvent::CommandResult {
+                            id, result: Err("Session operation cancelled before admission".into()),
+                        });
+                    } else {
+                        self.after_delivery = Some((id, token));
+                    }
+                    return cmd;
+                }
+                () = controls.finished(sink) => {}
+            }
+        }
+        Some(EngineCommand::Input {
+            id,
+            action: InputAction::AcquireLifecycle {
+                token,
+                allow_inputs: false,
+            },
+        })
+    }
+
     async fn recv(&mut self) -> Option<EngineCommand> {
         match self.pending.take() {
             Some(command) => Some(command),
@@ -363,6 +417,7 @@ fn forward_engine_commands(cmd_rx: std_mpsc::Receiver<EngineCommand>) -> Session
         .expect("spawn engine-cmd-forward thread");
 
     SessionCommands {
+        after_delivery: None,
         receiver: tcmd_rx,
         pending: None,
     }
@@ -420,9 +475,7 @@ async fn drive(
     let _ = evt_tx.send(EngineEvent::State(EngineState::Idle));
 
     let mut shutdown = ShutdownReason::Disconnected;
-    while let Some(cmd) =
-        next_session_command(&delegate, &mut tcmd_rx, &evt_tx, &mut controls).await
-    {
+    while let Some(cmd) = tcmd_rx.next_idle(&delegate, &evt_tx, &mut controls).await {
         let tasks = delegate.background_tasks().unwrap_or_default();
         match cmd {
             EngineCommand::Interactions { id, action } => {

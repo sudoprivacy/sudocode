@@ -116,6 +116,11 @@ session and independent across sessions:
 - Legacy requests on the **same** session (`session/prompt`, `session/setModel`,
   `session/setPermissionMode`, `session/close`) run strictly one at a time,
   in arrival order. Two prompts sent to one session never interleave.
+  If the preceding turn's completion delivery scan is the only outstanding
+  control, a management request such as `/compact` waits for that scan to
+  finish before checking whether the session is idle. The command runs at
+  most once. The engine can still process status requests and cancellation
+  during this wait.
 - Requests on **different** sessions run concurrently. In particular, a
   session that is waiting on the user — a pending `session/request_permission`
   or `_scode/ask_user_question` — does not hold up `session/new` or prompts

@@ -30,6 +30,11 @@ use tools::GlobalToolRegistry;
 
 const POST_TOOL_FINAL_SYNTHESIS_PROMPT: &str = "The previous tool execution is complete. Send a final ordinary assistant message to the user in the user's language. Do not call tools. Only describe actions explicitly confirmed by the tool results. Only list files whose paths are explicitly present in the tool results. If the tool result only created a draft/helper script, say that the final deliverables have not been generated yet and identify the draft script path.";
 
+enum ResponseDelivery {
+    Streaming,
+    Buffered,
+}
+
 /// The engine's provider client. Produces an incremental
 /// [`AssistantEventStream`]; renders nothing.
 pub struct EngineApiClient {
@@ -45,7 +50,7 @@ pub struct EngineApiClient {
     revealed_tools: OnceLock<Vec<api::ToolDefinition>>,
     reasoning_effort: Option<String>,
     thinking_enabled: bool,
-    streaming: bool,
+    response_delivery: ResponseDelivery,
     /// The account this client bills to, for error messages. The gateway rejects
     /// an unroutable model in terms of its own routing groups, which the user
     /// never configured; naming the account turns that into an actionable edit.
@@ -313,7 +318,10 @@ impl EngineApiClient {
             revealed_tools: OnceLock::new(),
             reasoning_effort: None,
             thinking_enabled: true,
-            streaming: sudocode_config.streaming.unwrap_or(true),
+            response_delivery: match sudocode_config.streaming {
+                Some(false) => ResponseDelivery::Buffered,
+                _ => ResponseDelivery::Streaming,
+            },
             account,
             catalog,
         })
@@ -677,7 +685,7 @@ impl EngineApiClient {
             );
             message_request.tool_choice =
                 (self.enable_tools && allow_tools).then_some(ToolChoice::Auto);
-            if self.streaming {
+            if matches!(self.response_delivery, ResponseDelivery::Streaming) {
                 return self.start_stream(message_request, is_post_tool).await;
             }
             let response = self

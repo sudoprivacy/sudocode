@@ -19,6 +19,7 @@ enum ResponseKind {
     Interrupted,
     HistoryMigration,
     Complete,
+    BufferedComplete,
     StopReasonOnly,
     DelayedTerminal,
     StopReasonKeepAlive,
@@ -194,9 +195,26 @@ impl StreamProvider {
                 let index = count.fetch_add(1, Ordering::SeqCst);
                 let request: Value = serde_json::from_slice(&body).unwrap();
                 if !matches!(kind, ResponseKind::GeminiCapture) {
-                    assert_eq!(request["stream"], true);
+                    assert_eq!(
+                        request["stream"],
+                        !matches!(kind, ResponseKind::BufferedComplete)
+                    );
                 }
                 captured.lock().unwrap().push(request.clone());
+                if matches!(kind, ResponseKind::BufferedComplete) {
+                    let body = json!({
+                        "type": "message", "id": "buffered-message", "role": "assistant",
+                        "model": "sonnet", "content": [{"type": "text", "text": "Buffered response verified."}],
+                        "stop_reason": "end_turn", "stop_sequence": null,
+                        "usage": {"input_tokens": 12, "output_tokens": 4}
+                    }).to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes());
+                    continue;
+                }
                 if liveness_response(&mut socket, kind, index, &stop, wire_disconnect.as_deref()) {
                     continue;
                 }
@@ -1350,6 +1368,28 @@ fn assert_refusal_trace(log_path: &std::path::Path) {
                 && event["attributes"]["input_tokens"] == 12),
         "refusal usage must still be recorded"
     );
+}
+
+#[test]
+fn disabling_streaming_requests_a_complete_message_in_the_cli() {
+    let env = TestEnv::new("buffered-message-mode");
+    if env.is_live() {
+        return;
+    }
+    let kind = ResponseKind::BufferedComplete;
+    let provider = StreamProvider::new(kind);
+    configure_peer(&env, &provider, kind);
+    let path = env.config_home().join("sudocode.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    config["streaming"] = json!(false);
+    std::fs::write(path, config.to_string()).unwrap();
+
+    let mut cli = env.spawn_with_env(&["--print", "Report the response"], &[]);
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+    assert!(common::screen_tail(&cli, 4000).contains("Buffered response verified."));
+    let bodies = provider.bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["stream"], false);
 }
 
 #[test]

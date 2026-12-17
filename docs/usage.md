@@ -179,6 +179,10 @@ remain readable. Existing files keep their names; no duplicate config file or
 automatic migration is introduced. The account selection (`auth_profile`)
 remains owned by global `settings.json` and project `settings.local.json`.
 
+Responses stream by default. Set `"streaming": false` in `sudocode.json`
+to show each response after it completes. Through a Claude Messages gateway,
+this requests a complete JSON response.
+
 ### Standalone sessions and the local Nexus node
 
 Standalone `scode` reads `~/.nexus/run/node.json` when selecting its peer

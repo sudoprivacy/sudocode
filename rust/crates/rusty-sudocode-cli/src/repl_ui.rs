@@ -26,6 +26,7 @@
 //! [PendingSlot]   ← in-flight tools and queued messages
 //! [StatusSlot]    ← foreground | background | turn_result | empty
 //! [TodoSlot]      ← todo summary and items | empty
+//! [AttentionSlot] ← pending human reviews | empty
 //! ──── separator ────
 //! [InputSlot]     ← text_input | question_panel
 //! ──── separator ────
@@ -47,6 +48,7 @@ use smol::stream::StreamExt;
 
 mod agents;
 mod ansi_text;
+mod attention;
 mod choice_text;
 mod footer;
 mod input_history;
@@ -58,6 +60,7 @@ mod tasks;
 use crate::render::output::{split_lines, OutputOp, Utf8Stream};
 use crate::render::styled_text::StyledText;
 use ansi_text::{row_text, RichText};
+use attention::AttentionSlot;
 use choice_text::ChoiceText;
 pub(crate) use footer::StatusSource;
 use footer::{FooterHints, FooterTips};
@@ -520,6 +523,8 @@ impl ToolCard {
 pub enum UiCommand {
     AgentDirectory(Result<serde_json::Value, String>),
     Attention(Arc<engine_events::AttentionState>),
+    /// Session-owned reviews are independent of transient task attention.
+    SetReviews(AttentionSlot),
     BackgroundTask(engine_events::BackgroundTaskEvent),
     BackgroundTaskError(String),
     OpenTasks,
@@ -642,6 +647,12 @@ impl UiCommandSender {
 
     pub(crate) fn close_interaction(&self) {
         let _ = self.tx.send(UiCommand::CloseInteraction);
+    }
+
+    pub(crate) fn set_reviews(&self, snapshot: Option<&engine_events::InteractionSnapshot>) {
+        let _ = self
+            .tx
+            .send(UiCommand::SetReviews(AttentionSlot::select(snapshot)));
     }
 
     pub(crate) fn set_turn_result(&self, text: &crate::render::StyledLine, turn: u32) {
@@ -1222,7 +1233,7 @@ pub enum InputEvent {
     /// An option value, literal custom text, or QUESTION_BACK. The input view
     /// already resolves digit shortcuts; consumers must preserve this value.
     QuestionAnswer(String),
-    OpenInteractions,
+    OpenInteractions(Option<InteractionFocus>),
     DismissInteraction,
     InteractionAnswer {
         focus: InteractionFocus,
@@ -1245,6 +1256,13 @@ pub enum InputEvent {
     /// Ctrl+C always cancels, even with pending input.
     Cancel,
     Exit,
+}
+
+fn review_shortcut(code: KeyCode, modifiers: KeyModifiers, slot: AttentionSlot) -> bool {
+    (code == KeyCode::Char('q') && modifiers == KeyModifiers::ALT)
+        || (code == KeyCode::Left
+            && modifiers == KeyModifiers::SHIFT
+            && matches!(slot, AttentionSlot::Reviews { .. }))
 }
 
 /// The footer's keys while a turn runs.
@@ -1561,6 +1579,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let mut has_submitted = hooks.use_state(|| false);
     let mut input_slot = hooks.use_state(|| InputSlot::TextInput);
     let mut focused_interaction = hooks.use_state(|| None::<InteractionFocus>);
+    let mut reviews = hooks.use_state(AttentionSlot::default);
     let mut question_owner = hooks.use_state(|| QuestionOwner::Repl);
     let mut should_exit = hooks.use_state(|| false);
     let mut last_ctrlc = hooks.use_state(|| None::<Instant>);
@@ -1618,9 +1637,23 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 record_input(input_trace::ObservedInput::Key(code), frame_current);
                 let current_slot = input_slot.read().clone();
                 let interaction = focused_interaction.read().clone();
-                if code == KeyCode::Char('q') && modifiers.contains(KeyModifiers::ALT)
-                    && matches!(current_slot, InputSlot::TextInput) {
-                    let _ = input_tx_for_events.send(InputEvent::OpenInteractions);
+                if review_shortcut(code, modifiers, reviews.get())
+                    && (matches!(current_slot, InputSlot::TextInput) || interaction.is_some())
+                    && tasks_for_events.lock().unwrap_or_else(std::sync::PoisonError::into_inner).focus == TaskFocus::Input {
+                    // Cycling must never silently discard an unfinished answer.
+                    // Esc is the explicit way to abandon one and return to chat.
+                    let editing = match &current_slot {
+                        InputSlot::TextInput => false,
+                        InputSlot::DialPad(q) => q.index > 0 || q.initial_value.is_some()
+                            || !dialpad_input.read().is_empty() || !dialpad_checked.read().is_empty(),
+                        InputSlot::FuzzySelect(fs) => fs.question.index > 0 || fs.question.initial_value.is_some()
+                            || !fs.filter.is_empty() || !fs.checked.is_empty(),
+                    };
+                    if editing {
+                        footer_hint.set(Some(("Finish the answer or press Esc to discard it".into(), Instant::now() + Duration::from_secs(3))));
+                    } else if kind == KeyEventKind::Press {
+                        let _ = input_tx_for_events.send(InputEvent::OpenInteractions(interaction));
+                    }
                     return;
                 }
                 if code == KeyCode::Esc && interaction.is_some() {
@@ -2216,6 +2249,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             tasks_for_future.lock().unwrap_or_else(std::sync::PoisonError::into_inner).peers(result);
                             frame.set(frame.get().wrapping_add(1));
                         }
+                        Ok(UiCommand::SetReviews(slot)) => reviews.set(slot),
                         Ok(UiCommand::Attention(state)) => {
                             tasks_for_future.lock().unwrap_or_else(std::sync::PoisonError::into_inner).attention(state);
                             frame.set(frame.get().wrapping_add(1));
@@ -2653,6 +2687,24 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let task_focus = browser.focus;
     drop(browser);
 
+    // The host sends only a bounded summary when the journal changes.
+    // Neither keystrokes nor animation frames need to revisit its requests.
+    let reviewing = focused_interaction.read().is_some();
+    let attention = if task_panel.is_some() || (question.is_some() && !reviewing) {
+        AttentionSlot::Empty
+    } else {
+        reviews.get()
+    };
+    let attention_line = hooks.use_memo(
+        || attention.render(w, reviewing),
+        (
+            attention,
+            w,
+            reviewing,
+            crate::render::ColorSupport::detect(),
+        ),
+    );
+
     let todos = if task_panel.is_some() {
         Vec::new()
     } else {
@@ -2790,6 +2842,11 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             },
             Slot {
                 minimum_full_rows: 0,
+                full: attention_line.clone(),
+                summary: attention_line,
+            },
+            Slot {
+                minimum_full_rows: 0,
                 full: footer_text,
                 summary: footer_summary,
             },
@@ -2910,6 +2967,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             // TodoSlot owns semantic spans; separator grey is not its
             // fallback for terminal-foreground counts or descriptions.
             #(row_text("todo", layout.todo.content, layout.todo.rows))
+            #(row_text("attention", layout.attention.content, layout.attention.rows))
             #((layout.separators > 0).then(|| element! {
                 View(height: row_height(layout.separators), flex_shrink: 0.0, background_color: input_background) {
                     #(input_background.is_none().then(|| element! { Text(content: sep.clone(), color: chrome_border, wrap: TextWrap::NoWrap) }))
@@ -2951,7 +3009,9 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     if matches!(browser.focus, TaskFocus::Footer | TaskFocus::Tip) && edits_draft {
                         browser.close();
                     }
-                    if !reviewable || browser.focus != TaskFocus::Input
+                    if matches!(event, TerminalEvent::Key(KeyEvent {code, modifiers, ..})
+                        if review_shortcut(*code, *modifiers, reviews.get()))
+                        || !reviewable || browser.focus != TaskFocus::Input
                         || !matches!(*input_slot.read(), InputSlot::TextInput) {
                         return Some(TextInputEdit { value: input_value.read().clone(), cursor_offset: cursor });
                     }

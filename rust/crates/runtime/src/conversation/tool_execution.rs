@@ -417,12 +417,15 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
                 self.complete(index, ToolOutput::text(reason.clone()), true, Some(reason));
             }
             Stage::Authorized(ToolAuthorization::Pending(interaction)) => {
-                let output = ToolOutput::text(serde_json::json!({
-                    "status": "pending_approval",
-                    "request_id": interaction.id,
-                    "revision": interaction.revision,
-                    "message": "This operation has not run. Continue independent work; the engine will resume the captured operation if approved. Do not submit it again while approval is pending."
-                }).to_string());
+                let output = ToolOutput::text(
+                    serde_json::json!({
+                        "status": "pending_approval",
+                        "request_id": interaction.id,
+                        "revision": interaction.revision,
+                        "message": interaction.request.pending_message()
+                    })
+                    .to_string(),
+                );
                 self.pending = Some(interaction);
                 self.complete(index, output, false, None);
             }

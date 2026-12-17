@@ -99,6 +99,7 @@ pub(super) struct ChromeLayout {
     pub pending: Placement,
     pub status: Placement,
     pub todo: Placement,
+    pub attention: Placement,
     pub footer: Placement,
     pub input_rows: usize,
     pub preview_rows: usize,
@@ -133,7 +134,7 @@ impl ChromeLayout {
         width: usize,
         height: usize,
         desired_input: usize,
-        slots: [Slot; 4],
+        slots: [Slot; 5],
         combined_summary: String,
         measurements: &mut Measurements,
     ) -> Self {
@@ -145,7 +146,7 @@ impl ChromeLayout {
             .sum();
         let desired_input = desired_input.max(1);
         let full = width >= 16 && full_rows + desired_input + 2 <= available;
-        let [pending, status, todo, footer] = slots.map(|slot| {
+        let [pending, status, todo, attention, footer] = slots.map(|slot| {
             let mut placed =
                 Placement::measured(if full { slot.full } else { slot.summary }, measurements);
             if full {
@@ -158,14 +159,19 @@ impl ChromeLayout {
             pending,
             status,
             todo,
+            attention,
             footer,
             input_rows: desired_input,
             preview_rows: 0,
             separators: 1,
             warning: None,
         };
-        let overhead =
-            layout.pending.rows + layout.status.rows + layout.todo.rows + layout.footer.rows + 2;
+        let overhead = layout.pending.rows
+            + layout.status.rows
+            + layout.todo.rows
+            + layout.attention.rows
+            + layout.footer.rows
+            + 2;
         if overhead < available && width >= 16 {
             // The gap gives way before any draft row, and prose after it.
             layout.gap = usize::from(overhead + desired_input < available);
@@ -183,10 +189,16 @@ impl ChromeLayout {
         layout.todo = Placement::measured(std::sync::Arc::default(), measurements);
         layout.footer = Placement::measured(std::sync::Arc::default(), measurements);
         layout.separators = 0;
-        if width >= 16 && layout.pending.rows < available {
-            layout.input_rows = desired_input.min(available - layout.pending.rows);
+        // Preserve a reachable review shortcut when only one summary fits.
+        if layout.pending.rows + layout.attention.rows >= available && layout.attention.rows > 0 {
+            layout.pending = Placement::measured(std::sync::Arc::default(), measurements);
+        }
+        let summaries = layout.pending.rows + layout.attention.rows;
+        if width >= 16 && summaries < available {
+            layout.input_rows = desired_input.min(available - summaries);
         } else {
             layout.pending = Placement::measured(std::sync::Arc::default(), measurements);
+            layout.attention = Placement::measured(std::sync::Arc::default(), measurements);
             layout.input_rows = available;
             layout.warning = Some("Enlarge terminal".into());
         }

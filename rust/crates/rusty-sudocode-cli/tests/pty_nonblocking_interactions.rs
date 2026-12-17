@@ -851,6 +851,168 @@ fn plan_review(action: &str) {
     host.close();
 }
 
+fn publish_terminal_reviews(env: &TestEnv, flags: &[(&str, &str)]) {
+    let mut terminal =
+        env.spawn_with_env_at_size(&["--permission-mode", "workspace-write"], flags, 60, 140);
+    let prompt = tool_batch(
+        env,
+        &json!([
+            {"id":"earlier", "name":"AskUserQuestion","input":{"questions":[
+                {"id":"colour","prompt":"Which colour?","options":[{"label":"red","value":"red"},{"label":"blue","value":"blue"}]}
+            ]}},
+            {"id":"review","name":"write_plan","input":{
+                "context":"An isolated restart test.", "constraints":"Wait for approval.",
+                "acceptance":"Save the audit note.", "content":"# Verification\nAuditReviewDocument"
+            }}
+        ]),
+        "",
+    );
+    common::run_turn(
+        &mut terminal,
+        &prompt,
+        env.timeout(),
+        "publish question and plan",
+    );
+    submit(&mut terminal, "/exit");
+    assert_eq!(terminal.expect_eof().unwrap(), 0);
+}
+
+fn expect_review_panel(terminal: &pty_expect::PtySession, label: &str, timeout: Duration) {
+    common::expect_screen(
+        terminal,
+        |s| common::input_and_footer_of(s).is_some_and(|area| area.contains(label)),
+        timeout,
+        label,
+    );
+}
+
+fn check_review_resize(terminal: &mut pty_expect::PtySession, timeout: Duration) {
+    let summary = "1 plan approval · 1 question";
+    common::expect_screen(
+        terminal,
+        |s| {
+            s.lines()
+                .any(|line| line.contains(summary) && line.contains("Shift+← / Alt+Q review"))
+        },
+        timeout,
+        "one review row after resume",
+    );
+    terminal.resize(18, 32).unwrap();
+    common::expect_screen(
+        terminal,
+        |s| s.contains("2 pending · Alt+Q review"),
+        timeout,
+        "compact review row",
+    );
+    terminal.resize(60, 140).unwrap();
+    common::expect_screen(
+        terminal,
+        |s| s.contains(summary),
+        timeout,
+        "restored review row",
+    );
+}
+
+#[test]
+fn resumed_reviews_share_one_row_and_only_explicit_plan_approval_unlocks_writes() {
+    let env = TestEnv::new_mock("resumed-review-slot");
+    let plan = env.workspace_root().join("review.md");
+    let effect = env.workspace_root().join("audit.txt");
+    let flags = [ENABLED[0], ("SUDOCODE_PLAN_FILE", plan.to_str().unwrap())];
+    publish_terminal_reviews(&env, &flags);
+    let requests = env.captured_message_bodies();
+    let initial = requests.last().unwrap();
+    assert_eq!(initial.matches("Do not ask again in chat").count(), 2);
+    assert!(!initial.contains("Alt+Q"));
+    let journals = interaction_journals(&env);
+    assert_eq!(journals.len(), 1);
+    let journal =
+        || serde_json::from_slice::<Value>(&std::fs::read(&journals[0]).unwrap()).unwrap();
+    let original = journal();
+    assert_eq!(original["records"].as_array().unwrap().len(), 2);
+
+    let mut terminal = env.spawn_with_env_at_size(
+        &["--permission-mode", "workspace-write", "--resume"],
+        &flags,
+        60,
+        140,
+    );
+    check_review_resize(&mut terminal, env.timeout());
+
+    let write = |id: &str| {
+        tool_batch(
+            &env,
+            &json!([{"id":id,"name":"write_file","input":{
+                "path":"audit.txt","content":"SavedAuditNote"
+            }}]),
+            "",
+        )
+    };
+    write("before-confirmation");
+    let message = "1/ Approve the verification plan: approve; 2/ Please save the audit note.";
+    common::run_turn(
+        &mut terminal,
+        message,
+        env.timeout(),
+        "plain chat cannot answer a plan",
+    );
+    assert_eq!(journal(), original);
+    assert!(!effect.exists());
+    let requests = env.captured_message_bodies();
+    let last = requests.last().unwrap();
+    assert_eq!(last.matches(message).count(), 1);
+    assert!(last.contains("Chat alone does not authorize writes"));
+
+    finish_mock_question(&env);
+    let shift_left = "\x1b[1;2D";
+    terminal.send("DraftAB").unwrap();
+    common::expect_input_line(&terminal, "DraftAB", env.timeout(), "chat draft");
+    terminal.send("\x1b[D").unwrap();
+    terminal.send(shift_left).unwrap();
+    expect_review_panel(&terminal, "Which colour?", env.timeout());
+    terminal.send("\x1bq").unwrap();
+    expect_review_panel(&terminal, "[2] Keep context & execute", env.timeout());
+    terminal.send(shift_left).unwrap();
+    expect_review_panel(&terminal, "Which colour?", env.timeout());
+    terminal.send("violet").unwrap();
+    expect_review_panel(&terminal, "violet", env.timeout());
+    terminal.send(shift_left).unwrap();
+    terminal.send("X").unwrap();
+    expect_review_panel(&terminal, "violetX", env.timeout());
+    terminal.send("\x1b").unwrap();
+    common::expect_input_line(&terminal, "DraftAB", env.timeout(), "draft restored");
+    terminal.send("X").unwrap();
+    common::expect_input_line(&terminal, "DraftAXB", env.timeout(), "cursor restored");
+    assert_eq!(
+        journal(),
+        original,
+        "review navigation never answers a request"
+    );
+    let marker = common::turn_status_marker(&terminal);
+    terminal.send("\r").unwrap();
+    common::expect_turn_complete_after(&terminal, &marker, env.timeout(), "submit restored draft");
+    terminal.send("\x1bq").unwrap();
+    expect_review_panel(&terminal, "Which colour?", env.timeout());
+    terminal.send(shift_left).unwrap();
+    expect_review_panel(&terminal, "[2] Keep context & execute", env.timeout());
+    let marker = common::turn_status_marker(&terminal);
+    terminal.send("2").unwrap();
+    common::expect_turn_complete_after(&terminal, &marker, env.timeout(), "decision committed");
+    let state = journal();
+    assert_eq!(state["records"][0]["status"], "pending");
+    assert_eq!(state["records"][1]["status"], "delivered");
+    assert_eq!(state["records"][1]["reply"]["answers"][0]["value"], "2");
+    common::run_turn(
+        &mut terminal,
+        &write("after-confirmation"),
+        env.timeout(),
+        "approved write",
+    );
+    assert_eq!(std::fs::read_to_string(&effect).unwrap(), "SavedAuditNote");
+    submit(&mut terminal, "/exit");
+    assert_eq!(terminal.expect_eof().unwrap(), 0);
+}
+
 #[test]
 fn plan_review_allows_reads_and_gates_writes_until_exact_approval() {
     plan_review("2");
@@ -885,6 +1047,10 @@ fn request_permission(env: &TestEnv, host: &mut Host) -> Value {
             .unwrap()
             .contains("Work continues while approval waits."));
         assert!(requests.last().unwrap().contains("pending_approval"));
+        assert!(requests
+            .last()
+            .unwrap()
+            .contains("Do not ask again in chat"));
     }
     pending
 }
@@ -1576,9 +1742,10 @@ fn question_reply_and_later_chat_survive_a_refused_queued_compaction() {
         |view| {
             common::input_line_of(view).is_empty()
                 && view.contains("queued: ChatAfterQuestionCompaction")
+                && view.contains("1 question · Shift+← / Alt+Q review")
         },
         env.timeout(),
-        "later chat waits behind compaction",
+        "the pending question stays visible alongside the running tool and queued input",
     );
     terminal.send("\x1bq").unwrap();
     common::expect_screen(

@@ -36,6 +36,31 @@ pub enum InteractionRequest {
     Permission(PermissionRequest),
 }
 
+impl InteractionRequest {
+    /// Only non-blocking tool results carry this guidance. The host owns
+    /// presentation, so neither the prompt prefix nor the result needs UI state.
+    #[must_use]
+    pub fn pending_message(&self) -> String {
+        let next = match self {
+            Self::Permission(_) => "This operation has not run. Continue independent work. The engine will resume it if approved. Do not resubmit it.",
+            Self::Question(_) if self.is_plan() => "Continue read-only work. Only approval of this exact plan in review permits implementation.",
+            Self::Question(_) => "Continue independent work. The answer will arrive as a separate input. Do not assume an answer.",
+        };
+        format!("Already presented to the user. Do not ask again in chat. {next}")
+    }
+
+    #[must_use]
+    pub fn is_plan(&self) -> bool {
+        matches!(
+            self,
+            Self::Question(crate::QuestionPromptRequest {
+                presentation: crate::QuestionPresentation::PlanReview { .. },
+                ..
+            })
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum InteractionReply {
@@ -116,6 +141,15 @@ pub struct InteractionSnapshot {
     pub session_id: String,
     pub revision: u64,
     pub requests: Vec<Interaction>,
+}
+
+impl InteractionSnapshot {
+    /// Answered requests can still be waiting for delivery.
+    pub fn pending_requests(&self) -> impl Iterator<Item = &Interaction> {
+        self.requests
+            .iter()
+            .filter(|r| r.status == InteractionStatus::Pending)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -266,7 +300,7 @@ impl InteractionJournal {
             return Ok(Some("This plan review was superseded; its queued answer was retired without executing or clearing context.".into()));
         }
         if record.status == InteractionStatus::Resolved
-            && is_plan(&record.request)
+            && record.request.is_plan()
             && record
                 .reply
                 .as_ref()
@@ -404,7 +438,7 @@ impl InteractionJournal {
             .records
             .iter()
             .rev()
-            .find(|record| is_plan(&record.request))
+            .find(|record| record.request.is_plan())
         else {
             return Ok(());
         };
@@ -415,8 +449,13 @@ impl InteractionJournal {
                 }
             }
         }
+        let guidance = match plan.status {
+            InteractionStatus::Pending => "The user already has the review. Chat alone does not authorize writes. Do not request approval again.",
+            InteractionStatus::Resolved => "Wait for the recorded review decision to reach this session.",
+            InteractionStatus::Delivered | InteractionStatus::Superseded => "This review is closed without approval. Present a new review with write_plan before implementation.",
+        };
         Err(format!(
-            "Plan {} is awaiting approval; continue read-only work or revise it with write_plan",
+            "Plan {} is awaiting approval. {guidance} Read-only work remains available.",
             plan.id
         ))
     }
@@ -442,7 +481,7 @@ impl InteractionJournal {
                 .iter()
                 .find(|record| record.id == receipt.id.to_string())
                 .ok_or("interaction no longer belongs to this session")?;
-            if is_plan(&record.request) {
+            if record.request.is_plan() {
                 let reply = record.reply.as_ref().ok_or("plan has no decision")?;
                 self.check_plan_approval(&record.request, reply)?;
                 if plan_action(reply) == Some("1") {
@@ -663,9 +702,9 @@ impl InteractionJournal {
                 };
             }
             let now = now_ms();
-            if is_plan(&request) {
+            if request.is_plan() {
                 for previous in &mut journal.records {
-                    if is_plan(&previous.request) && !previous.status.is_closed() {
+                    if previous.request.is_plan() && !previous.status.is_closed() {
                         // Preserve the request, any human answer, and its
                         // revision for audit and stale queue reconciliation.
                         previous.status = InteractionStatus::Superseded;
@@ -942,7 +981,7 @@ fn retain_receipts(journal: &mut Journal) {
     let latest_plan = journal
         .records
         .iter()
-        .rfind(|record| is_plan(&record.request))
+        .rfind(|record| record.request.is_plan())
         .map(|record| record.id.clone());
     let mut receipts = journal
         .records
@@ -960,16 +999,6 @@ fn retain_receipts(journal: &mut Journal) {
             true
         }
     });
-}
-
-fn is_plan(request: &InteractionRequest) -> bool {
-    matches!(
-        request,
-        InteractionRequest::Question(crate::QuestionPromptRequest {
-            presentation: crate::QuestionPresentation::PlanReview { .. },
-            ..
-        })
-    )
 }
 
 fn plan_action(reply: &InteractionReply) -> Option<&str> {
@@ -1070,7 +1099,7 @@ fn validate_journal(journal: &Journal, session_id: &str) -> Result<(), String> {
                     record.reply.is_none()
                 }
                 InteractionStatus::Superseded => {
-                    !is_plan(&record.request) || record.execution.is_some()
+                    !record.request.is_plan() || record.execution.is_some()
                 }
             }
         {
@@ -1111,7 +1140,7 @@ fn validate_origin(
         if agent_id.is_empty() || agent_id.len() > 256 {
             return Err("worker interaction requires a bounded agent identity".into());
         }
-        if is_plan(request) {
+        if request.is_plan() {
             return Err("worker plan reviews belong to the parent conversation".into());
         }
     }

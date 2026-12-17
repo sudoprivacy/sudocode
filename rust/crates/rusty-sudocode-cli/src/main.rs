@@ -3709,11 +3709,17 @@ fn run_repl_iocraft_dispatch(
                 }
             }
             CoordinatorEvent::Human(input_event) => match input_event {
-                repl_ui::InputEvent::OpenInteractions => {
+                repl_ui::InputEvent::OpenInteractions(from) => {
                     if pending_slash_selection.is_none()
+                        && mid_turn_selection.is_none()
                         && pending_question_answer.lock().unwrap().is_none()
                     {
-                        questions.open(None, &commands, &repl_ui_cmd, &repl_output);
+                        questions.open(
+                            cli::interactions::ReviewTarget::Shortcut(from),
+                            &commands,
+                            &repl_ui_cmd,
+                            &repl_output,
+                        );
                     }
                 }
                 repl_ui::InputEvent::DismissInteraction => questions.dismiss(&repl_ui_cmd),
@@ -3873,7 +3879,9 @@ fn run_repl_iocraft_dispatch(
                                 }
                             } else {
                                 questions.open(
-                                    interaction_id.as_deref(),
+                                    cli::interactions::ReviewTarget::Command(
+                                        interaction_id.clone(),
+                                    ),
                                     &commands,
                                     &repl_ui_cmd,
                                     &repl_output,

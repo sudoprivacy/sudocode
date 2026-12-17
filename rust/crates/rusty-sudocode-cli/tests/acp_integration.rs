@@ -140,6 +140,13 @@ impl TestWorkspace {
             .expect("fetch test model catalog");
     }
 
+    /// Where every child of this workspace writes its log. Without an explicit
+    /// path a Windows child resolves the user's real profile and ignores the
+    /// workspace's `HOME`.
+    fn log_path(&self) -> PathBuf {
+        self.home.join(".nexus/logs/scode.log")
+    }
+
     fn cleanup(&self) {
         let _ = fs::remove_dir_all(&self.root);
     }
@@ -385,6 +392,7 @@ fn isolate_env(cmd: &mut Command, workspace: &TestWorkspace) {
     cmd.env_clear()
         .env("SUDO_CODE_CONFIG_HOME", &workspace.config_home)
         .env("HOME", &workspace.home)
+        .env("SCODE_LOG_PATH", workspace.log_path())
         .env("NO_COLOR", "1");
     for (key, value) in isolated_env::inherited_env() {
         cmd.env(key, value);

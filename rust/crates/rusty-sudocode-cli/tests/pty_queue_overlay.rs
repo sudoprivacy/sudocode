@@ -56,7 +56,21 @@ fn input_submitted_during_a_turn_shows_in_the_queue_overlay() {
         "queued input should render together with its label above the prompt",
     );
 
+    // Exit ends the turn before the marker's turn can start, and says so.
     sess.send("/exit\r").expect("send /exit");
     sess.set_default_timeout(common::at_least(Duration::from_secs(15)));
-    let _ = sess.expect_eof();
+    let exit = sess.expect_eof();
+    let screen = sess.render(common::screen_contents);
+    assert!(
+        screen.contains("1 input typed before exit did not run."),
+        "exit did not report the queued input ({exit:?})\nPTY screen:\n{screen}"
+    );
+    if env.is_mock() {
+        assert!(
+            env.captured_message_bodies()
+                .iter()
+                .all(|body| !body.contains(MARKER)),
+            "the queued input reached the model"
+        );
+    }
 }

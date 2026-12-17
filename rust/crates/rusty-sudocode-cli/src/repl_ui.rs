@@ -912,7 +912,7 @@ fn expand_paste_placeholders(
 /// shown as a placeholder ends the session like a typed one.
 fn enter_key_event_for_value(
     value: &str,
-    pastes: &std::collections::HashMap<u32, String>,
+    store: &std::collections::HashMap<u32, String>,
 ) -> Option<InputEvent> {
     if value.trim().is_empty() {
         return None;
@@ -925,7 +925,7 @@ fn enter_key_event_for_value(
     // multi-line message) are preserved; only the submit-newline tail is
     // removed. SSOT: fixing it here cleans the idle-turn prompt, the queued
     // text, and therefore what ↑ recalls, all at once.
-    let (text, pasted) = expand_paste_placeholders(value.trim_end_matches('\n'), pastes);
+    let (text, pasted) = expand_paste_placeholders(value.trim_end_matches('\n'), store);
     if matches!(text.trim(), "/exit" | "/quit") {
         Some(InputEvent::Exit)
     } else {
@@ -3030,8 +3030,8 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             if (*code == KeyCode::Enter && !modifiers.contains(KeyModifiers::SHIFT))
                                 || (*code == KeyCode::Tab && !modifiers.contains(KeyModifiers::CONTROL)
                                     && !current.starts_with('/')) => {
-                            let pastes = paste_store.read().clone();
-                            if let Some(event) = enter_key_event_for_value(current, &pastes) {
+                            let store = paste_store.read().clone();
+                            if let Some(event) = enter_key_event_for_value(current, &store) {
                                 if !*has_submitted.read() { has_submitted.set(true); }
                                 let event = match event {
                                     InputEvent::Exit => { should_exit.set(true); InputEvent::Exit }

@@ -194,11 +194,11 @@ impl StreamProvider {
                 }
                 let index = count.fetch_add(1, Ordering::SeqCst);
                 let request: Value = serde_json::from_slice(&body).unwrap();
-                if !matches!(kind, ResponseKind::GeminiCapture) {
-                    assert_eq!(
-                        request["stream"],
-                        !matches!(kind, ResponseKind::BufferedComplete)
-                    );
+                if !matches!(
+                    kind,
+                    ResponseKind::GeminiCapture | ResponseKind::BufferedComplete
+                ) {
+                    assert_eq!(request["stream"], true);
                 }
                 captured.lock().unwrap().push(request.clone());
                 if matches!(kind, ResponseKind::BufferedComplete) {
@@ -1386,10 +1386,18 @@ fn disabling_streaming_requests_a_complete_message_in_the_cli() {
 
     let mut cli = env.spawn_with_env(&["--print", "Report the response"], &[]);
     assert_eq!(cli.expect_eof().unwrap(), 0);
-    assert!(common::screen_tail(&cli, 4000).contains("Buffered response verified."));
+    common::expect_screen(
+        &cli,
+        |screen| common::screen_contains(screen, "Buffered response verified."),
+        env.timeout(),
+        "completed buffered response",
+    );
     let bodies = provider.bodies.lock().unwrap();
     assert_eq!(bodies.len(), 1);
-    assert_eq!(bodies[0]["stream"], false);
+    // Messages defaults to a complete response when the stream field is omitted.
+    if let Some(stream) = bodies[0].get("stream") {
+        assert_eq!(stream, &Value::Bool(false));
+    }
 }
 
 #[test]

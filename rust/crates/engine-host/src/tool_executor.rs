@@ -554,8 +554,9 @@ impl CliToolExecutor {
                 "status": "pending",
                 "requestId": interaction.id,
                 "revision": interaction.revision,
-                "message": "The question has been sent. Continue independent work. The answer will arrive as a separate input; do not assume an answer."
-            }).to_string());
+                "message": interaction.request.pending_message()
+            })
+            .to_string());
         }
 
         let answers = self
@@ -594,14 +595,17 @@ impl CliToolExecutor {
         // own way), so it works on Windows too (no raw stdin read_line here).
         let request = plan_review_request(&plan, &plan_file);
         if let Some(interaction) = self.submit_question(&request, ctx)? {
-            return Ok(ToolOutput::text(serde_json::json!({
-                "ok": true,
-                "status": "draft_saved",
-                "planFile": plan_file,
-                "requestId": interaction.id,
-                "revision": interaction.revision,
-                "message": "The plan is waiting for review. Continue read-only investigation; implementation remains gated until the exact plan is approved."
-            }).to_string()));
+            return Ok(ToolOutput::text(
+                serde_json::json!({
+                    "ok": true,
+                    "status": "draft_saved",
+                    "planFile": plan_file,
+                    "requestId": interaction.id,
+                    "revision": interaction.revision,
+                    "message": interaction.request.pending_message()
+                })
+                .to_string(),
+            ));
         }
 
         let answers = self

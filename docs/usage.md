@@ -517,15 +517,22 @@ filter text when no option matches and custom input is allowed.
 The experimental `nonblockingInteractions` setting lets questions, plan reviews,
 and model tool permissions return pending requests while the agent continues
 independent work. It is off by default and still undergoing acceptance.
-Use **Alt+Q** or `/questions` to review a pending request; `/questions <id>`
-opens a specific one when several are waiting. **Esc** returns to chat without
-answering; `/questions cancel <id>` cancels an obsolete request explicitly.
+One row above the input shows pending plan approvals, questions, and tool
+permissions, including while the agent is working. Press **Shift+Left** or
+**Alt+Q** to open the first request. Press either shortcut again to cycle
+through pending requests. Finish an answer before switching requests or
+press **Esc** to discard unfinished answers and return to the chat draft.
+Use `/questions` to see request IDs and open the first request,
+`/questions <id>` to review a specific one, or `/questions cancel <id>`
+to cancel an obsolete request.
 Review preserves the unsent draft and cursor. An explicit answer is
 saved with the session and delivered through the normal input queue; ordinary
 chat text does not answer a question. Pending requests survive `--resume`.
 Pending plans allow read-only investigation and plan revision. Implementation
 waits for approval of the exact saved document. Approval can preserve context
 or clear exploration while retaining the approved plan and decision.
+In the review, choose **2** to keep context or **1** to clear exploration.
+Typing "approve" in chat leaves the plan pending.
 Publishing a revised plan supersedes earlier pending reviews and undelivered
 approvals. Their queued replies cannot execute or clear context. Dismissing
 a review grants no write permission; read-only work and a new review remain
@@ -686,9 +693,10 @@ During review, `Ctrl+O` opens the same frozen description through `$PAGER`,
 including content beyond the terminal's scrollback limit. Closing the pager
 restores the pending choice and feedback without answering the question.
 
-Live slots share one row budget. InputSlot has priority: when a long draft or
+Live slots share one row budget. InputSlot has priority. When a long draft or
 small window leaves insufficient space, PendingSlot, StatusSlot, TodoSlot and
-FooterSlot fold into explicit summaries rather than silently disappearing.
+FooterSlot fold into explicit summaries. AttentionSlot uses at most one row
+for pending reviews and releases it when the last request is answered.
 Growing the window restores their full contents. Long drafts scroll within the
 same editor, preserving the complete text and cursor.
 

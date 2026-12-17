@@ -134,8 +134,17 @@ struct FocusedQuestion {
     answers: Vec<Option<Vec<QuestionPromptAnswer>>>,
 }
 
-struct PendingReview {
-    id: Option<String>,
+impl FocusedQuestion {
+    fn matches(&self, focus: &InteractionFocus) -> bool {
+        self.interaction.id == focus.id
+            && self.interaction.revision == focus.revision
+            && self.index == focus.index
+    }
+}
+
+pub(crate) enum ReviewTarget {
+    Command(Option<String>),
+    Shortcut(Option<InteractionFocus>),
 }
 
 #[derive(Default)]
@@ -143,7 +152,7 @@ pub(crate) struct Questions {
     session_id: Option<String>,
     snapshot: Option<InteractionSnapshot>,
     focused: Option<FocusedQuestion>,
-    pending_review: Option<PendingReview>,
+    pending_review: Option<ReviewTarget>,
     command_id: u64,
     commands: HashSet<u64>,
 }
@@ -181,7 +190,7 @@ impl Questions {
                 self.session_id = Some(session_id);
                 self.snapshot = None;
                 self.dismiss(ui);
-                ui.set_status_tip(repl_ui::StatusSource::Interactions, None);
+                ui.set_reviews(None);
             }
             self.send(InteractionAction::Snapshot, commands);
         }
@@ -222,70 +231,61 @@ impl Questions {
             return;
         }
         self.session_id = Some(snapshot.session_id.clone());
-        let pending = snapshot
-            .requests
-            .iter()
-            .filter(|r| r.status == InteractionStatus::Pending)
-            .count();
-        let previous = self.snapshot.as_ref().map_or(0, |s| {
-            s.requests
-                .iter()
-                .filter(|r| r.status == InteractionStatus::Pending)
-                .count()
-        });
-        if pending > previous {
-            output.println(&format!("{pending} request(s) waiting · Alt+Q or /questions to review · chat remains available"));
-        }
-        ui.set_status_tip(
-            repl_ui::StatusSource::Interactions,
-            (pending > 0).then(|| engine_core::Tip {
-                priority: engine_core::TipPriority::Important,
-                message: format!("{pending} request(s) waiting · Alt+Q to review"),
-            }),
-        );
+        ui.set_reviews(Some(&snapshot));
         if self.focused.as_ref().is_some_and(|focused| {
-            !snapshot.requests.iter().any(|r| {
-                r.id == focused.interaction.id
-                    && r.revision == focused.interaction.revision
-                    && r.status == InteractionStatus::Pending
+            !snapshot.pending_requests().any(|r| {
+                r.id == focused.interaction.id && r.revision == focused.interaction.revision
             })
         }) {
             self.dismiss(ui);
         }
         self.snapshot = Some(snapshot);
         if let Some(review) = self.pending_review.take() {
-            self.open_loaded(review.id.as_deref(), ui, output);
+            self.open_loaded(&review, ui, output);
         }
     }
 
     pub(crate) fn open(
         &mut self,
-        id: Option<&str>,
+        target: ReviewTarget,
         commands: &Sender<EngineCommand>,
         ui: &UiCommandSender,
         output: &OutputSender,
     ) {
         if self.snapshot.is_none() {
-            self.pending_review = Some(PendingReview {
-                id: id.map(str::to_owned),
-            });
+            self.pending_review = Some(target);
             self.send(InteractionAction::Snapshot, commands);
             return;
         }
-        self.open_loaded(id, ui, output);
+        self.open_loaded(&target, ui, output);
     }
 
-    fn open_loaded(&mut self, id: Option<&str>, ui: &UiCommandSender, output: &OutputSender) {
+    /// Cycle in journal order. A stale key event must not switch requests
+    /// after an answer, a revision or a session change.
+    fn open_loaded(&mut self, target: &ReviewTarget, ui: &UiCommandSender, output: &OutputSender) {
         let pending: Vec<_> = self
             .snapshot
             .iter()
-            .flat_map(|s| &s.requests)
-            .filter(|r| r.status == InteractionStatus::Pending)
+            .flat_map(InteractionSnapshot::pending_requests)
             .collect();
-        let selected = pending
-            .iter()
-            .find(|r| id.is_none_or(|id| r.id == id))
-            .copied();
+        let selected = match target {
+            ReviewTarget::Command(Some(id)) => pending.iter().find(|r| &r.id == id),
+            ReviewTarget::Shortcut(Some(from)) => {
+                if pending.len() < 2 || !self.focused.as_ref().is_some_and(|q| q.matches(from)) {
+                    return;
+                }
+                let Some(index) = pending
+                    .iter()
+                    .position(|r| r.id == from.id && r.revision == from.revision)
+                else {
+                    return;
+                };
+                pending.get((index + 1) % pending.len())
+            }
+            ReviewTarget::Shortcut(None) if self.focused.is_some() => return,
+            ReviewTarget::Command(None) | ReviewTarget::Shortcut(None) => pending.first(),
+        }
+        .copied();
         let Some(selected) = selected else {
             output.println("No matching question is waiting for an answer.");
             return;
@@ -295,7 +295,7 @@ impl Questions {
             output.println("This question has no answer fields.");
             return;
         }
-        if pending.len() > 1 {
+        if matches!(target, ReviewTarget::Command(None)) && pending.len() > 1 {
             for item in &pending {
                 let question = presentation(&item.request);
                 output.println(&format!(
@@ -381,10 +381,7 @@ impl Questions {
         let Some(focused) = &mut self.focused else {
             return;
         };
-        if focus.id != focused.interaction.id
-            || focus.revision != focused.interaction.revision
-            || focus.index != focused.index
-        {
+        if !focused.matches(focus) {
             return;
         }
         if value == repl_ui::QUESTION_BACK {

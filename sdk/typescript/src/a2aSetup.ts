@@ -140,6 +140,11 @@ export function findWindowsCommand(name: string, searchPath: string): string | u
   return undefined;
 }
 
+/** The line by which a shim that npm wrote starts its script: Node, the
+ * script beside the shim, then every argument and nothing else. */
+const NPM_CMD_SHIM = /(?:"%_prog%"|"%~dp0\\node\.exe"|\bnode)\s+"%(?:~dp0|dp0%)\\([^"%]+\.[cm]?js)"\s+%\*/i;
+const NPM_PS1_SHIM = /&\s+"(?:\$basedir\/)?node\$exe"\s+"\$basedir\/([^"$]+\.[cm]?js)"\s+\$args/;
+
 /** How Node can start a Windows command file without a shell: it refuses a
  * `.cmd` and cannot run a `.ps1`. A program is started as it is, a script
  * through this Node, and a shim npm wrote through the script it names.
@@ -154,7 +159,7 @@ export function windowsCommandArgv(file: string): string[] | undefined {
     if (statSync(file).size > 65536) return undefined;
     text = readFileSync(file, 'utf8');
   } catch { return undefined; }
-  const named = /(?:%~?dp0%?|\$basedir)[\\/]+(node_modules[\\/][^"'\r\n]*?\.[cm]?js)/i.exec(text);
+  const named = (extension === '.cmd' ? NPM_CMD_SHIM : NPM_PS1_SHIM).exec(text);
   if (!named) return undefined;
   const script = path.join(path.dirname(file), ...named[1].split(/[\\/]+/));
   try { return statSync(script).isFile() ? [process.execPath, script] : undefined; } catch { return undefined; }

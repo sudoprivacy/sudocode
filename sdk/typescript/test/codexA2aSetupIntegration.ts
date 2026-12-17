@@ -205,6 +205,7 @@ async function main(): Promise<void> {
     if (!carriesHome) assert(!toml(target).includes('[mcp_servers.nexus_scode.env]'), toml(target));
   };
 
+  let failed = false;
   try {
     // How the real Codex program is found on Windows: the same rules on every system, against folders laid out like a Windows PATH.
     const npm = path.join(base, 'npm folder');
@@ -221,6 +222,24 @@ async function main(): Promise<void> {
     assert.deepEqual(windowsCommandArgv(path.join(npm, 'codex.cmd')), [process.execPath, shimmed], 'a shim npm wrote is followed to its script');
     assert.deepEqual(windowsCommandArgv(path.join(npm, 'codex.ps1')), [process.execPath, shimmed]);
     assert.equal(windowsCommandArgv(path.join(wrapped, 'codex.cmd')), undefined, 'another script is not guessed at');
+    // A shim in a package folder's own `.bin`, as a local install has it, names its script one folder up.
+    const local = path.join(base, 'local install', 'node_modules');
+    fs.mkdirSync(path.join(local, '.bin'), { recursive: true });
+    fs.mkdirSync(path.join(local, '@openai', 'codex', 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(local, '@openai', 'codex', 'bin', 'codex.js'), '// codex\n');
+    fs.writeFileSync(path.join(local, '.bin', 'codex.cmd'), '@IF EXIST "%~dp0\\node.exe" (\r\n  "%~dp0\\node.exe"  "%~dp0\\..\\@openai\\codex\\bin\\codex.js" %*\r\n) ELSE (\r\n'
+      + '  @SETLOCAL\r\n  @SET PATHEXT=%PATHEXT:;.JS;=;%\r\n  node  "%~dp0\\..\\@openai\\codex\\bin\\codex.js" %*\r\n)\r\n');
+    fs.writeFileSync(path.join(local, '.bin', 'codex.ps1'), '$basedir=Split-Path $MyInvocation.MyCommand.Definition -Parent\n'
+      + '& "node$exe"  "$basedir/../@openai/codex/bin/codex.js" $args\n');
+    for (const shim of ['codex.cmd', 'codex.ps1']) {
+      assert.deepEqual(windowsCommandArgv(path.join(local, '.bin', shim)), [process.execPath, path.join(local, '@openai', 'codex', 'bin', 'codex.js')], shim);
+    }
+    // A script that passes arguments of its own is not such a shim: following it would drop them.
+    fs.writeFileSync(path.join(wrapped, 'tool.js'), '// a tool\n');
+    fs.writeFileSync(path.join(wrapped, 'codex.ps1'), '& "node$exe"  "$basedir/tool.js" --profile work $args\n');
+    fs.writeFileSync(path.join(wrapped, 'own.cmd'), '@"%~dp0\\node.exe"  "%~dp0\\tool.js" --profile work %*\r\n');
+    assert.equal(windowsCommandArgv(path.join(wrapped, 'codex.ps1')), undefined);
+    assert.equal(windowsCommandArgv(path.join(wrapped, 'own.cmd')), undefined, 'a script with arguments of its own is not followed');
     assert.deepEqual(windowsCommandArgv(shimmed), [process.execPath, shimmed]);
     assert.equal(findWindowsCommand('codex', ['', 'relative', path.join(base, 'absent'), `"${wrapped}"`, npm].join(';')), path.join(wrapped, 'codex.cmd'),
       'the first codex on PATH decides, also when it cannot be followed');
@@ -610,6 +629,11 @@ async function main(): Promise<void> {
       await until('the scheduled task did not start the owner from a folder outside the code page', () => listening(farHome.port));
       schtasks('/End', '/TN', taskOf(far));
       await until('ending the task left the owner listening', async () => !await listening(farHome.port));
+      // That Windows has no such task is an answer there too, and the command puts it back.
+      schtasks('/Delete', '/TN', taskOf(far), '/F');
+      const farAgain = await setup(farHome);
+      assert.equal(farAgain.state, 'installed', JSON.stringify(farAgain));
+      assert.deepEqual(farAgain.changed, [`registered the bridge's scheduled task ${taskOf(far)}`]);
 
       // The codex that npm installs is found through its shim.
       const viaShim = await home('npm-shim');
@@ -633,6 +657,12 @@ async function main(): Promise<void> {
       // Naming the real program is the way out.
       const named = await setup(viaWrapper, ['--issuer', 'https://founder.example:2126', '--codex-command', path.join(packaged, 'bin', 'codex.js')], { codex: false });
       assert.equal(named.state, 'installed', JSON.stringify(named));
+      // So is naming the shim npm wrote: it is followed the same way as one found on PATH.
+      const viaNamedShim = await home('named-shim');
+      const shimNamed = await setup(viaNamedShim, ['--issuer', 'https://founder.example:2126', '--codex-command', path.join(viaShim.bin, 'codex.cmd')], { codex: false });
+      assert.equal(shimNamed.state, 'installed', JSON.stringify(shimNamed));
+      assert.deepEqual((JSON.parse(fs.readFileSync(viaNamedShim.config, 'utf8')) as { native: { codexArgv: string[] } }).native.codexArgv,
+        [process.execPath, path.join(packaged, 'bin', 'codex.js')]);
       // No launcher is written on Windows.
       const unlaunched = await home('no-launcher');
       const declined = await setup(unlaunched, ['--issuer', 'https://founder.example:2126', '--command-entry', path.join(unlaunched.bin, 'codex.ps1')]);
@@ -686,6 +716,9 @@ async function main(): Promise<void> {
     const resumed = await setup(broken);
     assert.equal(resumed.state, 'installed', JSON.stringify(resumed));
     assertRegistered(broken, server);
+  } catch (error) {
+    failed = true;
+    throw error;
   } finally {
     for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
     for (const fake of servers) { for (const client of fake.clients) client.terminate(); fake.close(); }
@@ -693,7 +726,16 @@ async function main(): Promise<void> {
     for (const client of native.clients) client.terminate();
     native.close();
     sweep();
-    fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    // Windows keeps the folder of an owner it has just ended busy for a while.
+    for (const deadline = Date.now() + 60000; ;) {
+      try { fs.rmSync(base, { recursive: true, force: true }); break; } catch (error) {
+        if (Date.now() < deadline) { await new Promise(resolve => setTimeout(resolve, 500)); continue; }
+        // A case that already failed is what the run reports, not its leftovers.
+        if (!failed) throw error;
+        console.error(`could not remove ${base}: ${String(error)}`);
+        break;
+      }
+    }
   }
   console.log(JSON.stringify({ codexA2aSetupIntegration: true }));
 }

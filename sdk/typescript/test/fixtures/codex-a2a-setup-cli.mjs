@@ -61,7 +61,11 @@ if (command === 'mcp get nexus_scode --json') {
   if (!process.env.CODEX_FIXTURE_DAEMON_BROKEN) fs.writeFileSync(daemon, '');
   console.log(JSON.stringify({ status: 'started' }));
 } else if (args[0] === 'app-server' && args[1] === 'proxy') {
-  const socket = net.createConnection({ host: '127.0.0.1', port: Number(process.env.SCODE_SETUP_PROXY_PORT) });
+  // A bridge owner that Windows Task Scheduler starts has none of the test's
+  // variables, so the server stand-in for a home can also be named in the home.
+  let port = process.env.SCODE_SETUP_PROXY_PORT;
+  try { port = fs.readFileSync(path.join(home, 'fixture-proxy-port'), 'utf8'); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  const socket = net.createConnection({ host: '127.0.0.1', port: Number(port) });
   process.stdin.pipe(socket); socket.pipe(process.stdout);
   socket.on('error', error => { console.error(error); process.exitCode = 1; });
   socket.on('close', () => process.exit());

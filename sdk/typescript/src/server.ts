@@ -83,7 +83,7 @@ async function main(): Promise<void> {
     console.log('scode-acp-bridge --setup-claude [--issuer https://HOST:2126]  (attach Claude Code to the agent network: one command, safe to run again)\n'
       + '  Discovers the Nexus node, the enrollment tool, scode and claude; override with --node-data-dir, --nexus-enroll, --scode, --claude-command, --config-root.\n'
       + '  Prints one JSON object: ok, state, changed, verified, instructions (what to do next, in order) and next (exact commands).\n'
-      + 'scode-acp-bridge --setup-codex [--issuer https://HOST:2126] [--approve-tools] [--command-entry PATH] [--port N]  (attach Codex: one command, safe to run again; not on Windows yet)\n'
+      + 'scode-acp-bridge --setup-codex [--issuer https://HOST:2126] [--approve-tools] [--command-entry PATH] [--port N]  (attach Codex: one command, safe to run again; --command-entry not on Windows)\n'
       + '  Close every Codex session first when moving to a newer package. Same JSON result as --setup-claude.\n'
       + 'scode-acp-bridge --update-attachments [--scode FILE]  (after an update: move what --setup-claude and --setup-codex attached to this package; attaches nothing new)\n'
       + '  With --scode, only when the attached agents run that scode. Prints one JSON object: ok, state, frontends (one setup result each), instructions and next.\n'

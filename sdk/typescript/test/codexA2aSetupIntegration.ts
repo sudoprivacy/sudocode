@@ -9,7 +9,9 @@ import { WebSocketServer } from 'ws';
 
 const root = path.resolve(__dirname, '../..');
 const server = path.join(root, 'dist/server.cjs');
-const { splitShellWords } = require(path.join(root, 'dist/index.cjs')) as typeof import('../src/index');
+const { splitShellWords, findWindowsCommand, windowsCommandArgv } = require(path.join(root, 'dist/index.cjs')) as typeof import('../src/index');
+const windows = process.platform === 'win32';
+const system = (name: string): string => path.join(process.env.SystemRoot!, 'System32', name);
 const codexArgv = [process.execPath, path.join(root, 'test/fixtures/codex-a2a-setup-cli.mjs')];
 const enrollArgv = [process.execPath, path.join(root, 'test/fixtures/nexus-enroll-initialize.mjs')];
 const TOOLS = ['scode_agent_list', 'scode_inbox', 'scode_send', 'scode_status'];
@@ -72,6 +74,7 @@ async function main(): Promise<void> {
   };
   /** A process of the installed package, as Codex would start it, reading the Codex stand-in at `codexPort`. */
   const bridge = (target: Home, mode: '--codex-owner' | '--codex', codexPort: number): ChildProcess => {
+    if (windows) standIn(target, codexPort);
     const child = spawn(process.execPath, [server, mode, '--config', target.config],
       { env: { ...target.env, SCODE_SETUP_PROXY_PORT: String(codexPort) }, shell: false, windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'] });
     children.push(child);
@@ -101,8 +104,48 @@ async function main(): Promise<void> {
     const env: Record<string, string> = { HOME: dir, USERPROFILE: dir, CODEX_HOME: codexHome, PATH: bin, SCODE_SETUP_PROXY_PORT: String(nativePort) };
     for (const key of ['SystemRoot', 'TEMP', 'TMP', 'TMPDIR']) if (process.env[key]) env[key] = process.env[key]!;
     const configRoot = path.join(dir, 'a2a root');
-    return { home: dir, codexHome, configRoot, bin, port: await freePort(), env, toml: path.join(codexHome, 'config.toml'),
+    const made = { home: dir, codexHome, configRoot, bin, port: await freePort(), env, toml: path.join(codexHome, 'config.toml'),
       config: path.join(configRoot, 'codex', 'runtime.json') };
+    if (windows && codexHomeExists) standIn(made, nativePort);
+    return made;
+  };
+  /** Windows: which Codex stand-in a bridge of this home reaches. The owner's environment is pinned there, so it cannot be a variable. */
+  const standIn = (target: Pick<Home, 'codexHome'>, port: number): void => fs.writeFileSync(path.join(target.codexHome, 'fixture-proxy-port'), String(port));
+  const schtasks = (...args: string[]): string => {
+    const bytes = execFileSync(system('schtasks.exe'), args, { windowsHide: true, timeout: 60000 });
+    return bytes.toString(bytes[0] === 0xff ? 'utf16le' : 'utf8');
+  };
+  /** The scheduled task a successful setup names, and what Windows holds for it. */
+  const taskOf = (result: Result): string => /scheduled task (SudocodeCodexOwner_[0-9a-f]{24}), read back from Windows/.exec(result.verified.join(' '))![1];
+  const assertTask = (name: string, target: Home, entry: string): void => {
+    const xml = schtasks('/Query', '/TN', name, '/XML');
+    const quoted = [entry, '--config', target.config, '--codex-owner'].map(word => `"${word}"`).join(' ');
+    const action = /<Exec>[\s\S]*<\/Exec>/.exec(xml)?.[0].replace(/\s*\r?\n\s*/g, '') ?? xml;
+    assert(action.includes(`<Command>${process.execPath}</Command>`) && (action.includes(`<Arguments>${quoted}</Arguments>`)
+      || action.includes(`<Arguments>${quoted.replace(/"/g, '&quot;')}</Arguments>`)), action);
+    // Windows leaves the default run level out of what it prints: least privilege.
+    assert(xml.includes('<LogonType>InteractiveToken</LogonType>') && !xml.includes('HighestAvailable'), 'the signed-in user, without elevation');
+    assert(!/<(?:\w+Trigger)\b/.test(xml), 'the task has no trigger: only a session of Codex asks for it');
+  };
+  const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const listening = (port: number): Promise<boolean> => new Promise(resolve => {
+    const probe = net.createConnection({ host: '127.0.0.1', port });
+    probe.once('connect', () => { probe.destroy(); resolve(true); });
+    probe.once('error', () => resolve(false));
+  });
+  const until = async (what: string, done: () => boolean | Promise<boolean>, budget = 30000): Promise<void> => {
+    for (const deadline = Date.now() + budget; !await done();) {
+      assert(Date.now() < deadline, what);
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  };
+  /** Windows: a process and everything it started, as the system reports them now. */
+  const family = (pid: number): number[] => {
+    const script = '$ProgressPreference=\'SilentlyContinue\';$all=Get-CimInstance Win32_Process|Select-Object ProcessId,ParentProcessId;'
+      + 'function kids($p){$all|Where-Object{$_.ParentProcessId -eq $p}|ForEach-Object{$_.ProcessId;kids $_.ProcessId}};'
+      + `(@(${pid})+@(kids ${pid})) -join ','`;
+    return execFileSync(system('WindowsPowerShell/v1.0/powershell.exe'), ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand',
+      Buffer.from(script, 'utf16le').toString('base64')], { encoding: 'utf8', windowsHide: true, timeout: 60000 }).trim().split(',').map(Number);
   };
   const setup = async (target: Home, extra: string[] = [], options: { entry?: string; env?: Record<string, string>; port?: boolean; codex?: boolean } = {}): Promise<Result> => {
     const argv = [options.entry ?? server, '--setup-codex', '--config-root', target.configRoot,
@@ -150,13 +193,31 @@ async function main(): Promise<void> {
   };
 
   try {
-    if (process.platform === 'win32') {
-      const windows = await setup(await home('windows'), ['--issuer', 'https://founder.example:2126']);
-      assert.equal(windows.state, 'refused');
-      assert.match(windows.instructions.join(' '), /--install-codex/);
-      console.log(JSON.stringify({ codexA2aSetupIntegration: 'windows refusal only' }));
-      return;
-    }
+    // How the real Codex program is found on Windows: the same rules on every system, against folders laid out like a Windows PATH.
+    const npm = path.join(base, 'npm folder');
+    const shimmed = path.join(npm, 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
+    fs.mkdirSync(path.dirname(shimmed), { recursive: true });
+    fs.writeFileSync(shimmed, '// codex\n');
+    fs.writeFileSync(path.join(npm, 'codex.cmd'), '@ECHO off\r\nIF EXIST "%dp0%\\node.exe" (\r\n  SET "_prog=%dp0%\\node.exe"\r\n) ELSE (\r\n  SET "_prog=node"\r\n)\r\n'
+      + 'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n');
+    fs.writeFileSync(path.join(npm, 'codex.ps1'), '$basedir=Split-Path $MyInvocation.MyCommand.Definition -Parent\n'
+      + 'if (Test-Path "$basedir/node$exe") {\n  & "$basedir/node$exe"  "$basedir/node_modules/@openai/codex/bin/codex.js" $args\n}\n');
+    const wrapped = path.join(base, 'wrapper folder');
+    fs.mkdirSync(wrapped);
+    fs.writeFileSync(path.join(wrapped, 'codex.cmd'), '@echo off\r\ncall "%~dp0..\\share\\codex-cli\\node_modules\\.bin\\codex.cmd" %*\r\n');
+    assert.deepEqual(windowsCommandArgv(path.join(npm, 'codex.cmd')), [process.execPath, shimmed], 'a shim npm wrote is followed to its script');
+    assert.deepEqual(windowsCommandArgv(path.join(npm, 'codex.ps1')), [process.execPath, shimmed]);
+    assert.equal(windowsCommandArgv(path.join(wrapped, 'codex.cmd')), undefined, 'another script is not guessed at');
+    assert.deepEqual(windowsCommandArgv(shimmed), [process.execPath, shimmed]);
+    assert.equal(findWindowsCommand('codex', ['', 'relative', path.join(base, 'absent'), `"${wrapped}"`, npm].join(';')), path.join(wrapped, 'codex.cmd'),
+      'the first codex on PATH decides, also when it cannot be followed');
+    assert.equal(findWindowsCommand('codex', [npm, wrapped].join(';')), path.join(npm, 'codex.cmd'));
+    fs.writeFileSync(path.join(npm, 'codex.exe'), 'MZ');
+    assert.equal(findWindowsCommand('codex', npm), path.join(npm, 'codex.exe'), 'a program comes before a script of the same folder');
+    assert.deepEqual(windowsCommandArgv(path.join(npm, 'codex.exe')), [path.join(npm, 'codex.exe')]);
+    fs.rmSync(shimmed);
+    assert.equal(windowsCommandArgv(path.join(npm, 'codex.cmd')), undefined, 'a shim whose script is gone is not used');
+    assert.equal(findWindowsCommand('codex', path.join(base, 'absent')), undefined);
 
     // Codex was never started on this machine: nothing to attach to yet.
     const unused = await home('unused', false);
@@ -175,9 +236,21 @@ async function main(): Promise<void> {
     // The whole setup in one command.
     const first = await setup(fresh, ['--issuer', 'https://founder.example:2126']);
     assert.equal(first.state, 'installed', JSON.stringify(first));
-    assert.equal(first.changed.length, 5, 'grant, operator record, bridge config, background server, MCP entry');
+    assert.equal(first.changed.length, windows ? 6 : 5, 'grant, operator record, bridge config, background server, on Windows the scheduled task, MCP entry');
     assertRegistered(fresh, server);
-    const runtime = JSON.parse(fs.readFileSync(fresh.config, 'utf8')) as Record<string, unknown> & { endpoint: { port: number; token: string } };
+    const runtime = JSON.parse(fs.readFileSync(fresh.config, 'utf8')) as Record<string, unknown> & { endpoint: { port: number; token: string };
+      native: { codexArgv: string[]; env?: Record<string, string> } };
+    if (windows) {
+      // Task Scheduler starts the owner without this shell's variables: the selected home is kept for it, and nothing else of the caller's.
+      assert.equal(runtime.native.env?.CODEX_HOME, fresh.codexHome);
+      assert.deepEqual(Object.keys(runtime.native.env!).filter(name => !['CODEX_HOME', 'HOME', 'TMPDIR', 'PATH', 'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR',
+        'COMSPEC', 'PATHEXT', 'USERPROFILE', 'USERNAME', 'USERDOMAIN', 'HOMEDRIVE', 'HOMEPATH', 'APPDATA', 'LOCALAPPDATA', 'PROGRAMDATA', 'TEMP', 'TMP']
+        .includes(name.toUpperCase())), [], 'what a Windows program needs to start, and no other variable of the caller\'s');
+      assert(!('SCODE_SETUP_PROXY_PORT' in runtime.native.env!), 'such as this test\'s own');
+      delete runtime.native.env;
+      assert.match(first.changed[4], /^registered the bridge's scheduled task SudocodeCodexOwner_[0-9a-f]{24}$/);
+      assertTask(taskOf(first), fresh, server);
+    }
     assert.deepEqual({ ...runtime, endpoint: undefined }, { version: 1, mode: 'codex-autojoin', native: { codexArgv },
       stateDirectory: path.join(fresh.configRoot, 'codex', 'codex-agents'), auditLog: path.join(fresh.configRoot, 'codex', 'codex-network.jsonl'),
       peers: [], peerPolicy: 'node-namespace', peerInputVersion: 3,
@@ -200,6 +273,22 @@ async function main(): Promise<void> {
     assert.deepEqual(again.changed, []);
     assert.equal(toml(fresh), before);
     assert.deepEqual(calls(fresh).slice(3), ['app-server proxy'], 'only the read-only server check ran');
+    if (windows) {
+      // A task that was deleted, or changed by hand, is put back by the same command.
+      const name = taskOf(first);
+      schtasks('/Delete', '/TN', name, '/F');
+      const repaired = await setup(fresh);
+      assert.equal(repaired.state, 'installed', JSON.stringify(repaired));
+      assert.deepEqual(repaired.changed, [`registered the bridge's scheduled task ${name}`]);
+      assertTask(name, fresh, server);
+      assert.equal(toml(fresh), before, 'the entry Codex reads is not touched for it');
+      assert.equal((await setup(fresh)).state, 'already_installed');
+      // The same package under another spelling of its drive letter is not another package.
+      const respelled = (/^[a-z]/.test(server) ? server[0].toUpperCase() : server[0].toLowerCase()) + server.slice(1);
+      const same = await setup(fresh, [], { entry: respelled });
+      assert.equal(same.state, 'already_installed', JSON.stringify(same));
+      assert.equal(toml(fresh), before);
+    }
 
     // Tool approvals are written only on request, appended to whatever the user has.
     fs.appendFileSync(fresh.toml, '\n[mcp_servers.other]\ncommand = "/bin/other"\n');
@@ -231,6 +320,10 @@ async function main(): Promise<void> {
     const moved = await setup(fresh, [], { entry: newerServer, port: false });
     assert.equal(moved.state, 'moved_to_this_sdk', JSON.stringify(moved));
     assertRegistered(fresh, newerServer);
+    if (windows) {
+      assert(moved.changed.includes(`moved the bridge's scheduled task ${taskOf(first)}`), JSON.stringify(moved.changed));
+      assertTask(taskOf(first), fresh, newerServer);
+    }
     assert.deepEqual(approved(fresh), TOOLS, 'approvals survive the move');
     assert(!moved.changed.some(line => line.includes('allowed Codex')), 'restoring what the user had is not reported as a new permission');
     const after = JSON.parse(fs.readFileSync(fresh.config, 'utf8')) as { endpoint: unknown; enrollmentArgv: string[] };
@@ -264,6 +357,16 @@ async function main(): Promise<void> {
     assert.equal(settled.state, 'up_to_date');
     assert.equal(settled.frontends[0].state, 'already_installed');
     assert.equal(calls(updating).length, quiet, 'an update with nothing to move starts nothing and asks the server nothing');
+    if (windows) {
+      // An update also puts back a scheduled task that is gone: without it no session could start the bridge.
+      const gone = /scheduled task (SudocodeCodexOwner_[0-9a-f]{24})/.exec(updated.frontends[0].changed.join(' '))![1];
+      schtasks('/Delete', '/TN', gone, '/F');
+      const restored = await update(updating, { entry: newerServer });
+      assert.equal(restored.state, 'moved', JSON.stringify(restored));
+      assert.deepEqual(restored.frontends[0].changed, [`registered the bridge's scheduled task ${gone}`]);
+      assertTask(gone, updating, newerServer);
+      assert.equal((await update(updating, { entry: newerServer })).state, 'up_to_date');
+    }
 
     // An attachment made before that record existed is found through the caller's shell, and recorded then.
     fs.rmSync(record);
@@ -283,7 +386,7 @@ async function main(): Promise<void> {
     // Setup itself still asks for it: only an update works from what the attachment names.
     const asked = await setup(updating, [], { entry: newerServer, codex: false });
     assert.equal(asked.state, 'needs_input');
-    assert.deepEqual(asked.next[0].argv.slice(-2), ['--codex-command', '/ABSOLUTE/PATH/codex']);
+    assert.deepEqual(asked.next[0].argv.slice(-2), ['--codex-command', windows ? 'C:\\ABSOLUTE\\PATH\\codex.exe' : '/ABSOLUTE/PATH/codex']);
 
     // An update has no flags, so it offers none: no approval and no launcher is suggested.
     const bare = await home('update-bare');
@@ -316,25 +419,27 @@ async function main(): Promise<void> {
       assert.equal(fs.existsSync(gone.codexHome), kind !== 'uninstalled');
     }
 
-    // A launcher is written only where the caller names it, and moves with the package.
-    const launching = await home('launcher');
-    const real = path.join(launching.home, 'real-codex.js');
-    fs.writeFileSync(real, '// the real program\n');
-    fs.symlinkSync(real, path.join(launching.bin, 'codex'));
-    const launched = await setup(launching, ['--issuer', 'https://founder.example:2126', '--command-entry', path.join(launching.bin, 'codex')]);
-    assert.equal(launched.state, 'installed', JSON.stringify(launched));
-    const script = fs.readFileSync(path.join(launching.bin, 'codex'), 'utf8');
-    assert(!fs.lstatSync(path.join(launching.bin, 'codex')).isSymbolicLink(), 'the link itself is replaced');
-    assert.equal(fs.readFileSync(real, 'utf8'), '// the real program\n', 'what the link pointed to is untouched');
-    assert.deepEqual(splitShellWords(script.split('\n')[1].slice(5)), [process.execPath, server, '--launch-codex', '--config', launching.config, '--', '$@']);
-    assert.equal(fs.statSync(path.join(launching.bin, 'codex')).mode & 0o777, 0o755);
-    assert(!launched.instructions.join(' ').includes('approvals_reviewer'), 'no launcher advice once one is installed');
-    const journal = fs.readFileSync(launched.journal!, 'utf8');
-    assert(journal.includes('"previous":"symlink to ' + real), 'what was replaced is recorded');
-    const relaunched = await setup(launching, [], { entry: newerServer, port: false });
-    assert.equal(relaunched.state, 'moved_to_this_sdk', JSON.stringify(relaunched));
-    assert.equal(splitShellWords(fs.readFileSync(path.join(launching.bin, 'codex'), 'utf8').split('\n')[1].slice(5))[1], newerServer,
-      'a launcher found on PATH moves without being named again');
+    if (!windows) {
+      // A launcher is written only where the caller names it, and moves with the package.
+      const launching = await home('launcher');
+      const real = path.join(launching.home, 'real-codex.js');
+      fs.writeFileSync(real, '// the real program\n');
+      fs.symlinkSync(real, path.join(launching.bin, 'codex'));
+      const launched = await setup(launching, ['--issuer', 'https://founder.example:2126', '--command-entry', path.join(launching.bin, 'codex')]);
+      assert.equal(launched.state, 'installed', JSON.stringify(launched));
+      const script = fs.readFileSync(path.join(launching.bin, 'codex'), 'utf8');
+      assert(!fs.lstatSync(path.join(launching.bin, 'codex')).isSymbolicLink(), 'the link itself is replaced');
+      assert.equal(fs.readFileSync(real, 'utf8'), '// the real program\n', 'what the link pointed to is untouched');
+      assert.deepEqual(splitShellWords(script.split('\n')[1].slice(5)), [process.execPath, server, '--launch-codex', '--config', launching.config, '--', '$@']);
+      assert.equal(fs.statSync(path.join(launching.bin, 'codex')).mode & 0o777, 0o755);
+      assert(!launched.instructions.join(' ').includes('approvals_reviewer'), 'no launcher advice once one is installed');
+      const journal = fs.readFileSync(launched.journal!, 'utf8');
+      assert(journal.includes('"previous":"symlink to ' + real), 'what was replaced is recorded');
+      const relaunched = await setup(launching, [], { entry: newerServer, port: false });
+      assert.equal(relaunched.state, 'moved_to_this_sdk', JSON.stringify(relaunched));
+      assert.equal(splitShellWords(fs.readFileSync(path.join(launching.bin, 'codex'), 'utf8').split('\n')[1].slice(5))[1], newerServer,
+        'a launcher found on PATH moves without being named again');
+    }
 
     // The default Codex home needs nothing carried: a bridge started by Codex reads it anyway.
     const plain = await home('default-home');
@@ -367,15 +472,17 @@ async function main(): Promise<void> {
     assert.equal(toml(elsewhere), '', 'no entry in the home the command used');
     assert(!fs.existsSync(path.join(elsewhere.codexHome, 'config.toml')), 'and none in the home the bridge would have read');
 
-    // A real program is never replaced by a launcher.
-    const program = await home('program');
-    fs.writeFileSync(path.join(program.bin, 'codex'), Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0, 0, 0]), { mode: 0o755 });
-    const kept = await setup(program, ['--issuer', 'https://founder.example:2126', '--command-entry', path.join(program.bin, 'codex')]);
-    assert.equal(kept.state, 'needs_input');
-    assert(!fs.existsSync(program.configRoot));
+    if (!windows) {
+      // A real program is never replaced by a launcher.
+      const program = await home('program');
+      fs.writeFileSync(path.join(program.bin, 'codex'), Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0, 0, 0]), { mode: 0o755 });
+      const kept = await setup(program, ['--issuer', 'https://founder.example:2126', '--command-entry', path.join(program.bin, 'codex')]);
+      assert.equal(kept.state, 'needs_input');
+      assert(!fs.existsSync(program.configRoot));
+    }
 
     // An attachment this command did not make is refused with the way out.
-    for (const kind of ['entry', 'launcher'] as const) {
+    for (const kind of (windows ? ['entry'] : ['entry', 'launcher']) as Array<'entry' | 'launcher'>) {
       const foreign = await home('foreign-' + kind);
       if (kind === 'entry') {
         fs.writeFileSync(foreign.toml, '[mcp_servers.nexus_scode]\ncommand = "/usr/bin/node"\nargs = ["/old/server.cjs","--codex","--config","/hand/made/runtime.json"]\n');
@@ -404,17 +511,24 @@ async function main(): Promise<void> {
     // A move that has to wait says what holds the old bridge. Asked of the bridge
     // itself: here the installed package's own process, serving one conversation.
     const held = await home('held');
-    assert.equal((await setup(held, ['--issuer', 'https://founder.example:2126'])).state, 'installed');
+    const attached = await setup(held, ['--issuer', 'https://founder.example:2126']);
+    assert.equal(attached.state, 'installed', JSON.stringify(attached));
     const project = path.join(held.home, 'project folder');
     fs.mkdirSync(project);
     const conversations = [{ id: '6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d', cwd: project }];
     const codexWithOne = await codexServer(conversations);
-    const oldBridge = bridge(held, '--codex-owner', (codexWithOne.address() as net.AddressInfo).port);
+    // On Windows the owner is the one its scheduled task starts, as a session of Codex would ask for it.
+    const oldBridge = windows ? undefined : bridge(held, '--codex-owner', (codexWithOne.address() as net.AddressInfo).port);
+    if (windows) {
+      standIn(held, (codexWithOne.address() as net.AddressInfo).port);
+      schtasks('/Run', '/TN', taskOf(attached));
+      await until('the scheduled task did not start the owner', () => listening(held.port));
+    }
     let waiting: Update | undefined;
     for (const deadline = Date.now() + 30000; ;) {
       waiting = await update(held, { entry: newerServer });
       if (waiting.instructions.join(' ').includes(project)) break;
-      assert.equal(oldBridge.exitCode, null, 'the old bridge keeps running while a conversation is loaded');
+      if (oldBridge) assert.equal(oldBridge.exitCode, null, 'the old bridge keeps running while a conversation is loaded');
       assert(Date.now() < deadline, 'the old bridge never reported its conversation: ' + JSON.stringify(waiting));
       await new Promise(resolve => setTimeout(resolve, 250));
     }
@@ -423,7 +537,7 @@ async function main(): Promise<void> {
     assert.equal(waiting.frontends[0].error, 'Codex still has a conversation loaded on the old bridge');
     const observed = JSON.parse(execFileSync(process.execPath, [server, '--observe-codex-owner', '--config', held.config],
       { encoding: 'utf8', timeout: 15000 })) as { ownerPid: number; agents: Array<{ actor: string }> };
-    assert.equal(observed.ownerPid, oldBridge.pid);
+    if (oldBridge) assert.equal(observed.ownerPid, oldBridge.pid); else assert(alive(observed.ownerPid));
     assert(waiting.instructions.includes(`Codex: Still loaded: ${observed.agents[0].actor} (${project}).`), waiting.instructions.join(' '));
     assert.match(waiting.instructions.join(' '), /stays loaded while a Codex session has it open, and after that until its running turn ends/);
     assert.deepEqual(waiting.next.map(step => step.argv[0]), [process.execPath], 'nothing is offered to stop while a conversation is loaded');
@@ -438,15 +552,69 @@ async function main(): Promise<void> {
     assert.equal(orphaned.frontends[0].state, 'refused');
     assert.equal(orphaned.frontends[0].error, 'The old bridge is still running without Codex\'s background server');
     assert(!orphaned.instructions.join(' ').includes('Still loaded'), 'what the bridge last read from a server that is gone is not reported as loaded');
-    assert.deepEqual(orphaned.next[0], { why: `Stop the old bridge (process ${oldBridge.pid})`, argv: ['kill', '-TERM', String(oldBridge.pid)] });
+    assert.deepEqual(orphaned.next[0], oldBridge ? { why: `Stop the old bridge (process ${oldBridge.pid})`, argv: ['kill', '-TERM', String(oldBridge.pid)] }
+      : { why: `Stop the old bridge (scheduled task ${taskOf(attached)})`, argv: [system('schtasks.exe'), '/End', '/TN', taskOf(attached)] });
     assert.equal(orphaned.next.length, 2);
     assertRegistered(held, server);
-    assert.equal(oldBridge.exitCode, null, 'the command itself stops nothing');
+    assert(oldBridge ? oldBridge.exitCode === null : alive(observed.ownerPid), 'the command itself stops nothing');
     assert.equal(spawnSync(orphaned.next[0].argv[0], orphaned.next[0].argv.slice(1)).status, 0);
-    assert.equal(await exited(oldBridge, 'the old bridge'), 143, 'the bridge ends through its own shutdown');
+    if (oldBridge) assert.equal(await exited(oldBridge, 'the old bridge'), 143, 'the bridge ends through its own shutdown');
+    else {
+      await until('the command under "next" did not end the bridge', async () => !alive(observed.ownerPid) && !await listening(held.port));
+      standIn(held, nativePort);
+    }
     const freed = await update(held, { entry: newerServer });
     assert.equal(freed.state, 'moved', JSON.stringify(freed));
     assertRegistered(held, newerServer);
+
+    if (windows) {
+      // What that command does to a bridge at work: Windows ends the owner together with every process it started.
+      const ended = await home('ended');
+      const working = await setup(ended, ['--issuer', 'https://founder.example:2126']);
+      assert.equal(working.state, 'installed', JSON.stringify(working));
+      const busyCodex = await codexServer([{ id: '7a2c3d4e-5f60-4b7c-9d8e-0f1a2b3c4d5e', cwd: project }]);
+      standIn(ended, (busyCodex.address() as net.AddressInfo).port);
+      schtasks('/Run', '/TN', taskOf(working));
+      await until('the scheduled task did not start the owner', () => listening(ended.port));
+      const owner = (JSON.parse(execFileSync(process.execPath, [server, '--observe-codex-owner', '--config', ended.config],
+        { encoding: 'utf8', timeout: 15000 })) as { ownerPid: number }).ownerPid;
+      let started: number[] = [];
+      await until('the owner never started a process of its own', () => (started = family(owner)).length > 1, 60000);
+      schtasks('/End', '/TN', taskOf(working));
+      await until('ending the task left the owner or a process it started: ' + started.join(','), async () => !started.some(alive) && !await listening(ended.port));
+      for (const client of busyCodex.clients) client.terminate();
+      busyCodex.close();
+      standIn(ended, nativePort);
+
+      // The codex that npm installs is found through its shim.
+      const viaShim = await home('npm-shim');
+      const packaged = path.join(viaShim.bin, 'node_modules', '@openai', 'codex');
+      fs.mkdirSync(path.join(packaged, 'bin'), { recursive: true });
+      fs.writeFileSync(path.join(packaged, 'package.json'), '{"type":"module"}');
+      fs.copyFileSync(codexArgv[1], path.join(packaged, 'bin', 'codex.js'));
+      fs.copyFileSync(path.join(npm, 'codex.cmd'), path.join(viaShim.bin, 'codex.cmd'));
+      const followed = await setup(viaShim, ['--issuer', 'https://founder.example:2126'], { codex: false });
+      assert.equal(followed.state, 'installed', JSON.stringify(followed));
+      assert.deepEqual((JSON.parse(fs.readFileSync(viaShim.config, 'utf8')) as { native: { codexArgv: string[] } }).native.codexArgv,
+        [process.execPath, path.join(packaged, 'bin', 'codex.js')]);
+      // A script that cannot be followed is named, and nothing later on PATH is used in its place.
+      const viaWrapper = await home('wrapper');
+      fs.copyFileSync(path.join(wrapped, 'codex.cmd'), path.join(viaWrapper.bin, 'codex.cmd'));
+      const unfollowed = await setup(viaWrapper, ['--issuer', 'https://founder.example:2126'], { codex: false, env: { PATH: [viaWrapper.bin, viaShim.bin].join(';') } });
+      assert.equal(unfollowed.state, 'needs_input', JSON.stringify(unfollowed));
+      assert.equal(unfollowed.error, `The codex command at ${path.join(viaWrapper.bin, 'codex.cmd')} is a script this command cannot follow`);
+      assert.deepEqual(unfollowed.next[0].argv.slice(-2), ['--codex-command', 'C:\\ABSOLUTE\\PATH\\codex.exe']);
+      assert(!fs.existsSync(viaWrapper.configRoot));
+      // Naming the real program is the way out.
+      const named = await setup(viaWrapper, ['--issuer', 'https://founder.example:2126', '--codex-command', path.join(packaged, 'bin', 'codex.js')], { codex: false });
+      assert.equal(named.state, 'installed', JSON.stringify(named));
+      // No launcher is written on Windows.
+      const unlaunched = await home('no-launcher');
+      const declined = await setup(unlaunched, ['--issuer', 'https://founder.example:2126', '--command-entry', path.join(unlaunched.bin, 'codex.ps1')]);
+      assert.equal(declined.state, 'refused', JSON.stringify(declined));
+      assert.equal(declined.error, '--command-entry is not available on Windows yet');
+      assert(!fs.existsSync(unlaunched.configRoot) && !fs.existsSync(path.join(unlaunched.bin, 'codex.ps1')));
+    }
 
     // A Codex session that is open without a conversation of its own also keeps the bridge.
     const idle = await home('idle-session');
@@ -477,6 +645,7 @@ async function main(): Promise<void> {
     session.kill();
     await exited(session, 'the session\'s bridge process');
     assert.equal(await exited(idleBridge, 'the idle bridge'), 0);
+    if (windows) standIn(idle, nativePort);
     const afterClose = await update(idle, { entry: newerServer });
     assert.equal(afterClose.state, 'moved', JSON.stringify(afterClose));
     assertRegistered(idle, newerServer);
@@ -498,7 +667,17 @@ async function main(): Promise<void> {
     for (const listener of listeners) if (listener.listening) listener.close();
     for (const client of native.clients) client.terminate();
     native.close();
-    fs.rmSync(base, { recursive: true, force: true });
+    if (windows) {
+      // Every scheduled task a case registered names a config under `base`. Only those are removed.
+      for (const name of new Set(schtasks('/Query', '/FO', 'CSV', '/NH').match(/SudocodeCodexOwner_[0-9a-f]{24}/g) ?? [])) {
+        let xml: string;
+        try { xml = schtasks('/Query', '/TN', name, '/XML'); } catch { continue; }
+        if (!xml.toLowerCase().includes(base.toLowerCase())) continue;
+        try { schtasks('/End', '/TN', name); } catch { /* Not running. */ }
+        schtasks('/Delete', '/TN', name, '/F');
+      }
+    }
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
   console.log(JSON.stringify({ codexA2aSetupIntegration: true }));
 }

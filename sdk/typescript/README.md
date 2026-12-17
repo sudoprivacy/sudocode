@@ -287,13 +287,18 @@ functions and cached paths. Rehashing cannot move an entry ahead of another
 directory in that terminal's PATH. A plain native command remains available by its original
 absolute path. Its incompatible CLI overrides still select native private mode.
 
-### One command (macOS and Linux)
+### One command
 
 `scode a2a setup codex --issuer https://HOST:2126`, or directly
 `node dist/server.cjs --setup-codex --issuer https://HOST:2126`, does the whole
 attachment: the enrollment grant and operator record if they are absent, the
-runtime config (v3 mailbox, `node-namespace`, no pinned environment), Codex's
-background server, and the global MCP entry, each read back. It prints the
+runtime config (v3 mailbox, `node-namespace`), Codex's background server, on
+Windows the owner's scheduled task, and the global MCP entry, each read back.
+The runtime config pins no environment, with one exception: on Windows with
+`CODEX_HOME` set, it keeps that home and the system variables a Windows program
+needs, because Task Scheduler starts the owner without the session's
+environment. On Windows `--command-entry` is refused, and the native command is
+`codex.exe` or the script behind the shim npm wrote. It prints the
 same JSON result as `--setup-claude`. `--approve-tools` allows the bridge's
 four tools in Codex's `config.toml`; `--command-entry PATH` writes the
 launcher described above; `--port N` selects the owner's port. A move to a

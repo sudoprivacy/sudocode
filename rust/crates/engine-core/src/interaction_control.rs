@@ -49,6 +49,7 @@ pub(crate) struct InteractionControls {
     pending: VecDeque<Work>,
     active: Option<tokio::task::JoinHandle<Completed>>,
     active_id: Option<u64>,
+    active_delivery: bool,
     ready_direct: Option<InteractionReceipt>,
     retired_direct: Option<InteractionReceipt>,
     refresh: bool,
@@ -169,6 +170,10 @@ impl InteractionControls {
         self.active.is_some()
     }
 
+    pub(crate) fn delivering_only(&self) -> bool {
+        self.active_delivery && self.pending.is_empty() && !self.refresh
+    }
+
     pub(crate) fn start_next(&mut self, delegate: &Arc<dyn EngineDelegate>, sink: &EventSink) {
         if self.active.is_some() {
             return;
@@ -216,6 +221,7 @@ impl InteractionControls {
         };
         let delegate = delegate.clone();
         let sink = sink.clone();
+        self.active_delivery = matches!(work.operation, Operation::CompletionDelivery);
         self.active_id = match &work.operation {
             Operation::Command { id, .. } => Some(*id),
             Operation::Completion { id, .. } => *id,
@@ -299,6 +305,7 @@ impl InteractionControls {
             .expect("active interaction control")
             .await;
         self.active = None;
+        self.active_delivery = false;
         let id = self.active_id.take();
         match result {
             Ok(Completed {

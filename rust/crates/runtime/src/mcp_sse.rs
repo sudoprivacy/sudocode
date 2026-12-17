@@ -16,8 +16,6 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -46,9 +44,9 @@ pub struct McpSseConnection {
     client: Client,
     endpoint: Url,
     headers: BTreeMap<String, String>,
+    emit_progress: bool,
     events: mpsc::Receiver<SseEvent>,
-    closed: Arc<AtomicBool>,
-    read_task: tokio::task::JoinHandle<()>,
+    read_task: AbortOnDrop,
 }
 
 async fn receive_endpoint(
@@ -123,6 +121,23 @@ impl McpSseConnection {
             )
         })?;
 
+        Self::open(client, base_url, headers, true).await
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.events.is_closed()
+    }
+
+    pub(crate) fn endpoint(&self) -> &Url {
+        &self.endpoint
+    }
+
+    pub(crate) async fn open(
+        client: Client,
+        base_url: Url,
+        headers: BTreeMap<String, String>,
+        emit_progress: bool,
+    ) -> io::Result<Self> {
         let get_headers = build_header_map(&headers)?;
         let response = client
             .get(base_url.clone())
@@ -134,16 +149,13 @@ impl McpSseConnection {
         let status = response.status();
         if !status.is_success() {
             return Err(io::Error::other(format!(
-                "MCP SSE GET `{}` returned HTTP {status}",
-                transport.url
+                "MCP SSE GET `{base_url}` returned HTTP {status}"
             )));
         }
 
         let (sender, mut receiver) = mpsc::channel::<SseEvent>(64);
-        let closed = Arc::new(AtomicBool::new(false));
-        let closed_task = closed.clone();
         let mut stream = Box::pin(response.bytes_stream());
-        let mut read_task = AbortOnDrop(Some(tokio::spawn(async move {
+        let read_task = AbortOnDrop(tokio::spawn(async move {
             let mut parser = IncrementalSseParser::new();
             let mut read = 0usize;
             while let Some(chunk_result) = stream.next().await {
@@ -153,13 +165,11 @@ impl McpSseConnection {
                         if read > MAX_RESPONSE_BYTES {
                             // Over the cap: stop draining to bound memory. The
                             // receiver sees the stream close (has_exited → reset).
-                            closed_task.store(true, Ordering::Relaxed);
                             return;
                         }
                         for event in parser.push_chunk(&bytes[..]) {
                             if sender.send(event).await.is_err() {
                                 // Receiver dropped — connection torn down.
-                                closed_task.store(true, Ordering::Relaxed);
                                 return;
                             }
                             // Event delivered to the receiver — reset the
@@ -177,23 +187,16 @@ impl McpSseConnection {
                     break;
                 }
             }
-            closed_task.store(true, Ordering::Relaxed);
-        })));
+        }));
 
         let endpoint = receive_endpoint(&base_url, &mut receiver).await?;
 
-        // Disengage the abort-on-drop guard: the read task now belongs to the
-        // connection and is aborted only on shutdown.
-        let read_task = read_task
-            .0
-            .take()
-            .expect("read_task guard must be engaged on success");
         Ok(Self {
             client,
             endpoint,
             headers,
+            emit_progress,
             events: receiver,
-            closed,
             read_task,
         })
     }
@@ -202,7 +205,7 @@ impl McpSseConnection {
     /// off the SSE stream. Events that fail to parse as a response or carry a
     /// different id (notifications, progress) are skipped until the matching
     /// response arrives.
-    async fn post_and_read<TParams, TResult>(
+    pub(super) async fn post_and_read<TParams, TResult>(
         &mut self,
         method: &str,
         id: JsonRpcId,
@@ -216,6 +219,42 @@ impl McpSseConnection {
         let body = serde_json::to_vec(&request)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
 
+        self.post(body).await?;
+        loop {
+            let event = self.events.recv().await.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "MCP SSE stream closed before response",
+                )
+            })?;
+            let response: JsonRpcResponse<TResult> = if let Ok(response) =
+                serde_json::from_str(&event.data)
+            {
+                response
+            } else {
+                if let Ok(notification) = serde_json::from_str::<JsonRpcNotification>(&event.data) {
+                    if self.emit_progress && notification.method == "notifications/progress" {
+                        if let Some(params) = notification.params {
+                            if let Ok(progress) =
+                                serde_json::from_value::<McpProgressNotification>(params)
+                            {
+                                crate::mcp_server_manager::emit_mcp_progress(progress);
+                            }
+                        }
+                    }
+                }
+                continue;
+            };
+            if response.id == id {
+                return Ok(response);
+            }
+        }
+    }
+    pub(crate) async fn initialized(&mut self) -> io::Result<()> {
+        self.post(crate::managed_mcp::INITIALIZED.to_vec()).await
+    }
+
+    async fn post(&self, body: Vec<u8>) -> io::Result<()> {
         let post_headers = build_header_map(&self.headers)?;
         let response = self
             .client
@@ -235,35 +274,7 @@ impl McpSseConnection {
             )));
         }
 
-        loop {
-            let event = self.events.recv().await.ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "MCP SSE stream closed before response",
-                )
-            })?;
-            let response: JsonRpcResponse<TResult> = if let Ok(response) =
-                serde_json::from_str(&event.data)
-            {
-                response
-            } else {
-                if let Ok(notification) = serde_json::from_str::<JsonRpcNotification>(&event.data) {
-                    if notification.method == "notifications/progress" {
-                        if let Some(params) = notification.params {
-                            if let Ok(progress) =
-                                serde_json::from_value::<McpProgressNotification>(params)
-                            {
-                                crate::mcp_server_manager::emit_mcp_progress(progress);
-                            }
-                        }
-                    }
-                }
-                continue;
-            };
-            if response.id == id {
-                return Ok(response);
-            }
-        }
+        Ok(())
     }
 }
 
@@ -326,27 +337,23 @@ impl McpConnection for McpSseConnection {
     }
 
     async fn has_exited(&mut self) -> io::Result<bool> {
-        Ok(self.closed.load(Ordering::Relaxed))
+        Ok(self.is_closed())
     }
 
     async fn shutdown(&mut self) {
-        self.closed.store(true, Ordering::Relaxed);
         self.events.close();
-        self.read_task.abort();
+        self.read_task.0.abort();
     }
 }
 
-/// Owns a spawned read task and aborts it on drop unless the handle has been
-/// taken out. `connect` wraps the spawned GET-stream reader in this guard so
-/// any early `return Err` (failed handshake / same-origin check) aborts the
-/// task; the success path takes the handle out so the task lives with the
-/// connection and is aborted on `shutdown` instead.
-struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+// A dropped JoinHandle detaches an idle authenticated GET. Preserve the
+// same guard through handshake, probe, cancellation and ordinary turn end.
+#[derive(Debug)]
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
-            handle.abort();
-        }
+        self.0.abort();
     }
 }
 
@@ -373,9 +380,7 @@ fn build_header_map(headers: &BTreeMap<String, String>) -> io::Result<HeaderMap>
     Ok(map)
 }
 
-fn reqwest_error_to_io(error: &reqwest::Error) -> io::Error {
-    io::Error::other(format!("MCP SSE HTTP error: {error}"))
-}
+use crate::mcp_http::reqwest_error_to_io;
 
 #[cfg(test)]
 mod tests {

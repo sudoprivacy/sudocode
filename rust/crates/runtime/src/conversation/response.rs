@@ -75,7 +75,8 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                         }
                         // A restart's tool result is the continuation itself;
                         // offloading it would discard the approved document.
-                        if context_action.is_none() {
+                        if context_action.is_none() && !scheduler.is_managed_mcp(tool_name, &input)
+                        {
                             *output = self.maybe_offload_tool_output(
                                 tool_use_id,
                                 tool_name,

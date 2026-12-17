@@ -1693,7 +1693,7 @@ impl McpServerManager {
     }
 }
 
-fn default_initialize_params() -> McpInitializeParams {
+pub(crate) fn default_initialize_params() -> McpInitializeParams {
     McpInitializeParams {
         protocol_version: "2025-03-26".to_string(),
         capabilities: JsonValue::Object(serde_json::Map::new()),

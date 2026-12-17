@@ -11,7 +11,7 @@
 //! it would lose live token streaming and the "Reasoning…" cue for a human
 //! renderer). Empty-response handling and prompt-cache extraction live here.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -40,6 +40,7 @@ pub struct EngineApiClient {
     enable_tools: bool,
     allowed_tools: Option<BTreeSet<String>>,
     tool_registry: GlobalToolRegistry,
+    pub managed_mcp: runtime::managed_tools::Slot,
     cold_tools: OnceLock<Vec<api::ToolDefinition>>,
     revealed_tools: OnceLock<Vec<api::ToolDefinition>>,
     reasoning_effort: Option<String>,
@@ -154,6 +155,38 @@ impl EngineApiClient {
         Some(
             self.request_tool_definitions(&request.messages, &request.pre_compact_discovered_tools),
         )
+    }
+
+    fn foreground_tools(
+        &self,
+        request: &ApiRequest,
+        publish: bool,
+    ) -> Option<Vec<api::ToolDefinition>> {
+        let mut tools = self.request_tools(request)?;
+        if let Some(turn) = self.managed_mcp.active() {
+            // Bound dynamic schemas relative to this model. The normal request
+            // preflight also includes these definitions in the context budget.
+            let budget =
+                (runtime::model_capabilities::context_window_or_default(&self.model) as usize / 4)
+                    .min(128 * 1024);
+            let bytes = serde_json::to_vec(&tools)
+                .map_or(0, |builtins| budget.saturating_sub(builtins.len()));
+            // The Chat Completions function limit counts built-ins and
+            // WaitForMcpServers as well as the remote definitions.
+            let slots = 128_usize.saturating_sub(tools.len());
+            let definitions = turn.definitions(bytes, slots, publish, |name| {
+                // Like session-injected MCP, these dynamic names cannot be
+                // present when the CLI validates its static allow list.
+                !self.tool_registry.has_runtime_tool(name) && !tools.iter().any(|t| t.name == name)
+            });
+            tools.extend(definitions.into_iter().map(|mut t| api::ToolDefinition {
+                name: t["name"].as_str().unwrap_or_default().to_owned(),
+                description: t["description"].as_str().map(str::to_owned),
+                input_schema: t["inputSchema"].take(),
+                defer_loading: false,
+            }));
+        }
+        Some(tools)
     }
 
     #[inline]
@@ -274,6 +307,7 @@ impl EngineApiClient {
             enable_tools,
             allowed_tools,
             tool_registry,
+            managed_mcp: runtime::managed_tools::Slot::default(),
             cold_tools: OnceLock::new(),
             revealed_tools: OnceLock::new(),
             reasoning_effort: None,
@@ -305,6 +339,7 @@ impl EngineApiClient {
             &self.session_id,
             self.account.as_deref(),
             &self.model,
+            self.session_tracer(),
             error,
         )
     }
@@ -375,7 +410,7 @@ impl EngineApiClient {
 
         let mut state = StreamState {
             provider_stream,
-            pending_tool: None,
+            pending_tools: PendingTools::new(),
             buffer: VecDeque::new(),
             saw_stop: false,
             has_content: false,
@@ -417,14 +452,22 @@ impl EngineApiClient {
 /// `api` cannot name a runtime sink and the renderer cannot name an `api`
 /// notifier — the compiler gate exists precisely to keep it that way — so the
 /// translation happens here, in the crate that legitimately sees both.
-struct RetrySinkNotifier(runtime::RetrySink);
+struct RetrySinkNotifier(runtime::RetrySink, Option<SessionTracer>);
 
 impl api::RetryNotifier for RetrySinkNotifier {
     fn on_retry(&self, attempt: u32, max_retries: u32, reason: &str) {
         self.0.emit(runtime::RetryEvent::Waiting {
             attempt,
             max_retries,
-            reason: reason.to_string(),
+            reason: if self
+                .1
+                .as_ref()
+                .is_some_and(SessionTracer::content_restricted)
+            {
+                "模型请求暂时失败".into()
+            } else {
+                reason.to_string()
+            },
         });
     }
 
@@ -447,8 +490,10 @@ impl ApiClient for EngineApiClient {
     }
 
     fn set_retry_sink(&mut self, sink: Option<runtime::RetrySink>) {
+        let tracer = self.session_tracer().cloned();
         self.client.set_retry_notifier(sink.map(|sink| {
-            std::sync::Arc::new(RetrySinkNotifier(sink)) as std::sync::Arc<dyn api::RetryNotifier>
+            std::sync::Arc::new(RetrySinkNotifier(sink, tracer))
+                as std::sync::Arc<dyn api::RetryNotifier>
         }));
     }
 
@@ -488,7 +533,7 @@ impl ApiClient for EngineApiClient {
     ) -> runtime::ContextBudget {
         let mut budget = self.context_budget(model, &request.system_prompt);
         let system = (!request.system_prompt.is_empty()).then(|| request.system_prompt.render());
-        let tools = self.request_tools(request);
+        let tools = self.foreground_tools(request, false);
         budget.overhead_tokens =
             api::estimate_request_overhead_tokens(system.as_deref(), tools.as_deref()) as usize;
         budget
@@ -611,7 +656,11 @@ impl EngineApiClient {
         let catalog = self.catalog.clone();
         let request = async {
             let is_post_tool = request_ends_with_tool_result(&request);
-            let tools = self.request_tools(&request);
+            let tools = if allow_tools {
+                self.foreground_tools(&request, true)
+            } else {
+                self.request_tools(&request)
+            };
             let mut message_request = self.client.session_message_request(
                 &self.model,
                 &request,
@@ -669,9 +718,16 @@ fn runtime_error_from_api(
     session_id: &str,
     account: Option<&str>,
     model: &str,
+    tracer: Option<&SessionTracer>,
     error: &api::ApiError,
 ) -> RuntimeError {
-    let message = user_visible_error(session_id, account, model, error);
+    // Strip upstream diagnostics before creating engine events. Both ACP
+    // listeners and the RPC error data can otherwise replay provider echoes.
+    let message = if tracer.is_some_and(SessionTracer::content_restricted) {
+        "模型请求失败。若本轮有写入操作，请先核对执行结果。".into()
+    } else {
+        user_visible_error(session_id, account, model, error)
+    };
     if error.is_context_window_failure() {
         RuntimeError::context_window_blocked(message)
     } else if error.is_thinking_replay_rejected() {
@@ -683,10 +739,15 @@ fn runtime_error_from_api(
     }
 }
 
+// OpenAI-compatible streams can interleave multiple tool starts and argument
+// fragments before closing any of them. Bind each call ID to its own arguments
+// through block stop, before either authorization or concurrent execution.
+type PendingTools = BTreeMap<u32, (String, String, String, Option<String>)>;
+
 struct StreamState {
     usage: Usage,
     provider_stream: MessageStream,
-    pending_tool: Option<(String, String, String, Option<String>)>,
+    pending_tools: PendingTools,
     buffer: VecDeque<AssistantEvent>,
     saw_stop: bool,
     has_content: bool,
@@ -712,7 +773,7 @@ impl StreamState {
         process_provider_event(
             event,
             &mut self.buffer,
-            &mut self.pending_tool,
+            &mut self.pending_tools,
             &mut self.saw_stop,
             &mut self.has_content,
             &mut self.usage,
@@ -739,6 +800,7 @@ impl StreamState {
                     &self.session_id,
                     self.account.as_deref(),
                     &self.model,
+                    self.client.session_tracer(),
                     &error,
                 )
             })?;
@@ -778,6 +840,7 @@ impl StreamState {
                                     &self.session_id,
                                     self.account.as_deref(),
                                     &self.model,
+                                    self.client.session_tracer(),
                                     &error,
                                 )
                             })?;
@@ -807,7 +870,7 @@ impl StreamState {
 fn process_provider_event(
     event: StreamEvent,
     buffer: &mut VecDeque<AssistantEvent>,
-    pending_tool: &mut Option<(String, String, String, Option<String>)>,
+    pending_tools: &mut PendingTools,
     saw_stop: &mut bool,
     has_content: &mut bool,
     usage: &mut Usage,
@@ -833,12 +896,17 @@ fn process_provider_event(
             if !start.message.model.is_empty() {
                 buffer.push_back(AssistantEvent::Model(start.message.model.clone()));
             }
-            for block in start.message.content {
-                push_output_block(block, buffer, pending_tool, true, has_content);
+            for (index, block) in (0_u32..).zip(start.message.content) {
+                push_output_block(block, buffer, Some((pending_tools, index)), has_content);
             }
         }
         StreamEvent::ContentBlockStart(start) => {
-            push_output_block(start.content_block, buffer, pending_tool, true, has_content);
+            push_output_block(
+                start.content_block,
+                buffer,
+                Some((pending_tools, start.index)),
+                has_content,
+            );
         }
         StreamEvent::ContentBlockDelta(delta) => match delta.delta {
             ContentBlockDelta::TextDelta { text } => {
@@ -848,7 +916,7 @@ fn process_provider_event(
                 }
             }
             ContentBlockDelta::InputJsonDelta { partial_json } => {
-                if let Some((_, _, input, _)) = pending_tool {
+                if let Some((_, _, input, _)) = pending_tools.get_mut(&delta.index) {
                     input.push_str(&partial_json);
                 }
             }
@@ -873,8 +941,8 @@ fn process_provider_event(
                 });
             }
         },
-        StreamEvent::ContentBlockStop(_) => {
-            if let Some((id, name, input, thought_signature)) = pending_tool.take() {
+        StreamEvent::ContentBlockStop(stop) => {
+            if let Some((id, name, input, thought_signature)) = pending_tools.remove(&stop.index) {
                 let input = if input.is_empty() {
                     "{}".to_string()
                 } else {
@@ -904,8 +972,7 @@ fn process_provider_event(
 fn push_output_block(
     block: OutputContentBlock,
     buffer: &mut VecDeque<AssistantEvent>,
-    pending_tool: &mut Option<(String, String, String, Option<String>)>,
-    streaming_tool_input: bool,
+    streaming: Option<(&mut PendingTools, u32)>,
     has_content: &mut bool,
 ) {
     match block {
@@ -923,15 +990,21 @@ fn push_output_block(
             thought_signature,
         } => {
             buffer.push_back(AssistantEvent::ResponseBlockStart);
-            let initial_input = if streaming_tool_input
-                && input.is_object()
-                && input.as_object().is_some_and(serde_json::Map::is_empty)
-            {
-                String::new()
+            if let Some((pending, index)) = streaming {
+                let input = if input.as_object().is_some_and(serde_json::Map::is_empty) {
+                    String::new()
+                } else {
+                    input.to_string()
+                };
+                pending.insert(index, (id, name, input, thought_signature));
             } else {
-                input.to_string()
-            };
-            *pending_tool = Some((id, name, initial_input, thought_signature));
+                buffer.push_back(AssistantEvent::ToolUse {
+                    id,
+                    name,
+                    input: input.to_string(),
+                    thought_signature,
+                });
+            }
         }
         OutputContentBlock::Thinking {
             thinking,
@@ -954,25 +1027,9 @@ fn push_output_block(
 /// Convert a non-streaming response into events. Pure — no rendering.
 fn response_to_events(response: MessageResponse) -> VecDeque<AssistantEvent> {
     let mut events = VecDeque::new();
-    let mut pending_tool = None;
     let mut has_content = false;
-
     for block in response.content {
-        push_output_block(
-            block,
-            &mut events,
-            &mut pending_tool,
-            false,
-            &mut has_content,
-        );
-        if let Some((id, name, input, thought_signature)) = pending_tool.take() {
-            events.push_back(AssistantEvent::ToolUse {
-                id,
-                name,
-                input,
-                thought_signature,
-            });
-        }
+        push_output_block(block, &mut events, None, &mut has_content);
     }
     events.push_back(AssistantEvent::Usage(response.usage.token_usage()));
     events.push_back(AssistantEvent::MessageStop);

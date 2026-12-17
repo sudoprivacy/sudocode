@@ -49,6 +49,7 @@ pub(crate) struct GetMcpPromptRequest {
 }
 
 pub struct CliToolExecutor {
+    pub(crate) managed_mcp: runtime::managed_tools::Slot,
     runtime_observation: Option<Arc<dyn runtime::runtime_status::RuntimeObservationHost>>,
     allowed_tools: Option<AllowedToolSet>,
     tool_registry: GlobalToolRegistry,
@@ -109,6 +110,7 @@ impl CliToolExecutor {
         mcp_state: Option<Arc<Mutex<RuntimeMcpState>>>,
     ) -> Self {
         Self {
+            managed_mcp: runtime::managed_tools::Slot::default(),
             runtime_observation: None,
             allowed_tools,
             tool_registry,
@@ -295,7 +297,16 @@ impl ToolExecutor for CliToolExecutor {
         self.mailbox.as_ref().map(|mailbox| mailbox.binding())
     }
 
+    fn managed_mcp(&self, name: &str, input: &str) -> Option<Arc<runtime::managed_tools::Turn>> {
+        self.managed_mcp
+            .active()
+            .filter(|turn| turn.intercepts(name, input))
+    }
+
     fn is_concurrency_safe(&self, name: &str, input: &str) -> bool {
+        if let Some(turn) = self.managed_mcp(name, input) {
+            return turn.parallel(name);
+        }
         let name = tools::canonicalize_tool_name(name);
         if self.tool_registry.has_runtime_tool(&name) {
             let target = if name == "MCPTool" {
@@ -347,6 +358,36 @@ impl ToolExecutor for CliToolExecutor {
             .map(runtime::background_tasks::BackgroundTasks::begin_operation)
             .transpose()
             .map_err(ToolError::new)?;
+        if let Some(turn) = self.managed_mcp(tool_name, input) {
+            let blocked = || ToolError::new("policy_denied");
+            if ctx.external_a2a.is_some() || ctx.parent_assistant_message.is_none() {
+                return Err(blocked());
+            }
+            let id = ctx.tool_use_id.as_deref().ok_or_else(blocked)?;
+            let args = parse_tool_call_input(input).map_err(|_| blocked())?;
+            return turn
+                .execute(tool_name, id, args, self.abort_signal.as_ref())
+                .await
+                .map(ToolOutput::text)
+                .map_err(ToolError::new);
+        }
+        self.execute_registered(tool_name, input, ctx, operation)
+            .await
+    }
+
+    fn set_abort_signal(&mut self, abort_signal: runtime::HookAbortSignal) {
+        self.abort_signal = Some(abort_signal);
+    }
+}
+
+impl CliToolExecutor {
+    async fn execute_registered(
+        &self,
+        tool_name: &str,
+        input: &str,
+        ctx: &runtime::ToolDispatchContext,
+        operation: Option<runtime::background_tasks::ToolOperation>,
+    ) -> Result<ToolOutput, ToolError> {
         // Accept the call under either spelling. A model names tools its own
         // way — `Bash`, `Edit`, `Grep` for `bash`, `edit_file`, `grep_search` —
         // and dispatch canonicalises before matching, so comparing only the raw
@@ -496,12 +537,6 @@ impl ToolExecutor for CliToolExecutor {
         }
     }
 
-    fn set_abort_signal(&mut self, abort_signal: runtime::HookAbortSignal) {
-        self.abort_signal = Some(abort_signal);
-    }
-}
-
-impl CliToolExecutor {
     fn submit_question(
         &self,
         request: &QuestionPromptRequest,

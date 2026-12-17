@@ -88,6 +88,28 @@ pub(crate) fn engine_event_to_session_update(
         EngineEvent::TextDelta { text } => SessionUpdate::AgentMessageChunk(ContentChunk::new(
             AcpContentBlock::Text(TextContent::new(text)),
         )),
+        EngineEvent::ManagedMcpUpdate { id, summary } => {
+            let status = summary["status"].as_str().unwrap_or("failed");
+            let metadata = sudocode_meta(Map::from_iter([("managedMcp".into(), summary.clone())]));
+            if status == "running" {
+                SessionUpdate::ToolCall(
+                    ToolCall::new(id, summary["toolName"].as_str().unwrap_or("MCP"))
+                        .kind(ToolKind::Other)
+                        .status(ToolCallStatus::InProgress)
+                        .meta(metadata),
+                )
+            } else {
+                let status = if status == "success" {
+                    ToolCallStatus::Completed
+                } else {
+                    ToolCallStatus::Failed
+                };
+                SessionUpdate::ToolCallUpdate(
+                    ToolCallUpdate::new(id, ToolCallUpdateFields::new().status(status))
+                        .meta(metadata),
+                )
+            }
+        }
         EngineEvent::ToolCall { id, name, input } => {
             tool_call_update(id, &name, &input, subagent_events, None)
         }

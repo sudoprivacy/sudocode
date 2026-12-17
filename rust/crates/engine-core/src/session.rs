@@ -46,7 +46,7 @@ use tokio::sync::mpsc as tokio_mpsc;
 use tokio::sync::oneshot;
 
 use engine_events::{
-    ContentBlock, EngineCommand, EngineEvent, EngineState, PermissionMode,
+    ContentBlock, EngineCommand, EngineEvent, EngineState, InputAction, PermissionMode,
     PermissionPromptDecision, PermissionRequest, QuestionPromptAnswer, QuestionPromptRequest,
     TurnComplete,
 };
@@ -79,6 +79,8 @@ pub trait EngineDelegate: Send + Sync + 'static {
     fn agent_directory(&self) -> Result<serde_json::Value, String> {
         Err("Agent directory is unavailable for this host".into())
     }
+
+    fn bind_managed_mcp(&self, _turn: &Arc<runtime::managed_tools::Turn>) {}
 
     /// Whether this session requires fresh caller-owned context before each turn.
     fn requires_host_context(&self) -> bool {
@@ -327,6 +329,8 @@ enum ShutdownReason {
 /// A command received just after the terminal event still belongs to the
 /// next idle dispatch, even if the finalizer task has not returned yet.
 struct SessionCommands {
+    // Only the admission request waits. No management command has run yet.
+    after_delivery: Option<(u64, u64)>,
     receiver: tokio_mpsc::UnboundedReceiver<EngineCommand>,
     pending: Option<EngineCommand>,
     /// A direct prompt that arrived while an interaction binding was in flight.
@@ -335,6 +339,58 @@ struct SessionCommands {
 }
 
 impl SessionCommands {
+    // Turn completion wakes a delivery scan before the host receives its
+    // reply. A following /compact may race that scan. Wait for just this
+    // worker, then submit the original request to the full lifecycle fence.
+    async fn next_idle(
+        &mut self,
+        delegate: &Arc<dyn EngineDelegate>,
+        sink: &EventSink,
+        controls: &mut InteractionControls,
+    ) -> Option<EngineCommand> {
+        let (id, token) = match self.after_delivery.take() {
+            Some(waiting) => waiting,
+            None => match next_session_command(delegate, self, sink, controls).await? {
+                EngineCommand::Input {
+                    id,
+                    action:
+                        InputAction::AcquireLifecycle {
+                            token,
+                            allow_inputs: false,
+                        },
+                } if controls.delivering_only() => (id, token),
+                command => return Some(command),
+            },
+        };
+        if controls.is_active() {
+            tokio::select! {
+                biased;
+                cmd = self.recv() => {
+                    // A timed-out host releases its token even without a reply.
+                    let released = matches!(&cmd, Some(EngineCommand::Input {
+                        action: InputAction::ReleaseLifecycle { token: released }, ..
+                    }) if *released == token);
+                    if released || matches!(cmd, None | Some(EngineCommand::Cancel | EngineCommand::Close)) {
+                        let _ = sink.send(EngineEvent::CommandResult {
+                            id, result: Err("Session operation cancelled before admission".into()),
+                        });
+                    } else {
+                        self.after_delivery = Some((id, token));
+                    }
+                    return cmd;
+                }
+                () = controls.finished(sink) => {}
+            }
+        }
+        Some(EngineCommand::Input {
+            id,
+            action: InputAction::AcquireLifecycle {
+                token,
+                allow_inputs: false,
+            },
+        })
+    }
+
     async fn recv(&mut self) -> Option<EngineCommand> {
         match self.pending.take() {
             Some(command) => Some(command),
@@ -364,6 +420,7 @@ fn forward_engine_commands(cmd_rx: std_mpsc::Receiver<EngineCommand>) -> Session
         .expect("spawn engine-cmd-forward thread");
 
     SessionCommands {
+        after_delivery: None,
         receiver: tcmd_rx,
         pending: None,
         waiting: None,
@@ -451,9 +508,7 @@ async fn drive(
     let _ = evt_tx.send(EngineEvent::State(EngineState::Idle));
 
     let mut shutdown = ShutdownReason::Disconnected;
-    while let Some(cmd) =
-        next_session_command(&delegate, &mut tcmd_rx, &evt_tx, &mut controls).await
-    {
+    while let Some(cmd) = tcmd_rx.next_idle(&delegate, &evt_tx, &mut controls).await {
         let tasks = delegate.background_tasks().unwrap_or_default();
         match cmd {
             EngineCommand::Interactions { id, action } => {
@@ -530,6 +585,7 @@ async fn drive(
             }
             command @ (EngineCommand::PermissionAnswer { .. }
             | EngineCommand::QuestionAnswer { .. }
+            | EngineCommand::ManagedMcpAnswer { .. }
             | EngineCommand::HostContextAnswer { .. }) => requests.answer(command, &evt_tx),
             EngineCommand::Close => {
                 shutdown = ShutdownReason::ExplicitClose;
@@ -841,6 +897,16 @@ fn execute_turn_worker(
                 .map_err(RuntimeError::new)?;
             worker.apply_host_context(context)?;
         }
+        if let Some(binding) = input.context.as_mut().and_then(|c| c.managed_mcp.take()) {
+            let turn = runtime::managed_tools::Turn::start(
+                binding,
+                Arc::new(PrompterAdapter {
+                    tx: turn_tx.clone(),
+                    table: turn_table.clone(),
+                }),
+            );
+            observer.managed_mcp = Some(turn);
+        }
         execute_input(worker, input, &mut observer, &mut prompter)
     })();
     TurnOutcome::Finished(result.map(Box::new))
@@ -975,6 +1041,7 @@ async fn run_one_turn(
                 }
                 Some(command @ (EngineCommand::PermissionAnswer { .. }
                     | EngineCommand::QuestionAnswer { .. }
+                    | EngineCommand::ManagedMcpAnswer { .. }
                     | EngineCommand::HostContextAnswer { .. })) => table.answer(command, evt_tx),
                 Some(EngineCommand::BackgroundTask { action }) => handle_background_task(action, tasks, evt_tx),
                 Some(EngineCommand::RuntimeStatus { request_id }) => handle_runtime_status(request_id, tasks, evt_tx),
@@ -1204,6 +1271,7 @@ async fn run_direct_tool(
                 }
                 Some(command @ (EngineCommand::PermissionAnswer { .. }
                     | EngineCommand::QuestionAnswer { .. }
+                    | EngineCommand::ManagedMcpAnswer { .. }
                     | EngineCommand::HostContextAnswer { .. })) => table.answer(command, evt_tx),
                 Some(EngineCommand::Interactions { id, action }) => {
                     controls.command(id, action, true, evt_tx);
@@ -1267,7 +1335,7 @@ async fn run_direct_tool(
 fn execute_input(
     delegate: &dyn EngineDelegate,
     input: TurnInput,
-    observer: &mut dyn RuntimeObserver,
+    observer: &mut ObserverAdapter,
     prompter: &mut PrompterAdapter,
 ) -> Result<TurnComplete, RuntimeError> {
     if let Some((line, build)) = input.management {
@@ -1288,7 +1356,10 @@ fn execute_input(
         .refresh(delegate, &prompter.tx)
         .map_err(RuntimeError::new)?;
     // Host context and image preparation can rebuild the runtime. Install the
-    // question bridge only once preparation has selected the runtime to execute.
+    // question bridge and catalog on the actual runtime selected to execute.
+    if let Some(turn) = &observer.managed_mcp {
+        delegate.bind_managed_mcp(turn);
+    }
     delegate.set_question_prompter(Box::new(QuestionAdapter {
         tx: prompter.tx.clone(),
         table: prompter.table.clone(),
@@ -1313,6 +1384,8 @@ fn turn_label(blocks: &[ContentBlock]) -> String {
 ///
 /// Only the shared driver constructs observers, for model and management work.
 struct ObserverAdapter {
+    managed_mcp: Option<Arc<runtime::managed_tools::Turn>>,
+    managed_calls: std::collections::BTreeSet<String>,
     tx: EventSink,
     subagents: Option<SubagentRelay>,
     tasks: runtime::background_tasks::BackgroundTasks,
@@ -1321,11 +1394,34 @@ struct ObserverAdapter {
     shown: Vec<engine_events::InputEcho>,
 }
 
+#[async_trait::async_trait]
+impl runtime::managed_tools::Host for PrompterAdapter {
+    async fn request(
+        &self,
+        operation: runtime::managed_tools::Operation,
+        params: serde_json::Value,
+    ) -> Option<runtime::managed_tools::Reply> {
+        let (tx, rx) = oneshot::channel();
+        let _lease = self
+            .table
+            .begin_request(&self.tx, PendingAnswer::ManagedMcp(tx), |id| {
+                EngineEvent::ManagedMcpRequest {
+                    id,
+                    operation,
+                    params,
+                }
+            });
+        rx.await.ok().flatten()
+    }
+}
+
 impl ObserverAdapter {
     fn with_sink(tx: EventSink) -> Self {
         Self {
             tasks: runtime::background_tasks::BackgroundTasks::default(),
             tx,
+            managed_mcp: None,
+            managed_calls: std::collections::BTreeSet::new(),
             subagents: None,
             initial_inputs: Vec::new(),
             shown: Vec::new(),
@@ -1447,6 +1543,20 @@ impl RuntimeObserver for ObserverAdapter {
     }
 
     fn on_tool_use(&mut self, id: &str, name: &str, input: &str) {
+        if let Some(turn) = self
+            .managed_mcp
+            .as_ref()
+            .filter(|t| t.intercepts(name, input))
+        {
+            self.managed_calls.insert(id.to_owned());
+            if let Some(summary) = turn.started(id, name, input) {
+                let _ = self.tx.send(EngineEvent::ManagedMcpUpdate {
+                    id: id.into(),
+                    summary,
+                });
+            }
+            return;
+        }
         let _ = self.tx.send(EngineEvent::ToolCall {
             id: id.into(),
             name: name.into(),
@@ -1455,6 +1565,9 @@ impl RuntimeObserver for ObserverAdapter {
     }
 
     fn on_tool_started(&mut self, id: &str, name: &str, input: &str) {
+        if self.managed_calls.contains(id) {
+            return;
+        }
         let _ = self.tx.send(EngineEvent::ToolStarted {
             id: id.into(),
             name: name.into(),
@@ -1470,6 +1583,19 @@ impl RuntimeObserver for ObserverAdapter {
         output: &str,
         is_error: bool,
     ) {
+        if self.managed_calls.remove(tool_use_id) {
+            if let Some(summary) = self
+                .managed_mcp
+                .as_ref()
+                .and_then(|turn| turn.finished(tool_use_id))
+            {
+                let _ = self.tx.send(EngineEvent::ManagedMcpUpdate {
+                    id: tool_use_id.into(),
+                    summary,
+                });
+            }
+            return;
+        }
         let _ = self.tx.send(EngineEvent::ToolResult {
             assistant_message_id: assistant_message_id.map(str::to_owned),
             id: tool_use_id.into(),
@@ -1494,6 +1620,9 @@ impl RuntimeObserver for ObserverAdapter {
     }
 
     fn on_permission_denied(&mut self, id: &str, name: &str, input: &str, reason: &str) {
+        if self.managed_calls.contains(id) {
+            return;
+        }
         let _ = self.tx.send(EngineEvent::PermissionDenied {
             id: id.into(),
             name: name.into(),

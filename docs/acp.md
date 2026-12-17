@@ -116,6 +116,11 @@ session and independent across sessions:
 - Legacy requests on the **same** session (`session/prompt`, `session/setModel`,
   `session/setPermissionMode`, `session/close`) run strictly one at a time,
   in arrival order. Two prompts sent to one session never interleave.
+  If the preceding turn's completion delivery scan is the only outstanding
+  control, a management request such as `/compact` waits for that scan to
+  finish before checking whether the session is idle. The command runs at
+  most once. The engine can still process status requests and cancellation
+  during this wait.
 - Requests on **different** sessions run concurrently. In particular, a
   session that is waiting on the user — a pending `session/request_permission`
   or `_scode/ask_user_question` — does not hold up `session/new` or prompts
@@ -508,6 +513,121 @@ waits for a retiring worker rather than treating its stop signal as completed
 cleanup. The join includes the worker's lock-release attempts; a failed remote
 unlock can still require backend TTL recovery. This changes no lease, cursor,
 delivery acknowledgement or retry policy.
+
+### Turn-scoped managed MCP
+
+A trusted controller opts in during `initialize` with
+`clientCapabilities._meta.sudocode.managedMcp = {"version":1}`. Check for
+the identical object in `result._meta.sudocode.managedMcp` before sending
+configuration. Only ordinary ACP sessions can negotiate this extension.
+Legacy `session/new.mcpServers` and `session/load.mcpServers` retain their
+session lifetime. Keep both arrays empty for managed services.
+
+For one foreground `session/prompt`, send this metadata alongside the normal
+session ID and content.
+
+```json
+{
+  "_meta": {
+    "traceId": "run-a:1",
+    "sudocode": {
+      "managedMcp": {
+        "runId": "run-a",
+        "promptSeq": 1,
+        "traceId": "run-a:1",
+        "servers": [{"id": "svc-1", "revision": 3, "alias": "orders"}]
+      }
+    }
+  }
+}
+```
+
+A missing, empty or invalid list grants no managed tools. Trace IDs must
+match. Revisions and prompt sequences are positive integers. Use at most five
+distinct IDs, each with a unique ASCII alias of up to 32 letters, digits,
+underscores and hyphens. Reserve double underscores for name separators.
+Management commands, subagents, automatic continuations and restored sessions
+inherit no managed catalog. Each subsequent user prompt needs a fresh binding.
+
+* **Probe** with `_sudocode/mcp/probe` (controller → agent). Send the target
+  object below as params. The response has `status` (`connected` or `failed`),
+  `tools` (name and description only) and an optional `errorCode`. An empty
+  directory is distinct from a failed handshake. Probe performs discovery
+  without opening a chat session or making a model or business-tool request.
+* **Resolve** with `_sudocode/mcp/resolve` (agent → controller). For each server
+  the agent sends `{sessionId,runId,promptSeq,traceId,serverId,revision}` to
+  the connection that submitted the prompt. Recheck the binding, identity,
+  revision and policy before returning the current target.
+* **Authorize** with `_sudocode/mcp/authorize` (agent → controller). The
+  resolve fields are joined by `toolCallId`, `toolName`, `connectionId`,
+  `policyRevision` and `argsDigest`. The digest is lowercase SHA-256 hex over
+  compact UTF-8 serde_json with recursively sorted object keys. Atomically
+  check and consume the invocation identity, returning `{"allowed":true}` or
+  `{"allowed":false}`. A disabled or removed service can return
+  `{"allowed":false,"errorCode":"disabled"}`. No human permission request is
+  made. Missing, late,
+  disconnected or negative replies cannot trigger a send.
+
+Target example with no credentials. Use `http` for Streamable HTTP and `sse`
+for legacy HTTP+SSE. The endpoint scheme and target network are checked
+separately. A private endpoint may use plaintext HTTP, which exposes headers
+and business data to observers on the network. Prefer trusted HTTPS.
+
+```json
+{
+  "transport": "http",
+  "endpoint": "https://orders.example/mcp",
+  "headers": {},
+  "policy": {
+    "revision": "policy-7",
+    "allowedCidrs": ["10.50.0.0/16"],
+    "pathPrefixes": ["/mcp"],
+    "private": true
+  }
+}
+```
+
+The agent starts discovery concurrently with the first model request. The
+process admits three concurrent discoveries. Each has a ten-second deadline
+and a five-page, 100-tool, 1 MiB directory limit. The model can call
+`WaitForMcpServers({})` to wait up to five seconds for the next request's
+catalog. Each request pins its definitions and dispatch map. The model sees
+`mcp__orders__lookup` for the original tool `lookup`. Dotted names, long names
+and names starting with the reserved `z_` use a stable `z_` digest suffix,
+with the original name retained for display, authorization and execution.
+Generic MCP wrappers, resource readers and prompt readers cannot access
+managed connections. As with session-supplied servers, the static
+`--allowedTools` list governs ordinary tools independently of these dynamic
+names. Explicit local deny and ask rules on either the original qualified
+name or its model alias block automatic execution. The dynamic catalog uses
+the remaining slots in a 128-tool request after built-ins and the wait tool.
+An empty argument object and JSON null both denote a call with no arguments.
+
+Business requests use an exclusive SSE session or an HTTP request bound to
+the discovered session. A grant expires with its invocation. The response
+deadline is 30 seconds and the model text limit is 64 KiB. A closed SSE
+response stream blocks a new send. Probes and turns release their SSE readers
+on drop. A lost response, a JSON-RPC internal error or a contradictory reply
+produces `outcome_unknown`, disables the server for the remainder of the
+turn and never causes a replay. Reconcile externally before retrying.
+
+In `session/update`, use the standard `toolCallId` and
+`update._meta.sudocode.managedMcp`. The latter carries `serverId`, `revision`,
+`toolName`, `parameters` (declared names only), `status` (one of `running`,
+`success`, `failed`, `blocked`, `unknown`), and optional `errorCode` and
+`resultBytes`. Managed updates omit `rawInput`, `rawOutput` and `content`.
+Protect the controller connection, provider requests and stored conversation
+history. Tool definitions and results may contain business information even
+when the displayed events contain only summaries. The provider tracer stops
+recording HTTP bodies and response archives when this catalog is attached,
+including when debug request bodies were explicitly enabled. A restored
+transcript containing qualified MCP calls also disables body capture because
+the transcript alone cannot establish the original service's trust boundary.
+The restriction follows the transcript through compaction and cold resume.
+Restricted requests omit HTTP debug payloads and error chains. Provider errors
+become a fixed message before engine and ACP delivery, including retry notices.
+Short non-secret header values are matched at token boundaries so an ordinary
+region code does not erase parts of a tool name or structured result.
 
 ### Execution-time host context
 

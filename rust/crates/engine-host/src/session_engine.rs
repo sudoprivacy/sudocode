@@ -1169,6 +1169,16 @@ impl engine_core::EngineDelegate for SessionEngine {
         }))
     }
 
+    fn bind_managed_mcp(&self, turn: &std::sync::Arc<runtime::managed_tools::Turn>) {
+        let mut session = self.lock_session();
+        session.runtime.session_mut().restrict_history();
+        let client = session.runtime.api_client();
+        if let Some(tracer) = client.session_tracer() {
+            tracer.restrict_content();
+        }
+        client.managed_mcp.bind(turn);
+    }
+
     fn requires_host_context(&self) -> bool {
         self.host_context_required
             .load(std::sync::atomic::Ordering::SeqCst)

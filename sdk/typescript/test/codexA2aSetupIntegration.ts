@@ -127,6 +127,19 @@ async function main(): Promise<void> {
     assert(xml.includes('<LogonType>InteractiveToken</LogonType>') && !xml.includes('HighestAvailable'), 'the signed-in user, without elevation');
     assert(!/<(?:\w+Trigger)\b/.test(xml), 'the task has no trigger: only a session of Codex asks for it');
   };
+  /** Windows: every scheduled task a case registered names a config under `base`. Only those are ended and removed. */
+  const sweep = (): void => {
+    if (!windows) return;
+    for (const name of new Set(schtasks('/Query', '/FO', 'CSV', '/NH').match(/SudocodeCodexOwner_[0-9a-f]{24}/g) ?? [])) {
+      let xml: string;
+      try { xml = schtasks('/Query', '/TN', name, '/XML'); } catch { continue; }
+      if (!xml.toLowerCase().includes(path.basename(base).toLowerCase())) continue;
+      try { schtasks('/End', '/TN', name); } catch { /* Not running. */ }
+      try { schtasks('/Delete', '/TN', name, '/F'); } catch { /* Gone meanwhile. */ }
+    }
+  };
+  // Also when an assertion in a stand-in's handler ends the process without reaching `finally`.
+  process.on('exit', sweep);
   const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
   const listening = (port: number): Promise<boolean> => new Promise(resolve => {
     const probe = net.createConnection({ host: '127.0.0.1', port });
@@ -586,6 +599,18 @@ async function main(): Promise<void> {
       busyCodex.close();
       standIn(ended, nativePort);
 
+      // A home outside every code page the console may use: Windows is asked for the task in a way that keeps
+      // such a path, and the task it holds starts the owner from there.
+      const farHome = await home('\uc9d1 \u65e5\u672c caf\u00e9');
+      const far = await setup(farHome, ['--issuer', 'https://founder.example:2126']);
+      assert.equal(far.state, 'installed', JSON.stringify(far));
+      assert.equal((await setup(farHome)).state, 'already_installed');
+      standIn(farHome, ((await codexServer([])).address() as net.AddressInfo).port);
+      schtasks('/Run', '/TN', taskOf(far));
+      await until('the scheduled task did not start the owner from a folder outside the code page', () => listening(farHome.port));
+      schtasks('/End', '/TN', taskOf(far));
+      await until('ending the task left the owner listening', async () => !await listening(farHome.port));
+
       // The codex that npm installs is found through its shim.
       const viaShim = await home('npm-shim');
       const packaged = path.join(viaShim.bin, 'node_modules', '@openai', 'codex');
@@ -667,16 +692,7 @@ async function main(): Promise<void> {
     for (const listener of listeners) if (listener.listening) listener.close();
     for (const client of native.clients) client.terminate();
     native.close();
-    if (windows) {
-      // Every scheduled task a case registered names a config under `base`. Only those are removed.
-      for (const name of new Set(schtasks('/Query', '/FO', 'CSV', '/NH').match(/SudocodeCodexOwner_[0-9a-f]{24}/g) ?? [])) {
-        let xml: string;
-        try { xml = schtasks('/Query', '/TN', name, '/XML'); } catch { continue; }
-        if (!xml.toLowerCase().includes(base.toLowerCase())) continue;
-        try { schtasks('/End', '/TN', name); } catch { /* Not running. */ }
-        schtasks('/Delete', '/TN', name, '/F');
-      }
-    }
+    sweep();
     fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
   console.log(JSON.stringify({ codexA2aSetupIntegration: true }));

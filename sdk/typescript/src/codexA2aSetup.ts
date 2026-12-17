@@ -10,8 +10,8 @@ import { atomicWrite, attachment, attachmentEnvironment, findWindowsCommand, jou
 import { readBindings } from './codexBindings';
 import { codexMcpInstallationCommands, observeCodexOwner, prepareCodexMcp, type CodexMcpConfig } from './codexMcp';
 import { checkCodexNative } from './codexSetup';
-import { prepareWindowsOwnerTask, readWindowsOwnerTask, registerWindowsOwnerTask, systemExecutable, windowsOwnerAction,
-  windowsOwnerTaskName } from './windowsCodexOwner';
+import { prepareWindowsOwnerTask, registerWindowsOwnerTask, systemExecutable, windowsOwnerAction, windowsOwnerTaskName,
+  windowsOwnerTaskStanding } from './windowsCodexOwner';
 
 const execute = promisify(execFile);
 const SERVER = 'nexus_scode';
@@ -99,12 +99,8 @@ function portInUse(port: number): Promise<boolean> {
  * holds for this config stands against this package. */
 async function ownerTaskStanding(configFile: string, entry: string): Promise<Standing> {
   if (!existsSync(configFile)) return 'absent';
-  const held = await readWindowsOwnerTask(windowsOwnerTaskName(configFile));
-  if (!held) return 'absent';
-  const wanted = windowsOwnerAction(configFile, entry);
-  // The arguments are quoted paths, so they follow the same rule as a path.
-  return samePath(held.execute, wanted.execute) && held.arguments.toLowerCase() === wanted.arguments.toLowerCase()
-    && samePath(held.directory, wanted.directory) ? 'current' : 'ours_other_sdk';
+  const standing = await windowsOwnerTaskStanding(windowsOwnerTaskName(configFile), windowsOwnerAction(configFile, entry));
+  return standing === 'other' ? 'ours_other_sdk' : standing;
 }
 
 /** Whether two command lines are the same, word by word; a path may differ the way `samePath` allows. */

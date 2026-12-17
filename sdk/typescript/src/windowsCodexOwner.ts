@@ -121,6 +121,28 @@ export async function readWindowsOwnerTask(name: string): Promise<WindowsOwnerTa
   return text ? JSON.parse(Buffer.from(text, 'base64').toString('utf8')) as WindowsOwnerTaskReading : undefined;
 }
 
+/** How the task Windows holds under `name` stands against the action this
+ * package wants. Letter case does not tell two Windows paths apart. */
+export async function windowsOwnerTaskStanding(name: string, wanted: WindowsOwnerAction): Promise<'absent' | 'current' | 'other'> {
+  const same = (held: WindowsOwnerAction): boolean => (['execute', 'arguments', 'directory'] as const)
+    .every(part => held[part].toLowerCase() === wanted[part].toLowerCase());
+  if (!/^[\x20-\x7e]*$/.test(wanted.execute + wanted.arguments + wanted.directory)) {
+    const held = await readWindowsOwnerTask(name);
+    return !held ? 'absent' : same(held) ? 'current' : 'other';
+  }
+  // Text that is all ASCII reads the same in every code page, so what
+  // `schtasks` prints is enough to recognise it, some sixty times sooner.
+  let printed: Buffer;
+  try {
+    printed = (await execute(systemExecutable('schtasks.exe'), ['/Query', '/TN', name, '/XML'],
+      {windowsHide:true, timeout:60000, maxBuffer:1 << 20, encoding:'buffer'})).stdout;
+  } catch { return 'absent'; }
+  const text = printed.toString(printed[0] === 0xff ? 'utf16le' : 'latin1');
+  const field = (tag: string): string => (new RegExp(`<${tag}>([^<]*)</${tag}>`).exec(text)?.[1] ?? '')
+    .replace(/&(lt|gt|quot|apos|amp);/g, (_entity, named: string) => ({lt:'<', gt:'>', quot:'"', apos:"'", amp:'&'}[named]!));
+  return same({execute:field('Command'), arguments:field('Arguments'), directory:field('WorkingDirectory')}) ? 'current' : 'other';
+}
+
 /** Register the prepared action, replacing a task of the same name. The name
  * is derived from one private config, so the task it replaces is its own. */
 export async function registerWindowsOwnerTask(prepared: WindowsCodexOwnerPreparation): Promise<void> {

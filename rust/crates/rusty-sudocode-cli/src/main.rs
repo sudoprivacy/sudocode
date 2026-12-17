@@ -3396,12 +3396,20 @@ fn run_repl_iocraft_dispatch(
     let cli_shared = Arc::new(Mutex::new(cli));
     let session_start = Instant::now();
 
+    // An exit request waits its turn in the event channel like any other
+    // input. This is set the moment it is forwarded, so the coordinator can
+    // leave input that is still ahead of it unstarted.
+    let exit_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // Bridge: forward iocraft InputEvents as CoordinatorEvent::Human.
     let coord_tx_input = coord_tx.clone();
+    let exit_forwarded = Arc::clone(&exit_requested);
     let _input_bridge = thread::Builder::new()
         .name("input-bridge".into())
         .spawn(move || {
             while let Ok(evt) = input_rx.recv() {
+                if matches!(evt, repl_ui::InputEvent::Exit) {
+                    exit_forwarded.store(true, std::sync::atomic::Ordering::Release);
+                }
                 if coord_tx_input.send(CoordinatorEvent::Human(evt)).is_err() {
                     break;
                 }
@@ -3464,34 +3472,32 @@ fn run_repl_iocraft_dispatch(
     // the turn boundary, ahead of anything else waiting, so it runs exactly as
     // it does when typed while idle.
     let mut replay = std::collections::VecDeque::new();
+    // Typed lines that exit leaves unstarted, reported once the terminal is back.
+    let mut unstarted_inputs = 0_usize;
 
     loop {
-        let event = if let Some(event) = replay.pop_front() {
-            event
-        } else {
-            let Ok(event) = coord_rx.recv() else {
-                mailbox_abort.abort();
-                let _ = commands.send(EngineCommand::Close);
-                cancel_pending_question_answer(&pending_question_answer);
-                repl_ui_cmd.clear_question();
-                if let Some(h) = runner_handle.take() {
-                    let _ = h.join();
-                }
-                break;
-            };
-            event
-        };
+        // A closed channel ends the session as an exit request does.
+        let event = replay.pop_front().unwrap_or_else(|| {
+            coord_rx
+                .recv()
+                .unwrap_or(CoordinatorEvent::Human(repl_ui::InputEvent::Exit))
+        });
 
-        // Expanded prompts can still contain an exit command. Give both input
-        // forms one teardown path, including background ownership.
-        let event = match event {
-            CoordinatorEvent::Human(repl_ui::InputEvent::Submit { text, .. })
-                if matches!(text.trim(), "/exit" | "/quit") =>
-            {
-                CoordinatorEvent::Human(repl_ui::InputEvent::Exit)
+        // Once exit is requested, input ahead of the request has not started
+        // and stays that way. Engine events keep their order.
+        if exit_requested.load(std::sync::atomic::Ordering::Acquire) {
+            if let CoordinatorEvent::Human(input) = &event {
+                if matches!(
+                    input,
+                    repl_ui::InputEvent::Submit { .. } | repl_ui::InputEvent::Queue { .. }
+                ) {
+                    unstarted_inputs += 1;
+                }
+                if !matches!(input, repl_ui::InputEvent::Exit) {
+                    continue;
+                }
             }
-            event => event,
-        };
+        }
         match event {
             CoordinatorEvent::Interactions(snapshot) => {
                 questions.update(snapshot, &repl_ui_cmd, &repl_output);
@@ -4191,7 +4197,15 @@ fn run_repl_iocraft_dispatch(
     // receiver seat before process exit. No queued receipt remains in RAM.
     mailbox_abort.abort();
     drop(coord_rx);
-    coord.lock().unwrap().clear();
+    {
+        let mut queue = coord.lock().unwrap();
+        unstarted_inputs += queue
+            .previews()
+            .iter()
+            .filter(|input| input.source == input_queue::QueuedKind::Human)
+            .count();
+        queue.clear();
+    }
     drop(initial_peer_receipts);
     let _ = mailbox_receiver.join();
     if let Some(worker) = announcement {
@@ -4214,6 +4228,14 @@ fn run_repl_iocraft_dispatch(
     // On Windows PTYs that do not exit promptly, the join closure abandons
     // the thread after a bounded wait and process exit remains the fallback.
     (repl_join)();
+    if unstarted_inputs > 0 {
+        let inputs = if unstarted_inputs == 1 {
+            "input"
+        } else {
+            "inputs"
+        };
+        println!("{unstarted_inputs} {inputs} typed before exit did not run.");
+    }
 
     // The cache panel retains the same lifecycle as the engine delegate.
     // Release it before engine shutdown can drop the model client and drain

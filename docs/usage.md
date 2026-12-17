@@ -149,6 +149,11 @@ work; Enter or Esc resumes that retained queue. A second Ctrl+C within 800 ms
 exits. Session management commands require an idle turn and return immediately
 when work is active.
 
+Exit (`/exit`, `/quit`, Ctrl+D or the second Ctrl+C) ends a running turn; a
+slash or `!` command that is already running finishes first. Input submitted
+before the exit that had not started does not run, and exit prints how many
+such inputs there were.
+
 For an interactive peer, `send` accepts `delivery: "steer"` (default) or
 `delivery: "queue"`. Peer provenance and message bodies remain intact. Other
 hosts deliver at their turn boundaries. Delivery intent never grants a peer

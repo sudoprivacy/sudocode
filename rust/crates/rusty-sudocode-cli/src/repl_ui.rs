@@ -906,27 +906,33 @@ fn expand_paste_placeholders(
     (result, pasted)
 }
 
-fn enter_key_event_for_value(value: &str) -> Option<InputEvent> {
+/// What Enter sends for the input `value`: nothing for a blank line, an exit
+/// request for an exit command, otherwise the text with its pastes expanded.
+/// The exit check reads the expanded text, so an exit command inside a paste
+/// shown as a placeholder ends the session like a typed one.
+fn enter_key_event_for_value(
+    value: &str,
+    store: &std::collections::HashMap<u32, String>,
+) -> Option<InputEvent> {
     if value.trim().is_empty() {
         return None;
     }
 
-    let trimmed = value.trim();
-    if trimmed == "/exit" || trimmed == "/quit" {
+    // Strip trailing newline(s): the multiline TextInput inserts a `\n`
+    // for the Enter keypress that submits, and that keystroke can land in
+    // the value before this handler reads it — leaving a spurious trailing
+    // newline on the submitted/queued text. Internal newlines (a real
+    // multi-line message) are preserved; only the submit-newline tail is
+    // removed. SSOT: fixing it here cleans the idle-turn prompt, the queued
+    // text, and therefore what ↑ recalls, all at once.
+    let (text, pasted) = expand_paste_placeholders(value.trim_end_matches('\n'), store);
+    if matches!(text.trim(), "/exit" | "/quit") {
         Some(InputEvent::Exit)
     } else {
-        // Strip trailing newline(s): the multiline TextInput inserts a `\n`
-        // for the Enter keypress that submits, and that keystroke can land in
-        // the value before this handler reads it — leaving a spurious trailing
-        // newline on the submitted/queued text. Internal newlines (a real
-        // multi-line message) are preserved; only the submit-newline tail is
-        // removed. SSOT: fixing it here cleans the idle-turn prompt, the queued
-        // text, and therefore what ↑ recalls, all at once.
-        let text = value.trim_end_matches('\n').to_string();
         Some(InputEvent::Submit {
-            text: text.clone(),
-            display: text,
-            pasted: Vec::new(),
+            display: text.clone(),
+            text,
+            pasted,
         })
     }
 }
@@ -3024,23 +3030,21 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             if (*code == KeyCode::Enter && !modifiers.contains(KeyModifiers::SHIFT))
                                 || (*code == KeyCode::Tab && !modifiers.contains(KeyModifiers::CONTROL)
                                     && !current.starts_with('/')) => {
-                            if let Some(event) = enter_key_event_for_value(current) {
+                            let store = paste_store.read().clone();
+                            if let Some(event) = enter_key_event_for_value(current, &store) {
                                 if !*has_submitted.read() { has_submitted.set(true); }
                                 let event = match event {
                                     InputEvent::Exit => { should_exit.set(true); InputEvent::Exit }
-                                    InputEvent::Submit { text, .. } => {
-                                        let store = paste_store.read().clone();
-                                        let (expanded, pasted) = expand_paste_placeholders(&text, &store);
-                                        let display = expanded.clone();
+                                    InputEvent::Submit { text, display, pasted } => {
                                         paste_store.write().clear();
                                         next_paste_id.set(1);
-                                        let trimmed = expanded.trim();
+                                        let trimmed = text.trim();
                                         let mut history = input_history.history.write();
                                         if !trimmed.is_empty() && history.last().is_none_or(|last| last != trimmed) {
                                             history.push(trimmed.to_string());
                                         }
-                                        if *code == KeyCode::Tab { InputEvent::Queue { text: expanded, display, pasted } }
-                                        else { InputEvent::Submit { text: expanded, display, pasted } }
+                                        if *code == KeyCode::Tab { InputEvent::Queue { text, display, pasted } }
+                                        else { InputEvent::Submit { text, display, pasted } }
                                     }
                                     _ => unreachable!("plain input cannot answer a panel"),
                                 };
@@ -3409,7 +3413,7 @@ mod tests {
     #[test]
     fn enter_in_normal_mode_routes_submit() {
         assert_eq!(
-            enter_key_event_for_value("hello"),
+            enter_key_event_for_value("hello", &std::collections::HashMap::new()),
             Some(InputEvent::Submit {
                 text: "hello".to_string(),
                 display: "hello".to_string(),
@@ -3682,20 +3686,32 @@ mod tests {
 
     #[test]
     fn exit_command_routes_as_exit_event() {
-        assert_eq!(enter_key_event_for_value("/exit"), Some(InputEvent::Exit));
-        assert_eq!(enter_key_event_for_value("/quit"), Some(InputEvent::Exit));
+        assert_eq!(
+            enter_key_event_for_value("/exit", &std::collections::HashMap::new()),
+            Some(InputEvent::Exit)
+        );
+        assert_eq!(
+            enter_key_event_for_value("/quit", &std::collections::HashMap::new()),
+            Some(InputEvent::Exit)
+        );
     }
 
     #[test]
     fn empty_input_returns_none() {
-        assert_eq!(enter_key_event_for_value(""), None);
-        assert_eq!(enter_key_event_for_value("   "), None);
+        assert_eq!(
+            enter_key_event_for_value("", &std::collections::HashMap::new()),
+            None
+        );
+        assert_eq!(
+            enter_key_event_for_value("   ", &std::collections::HashMap::new()),
+            None
+        );
     }
 
     #[test]
     fn slash_commands_route_as_submit() {
         assert_eq!(
-            enter_key_event_for_value("/status"),
+            enter_key_event_for_value("/status", &std::collections::HashMap::new()),
             Some(InputEvent::Submit {
                 text: "/status".to_string(),
                 display: "/status".to_string(),
@@ -3703,7 +3719,7 @@ mod tests {
             })
         );
         assert_eq!(
-            enter_key_event_for_value("/cost"),
+            enter_key_event_for_value("/cost", &std::collections::HashMap::new()),
             Some(InputEvent::Submit {
                 text: "/cost".to_string(),
                 display: "/cost".to_string(),

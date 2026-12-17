@@ -159,7 +159,7 @@ async fn managed_mcp_prompt_does_not_inherit_catalog_on_hot_or_cold_resume() {
     let transcript = find_session_transcript(&workspace.root, &sid);
     let responses = transcript.parent().unwrap().join("responses");
     assert!(!responses.is_dir() || fs::read_dir(responses).unwrap().next().is_none());
-    let logs = fs::read_to_string(workspace.home.join(".nexus/logs/scode.log")).unwrap();
+    let logs = fs::read_to_string(workspace.log_path()).unwrap();
     assert!(!logs.contains("EXAMPLE_MANAGED_HEADER") && !logs.contains("TOOL_BATCH:"));
     assert!(!logs.contains("PROTECTED_COLD_INPUT"));
     workspace.cleanup();

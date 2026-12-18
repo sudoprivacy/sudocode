@@ -1461,6 +1461,7 @@ mod tests {
 
         let config = engine_core::SudoCodeConfig {
             cache_ttl_1h: None,
+            streaming: None,
             auth_modes: BTreeMap::new(),
             models,
             web_search: runtime::WebSearchConfig::default(),

@@ -1155,6 +1155,7 @@ mod tests {
 
         SudoCodeConfig {
             cache_ttl_1h: None,
+            streaming: None,
             auth_modes,
             models,
             web_search: runtime::WebSearchConfig::default(),

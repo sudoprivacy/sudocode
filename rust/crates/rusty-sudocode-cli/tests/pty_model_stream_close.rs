@@ -33,6 +33,7 @@ enum ResponseKind {
     MissingModelCodeUnavailable,
     MissingModelCodeOnlyUnavailable,
     OverloadedThenComplete,
+    RateLimitedWithoutRetry,
     RefusedStream,
     RefusedJson,
     RefusedAfterText,
@@ -295,10 +296,19 @@ fn error_response(kind: ResponseKind, index: usize) -> Option<String> {
             "503 Service Unavailable",
             json!({"type":"overloaded_error","message":"Please retry after a brief wait"}),
         ),
+        ResponseKind::RateLimitedWithoutRetry if index == 0 => (
+            "429 Too Many Requests",
+            json!({"type":"rate_limit_error","message":"Capacity unavailable for this request"}),
+        ),
         _ => return None,
     };
+    let retry_headers = if matches!(kind, ResponseKind::RateLimitedWithoutRetry) {
+        "X-Should-Retry: false\r\nRetry-After: 1\r\n"
+    } else {
+        ""
+    };
     let body = json!({"error":error}).to_string();
-    Some(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nRequest-Id: req_provider_error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()))
+    Some(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nRequest-Id: req_provider_error\r\n{retry_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()))
 }
 
 fn response_body(terminal: bool, empty: bool) -> String {
@@ -1513,6 +1523,35 @@ fn code_only_missing_model_503_fails_once_with_the_provider_reason() {
 #[test]
 fn ordinary_503_retries_visibly_and_completes() {
     check_response(ResponseKind::OverloadedThenComplete);
+}
+
+#[test]
+fn anthropic_no_retry_header_reports_rate_limit_without_resending() {
+    let env = TestEnv::new("provider-no-retry");
+    if env.is_live() {
+        return;
+    }
+    let kind = ResponseKind::RateLimitedWithoutRetry;
+    let provider = StreamProvider::new(kind);
+    configure_peer(&env, &provider, kind);
+    let mut cli = env.spawn(&[
+        "--print",
+        "--permission-mode",
+        "read-only",
+        "Report the stream result",
+    ]);
+    assert_ne!(
+        cli.expect_eof().unwrap(),
+        0,
+        "a rate-limited request must fail"
+    );
+    assert_eq!(provider.requests.load(Ordering::SeqCst), 1);
+    common::expect_screen(
+        &cli,
+        |screen| common::screen_contains(screen, "Capacity unavailable for this request"),
+        env.timeout(),
+        "rate-limit response reaches the CLI",
+    );
 }
 
 fn liveness_response(

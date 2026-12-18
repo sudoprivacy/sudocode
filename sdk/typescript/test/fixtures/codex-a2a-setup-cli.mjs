@@ -57,6 +57,10 @@ if (command === 'mcp get nexus_scode --json') {
   const socketPath = path.join(home, 'app-server-control', 'app-server-control.sock');
   if (!fs.existsSync(daemon)) { console.error(`Error: failed to connect to ${socketPath}`); process.exit(1); }
   console.log(JSON.stringify({ status: 'running', socketPath }));
+} else if (command === 'app-server daemon start' && process.env.CODEX_FIXTURE_DAEMON_ELEVATED) {
+  // What Codex 0.174.0 prints on Windows when the terminal runs as administrator.
+  console.error('Error: start the Windows daemon from a non-elevated terminal; shared clients must not inherit administrator privileges');
+  process.exit(1);
 } else if (command === 'app-server daemon start') {
   if (!process.env.CODEX_FIXTURE_DAEMON_BROKEN) fs.writeFileSync(daemon, '');
   console.log(JSON.stringify({ status: 'started' }));

@@ -73,6 +73,10 @@ The same command on macOS, Linux and Windows.
   stored password and no elevation: a Codex session asks for it when it needs
   the bridge. Running the setup command again puts the task back if it was
   deleted.
+- On Windows, run the command from a terminal that was not started as
+  administrator. Codex refuses to start its background server from an
+  administrator terminal, which includes a remote shell (SSH) into an
+  administrator account; the command then says so and names the way out.
 - On Windows the command finds Codex through `codex.exe` or the `codex.cmd` and
   `codex.ps1` that npm writes. If the first `codex` on PATH is another script,
   it stops and asks for `--codex-command` with the real program (`codex.exe`,

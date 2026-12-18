@@ -383,7 +383,17 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
 
     let socket = await serverSocket(environment);
     if (socket === undefined) {
-      await run(commands.nativePreparationArgv);
+      try { await run(commands.nativePreparationArgv); } catch (error) {
+        // Codex's own rule on Windows: every session shares this server, so it must not hold administrator rights.
+        if (!/non-elevated terminal/i.test(String((error as { stderr?: unknown }).stderr))) throw error;
+        throw new SetupStop('refused', 'Codex does not start its background server from an administrator terminal', [
+          'This terminal runs as administrator. Codex refuses to start its background server from one, because every Codex session shares that server and it must not hold administrator rights.',
+          'Run this command again from a terminal that was not started as administrator. A remote shell (SSH) into an administrator account always runs as administrator.',
+          'Or start the server from such a terminal with the first command under "next". Once it runs, this command no longer has to start it, and works from this terminal too.',
+          'Nothing was registered with Codex. What is listed under "changed" is kept and used by the next run.'],
+        [{ why: 'In a terminal that was not started as administrator: start Codex\'s background server', argv: commands.nativePreparationArgv },
+          { why: 'Then run setup again', argv: callerArgv }]);
+      }
       socket = await serverSocket(environment);
       if (socket === undefined) throw new Error('Codex reported that its background server did not start ("codex app-server daemon version" is not "running")');
       changed.push('started Codex\'s background server (codex app-server daemon start)');

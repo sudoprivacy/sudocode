@@ -716,6 +716,21 @@ async function main(): Promise<void> {
     const resumed = await setup(broken);
     assert.equal(resumed.state, 'installed', JSON.stringify(resumed));
     assertRegistered(broken, server);
+
+    // Windows, a terminal that runs as administrator: Codex refuses to start its server from one.
+    // Said in plain words with the way out, instead of as an unexpected error.
+    const elevated = await home('administrator');
+    const admin = await setup(elevated, ['--issuer', 'https://founder.example:2126'], { env: { CODEX_FIXTURE_DAEMON_ELEVATED: '1' } });
+    assert.equal(admin.state, 'refused', JSON.stringify(admin));
+    assert.equal(admin.error, 'Codex does not start its background server from an administrator terminal');
+    assert.match(admin.instructions.join(' '), /from a terminal that was not started as administrator/);
+    assert.deepEqual(admin.next[0].argv, [...codexArgv, 'app-server', 'daemon', 'start']);
+    assert.equal(admin.next.length, 2);
+    assert.equal(toml(elevated), '', 'nothing was registered with Codex');
+    // Once the server runs, the same command finishes.
+    const afterwards = await setup(elevated);
+    assert.equal(afterwards.state, 'installed', JSON.stringify(afterwards));
+    assertRegistered(elevated, server);
   } catch (error) {
     failed = true;
     throw error;

@@ -1517,6 +1517,10 @@ async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response
 
     let request_id = request_id_from_headers(response.headers());
     let retry_after = parse_retry_after(response.headers());
+    let retry_disabled = response
+        .headers()
+        .get("x-should-retry")
+        .is_some_and(|value| value == "false");
     let body = response.text().await.unwrap_or_else(|_| String::new());
     let parsed_error = serde_json::from_str::<ProviderErrorEnvelope>(&body).ok();
     let mut error_type = parsed_error.as_ref().and_then(|error| error.error.kind());
@@ -1530,7 +1534,8 @@ async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response
     if session_conflict {
         error_type = Some("session_backend_conflict".to_owned());
     }
-    let retryable = !session_conflict
+    let retryable = !retry_disabled
+        && !session_conflict
         && (crate::error::is_retryable_http_status(status.as_u16())
             || crate::error::is_retryable_masked_400(status, &body));
 

@@ -34,6 +34,7 @@ enum ResponseKind {
     MissingModelCodeOnlyUnavailable,
     OverloadedThenComplete,
     RateLimitedWithoutRetry,
+    StreamRateLimit(StreamRateLimit),
     RefusedStream,
     RefusedJson,
     RefusedAfterText,
@@ -72,6 +73,18 @@ enum ResponseKind {
     CaptureIdleGaps,
     SplicedAttempts,
     RetryUsageComplete,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum StreamRateLimit {
+    AfterHeartbeats,
+    WithRetryAfter,
+    WithoutRetry,
+    WithFrameDelay,
+    WithFrameVeto,
+    BillingQuota,
+    AfterOutput,
+    Repeated,
 }
 
 impl ResponseKind {
@@ -271,6 +284,9 @@ impl Drop for StreamProvider {
 }
 
 fn error_response(kind: ResponseKind, index: usize) -> Option<String> {
+    if let ResponseKind::StreamRateLimit(case) = kind {
+        return stream_rate_limit_response(case, index);
+    }
     let (status, error) = match kind {
         ResponseKind::MissingModel => (
             "404 Not Found",
@@ -309,6 +325,51 @@ fn error_response(kind: ResponseKind, index: usize) -> Option<String> {
     };
     let body = json!({"error":error}).to_string();
     Some(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nRequest-Id: req_provider_error\r\n{retry_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()))
+}
+
+fn stream_rate_limit_response(case: StreamRateLimit, index: usize) -> Option<String> {
+    if index > 0 && !matches!(case, StreamRateLimit::Repeated) {
+        if matches!(case, StreamRateLimit::AfterOutput) {
+            let continuation = response_body(true, false)
+                .replace("STREAM_BODY_VERIFIED", "CONTINUED_AFTER_RATE_LIMIT");
+            return Some(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{continuation}",
+                continuation.len()
+            ));
+        }
+        return None;
+    }
+    let mut body = if matches!(case, StreamRateLimit::AfterOutput) {
+        // The initial content and failure are deliberately sent in one write.
+        response_body(false, false)
+    } else {
+        "event: ping\ndata: {\"type\":\"ping\"}\n\nevent: ping\ndata: {\"type\":\"ping\"}\n\n"
+            .to_owned()
+    };
+    let message = "Capacity unavailable for this stream";
+    let error = match case {
+        StreamRateLimit::WithRetryAfter => json!({"type":"rate_limit_error","message":message}),
+        StreamRateLimit::WithFrameDelay => {
+            json!({"type":"upstream_rate_limit","code":429,"message":message,"retry_after":2})
+        }
+        StreamRateLimit::WithFrameVeto => {
+            json!({"type":"upstream_rate_limit","code":429,"message":message,"should_retry":false})
+        }
+        StreamRateLimit::BillingQuota => {
+            json!({"type":"rate_limit_exceeded","code":429,"message":message})
+        }
+        _ => json!({"type":"upstream_rate_limit","code":429,"message":message}),
+    };
+    mock_anthropic_service::append_sse(&mut body, "error", json!({"type":"error","error":error}));
+    let headers = match case {
+        StreamRateLimit::WithRetryAfter => "Retry-After: 2\r\n",
+        StreamRateLimit::WithoutRetry => "X-Should-Retry: false\r\n",
+        _ => "",
+    };
+    Some(format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    ))
 }
 
 fn response_body(terminal: bool, empty: bool) -> String {
@@ -1552,6 +1613,113 @@ fn anthropic_no_retry_header_reports_rate_limit_without_resending() {
         env.timeout(),
         "rate-limit response reaches the CLI",
     );
+}
+
+#[test]
+fn anthropic_terminal_rate_limit_replays_same_request_after_heartbeats() {
+    check_terminal_rate_limit(StreamRateLimit::AfterHeartbeats, 2, true);
+}
+
+#[test]
+fn anthropic_terminal_rate_limit_honors_retry_after() {
+    check_terminal_rate_limit(StreamRateLimit::WithRetryAfter, 2, true);
+}
+
+#[test]
+fn anthropic_terminal_rate_limit_honors_retry_veto() {
+    check_terminal_rate_limit(StreamRateLimit::WithoutRetry, 1, false);
+}
+
+#[test]
+fn anthropic_terminal_rate_limit_honors_streamed_retry_guidance() {
+    check_terminal_rate_limit(StreamRateLimit::WithFrameDelay, 2, true);
+    check_terminal_rate_limit(StreamRateLimit::WithFrameVeto, 1, false);
+}
+
+#[test]
+fn anthropic_terminal_rate_limit_surfaces_billing_quota_without_resending() {
+    check_terminal_rate_limit(StreamRateLimit::BillingQuota, 1, false);
+}
+
+#[test]
+fn anthropic_terminal_rate_limit_keeps_output_in_the_same_http_chunk() {
+    check_terminal_rate_limit(StreamRateLimit::AfterOutput, 2, true);
+}
+
+#[test]
+fn anthropic_terminal_rate_limit_replay_is_bounded() {
+    check_terminal_rate_limit(StreamRateLimit::Repeated, 2, false);
+}
+
+fn check_terminal_rate_limit(case: StreamRateLimit, attempts: usize, completes: bool) {
+    let env = TestEnv::new("stream-rate-limit");
+    if env.is_live() {
+        return;
+    }
+    let kind = ResponseKind::StreamRateLimit(case);
+    let provider = StreamProvider::new(kind);
+    configure_peer(&env, &provider, kind);
+    let log_path = env.workspace_root().join("rate-limit-events.jsonl");
+    let mut cli = env.spawn_with_env(
+        &[
+            "--print",
+            "--permission-mode",
+            "read-only",
+            "Finish the original turn",
+        ],
+        &[("SCODE_LOG_PATH", log_path.to_str().unwrap())],
+    );
+    let exit = cli.expect_eof().unwrap();
+    let continues = matches!(case, StreamRateLimit::AfterOutput);
+    let expected = if continues {
+        "CONTINUED_AFTER_RATE_LIMIT"
+    } else if completes {
+        "STREAM_BODY_VERIFIED"
+    } else {
+        "Capacity unavailable for this stream"
+    };
+    common::expect_screen(
+        &cli,
+        |screen| common::screen_contains(screen, expected),
+        env.timeout(),
+        "stream completed or surfaced its terminal error",
+    );
+    assert_eq!(exit == 0, completes);
+    let requests = provider.bodies.lock().unwrap();
+    assert_eq!(requests.len(), attempts, "{case:?}");
+    if continues {
+        let recovered = requests[1]["messages"].as_array().unwrap();
+        assert!(
+            recovered.iter().any(|message| {
+                message["role"] == "assistant"
+                    && message["content"]
+                        .to_string()
+                        .contains("STREAM_BODY_VERIFIED")
+            }),
+            "the continuation includes already decoded output"
+        );
+    } else if attempts == 2 {
+        assert_eq!(requests[0], requests[1], "replay the same turn and session");
+    }
+    if matches!(
+        case,
+        StreamRateLimit::WithRetryAfter | StreamRateLimit::WithFrameDelay
+    ) {
+        let log = std::fs::read_to_string(log_path).unwrap();
+        let starts: Vec<_> = log
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|row| {
+                row["event"] == "request_started" && row["attributes"]["path"] == "/v1/messages"
+            })
+            .map(|row| row["attributes"]["timestamp_ms"].as_u64().unwrap())
+            .collect();
+        assert_eq!(starts.len(), 2);
+        assert!(
+            starts[1] >= starts[0] + 2_000,
+            "server asked for a two-second delay"
+        );
+    }
 }
 
 fn liveness_response(

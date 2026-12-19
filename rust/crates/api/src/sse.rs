@@ -1,3 +1,5 @@
+use std::num::NonZeroU32;
+
 use crate::error::ApiError;
 use crate::types::{
     MessageDelta, MessageDeltaEvent, MessageResponse, MessageStartEvent, MessageStopEvent,
@@ -169,19 +171,25 @@ impl SseParser {
         let mut events = Vec::new();
 
         while let Some(frame) = self.next_frame() {
-            if let Some(event) = self.parse_frame_with_context(&frame)? {
-                if let Err(error) = self.validate_message_start(&event) {
-                    if events.is_empty() {
-                        return Err(error);
-                    }
-                    // Deliver the already decoded prefix before surfacing the
-                    // failure. Socket packet boundaries must not decide whether
-                    // partial progress and its usage survive a malformed stream.
+            let decoded = self.parse_frame_with_context(&frame).and_then(|event| {
+                if let Some(event) = &event {
+                    self.validate_message_start(event)?;
+                }
+                Ok(event)
+            });
+            match decoded {
+                Ok(Some(event)) => {
+                    crate::client::record_compaction_stream_event(&event)?;
+                    events.push(event);
+                }
+                Ok(None) => {}
+                Err(error) if events.is_empty() => return Err(error),
+                Err(error) => {
+                    // Deliver decoded events before the failure, even when both
+                    // are in one chunk. Replay relies on seeing this prefix.
                     self.pending_error = Some(error);
                     break;
                 }
-                crate::client::record_compaction_stream_event(&event)?;
-                events.push(event);
             }
         }
 
@@ -566,7 +574,9 @@ fn parse_frame_with_metadata(
         return Err(error);
     }
     if raw["type"] == "error" {
-        if let Some(error) = detect_non_sse_error(&payload) {
+        if let Some(error) =
+            decode_error(&raw, &payload, provider.eq_ignore_ascii_case("anthropic"))
+        {
             return Err(error);
         }
     }
@@ -638,8 +648,24 @@ pub(crate) fn detect_non_sse_error(trimmed: &str) -> Option<ApiError> {
         });
     }
 
-    let raw = serde_json::from_str::<serde_json::Value>(trimmed).ok()?;
+    let raw = serde_json::from_str(trimmed).ok()?;
+    decode_error(&raw, trimmed, false)
+}
+
+fn decode_error(raw: &serde_json::Value, body: &str, anthropic_stream: bool) -> Option<ApiError> {
     let err_obj = raw.get("error")?;
+    let error_type = err_obj.get("type").and_then(serde_json::Value::as_str);
+    let capacity_error = anthropic_stream
+        && matches!(
+            error_type,
+            Some(
+                "upstream_rate_limit"
+                    | "rate_limit_error"
+                    | "backend_busy"
+                    | "gateway_concurrency_limit"
+                    | "gateway_queue_full"
+            )
+        );
     let message = err_obj
         .get("message")
         .and_then(serde_json::Value::as_str)
@@ -650,19 +676,39 @@ pub(crate) fn detect_non_sse_error(trimmed: &str) -> Option<ApiError> {
         .and_then(serde_json::Value::as_u64)
         .and_then(|code| u16::try_from(code).ok())
         .and_then(|code| reqwest::StatusCode::from_u16(code).ok())
-        .unwrap_or(reqwest::StatusCode::BAD_GATEWAY);
+        .unwrap_or_else(|| {
+            if capacity_error {
+                reqwest::StatusCode::TOO_MANY_REQUESTS
+            } else {
+                reqwest::StatusCode::BAD_GATEWAY
+            }
+        });
+    // The gateway can publish guidance in a terminal frame after HTTP headers
+    // are committed. Keep the wire hint distinct from the shared replay guard.
+    let retryable = capacity_error
+        && status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        && err_obj
+            .get("should_retry")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false);
+    let retry_after = if retryable {
+        err_obj
+            .get("retry_after")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|seconds| u32::try_from(seconds).ok())
+            .and_then(NonZeroU32::new)
+    } else {
+        None
+    };
     Some(ApiError::Api {
         status,
-        error_type: err_obj
-            .get("type")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned),
+        error_type: error_type.map(str::to_owned),
         message: Some(message),
         request_id: None,
-        body: crate::error::truncate_body_snippet(trimmed, 500),
-        retryable: false,
+        body: crate::error::truncate_body_snippet(body, 500),
+        retryable,
         suggested_action: None,
-        retry_after: None,
+        retry_after,
     })
 }
 

@@ -4,10 +4,10 @@ use std::io::{ErrorKind, Write};
 use std::process::{Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Condvar, Mutex, PoisonError,
 };
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -90,6 +90,9 @@ pub struct HookAbortSignal {
     generation: Arc<std::sync::atomic::AtomicU64>,
     turn_generation: Option<u64>,
     notify: Arc<tokio::sync::Notify>,
+    /// Threads blocked in [`Self::wait_timeout`]. A change to the signal takes
+    /// the lock before it notifies, so a waiter cannot miss it.
+    parked: Arc<(Mutex<()>, Condvar)>,
 }
 
 impl Default for HookAbortSignal {
@@ -99,6 +102,7 @@ impl Default for HookAbortSignal {
             generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             turn_generation: None,
             notify: Arc::new(tokio::sync::Notify::new()),
+            parked: Arc::new((Mutex::new(()), Condvar::new())),
         }
     }
 }
@@ -112,12 +116,49 @@ impl HookAbortSignal {
     pub fn abort(&self) {
         self.aborted.store(true, Ordering::SeqCst);
         self.notify.notify_waiters();
+        self.wake_parked();
     }
 
     /// Clear the abort flag so a new turn can run.
     pub fn reset(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.aborted.store(false, Ordering::SeqCst);
+        // A signal captured for the turn that just ended is aborted from here.
+        self.wake_parked();
+    }
+
+    fn wake_parked(&self) {
+        let (lock, wake) = &*self.parked;
+        drop(lock.lock().unwrap_or_else(PoisonError::into_inner));
+        wake.notify_all();
+    }
+
+    /// Block this thread until the signal is aborted or `timeout` passes, and
+    /// return whether it is aborted. The thread sleeps for the whole wait: it
+    /// is woken by the abort itself, not by checking the flag in steps.
+    #[must_use]
+    pub fn wait_timeout(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now().checked_add(timeout);
+        let (lock, wake) = &*self.parked;
+        let mut parked = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if self.is_aborted() {
+                return true;
+            }
+            parked = match deadline {
+                Some(deadline) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return false;
+                    }
+                    wake.wait_timeout(parked, left)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+                // Too far away to represent: only an abort ends the wait.
+                None => wake.wait(parked).unwrap_or_else(PoisonError::into_inner),
+            };
+        }
     }
 
     #[must_use]

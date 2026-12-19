@@ -1847,14 +1847,9 @@ fn now_ms() -> u64 {
 /// Sleep up to `ms`, waking early if the receiver is being shut down.
 ///
 /// A plain sleep would hold shutdown hostage for a full discovery interval.
+/// The abort wakes the thread, so an idle wait costs no periodic wake-ups.
 fn sleep_unless_aborted(abort: &crate::HookAbortSignal, ms: u64) {
-    const STEP_MS: u64 = 200;
-    let mut left = ms;
-    while left > 0 && !abort.is_aborted() {
-        let step = left.min(STEP_MS);
-        std::thread::sleep(std::time::Duration::from_millis(step));
-        left -= step;
-    }
+    let _ = abort.wait_timeout(std::time::Duration::from_millis(ms));
 }
 
 /// A fresh claim identity, independent of clocks, devices and OS PID reuse.

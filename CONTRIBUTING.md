@@ -2185,6 +2185,34 @@ performance: local Intel macOS medians were 22.6 ms (`--version`) and 23.1 ms
 Windows' previously reported 27–29 ms needs its own phase measurements before
 selecting an optimization; the macOS measurements do not establish that cause.
 
+### Idle wake-ups
+
+An idle prompt waits for events, not for a clock. The REPL loop sleeps until
+output, an engine command, an engine state change or captured stderr arrives,
+or until the earliest deadline on screen: the spinner while a turn runs, the
+background-task icon, an open task clock, the todo auto-hide or a timed footer
+hint. With none of those pending it runs no timer, and the `async-io` reactor
+thread stays asleep with it.
+
+Keep it that way when you add to the REPL:
+
+- **State the loop reads through a lock must wake it.** Its writer calls
+  `render::wake::Wake::notify` after the write. A channel the loop awaits
+  needs nothing more.
+- **Something on screen that changes with time adds a deadline.** Add it to the
+  loop's deadline list in `repl_ui.rs`; do not start another timer.
+- **A background thread that waits between jobs blocks on the stop flag.** Use
+  `HookAbortSignal::wait_timeout`, which quitting wakes. Do not sleep in short
+  steps to check a flag.
+
+`pty_idle_prompt` enforces both halves. On Linux and macOS an idle session,
+before and after a turn, must make fewer than 25 context switches a second over
+a three-second window; the remaining periodic checks (peer status, session
+cleanup, conversation discovery) measure 5 to 8 on macOS, and one 80 ms timer
+measured about 165. On every platform, a line a child process writes to stderr
+while the prompt is idle must appear with no key pressed. Run it against any
+build with `SCODE_TEST_BIN`.
+
 ### Other acceptance checks
 
 Terminal palette policy has one owner: `render::ColorTheme`. It selects semantic

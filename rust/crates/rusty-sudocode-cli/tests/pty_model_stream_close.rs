@@ -349,7 +349,7 @@ fn stream_rate_limit_response(case: StreamRateLimit, index: usize) -> Option<Str
     let message = "Capacity unavailable for this stream";
     let error = match case {
         StreamRateLimit::WithRetryAfter => json!({"type":"rate_limit_error","message":message}),
-        StreamRateLimit::WithFrameDelay => {
+        StreamRateLimit::WithFrameDelay | StreamRateLimit::AfterOutput => {
             json!({"type":"upstream_rate_limit","code":429,"message":message,"retry_after":2})
         }
         StreamRateLimit::WithFrameVeto => {
@@ -1703,7 +1703,9 @@ fn check_terminal_rate_limit(case: StreamRateLimit, attempts: usize, completes: 
     }
     if matches!(
         case,
-        StreamRateLimit::WithRetryAfter | StreamRateLimit::WithFrameDelay
+        StreamRateLimit::WithRetryAfter
+            | StreamRateLimit::WithFrameDelay
+            | StreamRateLimit::AfterOutput
     ) {
         let log = std::fs::read_to_string(log_path).unwrap();
         let starts: Vec<_> = log

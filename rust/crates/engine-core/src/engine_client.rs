@@ -765,7 +765,7 @@ fn runtime_error_from_api(
     } else if error.is_thinking_replay_rejected() {
         RuntimeError::thinking_replay_rejected(message)
     } else if error.is_interrupted_stream() {
-        RuntimeError::stream_interrupted(message)
+        RuntimeError::stream_interrupted(message, error.retry_after())
     } else {
         RuntimeError::new(message).retryable(error.is_retryable())
     }

@@ -149,5 +149,5 @@ event has been delivered. The same applies when an Anthropic stream carries
 a capacity-related 429 after heartbeats. Replay uses the original request,
 shares the HTTP retry budget and honors the provider's retry guidance.
 After an event has been delivered, scode keeps its output, usage and tool
-results. It can continue from that saved state up to three times per turn
-before surfacing the failure. Compaction keeps its own retry and usage budget.
+results. It can continue from that saved state up to three times per turn,
+also honoring any retry delay. Compaction keeps its own retry and usage budget.

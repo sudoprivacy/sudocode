@@ -1068,7 +1068,9 @@ enum RuntimeErrorKind {
     InvalidCompactionSummary,
     /// The provider stream failed after delivering events. The partial reply
     /// and every tool result are saved, so the turn can continue from them.
-    StreamInterrupted,
+    StreamInterrupted {
+        retry_after: Option<std::time::Duration>,
+    },
     /// The request was rejected — locally by the API client's preflight or
     /// by the provider — because it does not fit the model's context window.
     ContextWindowBlocked,
@@ -1149,17 +1151,24 @@ impl RuntimeError {
 
     /// A provider stream that failed after delivering events.
     #[must_use]
-    pub fn stream_interrupted(message: impl Into<String>) -> Self {
+    pub fn stream_interrupted(
+        message: impl Into<String>,
+        retry_after: Option<std::time::Duration>,
+    ) -> Self {
         Self {
             message: message.into(),
-            kind: RuntimeErrorKind::StreamInterrupted,
+            kind: RuntimeErrorKind::StreamInterrupted { retry_after },
             retryable: false,
         }
     }
 
     #[must_use]
-    pub fn is_stream_interrupted(&self) -> bool {
-        self.kind == RuntimeErrorKind::StreamInterrupted
+    fn stream_continuation_delay(&self) -> Option<std::time::Duration> {
+        let RuntimeErrorKind::StreamInterrupted { retry_after } = self.kind else {
+            return None;
+        };
+        let normal_delay = std::time::Duration::from_secs(1);
+        Some(normal_delay.max(retry_after.unwrap_or_default()))
     }
 
     /// Set the transport-retryable classification. Chainable so the api→runtime

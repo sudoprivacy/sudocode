@@ -589,6 +589,7 @@ impl MessageStream {
                         // Compaction owns its replay decision and already records
                         // partial usage in its parent budget before retrying.
                         ApiError::PartialStream {
+                            retry_after: self.scope.continuation_retry_after(&error),
                             source: Box::new(error),
                             request_id: self.last_request_id.clone(),
                         }

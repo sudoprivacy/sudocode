@@ -374,6 +374,14 @@ fn brand_animation_and_parallel_summary_share_one_status_row() {
         "typing beside animation",
     );
     session.send("\x15").unwrap();
+    // The editor ignores a key that it read at one terminal size when a frame
+    // of another size is on screen. Wait for the key before the resize.
+    common::expect_screen(
+        &session,
+        |view| common::input_line_of(view).is_empty(),
+        common::DEFAULT_TIMEOUT,
+        "draft clears before the resize",
+    );
     session.resize(60, 44).unwrap();
     common::expect_screen(
         &session,

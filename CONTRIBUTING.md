@@ -2204,6 +2204,11 @@ Keep it that way when you add to the REPL:
 - **A background thread that waits between jobs blocks on the stop flag.** Use
   `HookAbortSignal::wait_timeout`, which quitting wakes. Do not sleep in short
   steps to check a flag.
+- **Two threads that report on the same work do not arrive in order.** The
+  loop runs as soon as either wakes it, so it can see a turn's result line
+  before that turn's idle state. A message that must be matched to the engine
+  state carries `ActivityState::lifecycle`'s work count, as the result line
+  does; do not compare it with whatever state the loop reads on that pass.
 
 `pty_idle_prompt` enforces both halves. On Linux and macOS an idle session,
 before and after a turn, must make fewer than 25 context switches a second over

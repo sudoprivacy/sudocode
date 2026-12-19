@@ -593,101 +593,97 @@ pub enum QuestionOwner {
 }
 
 impl UiCommandSender {
+    fn send(&self, command: UiCommand) {
+        let _ = self.tx.send(command);
+    }
+
     pub fn agent_directory(&self, result: Result<serde_json::Value, String>) {
-        let _ = self.tx.send(UiCommand::AgentDirectory(result));
+        self.send(UiCommand::AgentDirectory(result));
     }
 
     pub fn attention(&self, state: Arc<engine_events::AttentionState>) {
-        let _ = self.tx.send(UiCommand::Attention(state));
+        self.send(UiCommand::Attention(state));
     }
     pub fn open_tasks(&self) {
-        let _ = self.tx.send(UiCommand::OpenTasks);
+        self.send(UiCommand::OpenTasks);
     }
 
     pub fn background_task(&self, event: engine_events::BackgroundTaskEvent) {
-        let _ = self.tx.send(UiCommand::BackgroundTask(event));
+        self.send(UiCommand::BackgroundTask(event));
     }
     pub fn background_task_error(&self, message: String) {
-        let _ = self.tx.send(UiCommand::BackgroundTaskError(message));
+        self.send(UiCommand::BackgroundTaskError(message));
     }
     pub fn tool_queued(&self, id: &str, name: &str, input: &str) {
-        let _ = self.tx.send(UiCommand::ToolQueued {
+        self.send(UiCommand::ToolQueued {
             id: id.to_string(),
             name: name.to_string(),
             input: input.to_string(),
         });
     }
     pub fn show_question(&self, question: QuestionPromptView) {
-        let _ = self
-            .tx
-            .send(UiCommand::ShowQuestion(question, QuestionOwner::Repl));
+        self.send(UiCommand::ShowQuestion(question, QuestionOwner::Repl));
     }
 
     /// Show a question the running turn asks.
     pub fn show_turn_question(&self, question: QuestionPromptView) {
-        let _ = self
-            .tx
-            .send(UiCommand::ShowQuestion(question, QuestionOwner::Turn));
+        self.send(UiCommand::ShowQuestion(question, QuestionOwner::Turn));
     }
 
     pub fn clear_question(&self) {
-        let _ = self.tx.send(UiCommand::ClearQuestion(None));
+        self.send(UiCommand::ClearQuestion(None));
     }
 
     /// Clear the turn's question, leaving a REPL picker on screen.
     pub fn clear_turn_question(&self) {
-        let _ = self
-            .tx
-            .send(UiCommand::ClearQuestion(Some(QuestionOwner::Turn)));
+        self.send(UiCommand::ClearQuestion(Some(QuestionOwner::Turn)));
     }
 
     pub(crate) fn show_interaction(&self, focus: InteractionFocus, question: QuestionPromptView) {
-        let _ = self.tx.send(UiCommand::ShowInteraction(focus, question));
+        self.send(UiCommand::ShowInteraction(focus, question));
     }
 
     pub(crate) fn close_interaction(&self) {
-        let _ = self.tx.send(UiCommand::CloseInteraction);
+        self.send(UiCommand::CloseInteraction);
     }
 
     pub(crate) fn set_reviews(&self, snapshot: Option<&engine_events::InteractionSnapshot>) {
-        let _ = self
-            .tx
-            .send(UiCommand::SetReviews(AttentionSlot::select(snapshot)));
+        self.send(UiCommand::SetReviews(AttentionSlot::select(snapshot)));
     }
 
     pub(crate) fn set_turn_result(&self, text: &crate::render::StyledLine, turn: u32) {
-        let _ = self.tx.send(UiCommand::SetTurnResult {
+        self.send(UiCommand::SetTurnResult {
             text: Arc::new(text.structured()),
             turn,
         });
     }
 
     pub(crate) fn set_tip(&self, tip: engine_core::Tip) {
-        let _ = self.tx.send(UiCommand::SetTip(tip));
+        self.send(UiCommand::SetTip(tip));
     }
 
     pub(crate) fn begin_turn(&self) {
-        let _ = self.tx.send(UiCommand::BeginTurn);
+        self.send(UiCommand::BeginTurn);
     }
 
     pub(crate) fn set_cache_tip(&self, tip: CacheTip) {
-        let _ = self.tx.send(UiCommand::SetCacheTip(tip));
+        self.send(UiCommand::SetCacheTip(tip));
     }
 
     pub(crate) fn set_status_tip(&self, source: StatusSource, tip: Option<engine_core::Tip>) {
-        let _ = self.tx.send(UiCommand::SetStatusTip(source, tip));
+        self.send(UiCommand::SetStatusTip(source, tip));
     }
 
     pub(crate) fn set_workspace_position(&self, label: Option<String>) {
-        let _ = self.tx.send(UiCommand::SetWorkspacePosition(label));
+        self.send(UiCommand::SetWorkspacePosition(label));
     }
 
     pub fn update_todos(&self, todos: Vec<runtime::Todo>) {
-        let _ = self.tx.send(UiCommand::UpdateTodos(todos));
+        self.send(UiCommand::UpdateTodos(todos));
     }
 
     pub fn tool_started(&self, id: &str, name: &str, input: &str) {
-        let _ = self.tx.send(UiCommand::ToolStarted {
+        self.send(UiCommand::ToolStarted {
             id: id.to_string(),
             name: name.to_string(),
             input: input.to_string(),
@@ -695,7 +691,7 @@ impl UiCommandSender {
     }
 
     pub fn tool_finished(&self, id: &str) {
-        let _ = self.tx.send(UiCommand::ToolFinished { id: id.to_string() });
+        self.send(UiCommand::ToolFinished { id: id.to_string() });
     }
 
     pub fn pending_input(
@@ -704,7 +700,7 @@ impl UiCommandSender {
         delivery: engine_events::InputDelivery,
     ) {
         let display = queued_message::preview(input.display, input.source);
-        let _ = self.tx.send(UiCommand::InputUpsert {
+        self.send(UiCommand::InputUpsert {
             id: input.id,
             display,
             is_human: input.source == engine_events::InputSource::Human,
@@ -717,11 +713,11 @@ impl UiCommandSender {
     }
 
     pub fn pending_input_remove(&self, id: u64) {
-        let _ = self.tx.send(UiCommand::InputRemove(id));
+        self.send(UiCommand::InputRemove(id));
     }
 
     pub fn pending_inputs_clear(&self) {
-        let _ = self.tx.send(UiCommand::PendingInputsClear);
+        self.send(UiCommand::PendingInputsClear);
     }
 }
 

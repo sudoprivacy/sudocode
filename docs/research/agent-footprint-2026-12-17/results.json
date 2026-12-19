@@ -470,5 +470,145 @@
     176.39
    ]
   }
+ },
+ "idle_recheck_2026_12_19": {
+  "measured_on": "2026-12-19",
+  "builds": {
+   "0.2.46": "release asset scode-macos-x64.tar.gz",
+   "main": "local `cargo build --release` of f985c22e3, the head of #1715; Rust sources equal main at 2d0763982"
+  },
+  "configuration": "throwaway configuration root with a placeholder endpoint; idle window only, no model call",
+  "sessions": [
+   {
+    "build": "0.2.46",
+    "tool": "scode",
+    "round": 0,
+    "to_prompt_s": 1.21,
+    "idle_rss_mib": 20.4,
+    "idle_rss_max_mib": 20.4,
+    "idle_tree_rss_mib": 20.4,
+    "idle_cpu_ms_per_s": 2.78,
+    "idle_procs": 1,
+    "children": [],
+    "idle_footprint_mib": 10.0
+   },
+   {
+    "build": "0.2.46",
+    "tool": "scode",
+    "round": 1,
+    "to_prompt_s": 1.17,
+    "idle_rss_mib": 20.1,
+    "idle_rss_max_mib": 20.2,
+    "idle_tree_rss_mib": 20.1,
+    "idle_cpu_ms_per_s": 2.78,
+    "idle_procs": 1,
+    "children": [],
+    "idle_footprint_mib": 10.0
+   },
+   {
+    "build": "0.2.46",
+    "tool": "scode",
+    "round": 2,
+    "to_prompt_s": 1.12,
+    "idle_rss_mib": 20.2,
+    "idle_rss_max_mib": 20.2,
+    "idle_tree_rss_mib": 20.2,
+    "idle_cpu_ms_per_s": 3.1,
+    "idle_procs": 1,
+    "children": [],
+    "idle_footprint_mib": 10.0
+   },
+   {
+    "build": "0.2.46",
+    "tool": "scode",
+    "round": 3,
+    "to_prompt_s": 1.4,
+    "idle_rss_mib": 20.2,
+    "idle_rss_max_mib": 20.3,
+    "idle_tree_rss_mib": 20.2,
+    "idle_cpu_ms_per_s": 2.79,
+    "idle_procs": 1,
+    "children": [],
+    "idle_footprint_mib": 10.0
+   },
+   {
+    "build": "0.2.46",
+    "tool": "scode",
+    "round": 4,
+    "to_prompt_s": 1.12,
+    "idle_rss_mib": 13.2,
+    "idle_rss_max_mib": 20.1,
+    "idle_tree_rss_mib": 13.2,
+    "idle_cpu_ms_per_s": 2.79,
+    "idle_procs": 1,
+    "children": [],
+    "idle_footprint_mib": 10.0
+   },
+   {
+    "build": "main",
+    "tool": "scode",
+    "round": 0,
+    "to_prompt_s": 1.4,
+    "idle_rss_mib": 20.3,
+    "idle_rss_max_mib": 20.4,
+    "idle_tree_rss_mib": 20.3,
+    "idle_cpu_ms_per_s": 0.62,
+    "idle_procs": 1,
+    "children": [],
+    "idle_footprint_mib": 10.0
+   },
+   {
+    "build": "main",
+    "tool": "scode",
+    "round": 1,
+    "to_prompt_s": 1.12,
+    "idle_rss_mib": 20.9,
+    "idle_rss_max_mib": 20.9,
+    "idle_tree_rss_mib": 20.9,
+    "idle_cpu_ms_per_s": 0.62,
+    "idle_procs": 1,
+    "children": [],
+    "idle_footprint_mib": 11.0
+   },
+   {
+    "build": "main",
+    "tool": "scode",
+    "round": 2,
+    "to_prompt_s": 1.38,
+    "idle_rss_mib": 14.3,
+    "idle_rss_max_mib": 20.3,
+    "idle_tree_rss_mib": 14.3,
+    "idle_cpu_ms_per_s": 0.62,
+    "idle_procs": 1,
+    "children": [],
+    "idle_footprint_mib": 10.0
+   },
+   {
+    "build": "main",
+    "tool": "scode",
+    "round": 3,
+    "to_prompt_s": 1.12,
+    "idle_rss_mib": 20.0,
+    "idle_rss_max_mib": 20.1,
+    "idle_tree_rss_mib": 20.0,
+    "idle_cpu_ms_per_s": 0.62,
+    "idle_procs": 1,
+    "children": [],
+    "idle_footprint_mib": 9.8
+   },
+   {
+    "build": "main",
+    "tool": "scode",
+    "round": 4,
+    "to_prompt_s": 1.11,
+    "idle_rss_mib": 20.6,
+    "idle_rss_max_mib": 20.6,
+    "idle_tree_rss_mib": 20.6,
+    "idle_cpu_ms_per_s": 0.62,
+    "idle_procs": 1,
+    "children": [],
+    "idle_footprint_mib": 10.0
+   }
+  ]
  }
 }

@@ -562,10 +562,17 @@ fn wait_for_request(host: &mut Host, label: &str) -> Value {
             return request.clone();
         }
         let inputs = host.snapshot();
-        assert!(
-            inputs["running"] != false || !inputs["pending"].as_array().unwrap().is_empty(),
-            "{label} turn ended without publishing a request: {state}; input state: {inputs}"
-        );
+        if inputs["running"] == false && inputs["pending"].as_array().unwrap().is_empty() {
+            // The turn can publish its request and end between the two reads
+            // above. It publishes nothing once it has ended, so read again.
+            let state = snapshot(host);
+            if let Some(request) = state["requests"].as_array().unwrap().first() {
+                return request.clone();
+            }
+            panic!(
+                "{label} turn ended without publishing a request: {state}; input state: {inputs}"
+            );
+        }
         assert!(
             Instant::now() < deadline,
             "{label} was not published: {state}"

@@ -549,6 +549,9 @@ pub enum UiCommand {
     SetTurnResult {
         text: Arc<StyledText>,
         turn: u32,
+        /// The work this line reports on: [`ActivityState::lifecycle`]'s
+        /// count when it was sent.
+        work: u64,
     },
     SetTip(engine_core::Tip),
     SetCacheTip(CacheTip),
@@ -588,6 +591,7 @@ pub enum UiCommand {
 pub struct UiCommandSender {
     tx: SyncSender<UiCommand>,
     wake: Wake,
+    activity: ActivityState,
 }
 
 /// Who opened the question on screen. A question the turn asks always takes
@@ -667,6 +671,7 @@ impl UiCommandSender {
         self.send(UiCommand::SetTurnResult {
             text: Arc::new(text.structured()),
             turn,
+            work: self.activity.lifecycle().1,
         });
     }
 
@@ -2193,6 +2198,8 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         let mut task_clock_tick = Instant::now();
         let mut animation_due = Instant::now();
         let mut background_since: Option<Instant> = None;
+        // The line a session starts with was written before any work.
+        let mut turn_result_work = 0;
         let stderr_arrival = stderr_redir_for_future
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2406,8 +2413,9 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                                 .turn_began();
                         }
-                        Ok(UiCommand::SetTurnResult { text, turn }) => {
+                        Ok(UiCommand::SetTurnResult { text, turn, work }) => {
                             turn_result.set(Some((turn, text)));
+                            turn_result_work = work;
                             // A fire or another process may have changed the jobs.
                             tasks_for_future
                                 .lock()
@@ -2535,7 +2543,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             // own at 400ms. Neither records model/task progress.
             // Identical idle State::set calls starve keyboard delivery in iocraft.
             let idx = frame.get();
-            let state = spinner_for_future.engine_state();
+            let (state, work) = spinner_for_future.lifecycle();
             let now = Instant::now();
             // A turn that has just started shows its first frame at once.
             let is_animation_due = state == EngineState::Running && now >= animation_due;
@@ -2560,7 +2568,10 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             if is_animation_due || is_preview_changed {
                 frame.set(idx.wrapping_add(1));
             }
-            if state != EngineState::Idle && turn_result.read().is_some() {
+            // A result line stays until later work starts. The state cannot
+            // say when that is: the line and its own turn's idle state come
+            // from two threads, and the line can be first.
+            if work != turn_result_work && turn_result.read().is_some() {
                 turn_result.set(None);
             }
             if foreground_state.get() != state {
@@ -3313,7 +3324,11 @@ pub fn spawn_repl_ui(
 
     ReplHandle {
         output: OutputSender { tx: output_tx },
-        ui: UiCommandSender { tx: ui_tx, wake },
+        ui: UiCommandSender {
+            tx: ui_tx,
+            wake,
+            activity: spinner.clone(),
+        },
         input_rx,
         spinner,
         ui_thread: Some(join_handle),

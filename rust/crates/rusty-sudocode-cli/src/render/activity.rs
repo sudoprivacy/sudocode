@@ -40,11 +40,18 @@ struct CompactionActivity {
     start: Instant,
 }
 
+/// The engine's lifecycle, in the order the event bridge saw it.
+struct Lifecycle {
+    state: EngineState,
+    /// How many times the engine has left idle.
+    work: u64,
+}
+
 /// Shared renderer projection fed by the session's ordered engine event bridge.
 #[derive(Clone)]
 pub(crate) struct ActivityState {
     pub(crate) progress: Arc<SpinnerProgress>,
-    lifecycle: Arc<Mutex<EngineState>>,
+    lifecycle: Arc<Mutex<Lifecycle>>,
     phase: Arc<Mutex<ActivityPhase>>,
     metadata: Arc<Mutex<TurnMetadata>>,
     compaction: Arc<Mutex<Option<CompactionActivity>>>,
@@ -56,7 +63,10 @@ impl ActivityState {
     pub(crate) fn new(wake: Wake) -> Self {
         Self {
             progress: Arc::new(SpinnerProgress::new()),
-            lifecycle: Arc::new(Mutex::new(EngineState::Idle)),
+            lifecycle: Arc::new(Mutex::new(Lifecycle {
+                state: EngineState::Idle,
+                work: 0,
+            })),
             phase: Arc::new(Mutex::new(ActivityPhase::Working)),
             metadata: Arc::new(Mutex::new(TurnMetadata {
                 start: Instant::now(),
@@ -80,9 +90,16 @@ impl ActivityState {
         };
     }
 
+    /// The state, and how many times the engine has left idle.
+    ///
+    /// The event bridge writes the state and the UI loop reads it, while
+    /// other threads send the loop messages about the same work. Either can
+    /// reach the loop first. The count never goes back, so a message that
+    /// carries it names its work whichever arrives first.
     #[inline]
-    pub(crate) fn engine_state(&self) -> EngineState {
-        *self.lifecycle.lock().unwrap()
+    pub(crate) fn lifecycle(&self) -> (EngineState, u64) {
+        let lifecycle = self.lifecycle.lock().unwrap();
+        (lifecycle.state, lifecycle.work)
     }
 
     /// Called only by the event bridge, including while the renderer is idle.
@@ -92,8 +109,11 @@ impl ActivityState {
             *self.compaction.lock().unwrap() = None;
         }
         let mut lifecycle = self.lifecycle.lock().unwrap();
-        if *lifecycle != state {
-            *lifecycle = state;
+        if lifecycle.state != state {
+            if lifecycle.state == EngineState::Idle {
+                lifecycle.work += 1;
+            }
+            lifecycle.state = state;
             self.progress.record_activity();
             drop(lifecycle);
             self.wake.notify();

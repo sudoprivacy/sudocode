@@ -19,6 +19,7 @@ enum ResponseKind {
     Interrupted,
     HistoryMigration,
     Complete,
+    BufferedComplete,
     StopReasonOnly,
     DelayedTerminal,
     StopReasonKeepAlive,
@@ -32,6 +33,7 @@ enum ResponseKind {
     MissingModelCodeUnavailable,
     MissingModelCodeOnlyUnavailable,
     OverloadedThenComplete,
+    RateLimitedWithoutRetry,
     RefusedStream,
     RefusedJson,
     RefusedAfterText,
@@ -193,10 +195,27 @@ impl StreamProvider {
                 }
                 let index = count.fetch_add(1, Ordering::SeqCst);
                 let request: Value = serde_json::from_slice(&body).unwrap();
-                if !matches!(kind, ResponseKind::GeminiCapture) {
+                if !matches!(
+                    kind,
+                    ResponseKind::GeminiCapture | ResponseKind::BufferedComplete
+                ) {
                     assert_eq!(request["stream"], true);
                 }
                 captured.lock().unwrap().push(request.clone());
+                if matches!(kind, ResponseKind::BufferedComplete) {
+                    let body = json!({
+                        "type": "message", "id": "buffered-message", "role": "assistant",
+                        "model": "sonnet", "content": [{"type": "text", "text": "Buffered response verified."}],
+                        "stop_reason": "end_turn", "stop_sequence": null,
+                        "usage": {"input_tokens": 12, "output_tokens": 4}
+                    }).to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes());
+                    continue;
+                }
                 if liveness_response(&mut socket, kind, index, &stop, wire_disconnect.as_deref()) {
                     continue;
                 }
@@ -277,10 +296,19 @@ fn error_response(kind: ResponseKind, index: usize) -> Option<String> {
             "503 Service Unavailable",
             json!({"type":"overloaded_error","message":"Please retry after a brief wait"}),
         ),
+        ResponseKind::RateLimitedWithoutRetry if index == 0 => (
+            "429 Too Many Requests",
+            json!({"type":"rate_limit_error","message":"Capacity unavailable for this request"}),
+        ),
         _ => return None,
     };
+    let retry_headers = if matches!(kind, ResponseKind::RateLimitedWithoutRetry) {
+        "X-Should-Retry: false\r\nRetry-After: 1\r\n"
+    } else {
+        ""
+    };
     let body = json!({"error":error}).to_string();
-    Some(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nRequest-Id: req_provider_error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()))
+    Some(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nRequest-Id: req_provider_error\r\n{retry_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()))
 }
 
 fn response_body(terminal: bool, empty: bool) -> String {
@@ -1353,6 +1381,36 @@ fn assert_refusal_trace(log_path: &std::path::Path) {
 }
 
 #[test]
+fn disabling_streaming_requests_a_complete_message_in_the_cli() {
+    let env = TestEnv::new("buffered-message-mode");
+    if env.is_live() {
+        return;
+    }
+    let kind = ResponseKind::BufferedComplete;
+    let provider = StreamProvider::new(kind);
+    configure_peer(&env, &provider, kind);
+    let path = env.config_home().join("sudocode.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    config["streaming"] = json!(false);
+    std::fs::write(path, config.to_string()).unwrap();
+
+    let mut cli = env.spawn_with_env(&["--print", "Report the response"], &[]);
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+    common::expect_screen(
+        &cli,
+        |screen| common::screen_contains(screen, "Buffered response verified."),
+        env.timeout(),
+        "completed buffered response",
+    );
+    let bodies = provider.bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 1);
+    // Messages defaults to a complete response when the stream field is omitted.
+    if let Some(stream) = bodies[0].get("stream") {
+        assert_eq!(stream, &Value::Bool(false));
+    }
+}
+
+#[test]
 fn terminal_response_survives_a_broken_http_body() {
     check_response(ResponseKind::Complete);
 }
@@ -1465,6 +1523,35 @@ fn code_only_missing_model_503_fails_once_with_the_provider_reason() {
 #[test]
 fn ordinary_503_retries_visibly_and_completes() {
     check_response(ResponseKind::OverloadedThenComplete);
+}
+
+#[test]
+fn anthropic_no_retry_header_reports_rate_limit_without_resending() {
+    let env = TestEnv::new("provider-no-retry");
+    if env.is_live() {
+        return;
+    }
+    let kind = ResponseKind::RateLimitedWithoutRetry;
+    let provider = StreamProvider::new(kind);
+    configure_peer(&env, &provider, kind);
+    let mut cli = env.spawn(&[
+        "--print",
+        "--permission-mode",
+        "read-only",
+        "Report the stream result",
+    ]);
+    assert_ne!(
+        cli.expect_eof().unwrap(),
+        0,
+        "a rate-limited request must fail"
+    );
+    assert_eq!(provider.requests.load(Ordering::SeqCst), 1);
+    common::expect_screen(
+        &cli,
+        |screen| common::screen_contains(screen, "Capacity unavailable for this request"),
+        env.timeout(),
+        "rate-limit response reaches the CLI",
+    );
 }
 
 fn liveness_response(

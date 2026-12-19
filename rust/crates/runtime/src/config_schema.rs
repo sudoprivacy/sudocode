@@ -439,6 +439,11 @@ pub const SUDOCODE_SCHEMA: &[FieldSchema] = &[
     ),
     FieldSchema::leaf("models", FieldType::Object, "Model alias definitions"),
     FieldSchema::leaf(
+        "streaming",
+        FieldType::Bool,
+        "Show response output as it arrives. Defaults to true",
+    ),
+    FieldSchema::leaf(
         "cache_ttl_1h",
         FieldType::Bool,
         "Pin Anthropic prompt caches to 1h (true) or 5m (false), for any auth mode. Unset is automatic: each session starts from the auth mode's default (1h on a subscription, 5m on an API key) and moves to the cheaper TTL once its own cache history shows one. Switching to 1h mid-conversation rewrites the cached prefix once at the 1h write price, so scode applies it at the next cold point (idle past the TTL, compaction, resume); switching to 5m keeps the cache",
@@ -689,7 +694,13 @@ mod tests {
 
     #[test]
     fn sudocode_schema_covers_known_keys() {
-        let expected = ["auth_modes", "models", "web_search", "cache_ttl_1h"];
+        let expected = [
+            "auth_modes",
+            "models",
+            "web_search",
+            "cache_ttl_1h",
+            "streaming",
+        ];
         let keys: Vec<&str> = SUDOCODE_SCHEMA.iter().map(|f| f.key).collect();
         for key in &expected {
             assert!(keys.contains(key), "SUDOCODE_SCHEMA missing key: {key}");

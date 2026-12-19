@@ -17,6 +17,9 @@ your first contribution.
 
 ## Table of Contents
 
+- [First contribution](#first-contribution)
+- [Offline acceptance for pull requests](#offline-acceptance-for-pull-requests)
+- [Daily fork approval review](#daily-fork-approval-review)
 - [Code of Conduct](#code-of-conduct)
 - [Design principles you must respect](#design-principles-you-must-respect)
 - [Test policy](#test-policy)
@@ -35,6 +38,34 @@ your first contribution.
 - [Pull request guidelines](#pull-request-guidelines)
 - [Reporting bugs & requesting features](#reporting-bugs--requesting-features)
 - [License](#license)
+
+## First contribution
+
+You can build, run the offline PTY tests and open a fork PR on your own
+machine. No device enrollment, signing key, maintainer account or model
+credentials are required. The first build needs network access for public
+dependencies.
+
+1. Install the [build prerequisites](#prerequisites), fork the repository,
+   clone your fork and create a branch from current upstream `main`.
+2. From the repository root, try a small real CLI test.
+
+   ```sh
+   # Optional on a cold cache with Python 3.11+ and Git
+   python3 -B .github/scripts/seed_vfs.py
+   cd rust
+   cargo test --locked -p rusty-sudocode-cli --test pty_startup
+   ```
+
+   The optional helper downloads only the `nexus-vfs` commit in
+   [Cargo.lock](rust/Cargo.lock). Run it before the first Cargo command.
+   It leaves existing caches in place and respects `CARGO_HOME`. Skipping it
+   uses Cargo's regular fetch, which can download a large build history.
+3. Run the [checks for your change](#required-checks). Include the commands
+   and results in your [pull request](#pull-request-guidelines). Mark the PR
+   ready for review to start [hosted acceptance](#offline-acceptance-for-pull-requests).
+   If GitHub shows **Approval required**, a maintainer must review the run.
+   You can leave the PR open without pushing another commit or registering a device.
 
 ## Code of Conduct
 
@@ -112,7 +143,7 @@ sudocode is deliberately opinionated about what to test and how.
 
 | Layer | Status | When to write |
 |---|---|---|
-| **PTY (`pty-expect`)** | **Required acceptance gate** (local + complementary CI); the only layer counting toward the 90% e2e coverage metric | Every user-facing feature |
+| **PTY (`pty-expect`)** | **Required acceptance gate** (hosted CI or signed local + complementary CI); the only layer counting toward the 90% e2e coverage metric | Every user-facing feature |
 | Integration (mock harness) | Optional — debug accelerator, not a CI gate | When a PTY failure's blast radius is wide enough that shrinking bisection distance is worth the file |
 | **Unit** | **Forbidden by rule** | Don't. PRs adding unit tests will be asked to remove them. |
 
@@ -132,13 +163,14 @@ to change the rule before the unit test lands.
 
 ### Running tests
 
-Acceptance for new or changed behavior starts with the most realistic end-to-end
-run available. Prefer live PTY tests with a real API key for scode, and a real
-daemon or local Docker deployment for infrastructure. Exercise connected user
-steps with fresh data and assert the resulting content, not only success text.
-Commit the live tests after actually running them, or add the end-to-end tests
-to CI. Record the command, result and any remaining coverage limits in the PR;
-mock passes or skipped live tests alone do not complete acceptance.
+Exercise the real CLI in a PTY using the default deterministic model transport.
+Use a real daemon or local Docker deployment for infrastructure. Exercise
+connected user steps with fresh data and assert the resulting content. Record
+the command, result and any remaining coverage limits in the PR. Changes that
+need evidence of provider compatibility follow the separate
+[on-demand model policy](#company-model-routing-in-ci). Ask a maintainer to
+coordinate that run if you lack access. An offline pass cannot establish live
+provider compatibility.
 
 CLI configuration checks such as `--model` precedence use a deterministic
 transport and verify the launched CLI's actual request bodies on all three
@@ -177,6 +209,20 @@ same source and platform policy. GitHub may require maintainer approval to start
 Actions for a first-time fork contributor. The required status links to the publisher,
 and its description identifies the hosted source run. The merge queue verifies its
 exact source and checks before carrying that result.
+
+### Daily fork approval review
+
+Maintainers should check the [pending fork PRs](https://github.com/sudoprivacy/sudocode/pulls?q=is%3Apr+is%3Aopen+label%3A%22ci%3A+awaiting+approval%22)
+during daily triage. [Fork approval triage](.github/workflows/fork-approval-triage.yml)
+refreshes the label daily and on manual dispatch. Its summary links to the
+waiting runs. For an up-to-date read-only preview, run
+`python3 .github/scripts/triage_fork_approvals.py` with an authenticated GitHub CLI.
+
+Check the current head, **Files changed**, and all code the workflows would
+execute, including scripts and dependency changes. If safe, use GitHub's
+[Approve and run workflows](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/approve-runs-from-forks)
+on the PR and confirm the checks start. This is separate from code review and
+merge approval. The triage workflow never approves runs or executes fork code.
 
 ### Optional signed local acceptance and complementary CI
 
@@ -1915,8 +1961,17 @@ All `cargo` commands in this guide assume your working directory is
   `edition = "2021"`.
 - A POSIX-like shell for the helper scripts under `scripts/` and
   `rust/scripts/`.
-- (Optional) `python3` if you plan to run
-  `.github/scripts/check_doc_source_of_truth.py` locally.
+- Git and a native compiler/linker. Use Xcode Command Line Tools on macOS,
+  the MSVC C++ build tools on Windows, or a C/C++ build toolchain on Linux.
+- For all-feature checks and cohost builds, use the compiler selected by
+  [CI](.github/scripts/setup_protoc.py). Download the matching
+  [protoc 3.20.2 archive](https://github.com/protocolbuffers/protobuf/releases/tag/v3.20.2)
+  and set `PROTOC` to the absolute path of its extracted `bin/protoc` (or
+  `protoc.exe`). Apple Silicon needs `protoc-3.20.2-osx-aarch_64.zip` because
+  the Raft build helper has no bundled compiler for that host. Check
+  `"$PROTOC" --version` for `libprotoc 3.20.2`.
+- Python 3.11+ for the optional shallow dependency helper. On Windows use
+  `py -3` in place of `python3`.
 
 Credentials are only needed when invoking a live model; the build,
 tests, and lints run without them.
@@ -2539,9 +2594,6 @@ Before opening a PR:
 
 When opening the PR:
 
-- Use the provided
-  [pull request template](./.github/pull_request_template.md) — fill
-  in each section.
 - **Title:** short, imperative, optionally prefixed with the affected
   area (`runtime:`, `cli:`, `docs:`).
 - **Summary:** explain *why* the change is needed, not just *what*
@@ -2560,8 +2612,8 @@ Reviewers may push small fixups directly to your branch (formatting,
 typos) unless the PR description opts out. Larger changes go through
 review comments.
 
-Once approved, land it with **`gh pr merge <n> --merge`** (not squash,
-not `--admin`). That adds the PR to the merge queue: GitHub merges it onto
+Once approved, a maintainer can run **`gh pr merge <n> --merge --auto`**.
+That adds the PR to the merge queue once eligible. GitHub merges it onto
 the latest `main` (plus any PRs queued ahead), runs the required checks on
 that result, and merges it into `main` as a merge commit only when they
 pass. A PR does not need to be up to date with `main` to enter the queue,
@@ -2588,13 +2640,11 @@ CI checks must pass before merging, including for admins.
 
 ## Reporting bugs & requesting features
 
-- **Bugs:** use the
-  [bug report template](./.github/ISSUE_TEMPLATE/bug_report.md).
+- **Bugs:** [open an issue](https://github.com/sudoprivacy/sudocode/issues/new).
   Include `scode --version`, the exact command run, the auth mode,
-  and the full error output. If the bug touches a design principle
+  and the relevant error output with secrets removed. If the bug touches a design principle
   (see above), call that out explicitly — it helps triage.
-- **Features:** use the
-  [feature request template](./.github/ISSUE_TEMPLATE/feature_request.md).
+- **Features:** [open an issue](https://github.com/sudoprivacy/sudocode/issues/new).
   Describe the user-visible behavior and the motivating use case
   before jumping to implementation ideas. If your feature request
   contradicts a Design principle (e.g. proposes a `--tui` flag,
@@ -2643,7 +2693,7 @@ POST form is enough.
 ## License
 
 By contributing, your contributions are licensed under the
-[MIT License](./LICENSE.md) that covers this project.
+[MIT License](./LICENSE) that covers this project.
 
 **No CLA. No copyright assignment.** You keep your copyright; we
 receive a permissive license. That is the whole arrangement — no

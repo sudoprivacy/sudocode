@@ -284,12 +284,16 @@ documents transport and hosting.
 
 ## Build and contribute
 
-Use stable Rust and the build prerequisites in
-[CONTRIBUTING.md](CONTRIBUTING.md#prerequisites):
+Install [rustup and the native build tools](CONTRIBUTING.md#prerequisites).
+The repository pins the Rust version. See [First contribution](CONTRIBUTING.md#first-contribution)
+for a short offline CLI test and fork instructions.
 
 ```sh
 git clone https://github.com/sudoprivacy/sudocode.git
-cd sudocode/rust
+cd sudocode
+# Optional on a cold cache with Python 3.11+ to skip nexus-vfs history
+python3 -B .github/scripts/seed_vfs.py
+cd rust
 cargo build --locked --release -p rusty-sudocode-cli --bin scode
 ./target/release/scode --help
 ```
@@ -306,9 +310,9 @@ are needed for live model calls; compiling the CLI does not require them.
 | Find planned work and acceptance evidence | [Roadmap](sudo-code-roadmap.html) |
 
 User-facing changes use real PTY workflows; rendering changes also have browser
-interaction and scoped performance checks. The managed acceptance hook selects
-applicable local checks, CI covers complementary hosts, and `main` lands through
-the merge queue. See the [test policy](CONTRIBUTING.md#test-policy) for details.
+interaction and scoped performance checks. GitHub-hosted CI runs offline checks
+for contributors on any machine. Signed local acceptance is optional. Changes
+land through the merge queue. See the [test policy](CONTRIBUTING.md#test-policy).
 
 Issues and discussion are welcome in any language. Canonical project
 documentation is in English.

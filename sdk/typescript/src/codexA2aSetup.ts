@@ -125,17 +125,18 @@ async function bridgeInUse(configFile: string, stateDirectory: string, serverRun
   }
   const again: SetupStep = { why: 'Run again once the old bridge has stopped', argv: callerArgv };
   if (!serverRunning) {
-    // Windows has no signal to end the owner with; its scheduled task is what started it.
-    const task = process.platform === 'win32' ? windowsOwnerTaskName(configFile) : undefined;
+    // Windows has no signal the owner could end itself on, and ending its scheduled task can leave it running:
+    // that ends the console host it was started under. So the command names the owner, with what it started.
+    const windows = process.platform === 'win32';
     // Rows the bridge still holds are its last reading of a server that is gone.
     return new SetupStop('refused', 'The old bridge is still running without Codex\'s background server', [
       'The old bridge is still running, but Codex\'s background server is not. Without that server no conversation is loaded, and the bridge cannot confirm this by itself, so it keeps waiting.',
-      task !== undefined ? 'Close every Codex session that is still open. Then stop the bridge with the first command under "next": Windows ends it together with the scode processes it started.'
-        : owner.ownerPid === null ? 'Close every Codex session that is still open, then end the bridge process.'
+      owner.ownerPid === null ? 'Close every Codex session that is still open, then end the bridge process.'
+        : windows ? 'Close every Codex session that is still open. Then stop the bridge with the first command under "next": Windows ends it together with the processes it started. If it reports that one of them could not be ended, that one had already ended by itself.'
           : 'Close every Codex session that is still open. Then stop the bridge with the first command under "next"; it ends cleanly.',
       resume],
-    [...(task !== undefined ? [{ why: `Stop the old bridge (scheduled task ${task})`, argv: [systemExecutable('schtasks.exe'), '/End', '/TN', task] }]
-      : owner.ownerPid === null ? [] : [{ why: `Stop the old bridge (process ${owner.ownerPid})`, argv: ['kill', '-TERM', String(owner.ownerPid)] }]), again]);
+    [...(owner.ownerPid === null ? [] : [{ why: `Stop the old bridge (process ${owner.ownerPid})`,
+      argv: windows ? [systemExecutable('taskkill.exe'), '/PID', String(owner.ownerPid), '/T', '/F'] : ['kill', '-TERM', String(owner.ownerPid)] }]), again]);
   }
   if (!owner.agents.length) {
     return new SetupStop('refused', 'A Codex session is still open on the old bridge', [

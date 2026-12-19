@@ -119,9 +119,10 @@ async function main(): Promise<void> {
   const taskOf = (result: Result): string => /scheduled task (SudocodeCodexOwner_[0-9a-f]{24}), read back from Windows/.exec(result.verified.join(' '))![1];
   const assertTask = (name: string, target: Home, entry: string): void => {
     const xml = schtasks('/Query', '/TN', name, '/XML');
-    const quoted = [entry, '--config', target.config, '--codex-owner'].map(word => `"${word}"`).join(' ');
+    // The owner is started through the console host's headless mode, so no terminal window opens for it.
+    const quoted = '--headless ' + [process.execPath, entry, '--config', target.config, '--codex-owner'].map(word => `"${word}"`).join(' ');
     const action = /<Exec>[\s\S]*<\/Exec>/.exec(xml)?.[0].replace(/\s*\r?\n\s*/g, '') ?? xml;
-    assert(action.includes(`<Command>${process.execPath}</Command>`) && (action.includes(`<Arguments>${quoted}</Arguments>`)
+    assert(action.includes(`<Command>${system('conhost.exe')}</Command>`) && (action.includes(`<Arguments>${quoted}</Arguments>`)
       || action.includes(`<Arguments>${quoted.replace(/"/g, '&quot;')}</Arguments>`)), action);
     // Windows leaves the default run level out of what it prints: least privilege.
     assert(xml.includes('<LogonType>InteractiveToken</LogonType>') && !xml.includes('HighestAvailable'), 'the signed-in user, without elevation');
@@ -134,9 +135,11 @@ async function main(): Promise<void> {
       let xml: string;
       try { xml = schtasks('/Query', '/TN', name, '/XML'); } catch { continue; }
       if (!xml.toLowerCase().includes(path.basename(base).toLowerCase())) continue;
-      try { schtasks('/End', '/TN', name); } catch { /* Not running. */ }
       try { schtasks('/Delete', '/TN', name, '/F'); } catch { /* Gone meanwhile. */ }
     }
+    // An owner outlives its task. The ones a case left running are named by the folder their config is in.
+    powershell(`Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -like '*${path.basename(base)}*--codex-owner*' } | `
+      + `ForEach-Object { & "$env:SystemRoot\\System32\\taskkill.exe" /PID $_.ProcessId /T /F | Out-Null }`);
   };
   // Also when an assertion in a stand-in's handler ends the process without reaching `finally`.
   process.on('exit', sweep);
@@ -152,14 +155,22 @@ async function main(): Promise<void> {
       await new Promise(resolve => setTimeout(resolve, 100));
     }
   };
+  const powershell = (script: string): string => execFileSync(system('WindowsPowerShell/v1.0/powershell.exe'), ['-NoLogo', '-NoProfile', '-NonInteractive',
+    '-EncodedCommand', Buffer.from('$ProgressPreference=\'SilentlyContinue\';' + script, 'utf16le').toString('base64')],
+  { encoding: 'utf8', windowsHide: true, timeout: 60000 }).trim();
   /** Windows: a process and everything it started, as the system reports them now. */
-  const family = (pid: number): number[] => {
-    const script = '$ProgressPreference=\'SilentlyContinue\';$all=Get-CimInstance Win32_Process|Select-Object ProcessId,ParentProcessId;'
-      + 'function kids($p){$all|Where-Object{$_.ParentProcessId -eq $p}|ForEach-Object{$_.ProcessId;kids $_.ProcessId}};'
-      + `(@(${pid})+@(kids ${pid})) -join ','`;
-    return execFileSync(system('WindowsPowerShell/v1.0/powershell.exe'), ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand',
-      Buffer.from(script, 'utf16le').toString('base64')], { encoding: 'utf8', windowsHide: true, timeout: 60000 }).trim().split(',').map(Number);
-  };
+  const family = (pid: number): number[] => powershell('$all=Get-CimInstance Win32_Process|Select-Object ProcessId,ParentProcessId;'
+    + 'function kids($p){$all|Where-Object{$_.ParentProcessId -eq $p}|ForEach-Object{$_.ProcessId;kids $_.ProcessId}};'
+    + `(@(${pid})+@(kids ${pid})) -join ','`).split(',').map(Number);
+  /** Windows: the console host a process was started under, when that host runs without a window; 0 otherwise. */
+  const headlessHost = (pid: number): number => Number(powershell(`$p=Get-CimInstance Win32_Process -Filter "ProcessId=${pid}";`
+    + '$h=Get-CimInstance Win32_Process -Filter "ProcessId=$($p.ParentProcessId)";'
+    + 'if($h.Name -eq \'conhost.exe\' -and $h.CommandLine -like \'*--headless*\'){$h.ProcessId}else{0}'));
+  /** Windows: end an owner the way the command under "next" does. Its exit code is not the result: it also reports
+   * a failure for each process that ended by itself while the others were being ended. Each caller checks what is left. */
+  const stopOwner = (pid: number): void => { spawnSync(system('taskkill.exe'), ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 60000 }); };
+  const observedOwner = (target: Home): number => (JSON.parse(execFileSync(process.execPath, [server, '--observe-codex-owner', '--config', target.config],
+    { encoding: 'utf8', timeout: 15000 })) as { ownerPid: number }).ownerPid;
   const setup = async (target: Home, extra: string[] = [], options: { entry?: string; env?: Record<string, string>; port?: boolean; codex?: boolean } = {}): Promise<Result> => {
     const argv = [options.entry ?? server, '--setup-codex', '--config-root', target.configRoot,
       ...(options.codex === false ? [] : ['--codex-argv', JSON.stringify(codexArgv)]),
@@ -591,11 +602,12 @@ async function main(): Promise<void> {
     assert.equal(orphaned.frontends[0].error, 'The old bridge is still running without Codex\'s background server');
     assert(!orphaned.instructions.join(' ').includes('Still loaded'), 'what the bridge last read from a server that is gone is not reported as loaded');
     assert.deepEqual(orphaned.next[0], oldBridge ? { why: `Stop the old bridge (process ${oldBridge.pid})`, argv: ['kill', '-TERM', String(oldBridge.pid)] }
-      : { why: `Stop the old bridge (scheduled task ${taskOf(attached)})`, argv: [system('schtasks.exe'), '/End', '/TN', taskOf(attached)] });
+      : { why: `Stop the old bridge (process ${observed.ownerPid})`, argv: [system('taskkill.exe'), '/PID', String(observed.ownerPid), '/T', '/F'] });
     assert.equal(orphaned.next.length, 2);
     assertRegistered(held, server);
     assert(oldBridge ? oldBridge.exitCode === null : alive(observed.ownerPid), 'the command itself stops nothing');
-    assert.equal(spawnSync(orphaned.next[0].argv[0], orphaned.next[0].argv.slice(1)).status, 0);
+    const stopped = spawnSync(orphaned.next[0].argv[0], orphaned.next[0].argv.slice(1), { windowsHide: true, timeout: 60000 });
+    if (oldBridge) assert.equal(stopped.status, 0);
     if (oldBridge) assert.equal(await exited(oldBridge, 'the old bridge'), 143, 'the bridge ends through its own shutdown');
     else {
       await until('the command under "next" did not end the bridge', async () => !alive(observed.ownerPid) && !await listening(held.port));
@@ -614,15 +626,34 @@ async function main(): Promise<void> {
       standIn(ended, (busyCodex.address() as net.AddressInfo).port);
       schtasks('/Run', '/TN', taskOf(working));
       await until('the scheduled task did not start the owner', () => listening(ended.port));
-      const owner = (JSON.parse(execFileSync(process.execPath, [server, '--observe-codex-owner', '--config', ended.config],
-        { encoding: 'utf8', timeout: 15000 })) as { ownerPid: number }).ownerPid;
+      const owner = observedOwner(ended);
+      const host = headlessHost(owner);
+      assert(host > 0, 'the owner runs under a console host without a window');
       let started: number[] = [];
       await until('the owner never started a process of its own', () => (started = family(owner)).length > 1, 60000);
-      schtasks('/End', '/TN', taskOf(working));
-      await until('ending the task left the owner or a process it started: ' + started.join(','), async () => !started.some(alive) && !await listening(ended.port));
+      stopOwner(owner);
+      await until('the command left the owner, its console host or a process it started: ' + [host, ...started].join(','),
+        async () => ![host, ...started].some(alive) && !await listening(ended.port));
       for (const client of busyCodex.clients) client.terminate();
       busyCodex.close();
       standIn(ended, nativePort);
+
+      // An owner nobody uses retires by itself, takes its console host with it, and its task can start it again.
+      const lone = await home('unused-owner');
+      const alone = await setup(lone, ['--issuer', 'https://founder.example:2126']);
+      assert.equal(alone.state, 'installed', JSON.stringify(alone));
+      standIn(lone, ((await codexServer([])).address() as net.AddressInfo).port);
+      schtasks('/Run', '/TN', taskOf(alone));
+      await until('the scheduled task did not start the owner', () => listening(lone.port));
+      // From here the port is left alone: every connection restarts the owner's idle timer.
+      const unused = observedOwner(lone);
+      const unusedHost = headlessHost(unused);
+      assert(unusedHost > 0);
+      await until('an owner without sessions or conversations did not retire by itself', () => !alive(unused) && !alive(unusedHost), 60000);
+      schtasks('/Run', '/TN', taskOf(alone));
+      await until('the task did not start the owner a second time', () => listening(lone.port));
+      stopOwner(observedOwner(lone));
+      await until('the owner did not end', async () => !await listening(lone.port));
 
       // A home outside every code page the console may use: Windows is asked for the task in a way that keeps
       // such a path, and the task it holds starts the owner from there.
@@ -633,8 +664,8 @@ async function main(): Promise<void> {
       standIn(farHome, ((await codexServer([])).address() as net.AddressInfo).port);
       schtasks('/Run', '/TN', taskOf(far));
       await until('the scheduled task did not start the owner from a folder outside the code page', () => listening(farHome.port));
-      schtasks('/End', '/TN', taskOf(far));
-      await until('ending the task left the owner listening', async () => !await listening(farHome.port));
+      stopOwner(observedOwner(farHome));
+      await until('the owner did not end', async () => !await listening(farHome.port));
       // That Windows has no such task is an answer there too, and the command puts it back.
       schtasks('/Delete', '/TN', taskOf(far), '/F');
       const farAgain = await setup(farHome);

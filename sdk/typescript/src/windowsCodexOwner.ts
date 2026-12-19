@@ -24,9 +24,13 @@ export function windowsOwnerTaskName(file: string): string {
 /** What the task runs: the one place its command line is spelled. */
 export interface WindowsOwnerAction { execute: string; arguments: string; directory: string }
 
+/** The owner is a console program. Started as it is, Windows gives it a
+ * terminal window on the user's desktop for as long as it runs, and closing
+ * that window would end the owner of every session. The console host's
+ * headless mode gives it a console without a window. */
 export function windowsOwnerAction(file: string, entry: string): WindowsOwnerAction {
-  windowsArgument(process.execPath);
-  return { execute: process.execPath, arguments: [entry, '--config', file, '--codex-owner'].map(windowsArgument).join(' '),
+  return { execute: systemExecutable('conhost.exe'),
+    arguments: ['--headless', ...[process.execPath, entry, '--config', file, '--codex-owner'].map(windowsArgument)].join(' '),
     directory: path.dirname(file) };
 }
 

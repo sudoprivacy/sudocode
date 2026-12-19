@@ -233,7 +233,10 @@ preparation command before installing the MCP entry, review the generated
 current-user Task Scheduler XML and run its returned `installationArgv` once.
 Preparation writes a plan; it does not register or start the task. Registration
 does not silently overwrite an existing task. The action uses the signed-in user's token
-without a password, elevation or a scheduled trigger. When an MCP entry needs
+without a password, elevation or a scheduled trigger. It starts the owner
+through the console host's headless mode (`conhost.exe --headless`): started
+directly, the owner would get a terminal window on the desktop for as long as
+it runs. When an MCP entry needs
 the shared owner, it requests that action once and authenticates the same
 exclusive loopback endpoint. The existing native-root inventory still decides
 when the owner can retire. A missing task reports the preparation step; it

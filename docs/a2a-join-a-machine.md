@@ -71,8 +71,8 @@ The same command on macOS, Linux and Windows.
   sessions share has to outlive the session that first needs it, and on Windows
   only Task Scheduler can start such a process. The task has no trigger, no
   stored password and no elevation: a Codex session asks for it when it needs
-  the bridge. Running the setup command again puts the task back if it was
-  deleted.
+  the bridge. The bridge runs without a window. Running the setup command again
+  puts the task back if it was deleted.
 - On Windows, run the command from a terminal that was not started as
   administrator. Codex refuses to start its background server from an
   administrator terminal, which includes a remote shell (SSH) into an
@@ -132,8 +132,9 @@ have the command.
   turn ends; about two minutes later the bridge stops by itself. If Codex's own
   background server is gone while the bridge still waits, `next` holds the
   command that ends the bridge. Then run `scode a2a update` again. On Windows
-  that command ends the bridge's scheduled task, and Windows ends the bridge
-  together with the scode processes it started.
+  that command ends the bridge process together with the scode processes it
+  started. Ending the scheduled task in Task Scheduler may leave the bridge
+  running.
 - Setup records which Claude folder (`CLAUDE_CONFIG_DIR`) or Codex home
   (`CODEX_HOME`) it attached, and the `claude` command it registered through,
   so the update works from any shell. For an attachment made by an earlier

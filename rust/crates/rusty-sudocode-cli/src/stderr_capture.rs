@@ -2,25 +2,49 @@
 //!
 //! Renderers drain these bytes through their own output handle and the shared
 //! UTF-8 decoder. External terminal owners suspend capture; drop restores stderr.
+//! A renderer sleeps on [`StderrArrival`] and drains when it resolves, so
+//! capture costs nothing while no library writes.
 
 #[cfg(any(unix, windows))]
-pub(crate) use platform::StderrRedirect;
+pub(crate) use platform::{StderrArrival, StderrRedirect};
 
 /// Unix pipe-based stderr redirect: replaces fd 2 with a pipe so that
 /// any library writing to stderr (e.g. tracing, nix, openssl) does not
-/// corrupt the iocraft canvas.  Captured bytes are drained each tick and
-/// routed through the iocraft stdout handle.
+/// corrupt the iocraft canvas.  Captured bytes are drained when they arrive
+/// and routed through the iocraft stdout handle.
 ///
 /// All syscalls go through `nix`'s safe wrappers — no `unsafe` blocks.
 #[cfg(unix)]
 mod platform {
     use std::io::Read;
     use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+    use std::sync::Arc;
 
     pub struct StderrRedirect {
         read_file: std::fs::File,
         write_fd: OwnedFd,
         original_stderr: OwnedFd,
+        arrival: StderrArrival,
+    }
+
+    /// Resolves while the pipe holds bytes for `drain()`.
+    #[derive(Clone)]
+    pub struct StderrArrival(Arc<Watch>);
+
+    struct Watch {
+        readable: smol::Async<OwnedFd>,
+        /// A pipe with no writer left reads as ready forever. This one keeps
+        /// the watched pipe open for as long as it is watched.
+        _writer: OwnedFd,
+    }
+
+    impl StderrArrival {
+        pub async fn wait(&self) {
+            if self.0.readable.readable().await.is_err() {
+                // Unwatchable: captured bytes show with the next update.
+                std::future::pending::<()>().await;
+            }
+        }
     }
 
     impl StderrRedirect {
@@ -37,13 +61,22 @@ mod platform {
             oflags.insert(nix::fcntl::OFlag::O_NONBLOCK);
             nix::fcntl::fcntl(read_fd.as_raw_fd(), nix::fcntl::FcntlArg::F_SETFL(oflags)).ok()?;
 
+            let arrival = StderrArrival(Arc::new(Watch {
+                readable: smol::Async::new(read_fd.try_clone().ok()?).ok()?,
+                _writer: write_fd.try_clone().ok()?,
+            }));
             let read_file = std::fs::File::from(read_fd);
             nix::unistd::dup2(write_fd.as_raw_fd(), 2).ok()?;
             Some(Self {
                 read_file,
                 write_fd,
                 original_stderr,
+                arrival,
             })
+        }
+
+        pub fn arrival(&self) -> StderrArrival {
+            self.arrival.clone()
         }
 
         /// External programs inherit the real terminal, not the capture pipe.
@@ -88,7 +121,8 @@ mod platform {
 }
 
 /// Win32 stderr cannot be made nonblocking like a Unix pipe. One reader drains
-/// the real pipe into a bounded queue; the UI tick never waits for pipe IO.
+/// the real pipe into a bounded queue and reports each chunk it queues; the UI
+/// never waits for pipe IO.
 /// Pipe creation reuses the PTY dependency. Standard-handle ownership uses std
 /// `OwnedHandle` and the existing Win32 wrapper crate, without pipe-type probes.
 #[cfg(windows)]
@@ -109,6 +143,20 @@ mod platform {
         active: bool,
         captured: Option<Receiver<Vec<u8>>>,
         reader: Option<JoinHandle<()>>,
+        arrival: StderrArrival,
+    }
+
+    /// Resolves once the reader has queued bytes for `drain()`.
+    #[derive(Clone)]
+    pub struct StderrArrival(smol::channel::Receiver<()>);
+
+    impl StderrArrival {
+        pub async fn wait(&self) {
+            if self.0.recv().await.is_err() {
+                // The reader has ended; nothing more will be captured.
+                std::future::pending::<()>().await;
+            }
+        }
     }
 
     impl StderrRedirect {
@@ -120,6 +168,7 @@ mod platform {
             let writer: OwnedHandle = write.as_file().ok()?.into();
             drop(write);
             let (tx, rx) = mpsc::sync_channel(CAPTURE_CHUNKS);
+            let (queued, arrival) = smol::channel::bounded(1);
             let reader = std::thread::Builder::new()
                 .name("repl-stderr".into())
                 .spawn(move || {
@@ -131,6 +180,8 @@ mod platform {
                                 if tx.send(buf[..n].to_vec()).is_err() {
                                     break;
                                 }
+                                // A full slot already holds this wake-up.
+                                let _ = queued.try_send(());
                             }
                             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                             Err(_) => break,
@@ -150,7 +201,12 @@ mod platform {
                 active: true,
                 captured: Some(rx),
                 reader: Some(reader),
+                arrival: StderrArrival(arrival),
             })
+        }
+
+        pub fn arrival(&self) -> StderrArrival {
+            self.arrival.clone()
         }
 
         #[inline]
@@ -184,7 +240,8 @@ mod platform {
         pub fn drain(&self) -> Option<Vec<u8>> {
             let rx = self.captured.as_ref()?;
             let mut bytes = Vec::new();
-            // Bound each tick even if another library continuously writes.
+            // Bound each pass even if another library continuously writes.
+            // Chunks left behind were reported after this pass was woken.
             for chunk in rx.try_iter().take(CAPTURE_CHUNKS) {
                 bytes.extend_from_slice(&chunk);
             }
@@ -214,10 +271,25 @@ mod platform {
 pub(crate) struct StderrRedirect;
 
 #[cfg(not(any(unix, windows)))]
+#[derive(Clone)]
+pub(crate) struct StderrArrival;
+
+#[cfg(not(any(unix, windows)))]
+impl StderrArrival {
+    pub async fn wait(&self) {
+        std::future::pending::<()>().await;
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 impl StderrRedirect {
     #[inline]
     pub fn activate() -> Option<Self> {
         None
+    }
+    #[inline]
+    pub fn arrival(&self) -> StderrArrival {
+        StderrArrival
     }
     #[inline]
     pub fn drain(&self) -> Option<Vec<u8>> {

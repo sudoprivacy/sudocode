@@ -29,6 +29,7 @@ mod styled_line;
 pub(crate) mod styled_text;
 mod table;
 pub(crate) mod text_layout;
+pub(crate) mod wake;
 mod word_wrap;
 
 pub(crate) use styled_line::StyledLine;

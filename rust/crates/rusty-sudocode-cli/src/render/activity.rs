@@ -10,7 +10,7 @@ use std::{
 
 use engine_events::{CompactionProgress, CompactionStatus, EngineState};
 
-use super::{spinner_progress::SpinnerProgress, text_layout};
+use super::{spinner_progress::SpinnerProgress, text_layout, wake::Wake};
 
 mod brand_spinner;
 pub(crate) use brand_spinner::frame as spinner_frame;
@@ -48,10 +48,12 @@ pub(crate) struct ActivityState {
     phase: Arc<Mutex<ActivityPhase>>,
     metadata: Arc<Mutex<TurnMetadata>>,
     compaction: Arc<Mutex<Option<CompactionActivity>>>,
+    /// The renderer sleeps while idle; a lifecycle change wakes it.
+    wake: Wake,
 }
 
 impl ActivityState {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(wake: Wake) -> Self {
         Self {
             progress: Arc::new(SpinnerProgress::new()),
             lifecycle: Arc::new(Mutex::new(EngineState::Idle)),
@@ -62,6 +64,7 @@ impl ActivityState {
                 token_budget: None,
             })),
             compaction: Arc::new(Mutex::new(None)),
+            wake,
         }
     }
 
@@ -92,6 +95,8 @@ impl ActivityState {
         if *lifecycle != state {
             *lifecycle = state;
             self.progress.record_activity();
+            drop(lifecycle);
+            self.wake.notify();
         }
     }
 

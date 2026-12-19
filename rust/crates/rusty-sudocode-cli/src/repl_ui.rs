@@ -42,9 +42,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::render::activity::{ActivityState, ToolActivity};
+use crate::render::wake::{self, Wake, WakeListener};
 use engine_events::EngineState;
 use iocraft::prelude::*;
-use smol::stream::StreamExt;
 
 mod agents;
 mod ansi_text;
@@ -57,6 +57,7 @@ mod layout;
 mod prompt_text;
 mod queued_message;
 mod tasks;
+mod updates;
 use crate::render::output::{split_lines, OutputOp, Utf8Stream};
 use crate::render::styled_text::StyledText;
 use ansi_text::{row_text, RichText};
@@ -68,6 +69,7 @@ use layout::{ansi, ansi_with_style, ChromeLayout, InputLayout, Measurements, Slo
 pub(crate) mod prose_preview;
 use prose_preview::{PreviewUpdate, ProsePreview};
 use tasks::{TaskBrowser, TaskFocus};
+use updates::Updates;
 
 use crate::stderr_capture as stderr_redirect;
 
@@ -92,6 +94,12 @@ enum StatusSlot {
 }
 
 const OUTPUT_CHANNEL_CAPACITY: usize = 512;
+
+/// Spinner cadence while a turn runs.
+const ANIMATION_INTERVAL: Duration = Duration::from_millis(80);
+
+/// Icon cadence for visible background work while the prompt is idle.
+const BACKGROUND_ANIMATION_INTERVAL: Duration = Duration::from_millis(400);
 
 /// Maximum number of options for DialPad mode (digit-key shortcuts 1–9).
 /// Questions with more options auto-route to FuzzySelect.
@@ -579,6 +587,7 @@ pub enum UiCommand {
 #[derive(Clone)]
 pub struct UiCommandSender {
     tx: SyncSender<UiCommand>,
+    wake: Wake,
 }
 
 /// Who opened the question on screen. A question the turn asks always takes
@@ -593,8 +602,11 @@ pub enum QuestionOwner {
 }
 
 impl UiCommandSender {
+    /// The UI loop sleeps while idle. A queued command wakes it.
     fn send(&self, command: UiCommand) {
-        let _ = self.tx.send(command);
+        if self.tx.send(command).is_ok() {
+            self.wake.notify();
+        }
     }
 
     pub fn agent_directory(&self, result: Result<serde_json::Value, String>) {
@@ -1466,12 +1478,16 @@ struct ReplContext {
     output_rx: smol::channel::Receiver<OutputMsg>,
     terminal_handoff: Arc<Mutex<Option<TerminalHandoff>>>,
     ui_rx: Arc<Mutex<Receiver<UiCommand>>>,
+    /// Wakes the loop that reads the fields above. Writers on other threads
+    /// hold their own clone; each frame notifies it for the deadlines below.
+    wake: Wake,
+    wake_listener: WakeListener,
     input_tx: SyncSender<InputEvent>,
     spinner: ActivityState,
     permission_mode: String,
     stderr_redir: Arc<Mutex<Option<stderr_redirect::StderrRedirect>>>,
     /// Todo items for the `TodoSlot`. Updated by `UiCommand::UpdateTodos`
-    /// in the tick loop, read during the render phase. Uses `Arc<Mutex>`
+    /// in the UI loop, read during the render phase. Uses `Arc<Mutex>`
     /// instead of a `use_state` hook to avoid shifting hook indices.
     todo_items: Arc<Mutex<Vec<runtime::Todo>>>,
     /// Running tool cards for the StagingSlot overlay, in insertion order.
@@ -1512,6 +1528,8 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let terminal_handoff = Arc::clone(&ctx.terminal_handoff);
     let terminal_handoff_for_future = Arc::clone(&ctx.terminal_handoff);
     let ui_rx = Arc::clone(&ctx.ui_rx);
+    let wake = ctx.wake.clone();
+    let wake_listener = ctx.wake_listener.clone();
     let input_tx = ctx.input_tx.clone();
     let spinner = ctx.spinner.clone();
     let permission_mode = ctx.permission_mode.clone();
@@ -2165,36 +2183,42 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let stderr_redir_for_future = Arc::clone(&stderr_redir);
     let input_tx_for_future = input_tx.clone();
 
-    // Wake for output as it arrives. The timer still drives the spinner and
-    // checks controls and deadlines while the output queue is quiet.
+    // Each pass handles everything that is ready, then sleeps until something
+    // arrives or the earliest deadline on screen is due. An idle prompt has no
+    // deadline, so it runs no timer.
     hooks.use_future(async move {
         let mut todo_hide_deadline: Option<Instant> = None;
         let mut stderr_text = Utf8Stream::default();
         let mut history = initial_history;
         let mut task_clock_tick = Instant::now();
-        let mut background_tick = Instant::now();
-        let ticks = smol::stream::unfold((), |()| async {
-            smol::Timer::after(Duration::from_millis(80)).await;
-            Some((None, ()))
-        });
-        let updates = smol::stream::race(ticks, output_rx.clone().map(Some));
-        let mut updates = std::pin::pin!(updates);
-        while let Some(output) = updates.next().await {
-            let animation_tick = output.is_none();
+        let mut animation_due = Instant::now();
+        let mut background_since: Option<Instant> = None;
+        let stderr_arrival = stderr_redir_for_future
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(stderr_redirect::StderrRedirect::arrival);
+        let mut updates = Updates::new(output_rx.clone(), wake_listener, stderr_arrival);
+        let mut deadline = None;
+        loop {
+            let output = updates.wait(deadline).await;
             let previous_history = history;
             let mut is_preview_changed = false;
 
             // Drain stderr redirect — route captured text through stdout
             // so it appears in the iocraft scrollback instead of corrupting
             // the canvas.
-            if let Ok(guard) = stderr_redir_for_future.lock() {
-                if let Some(ref redir) = *guard {
-                    if let Some(captured) = redir.drain() {
-                        let text = stderr_text.push(&captured);
-                        history.observe_external(&text);
-                        write_iocraft_output(&stdout_for_future, &text, false);
-                    }
-                }
+            // Arrival ends the sleep above until the pipe is empty again, so
+            // every pass drains it.
+            let captured = stderr_redir_for_future
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .and_then(stderr_redirect::StderrRedirect::drain);
+            if let Some(captured) = captured {
+                let text = stderr_text.push(&captured);
+                history.observe_external(&text);
+                write_iocraft_output(&stdout_for_future, &text, false);
             }
 
             // Coalesce queued output into one frame, with a bounded batch so
@@ -2475,13 +2499,13 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             // Auto-hide the TodoSlot 5s after all todos are completed.
             // Refresh elapsed time only in an open running detail, once a second.
             // An invisible task entry introduces no idle rendering churn.
+            let shows_running_detail = tasks_for_future
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .shows_running_detail();
             if task_clock_tick.elapsed() >= Duration::from_secs(1) {
                 task_clock_tick = Instant::now();
-                if tasks_for_future
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .shows_running_detail()
-                {
+                if shows_running_detail {
                     frame.set(frame.get().wrapping_add(1));
                 }
             }
@@ -2507,18 +2531,25 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             }
 
             // One lifecycle snapshot drives the status and footer. Foreground
-            // activity owns the fast cadence; visible background work reuses
-            // this clock at 400ms. It never records model/task progress.
+            // activity owns the fast cadence; visible background work has its
+            // own at 400ms. Neither records model/task progress.
             // Identical idle State::set calls starve keyboard delivery in iocraft.
             let idx = frame.get();
             let state = spinner_for_future.engine_state();
+            let now = Instant::now();
+            // A turn that has just started shows its first frame at once.
+            let is_animation_due = state == EngineState::Running && now >= animation_due;
+            if is_animation_due {
+                animation_due = now + ANIMATION_INTERVAL;
+            }
             if state == EngineState::Idle && background_animation.get() {
-                if background_tick.elapsed() >= Duration::from_millis(400) {
+                let since = background_since.get_or_insert(now);
+                if now.duration_since(*since) >= BACKGROUND_ANIMATION_INTERVAL {
                     background_frame.set(background_frame.get().wrapping_add(1));
-                    background_tick = Instant::now();
+                    *since = now;
                 }
             } else {
-                background_tick = Instant::now();
+                background_since = None;
             }
             if is_preview_changed || history != previous_history {
                 is_preview_changed |= prose_preview_for_future
@@ -2526,7 +2557,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .position_after_history(&history);
             }
-            if (animation_tick && state == EngineState::Running) || is_preview_changed {
+            if is_animation_due || is_preview_changed {
                 frame.set(idx.wrapping_add(1));
             }
             if state != EngineState::Idle && turn_result.read().is_some() {
@@ -2535,6 +2566,19 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             if foreground_state.get() != state {
                 foreground_state.set(state);
             }
+            // Everything on screen that changes with time alone. Whatever sets
+            // one of these wakes this loop: a command, an engine state change,
+            // or the frame a key press caused.
+            deadline = [
+                (state == EngineState::Running).then_some(animation_due),
+                background_since.map(|since| since + BACKGROUND_ANIMATION_INTERVAL),
+                shows_running_detail.then(|| task_clock_tick + Duration::from_secs(1)),
+                todo_hide_deadline,
+                footer_hint.read().as_ref().map(|(_, deadline)| *deadline),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             // Give iocraft a chance to paint the preview (or perform a pending
             // terminal handoff) before taking another ready output batch.
             smol::future::yield_now().await;
@@ -2881,6 +2925,9 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             .starts_with(crate::render::activity::spinner_frame(
                 background_frame.get(),
             ));
+    // A frame may have moved a deadline the loop sleeps on: a key press sets a
+    // timed hint or opens a task clock, and the flag above starts an animation.
+    wake.notify();
     if task_panel.is_some() {
         // The browser chooses its visible rows from the shared allocation.
         // Its lazy output cache survives both projections; fixed controls are
@@ -3199,7 +3246,8 @@ pub fn spawn_repl_ui(
     let (output_tx, output_rx) = smol::channel::bounded(OUTPUT_CHANNEL_CAPACITY);
     let (ui_tx, ui_rx) = mpsc::sync_channel::<UiCommand>(16);
     let (input_tx, input_rx) = mpsc::sync_channel::<InputEvent>(16);
-    let spinner = ActivityState::new();
+    let (wake, wake_listener) = wake::channel();
+    let spinner = ActivityState::new(wake.clone());
 
     let stderr_redir: Arc<Mutex<Option<stderr_redirect::StderrRedirect>>> =
         Arc::new(Mutex::new(None));
@@ -3218,6 +3266,8 @@ pub fn spawn_repl_ui(
         output_rx,
         terminal_handoff: Arc::new(Mutex::new(None)),
         ui_rx: Arc::new(Mutex::new(ui_rx)),
+        wake: wake.clone(),
+        wake_listener,
         input_tx: input_tx.clone(),
         spinner: spinner.clone(),
         permission_mode: permission_mode.to_string(),
@@ -3243,7 +3293,7 @@ pub fn spawn_repl_ui(
 
             // Activate stderr redirect before entering raw mode so that
             // any library writing to fd 2 is captured and routed through
-            // the iocraft stdout handle by the tick loop.
+            // the iocraft stdout handle by the UI loop when they arrive.
             if let Ok(mut guard) = stderr_redir.lock() {
                 *guard = stderr_redirect::StderrRedirect::activate();
             }
@@ -3263,7 +3313,7 @@ pub fn spawn_repl_ui(
 
     ReplHandle {
         output: OutputSender { tx: output_tx },
-        ui: UiCommandSender { tx: ui_tx },
+        ui: UiCommandSender { tx: ui_tx, wake },
         input_rx,
         spinner,
         ui_thread: Some(join_handle),

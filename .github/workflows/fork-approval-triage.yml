@@ -1,0 +1,28 @@
+name: Fork approval triage
+
+on:
+  schedule:
+    - cron: '17 0 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: write
+
+concurrency: fork-approval-triage
+
+jobs:
+  triage:
+    if: github.repository == 'sudoprivacy/sudocode' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Reconcile pending approvals without running fork code
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/triage_fork_approvals.py --apply

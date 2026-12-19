@@ -127,12 +127,13 @@ export function samePath(a: string, b: string): boolean {
   return process.platform === 'win32' ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : a === b;
 }
 
-/** The first `name.exe`, `name.cmd` or `name.ps1` in a Windows search path. */
+/** The first program or script called `name` in a Windows search path. Within
+ * one folder, in the order Windows itself tries them. */
 export function findWindowsCommand(name: string, searchPath: string): string | undefined {
   for (const entry of searchPath.split(';')) {
     const directory = entry.replace(/^"|"$/g, '');
     if (!directory || !path.isAbsolute(directory)) continue;
-    for (const extension of ['.exe', '.cmd', '.ps1']) {
+    for (const extension of ['.com', '.exe', '.bat', '.cmd', '.ps1']) {
       const file = path.join(directory, name + extension);
       try { if (statSync(file).isFile()) return file; } catch { /* Not here; keep looking. */ }
     }

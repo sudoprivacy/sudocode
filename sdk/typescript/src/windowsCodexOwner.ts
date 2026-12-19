@@ -101,24 +101,21 @@ export function prepareWindowsOwnerTask(file: string, entry: string, replace = f
     removalArgv:[scheduler, '/Delete', '/TN', name, '/F']};
 }
 
-/** What Windows holds for a task name, or undefined when it has no such task.
- * Asked of PowerShell and carried as base64: the text `schtasks` prints is in
- * the console's code page, which loses a path outside it. */
-export interface WindowsOwnerTaskReading extends WindowsOwnerAction { triggers: number; runLevel: string; logonType: string }
-
-export async function readWindowsOwnerTask(name: string): Promise<WindowsOwnerTaskReading | undefined> {
+/** The action Windows holds for a task name, or undefined when it has no such
+ * task. Asked of PowerShell and carried as base64: the text `schtasks` prints
+ * is in the console's code page, which loses a path outside it. */
+export async function readWindowsOwnerTask(name: string): Promise<WindowsOwnerAction | undefined> {
   if (!/^SudocodeCodexOwner_[0-9a-f]{24}$/.test(name)) throw new Error('Not the name of an owner task');
   const script = `$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';$t=Get-ScheduledTask -TaskName '${name}' -ErrorAction SilentlyContinue;`
     + 'if($t){$a=@($t.Actions)[0];$j=ConvertTo-Json -Compress @{execute=[string]$a.Execute;arguments=[string]$a.Arguments;'
-    + 'directory=[string]$a.WorkingDirectory;triggers=@($t.Triggers).Count;runLevel=[string]$t.Principal.RunLevel;'
-    + 'logonType=[string]$t.Principal.LogonType};[Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($j)))};'
+    + 'directory=[string]$a.WorkingDirectory};[Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($j)))};'
     // PowerShell otherwise exits with 1 after the silenced "no such task", which is an answer here and not a failure.
     + 'exit 0';
   const { stdout } = await execute(systemExecutable(path.join('WindowsPowerShell', 'v1.0', 'powershell.exe')),
     ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
     {windowsHide:true, timeout:60000, maxBuffer:65536, encoding:'utf8'});
   const text = stdout.trim();
-  return text ? JSON.parse(Buffer.from(text, 'base64').toString('utf8')) as WindowsOwnerTaskReading : undefined;
+  return text ? JSON.parse(Buffer.from(text, 'base64').toString('utf8')) as WindowsOwnerAction : undefined;
 }
 
 /** How the task Windows holds under `name` stands against the action this

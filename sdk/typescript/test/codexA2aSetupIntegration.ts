@@ -247,6 +247,12 @@ async function main(): Promise<void> {
     fs.writeFileSync(path.join(npm, 'codex.exe'), 'MZ');
     assert.equal(findWindowsCommand('codex', npm), path.join(npm, 'codex.exe'), 'a program comes before a script of the same folder');
     assert.deepEqual(windowsCommandArgv(path.join(npm, 'codex.exe')), [path.join(npm, 'codex.exe')]);
+    // A batch file is a codex too: it is named, and nothing later on PATH is used in its place.
+    const batch = path.join(base, 'batch folder');
+    fs.mkdirSync(batch);
+    fs.writeFileSync(path.join(batch, 'codex.bat'), '@echo off\r\n');
+    assert.equal(findWindowsCommand('codex', [batch, npm].join(';')), path.join(batch, 'codex.bat'));
+    assert.equal(windowsCommandArgv(path.join(batch, 'codex.bat')), undefined);
     fs.rmSync(shimmed);
     assert.equal(windowsCommandArgv(path.join(npm, 'codex.cmd')), undefined, 'a shim whose script is gone is not used');
     assert.equal(findWindowsCommand('codex', path.join(base, 'absent')), undefined);

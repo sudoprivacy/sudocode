@@ -5,7 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
 import { atomicWrite, attachment, attachmentEnvironment, findWindowsCommand, journalLine, notAttached, prepareSharedSetup, recordAttachment,
-  samePath, setupConfigRoot, setupFailure, SetupStop, shellWord, splitShellWords, windowsCommandArgv,
+  samePath, setupConfigRoot, setupFailure, SetupStop, shellWord, splitShellWords, windowsCommandArgv, windowsCommandStop,
   type SetupOptions, type SetupResult, type SetupStep } from './a2aSetup';
 import { readBindings } from './codexBindings';
 import { codexMcpInstallationCommands, observeCodexOwner, prepareCodexMcp, type CodexMcpConfig } from './codexMcp';
@@ -209,18 +209,8 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
       codex = existing.native.codexArgv;
     }
     if ((!codex || !codex.length || !path.isAbsolute(codex[0])) && process.platform === 'win32') {
-      const script = options.codexCommand ?? found.unreadable;
-      const name = [...callerArgv.filter((arg, index) => arg !== '--codex-command' && callerArgv[index - 1] !== '--codex-command'),
-        '--codex-command', 'C:\\ABSOLUTE\\PATH\\codex.exe'];
-      throw script !== undefined && existsSync(script) ? new SetupStop('needs_input', `The codex command at ${script} is a script this command cannot follow`, [
-        `${script} is ${options.codexCommand !== undefined ? 'what --codex-command names' : 'the first codex on PATH'}. Node.js cannot start a script like it directly, so this command has to know the program behind it.`,
-        'It can read the shims that npm writes, and this is not one of them.',
-        'Pass the real program with --codex-command: codex.exe, or the codex.js inside the installed @openai/codex package.'],
-      [{ why: 'Run again naming the real codex program', argv: name }])
-        : new SetupStop('needs_input', 'The codex command was not found', [
-          'The Codex command-line program was not found on PATH (codex.exe, codex.cmd or codex.ps1).',
-          'Install Codex and sign in once, or pass the absolute path of its real program with --codex-command: codex.exe, or the codex.js inside the installed @openai/codex package.'],
-        [{ why: 'Run again naming the codex program', argv: name }]);
+      throw windowsCommandStop('codex', '--codex-command', options.codexCommand ?? found.unreadable, options.codexCommand !== undefined, callerArgv,
+        { install: 'Install Codex and sign in once', real: 'codex.exe, or the codex.js inside the installed @openai/codex package' });
     }
     if (!codex || !codex.length || !path.isAbsolute(codex[0])) {
       throw new SetupStop('needs_input', 'The codex command was not found', [

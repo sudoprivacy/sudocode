@@ -145,6 +145,9 @@ export function findWindowsCommand(name: string, searchPath: string): string | u
  * script beside the shim, then every argument and nothing else. */
 const NPM_CMD_SHIM = /(?:"%_prog%"|"%~dp0\\node\.exe"|\bnode)\s+"%(?:~dp0|dp0%)\\([^"%]+\.[cm]?js)"\s+%\*/i;
 const NPM_PS1_SHIM = /&\s+"(?:\$basedir\/)?node\$exe"\s+"\$basedir\/([^"$]+\.[cm]?js)"\s+\$args/;
+/** The same for a command whose package ships a program: the program beside the shim, then every argument. */
+const NPM_CMD_PROGRAM_SHIM = /^"%(?:~dp0|dp0%)\\([^"%]+\.exe)"\s+%\*\s*$/im;
+const NPM_PS1_PROGRAM_SHIM = /&\s+"\$basedir\/([^"$]+\.exe)"\s+\$args/;
 
 /** How Node can start a Windows command file without a shell: it refuses a
  * `.cmd` and cannot run a `.ps1`. A program is started as it is, a script
@@ -160,10 +163,29 @@ export function windowsCommandArgv(file: string): string[] | undefined {
     if (statSync(file).size > 65536) return undefined;
     text = readFileSync(file, 'utf8');
   } catch { return undefined; }
-  const named = (extension === '.cmd' ? NPM_CMD_SHIM : NPM_PS1_SHIM).exec(text);
-  if (!named) return undefined;
-  const script = path.join(path.dirname(file), ...named[1].split(/[\\/]+/));
-  try { return statSync(script).isFile() ? [process.execPath, script] : undefined; } catch { return undefined; }
+  const beside = (named: string): string => path.join(path.dirname(file), ...named.split(/[\\/]+/));
+  const exists = (target: string): boolean => { try { return statSync(target).isFile(); } catch { return false; } };
+  const script = (extension === '.cmd' ? NPM_CMD_SHIM : NPM_PS1_SHIM).exec(text);
+  if (script) return exists(beside(script[1])) ? [process.execPath, beside(script[1])] : undefined;
+  const program = (extension === '.cmd' ? NPM_CMD_PROGRAM_SHIM : NPM_PS1_PROGRAM_SHIM).exec(text);
+  return program && exists(beside(program[1])) ? [beside(program[1])] : undefined;
+}
+
+/** What setup says on Windows when it has no command to start a frontend with:
+ * `script` is the file it found or was given and cannot follow, if there is one. */
+export function windowsCommandStop(command: 'claude' | 'codex', flag: string, script: string | undefined, named: boolean,
+  callerArgv: string[], advice: { install: string; real: string }): SetupStop {
+  const next = [...callerArgv.filter((arg, index) => arg !== flag && callerArgv[index - 1] !== flag), flag, `C:\\ABSOLUTE\\PATH\\${command}.exe`];
+  return script !== undefined && existsSync(script)
+    ? new SetupStop('needs_input', `The ${command} command at ${script} is a script this command cannot follow`, [
+      `${script} is ${named ? `what ${flag} names` : `the first ${command} on PATH`}. Node.js cannot start a script like it directly, so this command has to know the program behind it.`,
+      'It can read the shims that npm writes, and this is not one of them.',
+      `Pass the real program with ${flag}: ${advice.real}.`],
+    [{ why: `Run again naming the real ${command} program`, argv: next }])
+    : new SetupStop('needs_input', `The ${command} command was not found`, [
+      `No ${command} program or script was found on PATH.`,
+      `${advice.install}, or pass the absolute path of its real program with ${flag}: ${advice.real}.`],
+    [{ why: `Run again naming the ${command} program`, argv: next }]);
 }
 
 /** The operator record setup keeps under its config root: which enrollment

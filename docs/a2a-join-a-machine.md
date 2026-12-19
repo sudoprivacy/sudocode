@@ -36,6 +36,10 @@ scode a2a setup claude --issuer https://HOST:2126
 - `state` is one of `installed`, `already_installed`, `moved_to_this_sdk`,
   `needs_input` (a flag is missing; nothing was written), `refused` (something
   else is already attached; the instructions say how to remove it) or `failed`.
+- On Windows the command finds Claude Code through `claude.exe` or the
+  `claude.cmd` and `claude.ps1` that npm writes. If the first `claude` on PATH
+  is another script, it stops and asks for `--claude-command` with the real
+  program.
 - Then start a new Claude Code session and call `scode_agent_list` in it. A list
   of agents means the session has joined; other agents see it as
   `Claude Code · <machine> · <folder>` under a name starting with `claude-`.

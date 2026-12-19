@@ -4,8 +4,9 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'n
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
-import { atomicWrite, attachment, attachmentEnvironment, findOnPath, journalLine, notAttached, prepareSharedSetup, recordAttachment,
-  setupConfigRoot, setupFailure, SetupStop, shellWord, splitShellWords, type SetupOptions, type SetupResult } from './a2aSetup';
+import { atomicWrite, attachment, attachmentEnvironment, findOnPath, findWindowsCommand, journalLine, notAttached, prepareSharedSetup,
+  recordAttachment, setupConfigRoot, setupFailure, SetupStop, shellWord, splitShellWords, windowsCommandArgv, windowsCommandStop,
+  type SetupOptions, type SetupResult } from './a2aSetup';
 import { validateClaudeAutojoinConfig, type ClaudeAutojoinConfig } from './claudeAutojoin';
 
 const execute = promisify(execFile);
@@ -119,11 +120,21 @@ export async function setupClaude(options: ClaudeSetupOptions): Promise<SetupRes
 
     let claude = options.claudeArgv;
     if (claude === undefined) {
-      const command = options.claudeCommand ?? findOnPath('claude', environment);
+      const windows = process.platform === 'win32';
+      const command = options.claudeCommand
+        ?? (windows ? findWindowsCommand('claude', environment.PATH ?? environment.Path ?? '') : findOnPath('claude', environment));
       // An update may run from a shell without claude on PATH: the attachment names the command it was made through.
       const recorded = options.update && command === undefined ? attachment(root, 'claude')?.command : undefined;
+      const usable = command !== undefined && path.isAbsolute(command) && existsSync(command);
       if (recorded && existsSync(recorded[0])) claude = recorded;
-      else if (command === undefined || !path.isAbsolute(command) || !existsSync(command) || /\.(cmd|bat)$/i.test(command)) {
+      else if (windows) {
+        // Node cannot start the script npm installs as "claude"; the program or script behind it is what runs.
+        claude = usable ? windowsCommandArgv(command) : undefined;
+        if (!claude) {
+          throw windowsCommandStop('claude', '--claude-command', command, options.claudeCommand !== undefined, callerArgv,
+            { install: 'Install Claude Code first', real: 'claude.exe, or the script that the claude command of the installed npm package starts' });
+        }
+      } else if (!usable) {
         throw new SetupStop('needs_input', 'The claude command was not found', [
           'Claude Code\'s command-line program "claude" was not found on PATH as a directly runnable file.',
           'Install Claude Code first, or pass the absolute path of its executable with --claude-command.'],

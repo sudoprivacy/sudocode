@@ -7,11 +7,22 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 
 const root = path.resolve(__dirname, '../..');
-const { splitShellWords } = require(path.join(root, 'dist/index.cjs')) as typeof import('../src/index');
+const { splitShellWords, windowsCommandArgv } = require(path.join(root, 'dist/index.cjs')) as typeof import('../src/index');
 const server = path.join(root, 'dist/server.cjs');
 const claudeArgv = [process.execPath, path.join(root, 'test/fixtures/claude-setup-cli.mjs')];
 const enrollArgv = [process.execPath, path.join(root, 'test/fixtures/nexus-enroll-initialize.mjs')];
 const posix = process.platform !== 'win32';
+/** What a request for the claude command ends with. */
+const namedClaude = ['--claude-command', posix ? '/ABSOLUTE/PATH/claude' : 'C:\\ABSOLUTE\\PATH\\claude.exe'];
+/** The files npm 10 writes on Windows for a command: one whose target is a script, and one whose target is a program. */
+const npmShimHead = '@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n';
+const npmScriptShim = (target: string): string => npmShimHead + '\r\nIF EXIST "%dp0%\\node.exe" (\r\n  SET "_prog=%dp0%\\node.exe"\r\n) ELSE (\r\n'
+  + '  SET "_prog=node"\r\n  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\n'
+  + `endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\${target}" %*\r\n`;
+const npmProgramShim = (target: string): string => npmShimHead + `"%dp0%\\${target}"   %*\r\n`;
+const npmProgramShimPs1 = (target: string): string => '#!/usr/bin/env pwsh\n$basedir=Split-Path $MyInvocation.MyCommand.Definition -Parent\n\n$exe=""\n'
+  + 'if ($PSVersionTable.PSVersion -lt "6.0" -or $IsWindows) {\n  $exe=".exe"\n}\n# Support pipeline input\nif ($MyInvocation.ExpectingInput) {\n'
+  + `  $input | & "$basedir/${target}"   $args\n} else {\n  & "$basedir/${target}"   $args\n}\nexit $LASTEXITCODE\n`;
 const digest = (file: string) => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 
 interface Result {
@@ -236,7 +247,7 @@ async function main(): Promise<void> {
     const unreachable = await update(updating, { ...offPath, entry: newestServer });
     assert.equal(unreachable.state, 'needs_action');
     assert.equal(unreachable.frontends[0].state, 'needs_input');
-    assert.deepEqual(unreachable.next[0].argv.slice(-2), ['--claude-command', '/ABSOLUTE/PATH/claude']);
+    assert.deepEqual(unreachable.next[0].argv.slice(-2), namedClaude);
     assert.deepEqual(unreachable.next[0].argv.slice(0, 3), [process.execPath, newestServer, '--update-attachments']);
     assertInstalled(updating, server);
 
@@ -372,7 +383,60 @@ async function main(): Promise<void> {
     const noClaude = home(base, 'no-claude');
     const missing = await setup(noClaude, ['--issuer', 'https://founder.example:2126'], { seams: false, env: { PATH: noClaude.home, Path: noClaude.home } });
     assert.equal(missing.result.state, 'needs_input');
-    assert.deepEqual(missing.result.next[0].argv.slice(-2), ['--claude-command', '/ABSOLUTE/PATH/claude']);
+    assert.deepEqual(missing.result.next[0].argv.slice(-2), namedClaude);
+
+    if (!posix) {
+      const seams = ['--issuer', 'https://founder.example:2126', '--nexus-enroll-argv', JSON.stringify(enrollArgv), '--scode', process.execPath];
+      // Claude Code as npm installs it: found through its shim on PATH, and started through the script the shim names.
+      const viaShim = home(base, 'npm-shim');
+      const npm = path.join(viaShim.home, 'npm');
+      const packaged = path.join(npm, 'node_modules', '@anthropic-ai', 'claude-code');
+      fs.mkdirSync(packaged, { recursive: true });
+      fs.writeFileSync(path.join(packaged, 'package.json'), '{"type":"module"}');
+      fs.copyFileSync(claudeArgv[1], path.join(packaged, 'cli.js'));
+      fs.writeFileSync(path.join(npm, 'claude.cmd'), npmScriptShim('node_modules\\@anthropic-ai\\claude-code\\cli.js'));
+      const followed = await setup(viaShim, seams, { seams: false, env: { PATH: npm, Path: npm } });
+      assert.equal(followed.result.state, 'installed', JSON.stringify(followed.result));
+      assertInstalled(viaShim, server);
+      assert.deepEqual(calls(viaShim).map(call => call.slice(0, 2).join(' ')), ['mcp add-json']);
+      assert.deepEqual(JSON.parse(fs.readFileSync(path.join(viaShim.configRoot, 'claude', 'attachment.json'), 'utf8')),
+        { version: 1, home: viaShim.claude, command: [process.execPath, path.join(packaged, 'cli.js')] });
+      // A script that is not such a shim is named, and no claude later on PATH is used in its place.
+      const viaWrapper = home(base, 'wrapper');
+      const wrapped = path.join(viaWrapper.home, 'bin');
+      fs.mkdirSync(wrapped);
+      fs.writeFileSync(path.join(wrapped, 'claude.cmd'), '@echo off\r\ncall "%~dp0..\\tools\\claude.cmd" %*\r\n');
+      const both = [wrapped, npm].join(';');
+      const unfollowed = await setup(viaWrapper, seams, { seams: false, env: { PATH: both, Path: both } });
+      assert.equal(unfollowed.result.state, 'needs_input', JSON.stringify(unfollowed.result));
+      assert.equal(unfollowed.result.error, `The claude command at ${path.join(wrapped, 'claude.cmd')} is a script this command cannot follow`);
+      assert.deepEqual(unfollowed.result.next[0].argv.slice(-2), namedClaude);
+      assert(!fs.existsSync(viaWrapper.configRoot) && !fs.existsSync(viaWrapper.log), 'nothing was written and nothing was started');
+      // Naming the shim, or the script itself, is the way out.
+      for (const named of [path.join(npm, 'claude.cmd'), path.join(packaged, 'cli.js')]) {
+        const target = home(base, 'named-' + path.extname(named).slice(1));
+        const attached = await setup(target, [...seams, '--claude-command', named], { seams: false, env: { PATH: wrapped, Path: wrapped } });
+        assert.equal(attached.result.state, 'installed', JSON.stringify(attached.result));
+        assertInstalled(target, server);
+      }
+    }
+
+    // A shim npm wrote for a program, as opposed to a script, starts that program: the same rule on every system.
+    const programs = path.join(base, 'npm programs');
+    const program = path.join(programs, 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe');
+    fs.mkdirSync(path.dirname(program), { recursive: true });
+    fs.writeFileSync(program, 'MZ');
+    fs.writeFileSync(path.join(programs, 'claude.cmd'), npmProgramShim('node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe'));
+    fs.writeFileSync(path.join(programs, 'claude.ps1'), npmProgramShimPs1('node_modules/@anthropic-ai/claude-code/bin/claude.exe'));
+    assert.deepEqual(windowsCommandArgv(path.join(programs, 'claude.cmd')), [program]);
+    assert.deepEqual(windowsCommandArgv(path.join(programs, 'claude.ps1')), [program]);
+    // One that passes arguments of its own is not such a shim: following it would drop them.
+    fs.writeFileSync(path.join(programs, 'own.cmd'), npmShimHead + '"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe" --profile work %*\r\n');
+    fs.writeFileSync(path.join(programs, 'own.ps1'), '& "$basedir/node_modules/@anthropic-ai/claude-code/bin/claude.exe" --profile work $args\n');
+    for (const own of ['own.cmd', 'own.ps1']) assert.equal(windowsCommandArgv(path.join(programs, own)), undefined, own + ': a script with arguments of its own is not followed');
+    // And a shim whose program is gone is not used.
+    fs.rmSync(program);
+    assert.equal(windowsCommandArgv(path.join(programs, 'claude.cmd')), undefined);
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }

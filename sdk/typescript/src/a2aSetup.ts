@@ -121,6 +121,51 @@ export function findOnPath(name: string, environment: NodeJS.ProcessEnv): string
   return undefined;
 }
 
+/** Whether two paths name one file. Windows ignores letter case, and one
+ * program can reach this command under more than one spelling of its drive. */
+export function samePath(a: string, b: string): boolean {
+  return process.platform === 'win32' ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : a === b;
+}
+
+/** The first program or script called `name` in a Windows search path. Within
+ * one folder, in the order Windows itself tries them. */
+export function findWindowsCommand(name: string, searchPath: string): string | undefined {
+  for (const entry of searchPath.split(';')) {
+    const directory = entry.replace(/^"|"$/g, '');
+    if (!directory || !path.isAbsolute(directory)) continue;
+    for (const extension of ['.com', '.exe', '.bat', '.cmd', '.ps1']) {
+      const file = path.join(directory, name + extension);
+      try { if (statSync(file).isFile()) return file; } catch { /* Not here; keep looking. */ }
+    }
+  }
+  return undefined;
+}
+
+/** The line by which a shim that npm wrote starts its script: Node, the
+ * script beside the shim, then every argument and nothing else. */
+const NPM_CMD_SHIM = /(?:"%_prog%"|"%~dp0\\node\.exe"|\bnode)\s+"%(?:~dp0|dp0%)\\([^"%]+\.[cm]?js)"\s+%\*/i;
+const NPM_PS1_SHIM = /&\s+"(?:\$basedir\/)?node\$exe"\s+"\$basedir\/([^"$]+\.[cm]?js)"\s+\$args/;
+
+/** How Node can start a Windows command file without a shell: it refuses a
+ * `.cmd` and cannot run a `.ps1`. A program is started as it is, a script
+ * through this Node, and a shim npm wrote through the script it names.
+ * Undefined for any other script, since what it runs cannot be read from it. */
+export function windowsCommandArgv(file: string): string[] | undefined {
+  const extension = path.extname(file).toLowerCase();
+  if (extension === '.exe' || extension === '.com') return [file];
+  if (/^\.[cm]?js$/.test(extension)) return [process.execPath, file];
+  if (extension !== '.cmd' && extension !== '.ps1') return undefined;
+  let text: string;
+  try {
+    if (statSync(file).size > 65536) return undefined;
+    text = readFileSync(file, 'utf8');
+  } catch { return undefined; }
+  const named = (extension === '.cmd' ? NPM_CMD_SHIM : NPM_PS1_SHIM).exec(text);
+  if (!named) return undefined;
+  const script = path.join(path.dirname(file), ...named[1].split(/[\\/]+/));
+  try { return statSync(script).isFile() ? [process.execPath, script] : undefined; } catch { return undefined; }
+}
+
 /** The operator record setup keeps under its config root: which enrollment
  * tool and which scode the attached agents run. */
 export function operatorRecord(root: string): string {

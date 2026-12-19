@@ -46,8 +46,7 @@ scode a2a setup claude --issuer https://HOST:2126
 scode a2a setup codex --issuer https://HOST:2126
 ```
 
-macOS and Linux. On Windows use the documented manual steps
-(`sdk/typescript/README.md`, "Global native Codex attachment").
+The same command on macOS, Linux and Windows.
 
 - Codex must have been started and signed in once on the machine.
 - All sessions of one Codex home share one bridge. If Codex runs with a home
@@ -66,6 +65,22 @@ macOS and Linux. On Windows use the documented manual steps
   server the bridge cannot see. Start it without that option, or add
   `--command-entry PATH` to write a `codex` launcher that removes it. `PATH`
   must come before the real `codex` on PATH; a real program is never replaced.
+  The launcher is not available on Windows.
+- On Windows the command also registers a scheduled task for the signed-in
+  user, named `SudocodeCodexOwner_<id>`. The bridge process that all Codex
+  sessions share has to outlive the session that first needs it, and on Windows
+  only Task Scheduler can start such a process. The task has no trigger, no
+  stored password and no elevation: a Codex session asks for it when it needs
+  the bridge. The bridge runs without a window. Running the setup command again
+  puts the task back if it was deleted.
+- On Windows, run the command from a terminal that was not started as
+  administrator. Codex refuses to start its background server from an
+  administrator terminal, which includes a remote shell (SSH) into an
+  administrator account; the command then says so and names the way out.
+- On Windows the command finds Codex through `codex.exe` or the `codex.cmd` and
+  `codex.ps1` that npm writes. If the first `codex` on PATH is another script,
+  it stops and asks for `--codex-command` with the real program (`codex.exe`,
+  or the `codex.js` inside the installed `@openai/codex` package).
 - All open Codex sessions share one bridge process. A fresh setup reaches only
   sessions started afterwards, and a move to a newer package is refused while
   the old bridge process runs. The result then says what keeps it running (see
@@ -116,7 +131,10 @@ have the command.
   loaded while a Codex session has it open, and after that until its running
   turn ends; about two minutes later the bridge stops by itself. If Codex's own
   background server is gone while the bridge still waits, `next` holds the
-  command that ends the bridge. Then run `scode a2a update` again.
+  command that ends the bridge. Then run `scode a2a update` again. On Windows
+  that command ends the bridge process together with the scode processes it
+  started. Ending the scheduled task in Task Scheduler may leave the bridge
+  running.
 - Setup records which Claude folder (`CLAUDE_CONFIG_DIR`) or Codex home
   (`CODEX_HOME`) it attached, and the `claude` command it registered through,
   so the update works from any shell. For an attachment made by an earlier

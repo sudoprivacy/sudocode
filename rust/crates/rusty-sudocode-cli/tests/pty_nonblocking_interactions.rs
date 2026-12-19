@@ -1296,7 +1296,7 @@ fn terminal_cancel_before_reply_commit_retains_it_without_repeating_the_operatio
     let command = "printf approved >> permission-count.txt; while true; do sleep 1; done";
     let prompt = tool_batch(&env, &json!([
         {"id":"cancelled-append", "name":"bash", "input":{"command":command}}
-    ]), &format!("Use bash exactly once to run `{command}`. I will cancel it after the file appears. If approval is pending, end your turn without retrying. On later interaction_reply inputs, report the saved result briefly without using any tools or retrying the operation."));
+    ]), &format!("Use bash exactly once to run `{command}`. I will cancel it after approved is written. If approval is pending, end your turn without retrying. On later interaction_reply inputs, report the saved result briefly without using any tools or retrying the operation."));
     let marker = common::turn_status_marker(&terminal);
     submit(&mut terminal, &prompt);
     common::expect_turn_complete_after(
@@ -1317,9 +1317,9 @@ fn terminal_cancel_before_reply_commit_retains_it_without_repeating_the_operatio
     let count = env.workspace_root().join("permission-count.txt");
     common::expect_screen(
         &terminal,
-        |_| count.exists(),
+        |_| std::fs::read_to_string(&count).is_ok_and(|text| text == "approved"),
         env.timeout(),
-        "approved operation starts",
+        "approved operation writes its result",
     );
     terminal.send("\x03").unwrap();
     common::expect_screen(

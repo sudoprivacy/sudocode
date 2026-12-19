@@ -676,12 +676,10 @@ fn decode_error(raw: &serde_json::Value, body: &str, anthropic_stream: bool) -> 
         .and_then(serde_json::Value::as_u64)
         .and_then(|code| u16::try_from(code).ok())
         .and_then(|code| reqwest::StatusCode::from_u16(code).ok())
-        .unwrap_or_else(|| {
-            if capacity_error {
-                reqwest::StatusCode::TOO_MANY_REQUESTS
-            } else {
-                reqwest::StatusCode::BAD_GATEWAY
-            }
+        .unwrap_or(if capacity_error {
+            reqwest::StatusCode::TOO_MANY_REQUESTS
+        } else {
+            reqwest::StatusCode::BAD_GATEWAY
         });
     // The gateway can publish guidance in a terminal frame after HTTP headers
     // are committed. Keep the wire hint distinct from the shared replay guard.

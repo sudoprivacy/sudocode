@@ -73,12 +73,16 @@ export function prepareWindowsOwnerTask(file: string, entry: string, replace = f
   const name = windowsOwnerTaskName(file);
   const taskFile = file + '.windows-owner.xml';
   const action = windowsOwnerAction(file, entry);
+  // The task grants its user full control by name. Windows otherwise gives that
+  // to whoever registers it, which from an administrator terminal is the
+  // administrators group: the user's own later update could then start the task
+  // but neither replace nor remove it.
   // InteractiveToken uses the already signed-in user's token without storing a
   // password. IgnoreNew plus the existing exclusive endpoint prevents duplicate
   // owners. The existing root inventory and idle timer still decide retirement.
   const definition = `<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Description>Sudocode Codex A2A owner for one private configuration</Description></RegistrationInfo>
+  <RegistrationInfo><Description>Sudocode Codex A2A owner for one private configuration</Description><SecurityDescriptor>D:(A;;FA;;;${xml(sids[0])})</SecurityDescriptor></RegistrationInfo>
   <Principals><Principal id="Owner"><UserId>${xml(sids[0])}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
   <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><ExecutionTimeLimit>PT0S</ExecutionTimeLimit></Settings>
   <Actions Context="Owner"><Exec><Command>${xml(action.execute)}</Command><Arguments>${xml(action.arguments)}</Arguments><WorkingDirectory>${xml(action.directory)}</WorkingDirectory></Exec></Actions>

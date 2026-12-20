@@ -87,6 +87,11 @@ fn turn_budget(env: &TestEnv) -> Duration {
 
 /// Register the server as `parity`, so its tool is `mcp__parity__echo`.
 fn configure_stderr_server(workspace_root: &Path, release: &Path) {
+    configure_stderr_servers(workspace_root, release, &["parity"]);
+}
+
+/// Register one copy of the server under each name.
+fn configure_stderr_servers(workspace_root: &Path, release: &Path, names: &[&str]) {
     let script = workspace_root.join("idle-stderr-server.py");
     std::fs::write(&script, STDERR_SERVER_SCRIPT).expect("write the MCP server script");
     let output = std::process::Command::new(common::resolve_python())
@@ -100,18 +105,19 @@ fn configure_stderr_server(workspace_root: &Path, release: &Path) {
         .to_string();
     let settings_dir = workspace_root.join(".nexus").join("sudocode");
     std::fs::create_dir_all(&settings_dir).expect("create the project config directory");
-    let settings = serde_json::json!({
-        "mcpServers": {
-            "parity": {
-                "command": python,
-                "args": [
-                    script.display().to_string(),
-                    release.display().to_string(),
-                    STDERR_MARKER,
-                ],
-            }
-        }
+    let server = serde_json::json!({
+        "command": python,
+        "args": [
+            script.display().to_string(),
+            release.display().to_string(),
+            STDERR_MARKER,
+        ],
     });
+    let servers: serde_json::Map<String, serde_json::Value> = names
+        .iter()
+        .map(|name| ((*name).to_string(), server.clone()))
+        .collect();
+    let settings = serde_json::json!({ "mcpServers": servers });
     std::fs::write(
         settings_dir.join("settings.json"),
         serde_json::to_string_pretty(&settings).expect("settings JSON"),
@@ -173,6 +179,13 @@ mod wakeups {
     /// sleeps.
     const IDLE_WAKEUPS_PER_SECOND: f64 = 25.0;
 
+    /// Wake-ups per second while a background shell runs and nobody types.
+    /// Its footer icon redraws every 400 ms, and each redraw also wakes the
+    /// reactor thread a few times. Its monitor thread looks for the exit and
+    /// for new output every 200 ms. Together they measure about 20 on Linux
+    /// and 35 on macOS, far below one 80 ms timer.
+    const RUNNING_TASK_WAKEUPS_PER_SECOND: f64 = 100.0;
+
     const WINDOW: Duration = Duration::from_secs(3);
 
     /// How long startup work or a finished turn may take to drain.
@@ -231,7 +244,7 @@ print(info.count8)
 
     /// Wait for a window in which the process is quiet. Work that is finishing
     /// ends; a timer that keeps running makes every window fail.
-    fn expect_quiet(pid: u32, context: &str) {
+    fn expect_quiet(pid: u32, budget: f64, context: &str) {
         let deadline = Instant::now() + SETTLE_BUDGET;
         let mut rates = Vec::new();
         while Instant::now() < deadline {
@@ -242,14 +255,14 @@ print(info.count8)
             #[allow(clippy::cast_precision_loss)]
             let rate = woken as f64 / started.elapsed().as_secs_f64();
             println!("IDLE_WAKEUPS context={context:?} per_second={rate:.1}");
-            if rate < IDLE_WAKEUPS_PER_SECOND {
+            if rate < budget {
                 return;
             }
             rates.push(format!("{rate:.1}"));
         }
         panic!(
             "{context}: the idle process kept waking; wake-ups per second in each \
-             {WINDOW:?} window: {}. Budget: {IDLE_WAKEUPS_PER_SECOND}. Something polls \
+             {WINDOW:?} window: {}. Budget: {budget}. Something polls \
              on a timer instead of sleeping until an event or a deadline.",
             rates.join(", ")
         );
@@ -263,11 +276,11 @@ print(info.count8)
         let mut sess = env.spawn(&["--permission-mode", "read-only"]);
         expect_input_line_cleared(&sess, env.timeout(), "REPL input ready");
         let pid = sess.process_id().expect("scode process id");
-        expect_quiet(pid, "fresh prompt");
+        expect_quiet(pid, IDLE_WAKEUPS_PER_SECOND, "fresh prompt");
 
         let prompt = env.prompt("What is 2+2? Answer briefly.", "single_turn_text");
         run_turn(&mut sess, &prompt, super::turn_budget(&env), "one turn");
-        expect_quiet(pid, "after a turn");
+        expect_quiet(pid, IDLE_WAKEUPS_PER_SECOND, "after a turn");
 
         // The sleeping loop still serves the keyboard.
         sess.send("still here").expect("type into the idle prompt");
@@ -276,6 +289,134 @@ print(info.count8)
             "still here",
             env.timeout(),
             "typing after the idle windows",
+        );
+    }
+    /// MCP servers that are running and silent cost the idle prompt nothing:
+    /// the REPL waits on their pipes and does not poll them.
+    #[test]
+    fn idle_prompt_with_mcp_servers_runs_no_timer() {
+        let env = TestEnv::new("idle-wakeups-mcp");
+        let release = env.workspace_root().join("release-stderr");
+        super::configure_stderr_servers(
+            env.workspace_root(),
+            &release,
+            &["parity", "second", "third"],
+        );
+
+        let mut sess = env.spawn_with_env(
+            &["--permission-mode", "danger-full-access"],
+            &[("SUDOCODE_ENABLE_MCP", "1")],
+        );
+        expect_input_line_cleared(&sess, env.timeout(), "REPL input ready");
+        let pid = sess.process_id().expect("scode process id");
+
+        let prompt = env.prompt(
+            "Use the parity echo MCP tool to echo the text 'hello from mcp parity', \
+             then tell me exactly what it returned.",
+            "mcp_tool_roundtrip",
+        );
+        run_turn(
+            &mut sess,
+            &prompt,
+            super::turn_budget(&env),
+            "turn that starts the MCP servers",
+        );
+        expect_quiet(
+            pid,
+            IDLE_WAKEUPS_PER_SECOND,
+            "after a turn, with three MCP servers running",
+        );
+
+        // Each server answers the release, so all three were running.
+        std::fs::write(&release, "release").expect("release the servers' stderr lines");
+        common::expect_screen(
+            &sess,
+            |screen| screen.matches(super::STDERR_MARKER).count() >= 3,
+            env.timeout(),
+            "a stderr line from each of the three MCP servers",
+        );
+    }
+
+    /// Lets the background shell end when the test does, however it ends.
+    struct Release(std::path::PathBuf);
+
+    impl Drop for Release {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.0, "release");
+        }
+    }
+
+    /// A running background shell brings back no fast timer, and the prompt is
+    /// as quiet as before once the shell has finished.
+    #[test]
+    fn background_shell_runs_no_fast_timer_and_leaves_none_behind() {
+        let env = TestEnv::new("idle-wakeups-background");
+        let release = Release(env.workspace_root().join("release-shell"));
+        let call = serde_json::json!([{
+            "id": "quiet",
+            "name": "Bash",
+            "input": {
+                "command": "while [ ! -f release-shell ]; do sleep 0.2; done",
+                "description": "Quiet fixture",
+                "run_in_background": true,
+            },
+        }]);
+        let prompt = if env.is_mock() {
+            env.tool_batch_prompt(&call)
+        } else {
+            format!(
+                "Issue this Bash tool call once, exactly as given, then reply briefly and \
+                 finish the turn. Do not wait for the task and do not poll it: {call}"
+            )
+        };
+
+        let mut sess = env.spawn(&["--permission-mode", "danger-full-access"]);
+        expect_input_line_cleared(&sess, env.timeout(), "REPL input ready");
+        let pid = sess.process_id().expect("scode process id");
+
+        // The task's footer icon animates, so the screen never settles and
+        // `run_turn` cannot be used here.
+        sess.send(&prompt).expect("type the prompt");
+        let end = &prompt[prompt.len() - 12..];
+        common::expect_screen(
+            &sess,
+            |screen| common::screen_contains(screen, end),
+            env.timeout(),
+            "the whole prompt typed",
+        );
+        let launch = common::turn_status_marker(&sess);
+        sess.send("\r").expect("submit the prompt");
+        common::expect_turn_complete_after(
+            &sess,
+            &launch,
+            super::turn_budget(&env),
+            "the turn that starts the background shell",
+        );
+        let running = |screen: &str| screen.contains("1 terminal");
+        common::expect_screen(&sess, running, env.timeout(), "the footer counts the shell");
+        expect_quiet(
+            pid,
+            RUNNING_TASK_WAKEUPS_PER_SECOND,
+            "one background shell running",
+        );
+        assert!(
+            running(&sess.render(common::screen_contents)),
+            "the shell ended before its window was measured"
+        );
+
+        // The finished shell reports to the model, which runs one more turn.
+        let finished = common::turn_status_marker(&sess);
+        drop(release);
+        common::expect_turn_complete_after(
+            &sess,
+            &finished,
+            common::LIVE_TURN_BUDGET,
+            "the turn that reports the finished shell",
+        );
+        expect_quiet(
+            pid,
+            IDLE_WAKEUPS_PER_SECOND,
+            "after the background shell finished",
         );
     }
 }

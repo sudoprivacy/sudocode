@@ -1166,7 +1166,12 @@ impl BackgroundShell {
                     });
                     return;
                 }
-                Ok(None) => std::thread::sleep(Duration::from_millis(200)),
+                // The exit and the output file have no event to wait on, so
+                // look again after an interval. Stopping the task ends the
+                // wait at once.
+                Ok(None) => {
+                    let _ = abort.wait_timeout(Duration::from_millis(200));
+                }
             }
         }
     }

@@ -1793,8 +1793,7 @@ fn liveness_response(
     stop: &AtomicBool,
     disconnect: Option<&BodyDisconnect>,
 ) -> bool {
-    let is_live = kind.is_liveness_fixture();
-    if !is_live {
+    if !kind.is_liveness_fixture() {
         return false;
     }
     if matches!(kind, ResponseKind::ToolThenEmptyThenComplete) && index > 0 {
@@ -1802,18 +1801,7 @@ fn liveness_response(
         // then a final answer, after the first request's real tool execution.
         return false;
     }
-    if matches!(
-        kind,
-        ResponseKind::HeartbeatAfterOverload | ResponseKind::NativeHeartbeatEofAfterOverload
-    ) && index == 0
-    {
-        let body = r#"{"error":{"type":"overloaded_error","message":"temporarily overloaded"}}"#;
-        let _ = write!(socket, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-        return true;
-    }
-    if matches!(kind, ResponseKind::NativeHeartbeatEofAfterOverload) && index == 1 {
-        let body = ": heartbeat\n\n";
-        let _ = write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+    if write_overload_fixture(socket, kind, index) {
         return true;
     }
     let tool_turn = matches!(
@@ -1910,6 +1898,29 @@ fn liveness_response(
     true
 }
 
+fn write_overload_fixture(socket: &mut TcpStream, kind: ResponseKind, index: usize) -> bool {
+    let (headers, body) = match (kind, index) {
+        (
+            ResponseKind::HeartbeatAfterOverload | ResponseKind::NativeHeartbeatEofAfterOverload,
+            0,
+        ) => (
+            "503 Service Unavailable",
+            r#"{"error":{"type":"overloaded_error","message":"temporarily overloaded"}}"#,
+        ),
+        (ResponseKind::NativeHeartbeatEofAfterOverload, 1) => (
+            "200 OK\r\nContent-Type: text/event-stream",
+            ": heartbeat\n\n",
+        ),
+        _ => return false,
+    };
+    let _ = write!(
+        socket,
+        "HTTP/1.1 {headers}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    true
+}
+
 fn hold_stream_open(
     socket: &mut TcpStream,
     kind: ResponseKind,
@@ -2002,7 +2013,7 @@ fn check_liveness_with_provider(
         ResponseKind::NativePartial | ResponseKind::ChatPartial | ResponseKind::ResponsesPartial
     );
     let continues = always_drops || kind.drops_once();
-    let interactive = always_drops
+    let interactive = (continues && !is_tool)
         || matches!(
             kind,
             ResponseKind::NativeHeartbeat
@@ -2011,10 +2022,6 @@ fn check_liveness_with_provider(
                 | ResponseKind::ResponsesHeartbeat
                 | ResponseKind::HeartbeatAfterOverload
                 | ResponseKind::NativeHeartbeatEofAfterOverload
-                | ResponseKind::NativeDropThenContinue
-                | ResponseKind::NativeGatewayInterruptedThenContinue
-                | ResponseKind::ChatDropThenContinue
-                | ResponseKind::ResponsesDropThenContinue
         );
     let mut args = vec![
         "--permission-mode",

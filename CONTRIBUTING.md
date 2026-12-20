@@ -2210,11 +2210,15 @@ Keep it that way when you add to the REPL:
   state carries `ActivityState::lifecycle`'s work count, as the result line
   does; do not compare it with whatever state the loop reads on that pass.
 
-`pty_idle_prompt` enforces both halves. On Linux and macOS an idle session,
-before and after a turn, must make fewer than 25 context switches a second over
-a three-second window; the remaining periodic checks (peer status, session
-cleanup, conversation discovery) measure 5 to 8 on macOS, and one 80 ms timer
-measured about 165. On every platform, a line a child process writes to stderr
+`pty_idle_prompt` enforces both halves. On Linux and macOS an idle session must
+make fewer than 25 context switches a second over a three-second window: before
+a turn, after one, with three MCP servers running, and after a background shell
+has finished. The remaining periodic checks (peer status, session cleanup,
+conversation discovery) measure 2 to 3 on Linux and 5 to 8 on macOS, and one
+80 ms timer measured about 165. While a background shell runs the budget is
+100: its footer icon redraws every 400 ms and its monitor thread looks for the
+exit and for new output every 200 ms, which together measure about 20 on Linux
+and 35 on macOS. On every platform, a line a child process writes to stderr
 while the prompt is idle must appear with no key pressed. Run it against any
 build with `SCODE_TEST_BIN`.
 

@@ -93,6 +93,15 @@ pub(crate) fn wrap_line_with_indent(
     let width = width.max(1);
     let indent = continuation_indent.min(width.saturating_sub(2));
     let padding = " ".repeat(indent);
+    // Most preview rows already fit after Markdown word wrapping. Reuse
+    // their span ranges intact, including styles inside a single cluster.
+    let line = &source.text[range.clone()];
+    if !line.contains('\t') {
+        let end_col = initial_col + str_columns(line);
+        if end_col <= width {
+            return vec![(source.slice(range), end_col)];
+        }
+    }
     let padding_style = crossterm::style::ContentStyle {
         background_color: source
             .spans(range.clone())
@@ -283,6 +292,9 @@ pub(crate) fn wrap_words_with_indent(
     };
     let mut rows = Vec::new();
     let mut row = StyledText::default();
+    // Copy whole runs at row boundaries. A tab is the only grapheme that
+    // changes the source bytes, so it also flushes the pending range.
+    let mut pending = range.start;
     let mut col = initial_col;
     // Where this row may end: its length and column before the latest run of
     // spaces that follows a word on it, and the index of that run.
@@ -295,6 +307,7 @@ pub(crate) fn wrap_words_with_indent(
         let (start, grapheme) = graphemes[index];
         let cells = grapheme_width(grapheme, col);
         if col > 0 && col + cells > width && !fresh {
+            row.append_range(source, pending..start);
             let next = if let Some((len, end_col, run)) = space.take() {
                 row.truncate(len);
                 rows.push((std::mem::take(&mut row), end_col));
@@ -307,35 +320,32 @@ pub(crate) fn wrap_words_with_indent(
             col = indent;
             has_word = false;
             fresh = true;
+            pending = start;
             if let Some(next) = next {
                 index = next;
+                pending = graphemes.get(index).map_or(range.end, |&(pos, _)| pos);
                 continue;
             }
         }
         if grapheme == " " {
             let follows_word = has_word && index > 0 && graphemes[index - 1].1 != " ";
             if follows_word {
-                space = Some((row.text.len(), col, index));
+                space = Some((row.text.len() + (start - pending), col, index));
             }
         } else {
             has_word = true;
         }
-        let (style, _, link) = source
-            .rich_spans(start..start + grapheme.len())
-            .next()
-            .unwrap();
         if grapheme == "\t" {
-            // Tabs become the spaces they occupy, as in `wrap_line_with_indent`.
+            row.append_range(source, pending..start);
+            pending = start + grapheme.len();
+            let (style, _, link) = source.rich_spans(start..pending).next().unwrap();
             row.push_link(style, &" ".repeat(cells), link);
-        } else {
-            for (style, part, link) in source.rich_spans(start..start + grapheme.len()) {
-                row.push_link(style, part, link);
-            }
         }
         col += cells;
         fresh = false;
         index += 1;
     }
+    row.append_range(source, pending..range.end);
     rows.push((row, col));
     rows
 }

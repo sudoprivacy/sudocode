@@ -2194,11 +2194,26 @@ background-task icon, an open task clock, the todo auto-hide or a timed footer
 hint. With none of those pending it runs no timer, and the `async-io` reactor
 thread stays asleep with it.
 
-Keep it that way when you add to the REPL:
+The compiler enforces the first part. `ReplHandle` is everything of the UI that
+another thread holds. It is declared with `shared_with_loop!`
+(`render/wake.rs`), as are `UiCommandSender` and `ActivityState` inside it, and
+a field of theirs must be one of the types that wake the loop as part of the
+write:
 
-- **State the loop reads through a lock must wake it.** Its writer calls
-  `render::wake::Wake::notify` after the write. A channel the loop awaits
-  needs nothing more.
+| Type | For | Wake-up |
+| --- | --- | --- |
+| `Watched<T>` | State the loop reads, such as the engine state | A changed value wakes the loop |
+| `WakingSender<T>` | Messages the loop drains, such as `UiCommand` | Each send wakes the loop |
+| `Sampled<T>` | State that only the animated status row shows, such as byte counts | None. A frame reads it with an `Animating` proof, which exists only while the animation deadline is set |
+
+A plain `Arc<Mutex<T>>` or atomic in one of those structs fails to build, and
+the error names the three types. No writer calls `Wake::notify`.
+
+The compiler does not check the rest:
+
+- **A handle passed into `spawn_repl_ui` as an argument is not checked.** If
+  another thread writes it and an idle screen shows it, put it in
+  `ActivityState` or send a `UiCommand`.
 - **Something on screen that changes with time adds a deadline.** Add it to the
   loop's deadline list in `repl_ui.rs`; do not start another timer.
 - **A background thread that waits between jobs blocks on the stop flag.** Use

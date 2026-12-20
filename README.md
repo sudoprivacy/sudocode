@@ -126,17 +126,18 @@ of five sessions per tool, three of them with one model reply
 | The same, as macOS memory footprint | 10 MB | 39 MB | 47 MB |
 | Peak memory during one reply (RSS) | 26 MiB | 125 MiB | 126 MiB |
 | CPU for one reply | 0.24 s | 0.41 s | 1.75 s |
-| CPU while idle at the prompt | 3.4 ms per second (0.6 on `main`) | 1.2 ms per second | 1.5 ms per second |
+| CPU while idle at the prompt | 3.4 ms per second (0.6 in the nightly) | 1.2 ms per second | 1.5 ms per second |
 | Startup, `--version` | 18 ms | 31 ms | 32 ms |
 | Binary on disk | 41 MB | 307 MB | 306 MB |
 
 Sudo Code holds a fifth to a quarter of the memory of either. Release 0.2.46
 uses the most CPU while idle, though all three stay under 0.5% of one core.
-That cost was a display timer, and `main` no longer runs one at an idle prompt
-([#1715](https://github.com/sudoprivacy/sudocode/pull/1715)). A build of `main`
-measured 0.6 ms per second with the same driver on 19 December, when 0.2.46
-measured 2.8
-([details](docs/research/agent-footprint-2026-12-17/README.md#update-2026-12-19-idle-cpu-on-main)).
+That cost was a display timer. The nightly build no longer runs one at an idle
+prompt ([#1715](https://github.com/sudoprivacy/sudocode/pull/1715)), and the
+next release will carry the change. Measured together on 20 December, the
+nightly used 0.6 ms per second, release 0.2.46 used 3.6, Claude Code 1.5 and
+Codex CLI 0.179.0 used 2.2
+([details](docs/research/agent-footprint-2026-12-17/README.md#update-idle-cpu-after-the-idle-loop-change)).
 Each tool ran its own default model (Opus 5.5 for Sudo Code and Claude Code, GPT-6.2-Sol for
 Codex), so CPU per reply also depends on the model's stream. This is one
 machine and one short prompt: a snapshot, not a ranking.

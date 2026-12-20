@@ -303,8 +303,13 @@ async function main(): Promise<void> {
       // The task is the signed-in user's own to replace and remove, whichever terminal registered it: one started as
       // administrator would otherwise leave it to administrators, and a later update from a normal terminal is refused.
       const user = /S-1-5-21(?:-\d+)+/.exec(execFileSync(system('whoami.exe'), ['/user', '/fo', 'csv', '/nh'], { encoding: 'utf8', windowsHide: true }))![0];
-      const access = powershell(`$s=New-Object -ComObject Schedule.Service;$s.Connect();$s.GetFolder('\\').GetTask('${taskOf(first)}').GetSecurityDescriptor(4)`);
-      assert(access.includes(`(A;;FA;;;${user})`), 'the task grants its user full control: ' + access);
+      // Read as entries (account, rights, flags) and not as text: Windows prints a well-known account, such as the
+      // built-in administrator of a hosted runner, by a two-letter name instead of its identifier.
+      const access = powershell(`$s=New-Object -ComObject Schedule.Service;$s.Connect();$d=New-Object Security.AccessControl.RawSecurityDescriptor(`
+        + `$s.GetFolder('\\').GetTask('${taskOf(first)}').GetSecurityDescriptor(4));`
+        + `($d.DiscretionaryAcl|ForEach-Object{$_.SecurityIdentifier.Value+' '+$_.AccessMask+' '+[int]$_.AceFlags}) -join ';'`);
+      // 2032127 is full control (0x1F01FF); flags 0 means the entry is the task's own and not inherited from its folder.
+      assert(access.split(';').includes(`${user} 2032127 0`), 'the task grants its user full control: ' + access);
       // And by doing it: a process without administrator rights registers the task again, as an update from a normal
       // terminal does. Task Scheduler starts that process, since this test may itself run as administrator.
       const asUser = 'SudocodeCodexOwner_' + randomBytes(12).toString('hex');

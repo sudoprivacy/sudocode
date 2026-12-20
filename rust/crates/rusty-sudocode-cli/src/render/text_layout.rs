@@ -95,9 +95,9 @@ pub(crate) fn wrap_line_with_indent(
     let padding = " ".repeat(indent);
     // Most preview rows already fit after Markdown word wrapping. Reuse
     // their span ranges intact, including styles inside a single cluster.
-    let line = &source.text[range.clone()];
-    if !line.contains('\t') {
-        let end_col = initial_col + str_columns(line);
+    let unwrapped = &source.text[range.clone()];
+    if !unwrapped.contains('\t') {
+        let end_col = initial_col + str_columns(unwrapped);
         if end_col <= width {
             return vec![(source.slice(range), end_col)];
         }

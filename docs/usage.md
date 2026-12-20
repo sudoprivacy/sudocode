@@ -377,7 +377,17 @@ Foreground tools use the same row and show available progress first. Quiet
 tools show `Running Bash…` or `Running 2 tools…`. Long descriptions truncate
 before the time/token details.
 Manual and automatic context compaction use this same foreground row:
-`Compacting context…` and elapsed time, without a guessed percentage or ETA.
+The row shows `Compacting context`, elapsed time, and the current stage
+(waiting for the model, thinking when observed, generating the summary,
+checking it, or saving the checkpoint). For example,
+`Compacting context · Section 3/8 · ↓ ~1.2k tokens (12s)` means the model
+has started the third recognized section of the summary. Sections vary in
+length. The count estimates received output from UTF-8 bytes, not time
+remaining. With no recognized outline the row shows `Summarizing` and
+the estimate. A provider that buffers its answer can stay at waiting until
+the response arrives. A new request shows its attempt number and resets the
+section and output counts. Narrow screens drop details before the timer.
+The final report includes the elapsed time through validation.
 Queued messages remain visible above it. With no pending input the footer
 shows `Esc/Ctrl+C cancel`; with pending input it shows `Esc flush` and
 `Ctrl+C cancel` separately. Flushing requests delivery of pending input;

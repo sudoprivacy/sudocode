@@ -8,7 +8,9 @@ use std::{
     time::Instant,
 };
 
-use engine_events::{CompactionProgress, CompactionStatus, EngineState};
+use engine_events::{
+    CompactionDetail, CompactionPhase, CompactionProgress, CompactionStatus, EngineState,
+};
 
 use super::{
     spinner_progress::SpinnerProgress,
@@ -42,6 +44,42 @@ struct TurnMetadata {
 struct CompactionActivity {
     id: String,
     start: Instant,
+    detail: Option<CompactionDetail>,
+}
+
+impl CompactionActivity {
+    fn label(&self, available: usize) -> String {
+        let mut label = String::from("Compacting context");
+        let Some(detail) = self.detail else {
+            return text_layout::truncate_to_width(&format!("{label}…"), available);
+        };
+        let mut append = |part: &str| {
+            if text_layout::display_width(&label) + 3 + text_layout::display_width(part)
+                <= available
+            {
+                let _ = write!(label, " · {part}");
+            }
+        };
+        if detail.attempt > 1 {
+            append(&format!("Attempt {}", detail.attempt));
+        }
+        match detail.phase {
+            CompactionPhase::Waiting => append("Waiting for model"),
+            CompactionPhase::Thinking => append("Thinking"),
+            CompactionPhase::Summarizing => {
+                if let Some(section) = detail.section {
+                    append(&format!("Section {section}/{}", detail.section_count));
+                } else {
+                    append("Summarizing");
+                }
+                let tokens = u32::try_from(detail.summary_bytes.div_ceil(4)).unwrap_or(u32::MAX);
+                append(&format!("↓ ~{} tokens", compact_tokens(tokens)));
+            }
+            CompactionPhase::Validating => append("Checking summary"),
+            CompactionPhase::Saving => append("Saving checkpoint"),
+        }
+        text_layout::truncate_to_width(&label, available)
+    }
 }
 
 /// The engine's lifecycle, in the order the event bridge saw it.
@@ -146,7 +184,13 @@ impl ActivityState {
                 *active = Some(CompactionActivity {
                     id: progress.id.clone(),
                     start: Instant::now(),
+                    detail: None,
                 });
+            }
+            CompactionStatus::InProgress => {
+                if let Some(current) = active.as_mut().filter(|value| value.id == progress.id) {
+                    current.detail = progress.detail;
+                }
             }
             _ if active.as_ref().is_some_and(|value| value.id == progress.id) => {
                 *active = None;
@@ -187,18 +231,12 @@ impl ActivityState {
             return String::new();
         };
         if let Some(compaction) = &*self.compaction.read(&animating).lock().unwrap() {
-            // Compaction has no trustworthy percentage, token rate or ETA.
-            // Keep its identity visible even when a long model name would
-            // otherwise consume the row's width budget.
-            return progress_line(
+            // Keep whole fields on narrow screens. Section position measures
+            // structure only and must never feed the token-budget ETA.
+            return activity_line(
                 frame_index,
-                "Compacting context…",
-                ProgressValues {
-                    model: None,
-                    elapsed: compaction.start.elapsed().as_secs_f64(),
-                    bytes: 0,
-                    token_budget: None,
-                },
+                |available| compaction.label(available),
+                &format!(" ({}s)", compaction.start.elapsed().as_secs()),
                 width,
                 false,
             );
@@ -353,11 +391,26 @@ pub(super) fn progress_line(
     width: usize,
     warning: bool,
 ) -> String {
-    let details = progress_details(values);
+    activity_line(
+        frame_index,
+        |available| text_layout::truncate_to_width(&text_layout::single_line(label), available),
+        &progress_details(values),
+        width,
+        warning,
+    )
+}
+
+fn activity_line(
+    frame_index: usize,
+    label: impl FnOnce(usize) -> String,
+    details: &str,
+    width: usize,
+    warning: bool,
+) -> String {
     let logo = spinner_frame(frame_index);
-    let reserved = text_layout::display_width(logo) + 1 + text_layout::display_width(&details);
-    let label = text_layout::single_line(label);
-    let label = text_layout::truncate_to_width(&label, width.saturating_sub(reserved));
+    let reserved = text_layout::display_width(logo) + 1 + text_layout::display_width(details);
+    let available = width.saturating_sub(reserved);
+    let label = label(available);
 
     let mut spans = crate::render::StyledLine::muted();
     spans.push_role(logo, TextRole::Brand);
@@ -369,7 +422,7 @@ pub(super) fn progress_line(
             TextRole::Body
         },
     );
-    spans.push(&details);
+    spans.push(details);
     let line = spans.to_string();
     // On extremely narrow terminals even metadata cannot fit. Keep one row.
     if reserved > width {

@@ -859,6 +859,9 @@ pub fn format_compaction_report(report: &runtime::CompactionReport) -> String {
         report.after_history,
         compaction_remaining(report),
     );
+    if let Some(elapsed) = report.elapsed_ms {
+        let _ = write!(text, "\n  Elapsed          {}s", elapsed / 1000);
+    }
     if let Some(target) = report.target_history {
         let _ = write!(text, "\n  Target           ≤{target}");
     }
@@ -920,6 +923,9 @@ pub fn format_compaction_notice(report: &runtime::CompactionReport) -> String {
         report.after_history,
         compaction_remaining(report),
     );
+    if let Some(elapsed) = report.elapsed_ms {
+        let _ = write!(text, "; {}s", elapsed / 1000);
+    }
     if let Some(target) = report.target_history {
         let _ = write!(text, "; target ≤{target}");
     }

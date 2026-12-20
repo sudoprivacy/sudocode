@@ -42,7 +42,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::render::activity::{ActivityState, ToolActivity};
-use crate::render::wake::{self, Wake, WakeListener};
+use crate::render::wake::{
+    self, shared_with_loop, Animating, SharedWithLoop, Wake, WakeListener, WakingSender,
+};
 use engine_events::EngineState;
 use iocraft::prelude::*;
 
@@ -587,11 +589,12 @@ pub enum UiCommand {
     PendingInputsClear,
 }
 
-#[derive(Clone)]
-pub struct UiCommandSender {
-    tx: SyncSender<UiCommand>,
-    wake: Wake,
-    activity: ActivityState,
+shared_with_loop! {
+    #[derive(Clone)]
+    pub struct UiCommandSender {
+        tx: WakingSender<UiCommand>,
+        activity: ActivityState,
+    }
 }
 
 /// Who opened the question on screen. A question the turn asks always takes
@@ -606,11 +609,8 @@ pub enum QuestionOwner {
 }
 
 impl UiCommandSender {
-    /// The UI loop sleeps while idle. A queued command wakes it.
     fn send(&self, command: UiCommand) {
-        if self.tx.send(command).is_ok() {
-            self.wake.notify();
-        }
+        self.tx.send(command);
     }
 
     pub fn agent_directory(&self, result: Result<serde_json::Value, String>) {
@@ -1162,6 +1162,9 @@ pub struct OutputSender {
     tx: smol::channel::Sender<OutputMsg>,
 }
 
+// The loop sleeps on this channel's receiver, so a message wakes it.
+impl SharedWithLoop for OutputSender {}
+
 impl OutputSender {
     pub(crate) fn user_prompt(&self, input: runtime::turn_input::InputEcho) {
         let _ = self.tx.send_blocking(OutputMsg::UserPrompt(input));
@@ -1295,13 +1298,17 @@ pub(crate) const fn running_input_controls(has_pending_input: bool) -> &'static 
     }
 }
 
-/// Handle returned by `spawn_repl_ui` for the coordinator to use.
-pub struct ReplHandle {
-    pub output: OutputSender,
-    pub ui: UiCommandSender,
-    pub input_rx: Receiver<InputEvent>,
-    pub spinner: ActivityState,
-    ui_thread: Option<std::thread::JoinHandle<()>>,
+shared_with_loop! {
+    /// Handle returned by `spawn_repl_ui` for the coordinator to use.
+    ///
+    /// This is everything of the UI that another thread holds.
+    pub struct ReplHandle {
+        pub output: OutputSender,
+        pub ui: UiCommandSender,
+        pub input_rx: Receiver<InputEvent>,
+        pub spinner: ActivityState,
+        ui_thread: Option<std::thread::JoinHandle<()>>,
+    }
 }
 
 impl ReplHandle {
@@ -1483,8 +1490,9 @@ struct ReplContext {
     output_rx: smol::channel::Receiver<OutputMsg>,
     terminal_handoff: Arc<Mutex<Option<TerminalHandoff>>>,
     ui_rx: Arc<Mutex<Receiver<UiCommand>>>,
-    /// Wakes the loop that reads the fields above. Writers on other threads
-    /// hold their own clone; each frame notifies it for the deadlines below.
+    /// Each frame notifies the loop with this, for the deadlines the frame
+    /// can move. No other thread holds it: what `ReplHandle` gives them wakes
+    /// the loop as part of each write.
     wake: Wake,
     wake_listener: WakeListener,
     input_tx: SyncSender<InputEvent>,
@@ -2546,7 +2554,8 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             let (state, work) = spinner_for_future.lifecycle();
             let now = Instant::now();
             // A turn that has just started shows its first frame at once.
-            let is_animation_due = state == EngineState::Running && now >= animation_due;
+            let is_animating = Animating::when(state).is_some();
+            let is_animation_due = is_animating && now >= animation_due;
             if is_animation_due {
                 animation_due = now + ANIMATION_INTERVAL;
             }
@@ -2581,7 +2590,8 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             // one of these wakes this loop: a command, an engine state change,
             // or the frame a key press caused.
             deadline = [
-                (state == EngineState::Running).then_some(animation_due),
+                // The status row reads `Sampled` state on this deadline alone.
+                is_animating.then_some(animation_due),
                 background_since.map(|since| since + BACKGROUND_ANIMATION_INTERVAL),
                 shows_running_detail.then(|| task_clock_tick + Duration::from_secs(1)),
                 todo_hide_deadline,
@@ -3255,10 +3265,10 @@ pub fn spawn_repl_ui(
     turn_result: Option<(&crate::render::StyledLine, u32)>,
 ) -> ReplHandle {
     let (output_tx, output_rx) = smol::channel::bounded(OUTPUT_CHANNEL_CAPACITY);
-    let (ui_tx, ui_rx) = mpsc::sync_channel::<UiCommand>(16);
     let (input_tx, input_rx) = mpsc::sync_channel::<InputEvent>(16);
     let (wake, wake_listener) = wake::channel();
-    let spinner = ActivityState::new(wake.clone());
+    let (ui_tx, ui_rx) = wake::queue::<UiCommand>(&wake, 16);
+    let spinner = ActivityState::new(&wake);
 
     let stderr_redir: Arc<Mutex<Option<stderr_redirect::StderrRedirect>>> =
         Arc::new(Mutex::new(None));
@@ -3277,7 +3287,7 @@ pub fn spawn_repl_ui(
         output_rx,
         terminal_handoff: Arc::new(Mutex::new(None)),
         ui_rx: Arc::new(Mutex::new(ui_rx)),
-        wake: wake.clone(),
+        wake,
         wake_listener,
         input_tx: input_tx.clone(),
         spinner: spinner.clone(),
@@ -3326,7 +3336,6 @@ pub fn spawn_repl_ui(
         output: OutputSender { tx: output_tx },
         ui: UiCommandSender {
             tx: ui_tx,
-            wake,
             activity: spinner.clone(),
         },
         input_rx,

@@ -10,7 +10,11 @@ use std::{
 
 use engine_events::{CompactionProgress, CompactionStatus, EngineState};
 
-use super::{spinner_progress::SpinnerProgress, text_layout, wake::Wake};
+use super::{
+    spinner_progress::SpinnerProgress,
+    text_layout,
+    wake::{shared_with_loop, Animating, Sampled, Wake, Watched},
+};
 
 mod brand_spinner;
 pub(crate) use brand_spinner::frame as spinner_frame;
@@ -41,53 +45,65 @@ struct CompactionActivity {
 }
 
 /// The engine's lifecycle, in the order the event bridge saw it.
+#[derive(Clone, Copy, PartialEq)]
 struct Lifecycle {
     state: EngineState,
     /// How many times the engine has left idle.
     work: u64,
 }
 
-/// Shared renderer projection fed by the session's ordered engine event bridge.
-#[derive(Clone)]
-pub(crate) struct ActivityState {
-    pub(crate) progress: Arc<SpinnerProgress>,
-    lifecycle: Arc<Mutex<Lifecycle>>,
-    phase: Arc<Mutex<ActivityPhase>>,
-    metadata: Arc<Mutex<TurnMetadata>>,
-    compaction: Arc<Mutex<Option<CompactionActivity>>>,
-    /// The renderer sleeps while idle; a lifecycle change wakes it.
-    wake: Wake,
+shared_with_loop! {
+    /// Shared renderer projection fed by the session's ordered engine event bridge.
+    ///
+    /// The renderer loop sleeps while idle. The lifecycle decides what an idle
+    /// screen shows, so a change to it wakes the loop. Only the status row of
+    /// a running turn shows the rest, and that row redraws on its own deadline.
+    #[derive(Clone)]
+    pub(crate) struct ActivityState {
+        lifecycle: Watched<Lifecycle>,
+        progress: Sampled<SpinnerProgress>,
+        phase: Sampled<Mutex<ActivityPhase>>,
+        metadata: Sampled<Mutex<TurnMetadata>>,
+        compaction: Sampled<Mutex<Option<CompactionActivity>>>,
+    }
 }
 
 impl ActivityState {
-    pub(crate) fn new(wake: Wake) -> Self {
+    pub(crate) fn new(wake: &Wake) -> Self {
         Self {
-            progress: Arc::new(SpinnerProgress::new()),
-            lifecycle: Arc::new(Mutex::new(Lifecycle {
-                state: EngineState::Idle,
-                work: 0,
-            })),
-            phase: Arc::new(Mutex::new(ActivityPhase::Working)),
-            metadata: Arc::new(Mutex::new(TurnMetadata {
+            lifecycle: Watched::new(
+                Lifecycle {
+                    state: EngineState::Idle,
+                    work: 0,
+                },
+                wake,
+            ),
+            progress: Sampled::new(SpinnerProgress::new()),
+            phase: Sampled::new(Mutex::new(ActivityPhase::Working)),
+            metadata: Sampled::new(Mutex::new(TurnMetadata {
                 start: Instant::now(),
                 model: None,
                 token_budget: None,
             })),
-            compaction: Arc::new(Mutex::new(None)),
-            wake,
+            compaction: Sampled::new(Mutex::new(None)),
         }
+    }
+
+    /// The activity clock and byte count, for the threads that record them.
+    pub(crate) fn progress(&self) -> &Arc<SpinnerProgress> {
+        self.progress.writer()
     }
 
     /// Prepare counters before submission; only engine events activate a turn.
     pub(crate) fn prepare_turn(&self, model: &str, token_budget: Option<u32>) {
-        self.progress.reset();
-        *self.compaction.lock().unwrap() = None;
-        *self.phase.lock().unwrap() = ActivityPhase::Working;
-        *self.metadata.lock().unwrap() = TurnMetadata {
+        self.progress.writer().reset();
+        self.compaction.set(None);
+        self.phase.set(ActivityPhase::Working);
+        self.metadata.set(TurnMetadata {
             start: Instant::now(),
             model: Some(model.to_string()),
             token_budget,
-        };
+        });
     }
 
     /// The state, and how many times the engine has left idle.
@@ -98,7 +114,7 @@ impl ActivityState {
     /// carries it names its work whichever arrives first.
     #[inline]
     pub(crate) fn lifecycle(&self) -> (EngineState, u64) {
-        let lifecycle = self.lifecycle.lock().unwrap();
+        let lifecycle = self.lifecycle.get();
         (lifecycle.state, lifecycle.work)
     }
 
@@ -106,25 +122,25 @@ impl ActivityState {
     #[inline]
     pub(crate) fn observe_engine_state(&self, state: EngineState) {
         if state == EngineState::Idle {
-            *self.compaction.lock().unwrap() = None;
+            self.compaction.set(None);
         }
-        let mut lifecycle = self.lifecycle.lock().unwrap();
-        if lifecycle.state != state {
-            if lifecycle.state == EngineState::Idle {
-                lifecycle.work += 1;
+        self.lifecycle.update(|was| {
+            if was.state == state {
+                return was;
             }
-            lifecycle.state = state;
-            self.progress.record_activity();
-            drop(lifecycle);
-            self.wake.notify();
-        }
+            self.progress.writer().record_activity();
+            Lifecycle {
+                state,
+                work: was.work + u64::from(was.state == EngineState::Idle),
+            }
+        });
     }
 
     /// The same engine event identifies manual and automatic maintenance.
     /// Match terminal events by operation id so a stale result cannot clear
     /// a newer operation. Stream/retry presentation never owns this lifetime.
     pub(crate) fn observe_compaction(&self, progress: &CompactionProgress) {
-        let mut active = self.compaction.lock().unwrap();
+        let mut active = self.compaction.writer().lock().unwrap();
         match progress.status {
             CompactionStatus::Started => {
                 *active = Some(CompactionActivity {
@@ -134,27 +150,27 @@ impl ActivityState {
             }
             _ if active.as_ref().is_some_and(|value| value.id == progress.id) => {
                 *active = None;
-                *self.phase.lock().unwrap() = ActivityPhase::Working;
+                self.phase.set(ActivityPhase::Working);
             }
             _ => {}
         }
-        self.progress.record_activity();
+        self.progress.writer().record_activity();
     }
 
     pub(crate) fn set_reasoning(&self, on: bool) {
-        *self.phase.lock().unwrap() = if on {
+        self.phase.set(if on {
             ActivityPhase::Reasoning
         } else {
             ActivityPhase::Working
-        };
+        });
     }
 
     pub(crate) fn set_retry(&self, attempt: u32, max_retries: u32, reason: &str) {
-        *self.phase.lock().unwrap() = ActivityPhase::Retry {
+        self.phase.set(ActivityPhase::Retry {
             attempt,
             max_retries,
             reason: reason.to_string(),
-        };
+        });
     }
 
     /// Render one status content variant; lifecycle still owns the footer.
@@ -167,10 +183,10 @@ impl ActivityState {
     ) -> String {
         // Questions and approvals already own InputSlot. Remove the working
         // row while waiting rather than adding a second instruction above it.
-        if state != EngineState::Running {
+        let Some(animating) = Animating::when(state) else {
             return String::new();
-        }
-        if let Some(compaction) = &*self.compaction.lock().unwrap() {
+        };
+        if let Some(compaction) = &*self.compaction.read(&animating).lock().unwrap() {
             // Compaction has no trustworthy percentage, token rate or ETA.
             // Keep its identity visible even when a long model name would
             // otherwise consume the row's width budget.
@@ -187,7 +203,7 @@ impl ActivityState {
                 false,
             );
         }
-        let phase = self.phase.lock().unwrap();
+        let phase = self.phase.read(&animating).lock().unwrap();
         let content = match &*phase {
             ActivityPhase::Retry {
                 attempt,
@@ -204,18 +220,19 @@ impl ActivityState {
             }
             ActivityPhase::Working => StatusContent::Working,
         };
+        let progress = self.progress.read(&animating);
         let reasoning = matches!(content, StatusContent::Reasoning);
         let warning =
-            matches!(content, StatusContent::Retry { .. }) || self.progress.is_stalled(reasoning);
+            matches!(content, StatusContent::Retry { .. }) || progress.is_stalled(reasoning);
         let label = content.label();
-        let metadata = self.metadata.lock().unwrap();
+        let metadata = self.metadata.read(&animating).lock().unwrap();
         progress_line(
             frame_index,
             &label,
             ProgressValues {
                 model: metadata.model.as_deref(),
                 elapsed: metadata.start.elapsed().as_secs_f64(),
-                bytes: self.progress.response_bytes(),
+                bytes: progress.response_bytes(),
                 token_budget: metadata.token_budget,
             },
             width,

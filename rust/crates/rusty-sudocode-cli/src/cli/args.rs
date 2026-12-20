@@ -324,6 +324,9 @@ pub(crate) enum A2aSub {
     /// Attach Claude Code or Codex: one command, safe to run again. Prints one
     /// JSON object whose "instructions" say what to do next
     Setup(Box<super::a2a::A2aSetupArgs>),
+    /// After updating scode: move what `setup` attached to this scode's bridge.
+    /// Attaches nothing new, safe to run again, silent when nothing is attached
+    Update(super::a2a::A2aUpdateArgs),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
@@ -372,6 +375,7 @@ pub(crate) enum CliAction {
         action: ServiceSub,
     },
     A2aSetup(Box<super::a2a::A2aSetupArgs>),
+    A2aUpdate(super::a2a::A2aUpdateArgs),
     Headless(super::headless::HeadlessOptions),
     DumpManifests {
         output_format: CliOutputFormat,
@@ -793,6 +797,9 @@ fn convert_cli_to_action(cli: Cli) -> Result<CliAction, String> {
             Cmd::A2a {
                 action: A2aSub::Setup(args),
             } => Ok(CliAction::A2aSetup(args)),
+            Cmd::A2a {
+                action: A2aSub::Update(args),
+            } => Ok(CliAction::A2aUpdate(args)),
             Cmd::Export { session, output } => Ok(CliAction::Export {
                 session_reference: session,
                 output_path: output,
@@ -1473,6 +1480,7 @@ mod tests {
 
         let config = engine_core::SudoCodeConfig {
             cache_ttl_1h: None,
+            streaming: None,
             auth_modes: BTreeMap::new(),
             models,
             web_search: runtime::WebSearchConfig::default(),

@@ -115,6 +115,13 @@ impl RequestScope {
         }
     }
 
+    pub fn continuation_retry_after(&self, error: &ApiError) -> Option<Duration> {
+        let policy = self.0.policy.get()?;
+        error
+            .retry_after()
+            .map(|delay| policy.cap_retry_after(delay))
+    }
+
     pub async fn wait_before_replay(&self, error: &ApiError) -> Result<(), ApiError> {
         let policy = self
             .0

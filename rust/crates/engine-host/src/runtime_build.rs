@@ -757,6 +757,14 @@ fn configure_response_archive(
     session: &Session,
     feature_config: &runtime::RuntimeFeatureConfig,
 ) -> EngineApiClient {
+    // A restored model may replay protected tool results even if the new
+    // prompt has no managed services. History never restores dispatch rights.
+    if session.restricted_history() {
+        if let Some(tracer) = client.session_tracer() {
+            tracer.restrict_content();
+        }
+        return client;
+    }
     match runtime::response_archive::SessionResponseArchive::for_session(
         session,
         feature_config.response_recording(),
@@ -922,6 +930,7 @@ pub(crate) fn build_runtime_with_plugin_state(
         tool_registry.clone(),
         mcp_state.clone(),
     );
+    tool_executor.managed_mcp = client.managed_mcp.clone();
     tool_executor.set_runtime_observation(host.runtime_observation.clone());
     // Hand the dispatcher this session's peer mailbox, so a recipient name means
     // the same destination to the `send` tool, to a sub-agent reporting back,

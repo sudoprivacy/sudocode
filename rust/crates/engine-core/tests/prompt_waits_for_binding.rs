@@ -1,0 +1,401 @@
+//! A direct prompt that arrives while an interaction binding is in flight
+//! waits for it. The host here keeps the binding open exactly as long as a test
+//! wants, which is what slow session storage does to a real one.
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, Once};
+use std::time::Duration;
+
+use engine_core::{EngineDelegate, EngineHandle, EngineSession};
+use engine_events::{
+    ContentBlock, EngineCommand, EngineEvent, EngineState, InputAction, InteractionAction,
+    InteractionDeliveryOwner, ManagementContext, PermissionMode, TurnComplete,
+};
+use runtime::session_interactions::InteractionJournal;
+use runtime::{
+    HookAbortSignal, PermissionPrompter, QuestionPrompter, RuntimeError, RuntimeObserver,
+};
+
+const PATIENCE: Duration = Duration::from_secs(20);
+const CONFIGURE: u64 = 1;
+const BUSY: &str = "Interaction control is still changing the session; retry this operation";
+
+struct SlowStorage {
+    journal: Arc<InteractionJournal>,
+    /// The next binding stays open until the test ends it.
+    hold: AtomicBool,
+    entered: mpsc::Sender<()>,
+    end: Mutex<mpsc::Receiver<Result<(), String>>>,
+    ran: Mutex<Vec<String>>,
+    abort: HookAbortSignal,
+}
+
+impl EngineDelegate for SlowStorage {
+    fn interaction_journal(&self) -> Result<Option<Arc<InteractionJournal>>, String> {
+        if self.hold.swap(false, Ordering::SeqCst) {
+            self.entered.send(()).unwrap();
+            self.end
+                .lock()
+                .unwrap()
+                .recv_timeout(PATIENCE)
+                .map_err(|error| format!("the test never ended the binding: {error}"))??;
+        }
+        Ok(Some(self.journal.clone()))
+    }
+
+    fn run_turn(
+        &self,
+        blocks: Vec<ContentBlock>,
+        _observer: &mut dyn RuntimeObserver,
+        _prompter: &mut dyn PermissionPrompter,
+    ) -> Result<TurnComplete, RuntimeError> {
+        let text = blocks
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        self.ran.lock().unwrap().push(text);
+        Ok(TurnComplete {
+            iterations: 0,
+            turn_usage: runtime::TokenUsage::default(),
+            session_usage: runtime::TokenUsage::default(),
+            cancelled: false,
+            response_model: None,
+            auto_compaction: None,
+        })
+    }
+
+    fn run_management(
+        &self,
+        line: &str,
+        _build: &ManagementContext,
+        _observer: &mut dyn RuntimeObserver,
+    ) -> Result<bool, RuntimeError> {
+        self.ran.lock().unwrap().push(line.to_owned());
+        Ok(false)
+    }
+
+    fn set_question_prompter(&self, _prompter: Box<dyn QuestionPrompter>) {}
+
+    fn abort_signal(&self) -> HookAbortSignal {
+        self.abort.clone()
+    }
+
+    fn set_model(&self, model: &str) -> Result<(String, Vec<String>), String> {
+        Ok((model.to_owned(), Vec::new()))
+    }
+
+    fn set_permission_mode(&self, _mode: PermissionMode) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn handle_slash_command(&self, line: &str) -> Result<String, String> {
+        Ok(line.to_owned())
+    }
+
+    fn close(&self) {}
+}
+
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// An engine whose binding has reached storage and stays there.
+struct Binding {
+    host: Arc<SlowStorage>,
+    engine: EngineHandle,
+    entered: mpsc::Receiver<()>,
+    end: mpsc::Sender<Result<(), String>>,
+    _session: runtime::Session,
+    _scratch: Scratch,
+}
+
+impl Binding {
+    fn start(label: &str) -> Self {
+        static EXPERIMENT: Once = Once::new();
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        EXPERIMENT.call_once(|| {
+            std::env::set_var("SUDOCODE_EXPERIMENT_NONBLOCKING_INTERACTIONS", "1");
+        });
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "engine-binding-{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let session =
+            runtime::Session::new().with_persistence_path(scratch.0.join("session.jsonl"));
+        let journal = InteractionJournal::open(&session, &scratch.0).unwrap();
+        let (entered_tx, entered) = mpsc::channel();
+        let (end, end_rx) = mpsc::channel();
+        let host = Arc::new(SlowStorage {
+            journal,
+            hold: AtomicBool::new(false),
+            entered: entered_tx,
+            end: Mutex::new(end_rx),
+            ran: Mutex::default(),
+            abort: HookAbortSignal::default(),
+        });
+        let session = Self {
+            engine: EngineSession::spawn(host.clone()),
+            host,
+            entered,
+            end,
+            _session: session,
+            _scratch: scratch,
+        };
+        session.hold(configure(CONFIGURE));
+        session
+    }
+
+    fn send(&self, command: EngineCommand) {
+        self.engine.commands.send(command).unwrap();
+    }
+
+    /// Send a command whose binding stays in storage until the test ends it.
+    fn hold(&self, command: EngineCommand) {
+        self.host.hold.store(true, Ordering::SeqCst);
+        self.send(command);
+        self.entered
+            .recv_timeout(PATIENCE)
+            .expect("the binding never reached storage");
+    }
+
+    /// End the first binding: the session is enabled and idle.
+    fn enabled(self) -> Self {
+        self.end.send(Ok(())).unwrap();
+        self.events_until(|event| answers(event, CONFIGURE));
+        self
+    }
+
+    /// Everything the engine reports up to the first event `last` accepts.
+    fn events_until(&self, last: impl Fn(&EngineEvent) -> bool) -> Vec<EngineEvent> {
+        let mut events = Vec::new();
+        loop {
+            let event = self
+                .engine
+                .events
+                .recv_timeout(PATIENCE)
+                .unwrap_or_else(|error| panic!("{error} after {events:#?}"));
+            let done = last(&event);
+            events.push(event);
+            if done {
+                return events;
+            }
+        }
+    }
+
+    /// The engine answers commands in order: once it has answered this status
+    /// request, it has dealt with every command sent before it.
+    fn settled(&self, request_id: u64) -> Vec<EngineEvent> {
+        self.send(EngineCommand::RuntimeStatus { request_id });
+        self.events_until(|event| answers(event, request_id))
+    }
+
+    /// What ran, once the engine has stopped. Two settled requests after the
+    /// binding give a prompt that was wrongly kept the time to start.
+    fn stop(self) -> Vec<String> {
+        self.settled(98);
+        self.settled(99);
+        assert!(self.engine.shutdown(PATIENCE), "the engine did not stop");
+        let ran = self.host.ran.lock().unwrap().clone();
+        ran
+    }
+}
+
+fn configure(id: u64) -> EngineCommand {
+    EngineCommand::Interactions {
+        id,
+        action: InteractionAction::Configure {
+            enabled: true,
+            delivery: InteractionDeliveryOwner::Host,
+        },
+    }
+}
+
+fn answers(event: &EngineEvent, id: u64) -> bool {
+    matches!(event, EngineEvent::CommandResult { id: answered, .. } if *answered == id)
+}
+
+fn prompt(text: &str) -> EngineCommand {
+    EngineCommand::Prompt {
+        blocks: vec![ContentBlock::Text { text: text.into() }],
+        context: None,
+        shown: Vec::new(),
+    }
+}
+
+fn rejections(events: &[EngineEvent]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            EngineEvent::PromptRejected { message } => Some(message.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The pump reports this itself when it hands a prompt to a turn, before it
+/// answers the next command.
+fn left_idle(event: &EngineEvent) -> bool {
+    matches!(event, EngineEvent::State(EngineState::Running))
+}
+
+fn turn_started(event: &EngineEvent) -> bool {
+    matches!(event, EngineEvent::TurnStarted { .. })
+}
+
+fn turn_complete(event: &EngineEvent) -> bool {
+    matches!(event, EngineEvent::TurnComplete(_))
+}
+
+#[test]
+fn a_prompt_sent_during_a_binding_waits_and_runs_when_it_is_done() {
+    let session = Binding::start("waits");
+    session.send(prompt("first"));
+    let during = session.settled(90);
+    assert_eq!(rejections(&during), Vec::<&str>::new(), "{during:#?}");
+    assert!(!during.iter().any(left_idle), "{during:#?}");
+
+    session.end.send(Ok(())).unwrap();
+    let after = session.events_until(turn_complete);
+    let bound = after.iter().position(|event| answers(event, CONFIGURE));
+    let started = after.iter().position(turn_started);
+    assert!(
+        bound.is_some() && bound < started,
+        "the turn must start after the binding has answered: {after:#?}"
+    );
+    assert_eq!(rejections(&after), Vec::<&str>::new(), "{after:#?}");
+    assert_eq!(session.stop(), ["first"]);
+}
+
+#[test]
+fn a_cancel_reaches_a_prompt_that_waits_for_a_binding() {
+    let session = Binding::start("cancel");
+    session.send(prompt("first"));
+    session.send(EngineCommand::Cancel);
+    let during = session.settled(90);
+    assert_eq!(
+        rejections(&during),
+        ["Cancelled before it started; nothing was run"],
+        "{during:#?}"
+    );
+
+    session.end.send(Ok(())).unwrap();
+    let after = session.events_until(|event| answers(event, CONFIGURE));
+    assert_eq!(rejections(&after), Vec::<&str>::new(), "{after:#?}");
+    assert_eq!(session.stop(), Vec::<String>::new());
+}
+
+#[test]
+fn a_second_prompt_is_refused_while_one_waits_for_a_binding() {
+    let session = Binding::start("second");
+    session.send(prompt("first"));
+    session.send(prompt("second"));
+    let during = session.settled(90);
+    assert_eq!(rejections(&during), [BUSY], "{during:#?}");
+    assert!(!during.iter().any(left_idle), "{during:#?}");
+
+    session.end.send(Ok(())).unwrap();
+    let after = session.events_until(turn_complete);
+    assert_eq!(rejections(&after), Vec::<&str>::new(), "{after:#?}");
+    assert_eq!(session.stop(), ["first"]);
+}
+
+#[test]
+fn a_management_command_sent_during_a_binding_waits_and_runs() {
+    // An enabled session scans for replies after each binding. The command
+    // that waited runs first: it must not find that scan in its way.
+    let session = Binding::start("management").enabled();
+    session.hold(configure(2));
+    session.send(EngineCommand::Management {
+        line: "/compact".into(),
+        context: None,
+        build: ManagementContext::default(),
+    });
+    let during = session.settled(90);
+    assert_eq!(rejections(&during), Vec::<&str>::new(), "{during:#?}");
+    assert!(!during.iter().any(left_idle), "{during:#?}");
+
+    session.end.send(Ok(())).unwrap();
+    let after = session.events_until(|event| {
+        turn_complete(event) || matches!(event, EngineEvent::PromptRejected { .. })
+    });
+    assert_eq!(rejections(&after), Vec::<&str>::new(), "{after:#?}");
+    assert_eq!(session.stop(), ["/compact"]);
+}
+
+#[test]
+fn a_prompt_runs_after_a_binding_that_failed() {
+    let session = Binding::start("failed");
+    session.send(prompt("first"));
+    session.settled(90);
+
+    session.end.send(Err("storage offline".into())).unwrap();
+    let after = session.events_until(turn_complete);
+    assert!(
+        after.iter().any(|event| matches!(
+            event,
+            EngineEvent::CommandResult { id: CONFIGURE, result: Err(message) }
+                if message == "storage offline"
+        )),
+        "{after:#?}"
+    );
+    assert_eq!(rejections(&after), Vec::<&str>::new(), "{after:#?}");
+    assert_eq!(session.stop(), ["first"]);
+}
+
+#[test]
+fn a_prompt_sent_after_a_setting_change_waits_for_the_rebinding() {
+    let session = Binding::start("setting").enabled();
+    session.hold(EngineCommand::SetModel {
+        model: "another".into(),
+    });
+    session.send(prompt("first"));
+    let during = session.settled(90);
+    assert_eq!(rejections(&during), Vec::<&str>::new(), "{during:#?}");
+    assert!(!during.iter().any(left_idle), "{during:#?}");
+
+    session.end.send(Ok(())).unwrap();
+    let after = session.events_until(turn_complete);
+    assert_eq!(rejections(&after), Vec::<&str>::new(), "{after:#?}");
+    assert_eq!(session.stop(), ["first"]);
+}
+
+#[test]
+fn a_prompt_is_refused_when_a_host_lifecycle_keeps_the_binding_from_starting() {
+    // The holder of the lifecycle may be the sender of the prompt. A prompt
+    // that waited for this binding would wait for itself.
+    let session = Binding::start("lifecycle").enabled();
+    session.send(EngineCommand::Input {
+        id: 2,
+        action: InputAction::AcquireLifecycle {
+            token: 7,
+            allow_inputs: true,
+        },
+    });
+    session.send(EngineCommand::SetModel {
+        model: "another".into(),
+    });
+    session.send(prompt("first"));
+    let refused = session.events_until(|event| matches!(event, EngineEvent::PromptRejected { .. }));
+    assert_eq!(rejections(&refused), [BUSY], "{refused:#?}");
+
+    // The refused prompt is gone: once the lifecycle ends, the next one runs.
+    session.send(EngineCommand::Input {
+        id: 3,
+        action: InputAction::ReleaseLifecycle { token: 7 },
+    });
+    let released = session.events_until(|event| answers(event, 3));
+    session.send(prompt("second"));
+    let after = session.events_until(turn_complete);
+    assert_eq!(rejections(&released), Vec::<&str>::new(), "{released:#?}");
+    assert_eq!(rejections(&after), Vec::<&str>::new(), "{after:#?}");
+    assert_eq!(session.stop(), ["second"]);
+}

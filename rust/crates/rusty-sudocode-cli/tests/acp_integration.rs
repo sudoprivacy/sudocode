@@ -14,6 +14,8 @@
 mod acp_direct_fences;
 #[path = "support/acp_host_context.rs"]
 mod acp_host_context;
+#[path = "support/acp_managed_mcp.rs"]
+mod acp_managed_mcp;
 #[path = "common/isolated_env.rs"]
 mod isolated_env;
 #[path = "support/acp_node_binding.rs"]
@@ -136,6 +138,13 @@ impl TestWorkspace {
             .refresh(true)
             .await
             .expect("fetch test model catalog");
+    }
+
+    /// Where every child of this workspace writes its log. Without an explicit
+    /// path a Windows child resolves the user's real profile and ignores the
+    /// workspace's `HOME`.
+    fn log_path(&self) -> PathBuf {
+        self.home.join(".nexus/logs/scode.log")
     }
 
     fn cleanup(&self) {
@@ -383,6 +392,7 @@ fn isolate_env(cmd: &mut Command, workspace: &TestWorkspace) {
     cmd.env_clear()
         .env("SUDO_CODE_CONFIG_HOME", &workspace.config_home)
         .env("HOME", &workspace.home)
+        .env("SCODE_LOG_PATH", workspace.log_path())
         .env("NO_COLOR", "1");
     for (key, value) in isolated_env::inherited_env() {
         cmd.env(key, value);
@@ -1152,6 +1162,31 @@ fn assert_compaction_lifecycle(notifs: &[Value], status: &str) {
     assert!(start < end);
     let ended = &notifs[end]["params"]["update"];
     assert_eq!(started["toolCallId"], ended["toolCallId"]);
+    let updates: Vec<_> = notifs[start + 1..end]
+        .iter()
+        .map(|n| &n["params"]["update"])
+        .filter(|u| u["toolCallId"] == started["toolCallId"])
+        .collect();
+    for update in &updates {
+        assert_eq!(update["status"], "in_progress");
+        assert_eq!(update["rawOutput"]["status"], "in_progress");
+        assert!(update["rawOutput"].get("report").is_none());
+    }
+    if started["rawInput"]["trigger"] == "manual"
+        && status == "completed"
+        && ended["rawOutput"]["report"]["method"] == "llm_summary"
+    {
+        let phases: Vec<_> = updates
+            .iter()
+            .map(|u| u["rawOutput"]["detail"]["phase"].as_str().unwrap())
+            .collect();
+        assert_eq!(phases.first(), Some(&"waiting"));
+        assert!(phases.contains(&"summarizing"));
+        assert!(phases.ends_with(&["validating", "saving"]));
+        assert!(updates
+            .iter()
+            .any(|u| u["rawOutput"]["detail"]["summary_bytes"].as_u64().unwrap() > 0));
+    }
     assert_eq!(
         ended["status"],
         if status == "failed" {
@@ -1779,11 +1814,18 @@ async fn acp_stdio_resume_restores_history_across_reconnect() {
     run_marked_turn(&mut client, &session_id, FOLLOW_UP).await;
 
     let requests = server.captured_requests().await;
+    for request in &requests {
+        let expected = (request.path == "/v1/messages").then_some(&session_id);
+        assert_eq!(request.headers.get("x-session-id"), expected);
+    }
     assert!(
-        requests.len() > before,
-        "resumed prompt should reach the model"
+        requests[..before].iter().any(|r| r.path == "/v1/messages"),
+        "the initial prompt should reach the model"
     );
-    let last = requests.last().expect("at least one captured request");
+    let last = requests[before..]
+        .iter()
+        .rfind(|r| r.path == "/v1/messages")
+        .expect("resumed prompt should reach the model");
     assert!(
         last.raw_body.contains(HISTORY_MARKER),
         "resumed model request must include the prior turn's message ({HISTORY_MARKER}); \
@@ -2640,6 +2682,15 @@ async fn scenario_paused_session_does_not_block_other_session(label: &str, other
         "session A should have run the approved bash call and streamed the mock's final text; \
          got: {blob}"
     );
+
+    // B ran while A was waiting. A's tool result must go back to A's gateway session.
+    let requests = server.captured_requests().await;
+    let routed: Vec<_> = requests
+        .iter()
+        .filter(|request| request.path == "/v1/messages")
+        .map(|request| &request.headers["x-session-id"])
+        .collect();
+    assert_eq!(routed, [&session_a, &session_b, &session_a]);
 
     // Both sessions must still be usable afterwards.
     scenario_session_prompt_streaming(&mut client, &session_a).await;

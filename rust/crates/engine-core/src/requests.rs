@@ -12,6 +12,7 @@ use tokio::sync::oneshot;
 use crate::subagent_completion::EventSink;
 
 pub(crate) enum PendingAnswer {
+    ManagedMcp(oneshot::Sender<Option<runtime::managed_tools::Reply>>),
     HostContext(oneshot::Sender<Result<String, String>>),
     Permission(oneshot::Sender<PermissionPromptDecision>),
     Question(oneshot::Sender<Result<Vec<QuestionPromptAnswer>, String>>),
@@ -183,6 +184,13 @@ impl RequestTable {
                             if answers.as_ref().map_or(true, |answers| answers.is_empty() || request.accepts_answers(answers)))
                 }) {
                     let _ = reply.send(answers);
+                }
+            }
+            EngineCommand::ManagedMcpAnswer { id, reply } => {
+                if let Some(PendingAnswer::ManagedMcp(sender)) =
+                    self.take(id, tx, |a| matches!(a, PendingAnswer::ManagedMcp(_)))
+                {
+                    let _ = sender.send(reply);
                 }
             }
             EngineCommand::HostContextAnswer { id, context } => {

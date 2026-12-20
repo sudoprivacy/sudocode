@@ -26,6 +26,7 @@
 //! [PendingSlot]   ← in-flight tools and queued messages
 //! [StatusSlot]    ← foreground | background | turn_result | empty
 //! [TodoSlot]      ← todo summary and items | empty
+//! [AttentionSlot] ← pending human reviews | empty
 //! ──── separator ────
 //! [InputSlot]     ← text_input | question_panel
 //! ──── separator ────
@@ -36,17 +37,20 @@ use crate::render::layout_policy::{HistoryPart, LayoutPolicy};
 use crate::render::TextRole;
 use std::collections::BTreeSet;
 use std::io::{self, Write};
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::render::activity::{ActivityState, ToolActivity};
+use crate::render::wake::{
+    self, shared_with_loop, Animating, SharedWithLoop, Wake, WakeListener, WakingSender,
+};
 use engine_events::EngineState;
 use iocraft::prelude::*;
-use smol::stream::StreamExt;
 
 mod agents;
 mod ansi_text;
+mod attention;
 mod choice_text;
 mod footer;
 mod input_history;
@@ -55,9 +59,11 @@ mod layout;
 mod prompt_text;
 mod queued_message;
 mod tasks;
+mod updates;
 use crate::render::output::{split_lines, OutputOp, Utf8Stream};
 use crate::render::styled_text::StyledText;
 use ansi_text::{row_text, RichText};
+use attention::AttentionSlot;
 use choice_text::ChoiceText;
 pub(crate) use footer::StatusSource;
 use footer::{FooterHints, FooterTips};
@@ -65,6 +71,7 @@ use layout::{ansi, ansi_with_style, ChromeLayout, InputLayout, Measurements, Slo
 pub(crate) mod prose_preview;
 use prose_preview::{PreviewUpdate, ProsePreview};
 use tasks::{TaskBrowser, TaskFocus};
+use updates::Updates;
 
 use crate::stderr_capture as stderr_redirect;
 
@@ -89,6 +96,12 @@ enum StatusSlot {
 }
 
 const OUTPUT_CHANNEL_CAPACITY: usize = 512;
+
+/// Spinner cadence while a turn runs.
+const ANIMATION_INTERVAL: Duration = Duration::from_millis(80);
+
+/// Icon cadence for visible background work while the prompt is idle.
+const BACKGROUND_ANIMATION_INTERVAL: Duration = Duration::from_millis(400);
 
 /// Maximum number of options for DialPad mode (digit-key shortcuts 1–9).
 /// Questions with more options auto-route to FuzzySelect.
@@ -160,13 +173,6 @@ pub fn multi_select_values(answer: &str) -> Option<Vec<String>> {
 }
 
 impl QuestionPromptView {
-    fn answer(&self, text: String) -> InputEvent {
-        InputEvent::QuestionAnswer {
-            question_id: self.question_id,
-            text,
-        }
-    }
-
     /// The earlier answer's option when there is one, else the recommended one.
     fn initial_cursor(&self) -> usize {
         self.initial_option()
@@ -527,12 +533,14 @@ impl ToolCard {
 
 #[derive(Clone, Debug)]
 pub enum UiCommand {
-    /// The event bridge has updated the shared activity projection.
-    ActivityChanged,
     /// Stop the render loop even when shutdown originates outside its input UI.
     Shutdown,
+    PermissionMode(engine_events::PermissionMode),
+    PromptAccepted(String),
     AgentDirectory(Result<serde_json::Value, String>),
     Attention(Arc<engine_events::AttentionState>),
+    /// Session-owned reviews are independent of transient task attention.
+    SetReviews(AttentionSlot),
     BackgroundTask(engine_events::BackgroundTaskEvent),
     BackgroundTaskError(String),
     OpenTasks,
@@ -542,13 +550,19 @@ pub enum UiCommand {
         input: String,
     },
     ShowQuestion(QuestionPromptView, QuestionOwner),
+    /// Clear the question on screen; with an owner, only that owner's.
     ClearQuestion {
         owner: Option<QuestionOwner>,
         question_id: Option<u64>,
     },
+    ShowInteraction(InteractionFocus, QuestionPromptView),
+    CloseInteraction,
     SetTurnResult {
         text: Arc<StyledText>,
         turn: u32,
+        /// The work this line reports on: [`ActivityState::lifecycle`]'s
+        /// count when it was sent.
+        work: u64,
     },
     SetTip(engine_core::Tip),
     SetCacheTip(CacheTip),
@@ -581,13 +595,14 @@ pub enum UiCommand {
         delivery: engine_events::InputDelivery,
     },
     InputRemove(u64),
-    PromptAccepted(String),
-    PermissionMode(engine_events::PermissionMode),
 }
 
-#[derive(Clone)]
-pub struct UiCommandSender {
-    tx: smol::channel::Sender<UiCommand>,
+shared_with_loop! {
+    #[derive(Clone)]
+    pub struct UiCommandSender {
+        tx: WakingSender<UiCommand>,
+        activity: ActivityState,
+    }
 }
 
 /// Who opened the question on screen. A question the turn asks always takes
@@ -598,115 +613,119 @@ pub struct UiCommandSender {
 pub enum QuestionOwner {
     Turn,
     Repl,
+    Interaction,
 }
 
 impl UiCommandSender {
-    /// Wake the projection after its authoritative activity state changes.
-    #[inline]
-    pub(crate) fn activity_changed(&self) {
-        let _ = self.tx.send_blocking(UiCommand::ActivityChanged);
-    }
-
     pub fn permission_mode(&self, mode: engine_events::PermissionMode) {
-        let _ = self.tx.send_blocking(UiCommand::PermissionMode(mode));
+        self.send(UiCommand::PermissionMode(mode));
     }
 
     pub fn prompt_accepted(&self, text: String) {
-        let _ = self.tx.send_blocking(UiCommand::PromptAccepted(text));
+        self.send(UiCommand::PromptAccepted(text));
     }
 
     pub fn shutdown(&self) {
-        let _ = self.tx.send_blocking(UiCommand::Shutdown);
+        self.send(UiCommand::Shutdown);
+    }
+
+    fn send(&self, command: UiCommand) {
+        self.tx.send(command);
     }
 
     pub fn agent_directory(&self, result: Result<serde_json::Value, String>) {
-        let _ = self.tx.send_blocking(UiCommand::AgentDirectory(result));
+        self.send(UiCommand::AgentDirectory(result));
     }
 
     pub fn attention(&self, state: Arc<engine_events::AttentionState>) {
-        let _ = self.tx.send_blocking(UiCommand::Attention(state));
+        self.send(UiCommand::Attention(state));
     }
     pub fn open_tasks(&self) {
-        let _ = self.tx.send_blocking(UiCommand::OpenTasks);
+        self.send(UiCommand::OpenTasks);
     }
 
     pub fn background_task(&self, event: engine_events::BackgroundTaskEvent) {
-        let _ = self.tx.send_blocking(UiCommand::BackgroundTask(event));
+        self.send(UiCommand::BackgroundTask(event));
     }
     pub fn background_task_error(&self, message: String) {
-        let _ = self
-            .tx
-            .send_blocking(UiCommand::BackgroundTaskError(message));
+        self.send(UiCommand::BackgroundTaskError(message));
     }
     pub fn tool_queued(&self, id: &str, name: &str, input: &str) {
-        let _ = self.tx.send_blocking(UiCommand::ToolQueued {
+        self.send(UiCommand::ToolQueued {
             id: id.to_string(),
             name: name.to_string(),
             input: input.to_string(),
         });
     }
     pub fn show_question(&self, question: QuestionPromptView) {
-        let _ = self
-            .tx
-            .send_blocking(UiCommand::ShowQuestion(question, QuestionOwner::Repl));
+        self.send(UiCommand::ShowQuestion(question, QuestionOwner::Repl));
     }
 
     /// Show a question the running turn asks.
     pub fn show_turn_question(&self, question: QuestionPromptView) {
-        let _ = self
-            .tx
-            .send_blocking(UiCommand::ShowQuestion(question, QuestionOwner::Turn));
+        self.send(UiCommand::ShowQuestion(question, QuestionOwner::Turn));
     }
 
     pub fn clear_question(&self) {
-        let _ = self.tx.send_blocking(UiCommand::ClearQuestion {
+        self.send(UiCommand::ClearQuestion {
             owner: None,
             question_id: None,
         });
     }
 
     pub fn resolve_question(&self, question_id: u64) {
-        let _ = self.tx.send_blocking(UiCommand::ClearQuestion {
+        self.send(UiCommand::ClearQuestion {
             owner: Some(QuestionOwner::Turn),
             question_id: Some(question_id),
         });
     }
 
+    pub(crate) fn show_interaction(&self, focus: InteractionFocus, question: QuestionPromptView) {
+        self.send(UiCommand::ShowInteraction(focus, question));
+    }
+
+    pub(crate) fn close_interaction(&self) {
+        self.send(UiCommand::CloseInteraction);
+    }
+
+    pub(crate) fn set_reviews(&self, snapshot: Option<&engine_events::InteractionSnapshot>) {
+        self.send(UiCommand::SetReviews(AttentionSlot::select(snapshot)));
+    }
+
     pub(crate) fn set_turn_result(&self, text: &crate::render::StyledLine, turn: u32) {
-        let _ = self.tx.send_blocking(UiCommand::SetTurnResult {
+        self.send(UiCommand::SetTurnResult {
             text: Arc::new(text.structured()),
             turn,
+            work: self.activity.lifecycle().1,
         });
     }
 
     pub(crate) fn set_tip(&self, tip: engine_core::Tip) {
-        let _ = self.tx.send_blocking(UiCommand::SetTip(tip));
+        self.send(UiCommand::SetTip(tip));
     }
 
     pub(crate) fn begin_turn(&self) {
-        let _ = self.tx.send_blocking(UiCommand::BeginTurn);
+        self.send(UiCommand::BeginTurn);
     }
 
     pub(crate) fn set_cache_tip(&self, tip: CacheTip) {
-        let _ = self.tx.send_blocking(UiCommand::SetCacheTip(tip));
+        self.send(UiCommand::SetCacheTip(tip));
     }
 
     pub(crate) fn set_status_tip(&self, source: StatusSource, tip: Option<engine_core::Tip>) {
-        let _ = self.tx.send_blocking(UiCommand::SetStatusTip(source, tip));
+        self.send(UiCommand::SetStatusTip(source, tip));
     }
 
     pub(crate) fn set_workspace_position(&self, label: Option<String>) {
-        let _ = self
-            .tx
-            .send_blocking(UiCommand::SetWorkspacePosition(label));
+        self.send(UiCommand::SetWorkspacePosition(label));
     }
 
     pub fn update_todos(&self, todos: Vec<runtime::Todo>) {
-        let _ = self.tx.send_blocking(UiCommand::UpdateTodos(todos));
+        self.send(UiCommand::UpdateTodos(todos));
     }
 
     pub fn tool_started(&self, id: &str, name: &str, input: &str) {
-        let _ = self.tx.send_blocking(UiCommand::ToolStarted {
+        self.send(UiCommand::ToolStarted {
             id: id.to_string(),
             name: name.to_string(),
             input: input.to_string(),
@@ -714,9 +733,7 @@ impl UiCommandSender {
     }
 
     pub fn tool_finished(&self, id: &str) {
-        let _ = self
-            .tx
-            .send_blocking(UiCommand::ToolFinished { id: id.to_string() });
+        self.send(UiCommand::ToolFinished { id: id.to_string() });
     }
 
     pub fn pending_input(
@@ -725,7 +742,7 @@ impl UiCommandSender {
         delivery: engine_events::InputDelivery,
     ) {
         let display = queued_message::preview(input.display, input.source);
-        let _ = self.tx.send_blocking(UiCommand::InputUpsert {
+        self.send(UiCommand::InputUpsert {
             id: input.id,
             display,
             is_human: input.source == engine_events::InputSource::Human,
@@ -734,7 +751,7 @@ impl UiCommandSender {
     }
 
     pub fn pending_input_remove(&self, id: u64) {
-        let _ = self.tx.send_blocking(UiCommand::InputRemove(id));
+        self.send(UiCommand::InputRemove(id));
     }
 }
 
@@ -744,10 +761,27 @@ fn submit_dialpad_selection(
     question: &QuestionPromptView,
     selected_index: usize,
     input_tx: &SyncSender<InputEvent>,
+    focus: Option<InteractionFocus>,
 ) {
     if let Some(option) = question.options.get(selected_index) {
-        let _ = input_tx.send(question.answer(option.value.clone()));
+        send_question_answer(input_tx, option.value.clone(), focus, question.question_id);
     }
+}
+
+fn send_question_answer(
+    input_tx: &SyncSender<InputEvent>,
+    answer: String,
+    focus: Option<InteractionFocus>,
+    question_id: Option<u64>,
+) {
+    let event = match focus {
+        Some(focus) => InputEvent::InteractionAnswer { focus, answer },
+        None => InputEvent::QuestionAnswer {
+            question_id,
+            text: answer,
+        },
+    };
+    let _ = input_tx.send(event);
 }
 
 // ---------------------------------------------------------------------------
@@ -906,27 +940,33 @@ fn expand_paste_placeholders(
     (result, pasted)
 }
 
-fn enter_key_event_for_value(value: &str) -> Option<InputEvent> {
+/// What Enter sends for the input `value`: nothing for a blank line, an exit
+/// request for an exit command, otherwise the text with its pastes expanded.
+/// The exit check reads the expanded text, so an exit command inside a paste
+/// shown as a placeholder ends the session like a typed one.
+fn enter_key_event_for_value(
+    value: &str,
+    store: &std::collections::HashMap<u32, String>,
+) -> Option<InputEvent> {
     if value.trim().is_empty() {
         return None;
     }
 
-    let trimmed = value.trim();
-    if trimmed == "/exit" || trimmed == "/quit" {
+    // Strip trailing newline(s): the multiline TextInput inserts a `\n`
+    // for the Enter keypress that submits, and that keystroke can land in
+    // the value before this handler reads it — leaving a spurious trailing
+    // newline on the submitted/queued text. Internal newlines (a real
+    // multi-line message) are preserved; only the submit-newline tail is
+    // removed. SSOT: fixing it here cleans the idle-turn prompt, the queued
+    // text, and therefore what ↑ recalls, all at once.
+    let (text, pasted) = expand_paste_placeholders(value.trim_end_matches('\n'), store);
+    if matches!(text.trim(), "/exit" | "/quit") {
         Some(InputEvent::Exit)
     } else {
-        // Strip trailing newline(s): the multiline TextInput inserts a `\n`
-        // for the Enter keypress that submits, and that keystroke can land in
-        // the value before this handler reads it — leaving a spurious trailing
-        // newline on the submitted/queued text. Internal newlines (a real
-        // multi-line message) are preserved; only the submit-newline tail is
-        // removed. SSOT: fixing it here cleans the idle-turn prompt, the queued
-        // text, and therefore what ↑ recalls, all at once.
-        let text = value.trim_end_matches('\n').to_string();
         Some(InputEvent::Submit {
-            text: text.clone(),
-            display: text,
-            pasted: Vec::new(),
+            display: text.clone(),
+            text,
+            pasted,
         })
     }
 }
@@ -1143,6 +1183,9 @@ pub struct OutputSender {
     tx: smol::channel::Sender<OutputMsg>,
 }
 
+// The loop sleeps on this channel's receiver, so a message wakes it.
+impl SharedWithLoop for OutputSender {}
+
 impl OutputSender {
     pub(crate) fn user_prompt(&self, input: runtime::turn_input::InputEcho) {
         let _ = self.tx.send_blocking(OutputMsg::UserPrompt(input));
@@ -1204,6 +1247,14 @@ pub(crate) struct CacheTip {
 }
 
 /// Events from the iocraft UI to the coordinator thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InteractionFocus {
+    pub id: String,
+    pub revision: u64,
+    pub index: usize,
+}
+
+/// Events from the iocraft UI to the coordinator thread.
 #[derive(Debug, PartialEq, Eq)]
 pub enum InputEvent {
     RefreshAgents,
@@ -1222,9 +1273,17 @@ pub enum InputEvent {
         display: String,
         pasted: Vec<std::ops::Range<usize>>,
     },
+    /// An option value, literal custom text, or QUESTION_BACK. The input view
+    /// already resolves digit shortcuts; consumers must preserve this value.
     QuestionAnswer {
         question_id: Option<u64>,
         text: String,
+    },
+    OpenInteractions(Option<InteractionFocus>),
+    DismissInteraction,
+    InteractionAnswer {
+        focus: InteractionFocus,
+        answer: String,
     },
     /// A question the turn asks took the slot from a REPL picker, or arrived
     /// first and turned one away: the picker is no longer on screen. Sent in
@@ -1245,6 +1304,13 @@ pub enum InputEvent {
     Exit,
 }
 
+fn review_shortcut(code: KeyCode, modifiers: KeyModifiers, slot: AttentionSlot) -> bool {
+    (code == KeyCode::Char('q') && modifiers == KeyModifiers::ALT)
+        || (code == KeyCode::Left
+            && modifiers == KeyModifiers::SHIFT
+            && matches!(slot, AttentionSlot::Reviews { .. }))
+}
+
 /// The footer's keys while a turn runs.
 #[must_use]
 #[inline]
@@ -1256,13 +1322,17 @@ pub(crate) const fn running_input_controls(has_pending_input: bool) -> &'static 
     }
 }
 
-/// Handle returned by `spawn_repl_ui` for the coordinator to use.
-pub struct ReplHandle {
-    pub output: OutputSender,
-    pub ui: UiCommandSender,
-    pub input_rx: Receiver<InputEvent>,
-    pub spinner: ActivityState,
-    ui_thread: Option<std::thread::JoinHandle<()>>,
+shared_with_loop! {
+    /// Handle returned by `spawn_repl_ui` for the coordinator to use.
+    ///
+    /// This is everything of the UI that another thread holds.
+    pub struct ReplHandle {
+        pub output: OutputSender,
+        pub ui: UiCommandSender,
+        pub input_rx: Receiver<InputEvent>,
+        pub spinner: ActivityState,
+        ui_thread: Option<std::thread::JoinHandle<()>>,
+    }
 }
 
 impl ReplHandle {
@@ -1443,13 +1513,18 @@ struct ReplContext {
     initial_history: LayoutPolicy,
     output_rx: smol::channel::Receiver<OutputMsg>,
     terminal_handoff: Arc<Mutex<Option<TerminalHandoff>>>,
-    ui_rx: smol::channel::Receiver<UiCommand>,
+    ui_rx: Arc<Mutex<Receiver<UiCommand>>>,
+    /// Each frame notifies the loop with this, for the deadlines the frame
+    /// can move. No other thread holds it: what `ReplHandle` gives them wakes
+    /// the loop as part of each write.
+    wake: Wake,
+    wake_listener: WakeListener,
     input_tx: SyncSender<InputEvent>,
     spinner: ActivityState,
     permission_mode: String,
     stderr_redir: Arc<Mutex<Option<stderr_redirect::StderrRedirect>>>,
     /// Todo items for the `TodoSlot`. Updated by `UiCommand::UpdateTodos`
-    /// in the tick loop, read during the render phase. Uses `Arc<Mutex>`
+    /// in the UI loop, read during the render phase. Uses `Arc<Mutex>`
     /// instead of a `use_state` hook to avoid shifting hook indices.
     todo_items: Arc<Mutex<Vec<runtime::Todo>>>,
     /// Running tool cards for the StagingSlot overlay, in insertion order.
@@ -1470,9 +1545,10 @@ struct ReplContext {
     /// not a later command, so the editor never accepts input without it.
     initial_turn_result: Option<(u32, Arc<StyledText>)>,
     /// Empty-buffer `↑` hook: pops the newest **human** queued item out of the
-    /// engine's queue and returns its text for the input slot, skipping
-    /// machine input and non-text attachments. InputState is the sole queue
-    /// projection; the hook never owns another scheduling state.
+    /// coordinator's staging area and returns its text for the input slot,
+    /// skipping inbound A2A/peer items. `None` when no queue is wired (the
+    /// handler then walks prompt history as before). Backed by the shared
+    /// `Arc<Mutex<TurnInputCoordinator>>` the coordinator loop also holds.
     dequeue_hook: Option<UpArrowDequeueHook>,
 }
 
@@ -1488,7 +1564,9 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let output_rx = ctx.output_rx.clone();
     let terminal_handoff = Arc::clone(&ctx.terminal_handoff);
     let terminal_handoff_for_future = Arc::clone(&ctx.terminal_handoff);
-    let ui_rx = ctx.ui_rx.clone();
+    let ui_rx = Arc::clone(&ctx.ui_rx);
+    let wake = ctx.wake.clone();
+    let wake_listener = ctx.wake_listener.clone();
     let input_tx = ctx.input_tx.clone();
     let spinner = ctx.spinner.clone();
     let permission_mode = ctx.permission_mode.clone();
@@ -1557,6 +1635,8 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let mut turn_result = hooks.use_state(move || initial_turn_result);
     let mut has_submitted = hooks.use_state(|| false);
     let mut input_slot = hooks.use_state(|| InputSlot::TextInput);
+    let mut focused_interaction = hooks.use_state(|| None::<InteractionFocus>);
+    let mut reviews = hooks.use_state(AttentionSlot::default);
     let mut question_owner = hooks.use_state(|| QuestionOwner::Repl);
     let mut should_exit = hooks.use_state(|| false);
     let mut last_ctrlc = hooks.use_state(|| None::<Instant>);
@@ -1614,6 +1694,32 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 let frame_current = input_frame.is_current();
                 record_input(input_trace::ObservedInput::Key(code), frame_current);
                 let current_slot = input_slot.read().clone();
+                let interaction = focused_interaction.read().clone();
+                if review_shortcut(code, modifiers, reviews.get())
+                    && (matches!(current_slot, InputSlot::TextInput) || interaction.is_some())
+                    && tasks_for_events.lock().unwrap_or_else(std::sync::PoisonError::into_inner).focus == TaskFocus::Input {
+                    // Cycling must never silently discard an unfinished answer.
+                    // Esc is the explicit way to abandon one and return to chat.
+                    let editing = match &current_slot {
+                        InputSlot::TextInput => false,
+                        InputSlot::DialPad(q) => q.index > 0 || q.initial_value.is_some()
+                            || !dialpad_input.read().is_empty() || !dialpad_checked.read().is_empty(),
+                        InputSlot::FuzzySelect(fs) => fs.question.index > 0 || fs.question.initial_value.is_some()
+                            || !fs.filter.is_empty() || !fs.checked.is_empty(),
+                    };
+                    if editing {
+                        footer_hint.set(Some(("Finish the answer or press Esc to discard it".into(), Instant::now() + Duration::from_secs(3))));
+                    } else if kind == KeyEventKind::Press {
+                        let _ = input_tx_for_events.send(InputEvent::OpenInteractions(interaction));
+                    }
+                    return;
+                }
+                if code == KeyCode::Esc && interaction.is_some() {
+                    focused_interaction.set(None);
+                    input_slot.set(InputSlot::TextInput);
+                    let _ = input_tx_for_events.send(InputEvent::DismissInteraction);
+                    return;
+                }
                 if code == KeyCode::Char('o') && modifiers.contains(KeyModifiers::CONTROL) {
                     let question = match &current_slot {
                         InputSlot::DialPad(question) => Some(question),
@@ -1765,19 +1871,22 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                         if !*has_submitted.read() {
                                             has_submitted.set(true);
                                         }
-                                        let _ = input_tx_for_events
-                                            .send(question.answer(answer));
+                                        send_question_answer(&input_tx_for_events, answer, interaction.clone(), question.question_id);
                                         dialpad_input.set(String::new());
-                                        paste_store.write().clear();
-                                        next_paste_id.set(1);
+                                        if interaction.is_none() {
+                                            paste_store.write().clear();
+                                            next_paste_id.set(1);
+                                            input_value.set(String::new());
+                                            input_slot.set(InputSlot::TextInput);
+                                        }
+                                    }
+                                } else {
+                                    submit_dialpad_selection(question, selected, &input_tx_for_events, interaction.clone());
+                                    if !*has_submitted.read() { has_submitted.set(true); }
+                                    if interaction.is_none() {
                                         input_value.set(String::new());
                                         input_slot.set(InputSlot::TextInput);
                                     }
-                                } else {
-                                    submit_dialpad_selection(question, selected, &input_tx_for_events);
-                                    if !*has_submitted.read() { has_submitted.set(true); }
-                                    input_value.set(String::new());
-                                    input_slot.set(InputSlot::TextInput);
                                 }
                             }
                             InputSlot::FuzzySelect(current) => {
@@ -1798,9 +1907,11 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                 };
                                 if let Some(answer) = answer {
                                     if !*has_submitted.read() { has_submitted.set(true); }
-                                    let _ = input_tx_for_events.send(current.question.answer(answer));
-                                    input_value.set(String::new());
-                                    input_slot.set(InputSlot::TextInput);
+                                    send_question_answer(&input_tx_for_events, answer, interaction.clone(), current.question.question_id);
+                                    if interaction.is_none() {
+                                        input_value.set(String::new());
+                                        input_slot.set(InputSlot::TextInput);
+                                    }
                                 }
                             }
                             // TextInput owns submission and clearing at event
@@ -1841,14 +1952,16 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     KeyCode::Left | KeyCode::BackTab if matches!(current_slot, InputSlot::DialPad(_) | InputSlot::FuzzySelect(_)) => {
                         let back = match &current_slot {
                             InputSlot::DialPad(q) | InputSlot::FuzzySelect(FuzzySelectState { question: q, .. }) => {
-                                q.back_value.as_ref().map(|value| q.answer(value.clone()))
+                                q.back_value.clone().map(|value|(value,q.question_id))
                             }
                             InputSlot::TextInput => None,
                         };
-                        if let Some(val) = back {
-                            let _ = input_tx_for_events.send(val);
-                            input_slot.set(InputSlot::TextInput);
-                            input_value.set(String::new());
+                        if let Some((val,question_id)) = back {
+                            send_question_answer(&input_tx_for_events, val, interaction.clone(), question_id);
+                            if interaction.is_none() {
+                                input_slot.set(InputSlot::TextInput);
+                                input_value.set(String::new());
+                            }
                         }
                     }
                     // ── Right — drill into navigable option ───────────
@@ -1856,9 +1969,11 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         if let InputSlot::DialPad(ref q) = current_slot {
                             let selected = dialpad_cursor.get();
                             if q.options.get(selected).is_some_and(|o| o.is_navigable) {
-                                submit_dialpad_selection(q, selected, &input_tx_for_events);
-                                input_slot.set(InputSlot::TextInput);
-                                input_value.set(String::new());
+                                submit_dialpad_selection(q, selected, &input_tx_for_events, interaction.clone());
+                                if interaction.is_none() {
+                                    input_slot.set(InputSlot::TextInput);
+                                    input_value.set(String::new());
+                                }
                             }
                         }
                     }
@@ -1875,13 +1990,14 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             let slot = input_slot.read();
                             if let InputSlot::FuzzySelect(ref fs) = *slot {
                                 if let Some(option) = fs.selected_option() {
-                                    let _ = input_tx_for_events
-                                        .send(fs.question.answer(option.value.clone()));
+                                    send_question_answer(&input_tx_for_events, option.value.clone(), interaction.clone(), fs.question.question_id);
                                 }
                             }
                             drop(slot);
-                            input_slot.set(InputSlot::TextInput);
-                            input_value.set(String::new());
+                            if interaction.is_none() {
+                                input_slot.set(InputSlot::TextInput);
+                                input_value.set(String::new());
+                            }
                         }
                     }
                     // ── Digit shortcut — DialPad only ─────────────────
@@ -1907,10 +2023,12 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             if matches!(current_slot, InputSlot::DialPad(ref q) if q.multi_select) {
                                 toggle_choice(&mut dialpad_checked.write(), digit - 1);
                             } else if let InputSlot::DialPad(ref question) = current_slot {
-                                submit_dialpad_selection(question, digit - 1, &input_tx_for_events);
+                                submit_dialpad_selection(question, digit - 1, &input_tx_for_events, interaction.clone());
                                 if !*has_submitted.read() { has_submitted.set(true); }
-                                input_value.set(String::new());
-                                input_slot.set(InputSlot::TextInput);
+                                if interaction.is_none() {
+                                    input_value.set(String::new());
+                                    input_slot.set(InputSlot::TextInput);
+                                }
                             }
                         }
                     }
@@ -2099,52 +2217,48 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     // Clone handles for the future (StdoutHandle is Clone).
     let stdout_for_future = stdout.clone();
     let spinner_for_future = spinner.clone();
+    let ui_rx_for_future = Arc::clone(&ui_rx);
     let stderr_redir_for_future = Arc::clone(&stderr_redir);
     let input_tx_for_future = input_tx.clone();
 
-    // Output and controls wake the UI immediately. The timer drives animation and deadlines.
+    // Each pass handles everything that is ready, then sleeps until something
+    // arrives or the earliest deadline on screen is due. An idle prompt has no
+    // deadline, so it runs no timer.
     hooks.use_future(async move {
-        enum Wake {
-            Output(OutputMsg),
-            Control(UiCommand),
-            Tick,
-        }
         let mut todo_hide_deadline: Option<Instant> = None;
         let mut stderr_text = Utf8Stream::default();
         let mut history = initial_history;
         let mut task_clock_tick = Instant::now();
-        let mut background_tick = Instant::now();
-        let ticks = smol::stream::unfold((), |()| async {
-            smol::Timer::after(Duration::from_millis(80)).await;
-            Some((Wake::Tick, ()))
-        });
-        let events = smol::stream::race(
-            output_rx.clone().map(Wake::Output),
-            ui_rx.clone().map(Wake::Control),
-        );
-        let updates = smol::stream::race(ticks, events);
-        let mut updates = std::pin::pin!(updates);
-        while let Some(wake) = updates.next().await {
-            let animation_tick = matches!(wake, Wake::Tick);
-            let (output, mut first_command) = match wake {
-                Wake::Output(output) => (Some(output), None),
-                Wake::Control(command) => (None, Some(command)),
-                Wake::Tick => (None, None),
-            };
+        let mut animation_due = Instant::now();
+        let mut background_since: Option<Instant> = None;
+        // The line a session starts with was written before any work.
+        let mut turn_result_work = 0;
+        let stderr_arrival = stderr_redir_for_future
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(stderr_redirect::StderrRedirect::arrival);
+        let mut updates = Updates::new(output_rx.clone(), wake_listener, stderr_arrival);
+        let mut deadline = None;
+        loop {
+            let output = updates.wait(deadline).await;
             let previous_history = history;
             let mut is_preview_changed = false;
 
             // Drain stderr redirect — route captured text through stdout
             // so it appears in the iocraft scrollback instead of corrupting
             // the canvas.
-            if let Ok(guard) = stderr_redir_for_future.lock() {
-                if let Some(ref redir) = *guard {
-                    if let Some(captured) = redir.drain() {
-                        let text = stderr_text.push(&captured);
-                        history.observe_external(&text);
-                        write_iocraft_output(&stdout_for_future, &text, false);
-                    }
-                }
+            // Arrival ends the sleep above until the pipe is empty again, so
+            // every pass drains it.
+            let captured = stderr_redir_for_future
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .and_then(stderr_redirect::StderrRedirect::drain);
+            if let Some(captured) = captured {
+                let text = stderr_text.push(&captured);
+                history.observe_external(&text);
+                write_iocraft_output(&stdout_for_future, &text, false);
             }
 
             // Coalesce queued output into one frame, with a bounded batch so
@@ -2194,9 +2308,9 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 }
             }
 
-            loop {
-                match first_command.take().map_or_else(|| ui_rx.try_recv(), Ok) {
-                    Ok(UiCommand::ActivityChanged) => {},
+            if let Ok(rx) = ui_rx_for_future.lock() {
+                loop {
+                    match rx.try_recv() {
                     Ok(UiCommand::PromptAccepted(text)) => {
                         input_history::append(&mut prompt_history.write(), &text);
                     }
@@ -2208,218 +2322,240 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     Ok(UiCommand::Shutdown) => {
                         should_exit.set(true);
                     }
-                    Ok(UiCommand::AgentDirectory(result)) => {
-                        tasks_for_future.lock().unwrap_or_else(std::sync::PoisonError::into_inner).peers(result);
-                        frame.set(frame.get().wrapping_add(1));
-                    }
-                    Ok(UiCommand::Attention(state)) => {
-                        tasks_for_future.lock().unwrap_or_else(std::sync::PoisonError::into_inner).attention(state);
-                        frame.set(frame.get().wrapping_add(1));
-                    }
-                    Ok(UiCommand::OpenTasks) => {
-                        let mut browser = tasks_for_future.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        browser.open();
-                        if browser.tab == tasks::TaskTab::Peers {
-                            let _ = input_tx_for_future.send(InputEvent::RefreshAgents);
-                        }
-                        frame.set(frame.get().wrapping_add(1));
-                    }
-                    Ok(UiCommand::BackgroundTask(event)) => {
-                        let changed = tasks_for_future
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .update(event);
-                        if changed {
+                        Ok(UiCommand::AgentDirectory(result)) => {
+                            tasks_for_future.lock().unwrap_or_else(std::sync::PoisonError::into_inner).peers(result);
                             frame.set(frame.get().wrapping_add(1));
                         }
-                    }
-                    Ok(UiCommand::BackgroundTaskError(message)) => {
-                        footer_hint
-                            .set(Some((message, Instant::now() + Duration::from_secs(3))));
-                    }
-                    Ok(UiCommand::ShowQuestion(question, owner)) => {
-                        // A turn's question always wins the slot over a REPL
-                        // picker; the REPL is told its picker is gone.
-                        let is_question_shown =
-                            !matches!(*input_slot.read(), InputSlot::TextInput);
-                        if is_question_shown && owner != question_owner.get() {
-                            let _ = input_tx_for_future.send(InputEvent::QuestionSuperseded);
-                            if owner == QuestionOwner::Repl {
-                                continue;
+                        Ok(UiCommand::SetReviews(slot)) => reviews.set(slot),
+                        Ok(UiCommand::Attention(state)) => {
+                            tasks_for_future.lock().unwrap_or_else(std::sync::PoisonError::into_inner).attention(state);
+                            frame.set(frame.get().wrapping_add(1));
+                        }
+                        Ok(UiCommand::OpenTasks) => {
+                            let mut browser = tasks_for_future.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            browser.open();
+                            if browser.tab == tasks::TaskTab::Peers {
+                                let _ = input_tx_for_future.send(InputEvent::RefreshAgents);
+                            }
+                            frame.set(frame.get().wrapping_add(1));
+                        }
+                        Ok(UiCommand::BackgroundTask(event)) => {
+                            let changed = tasks_for_future
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .update(event);
+                            if changed {
+                                frame.set(frame.get().wrapping_add(1));
                             }
                         }
-                        question_owner.set(owner);
-                        // A request's immutable description belongs to
-                        // history. Only its first field presents it; the
-                        // live slot owns the current field's controls.
-                        // A revisited question was answered, so its
-                        // description is already in history.
-                        if question.index == 0 && question.initial_value.is_none() {
-                            if let Some(description) = &question.description {
-                                let document = prompt_text::render_document(
-                                    description,
-                                    &question.presentation,
-                                    crate::render::query_terminal_width(),
-                                );
-                                write_history(&stdout_for_future, &mut history, [HistoryPart::Block(document)]);
-                            }
+                        Ok(UiCommand::BackgroundTaskError(message)) => {
+                            footer_hint
+                                .set(Some((message, Instant::now() + Duration::from_secs(3))));
                         }
-                        tasks_for_future
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .close();
-                        let slot = if question.force_fuzzy_select
-                            || question.options.len() > DIALPAD_MAX_OPTIONS
-                        {
-                            InputSlot::FuzzySelect(FuzzySelectState::new(question))
-                        } else {
-                            let cursor = if question.allow_custom_input && question.initial_text().is_some() {
-                                question.options.len()
-                            } else {
-                                question.initial_cursor()
+                        Ok(command @ (UiCommand::ShowQuestion(..) | UiCommand::ShowInteraction(..))) => {
+                            let (question, owner, focus) = match command {
+                                UiCommand::ShowQuestion(question, owner) => (question, owner, None),
+                                UiCommand::ShowInteraction(focus, question) =>
+                                    (question, QuestionOwner::Interaction, Some(focus)),
+                                _ => unreachable!(),
                             };
-                            dialpad_cursor.set(cursor);
-                            dialpad_input.set(question.initial_text().unwrap_or_default());
-                            dialpad_checked.set(question.initial_checked());
-                            InputSlot::DialPad(question)
-                        };
-                        input_slot.set(slot);
-                        input_value.set(String::new());
-                    }
-                    Ok(UiCommand::ClearQuestion { owner, question_id }) => {
-                        let matches = match &*input_slot.read() {
-                            InputSlot::DialPad(q) | InputSlot::FuzzySelect(FuzzySelectState { question: q, .. }) => question_id.is_none() || q.question_id == question_id,
-                            InputSlot::TextInput => false,
-                        };
-                        if !matches { continue; }
-                        let is_plain_input = matches!(*input_slot.read(), InputSlot::TextInput);
-                        if !is_plain_input && owner.is_none_or(|owner| owner == question_owner.get()) {
-                            input_slot.set(InputSlot::TextInput);
-                            input_value.set(String::new());
-                        }
-                    }
-                    Ok(UiCommand::SetTip(tip)) => footer_tips.write().set(tip),
-                    Ok(UiCommand::SetCacheTip(view)) => {
-                        footer_tips.write().status(StatusSource::Cache, view.tip);
-                        tasks_for_future
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .set_cache_advice(view.advice, view.actionable);
-                        frame.set(frame.get().wrapping_add(1));
-                    }
-                    Ok(UiCommand::SetWorkspacePosition(label)) => {
-                        footer_tips.write().position(label);
-                    }
-                    Ok(UiCommand::SetStatusTip(source, tip)) => {
-                        footer_tips.write().status(source, tip);
-                        frame.set(frame.get().wrapping_add(1));
-                    }
-                    Ok(UiCommand::BeginTurn) => {
-                        // Completion output can arrive before Idle. Keep
-                        // its result until the next turn actually begins.
-                        if turn_result.read().is_some() {
-                            turn_result.set(None);
-                        }
-                        footer_tips.write().begin_turn();
-                        tasks_for_future
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .turn_began();
-                    }
-                    Ok(UiCommand::SetTurnResult { text, turn }) => {
-                        turn_result.set(Some((turn, text)));
-                        // A fire or another process may have changed the jobs.
-                        tasks_for_future
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .refresh_scheduled();
-                    }
-                    Ok(UiCommand::UpdateTodos(todos)) => {
-                        if let Ok(mut items) = todo_items_for_future.lock() {
-                            let has_incomplete = todos
-                                .iter()
-                                .any(|t| t.status != runtime::TodoStatus::Completed);
-                            if todos.is_empty() {
-                                // Empty list → hide immediately
-                                items.clear();
-                                todo_hide_deadline = None;
-                            } else if has_incomplete {
-                                // Has open todos → show, cancel any hide timer
-                                *items = todos;
-                                todo_hide_deadline = None;
-                            } else if todo_hide_deadline.is_none() {
-                                // All terminal → start 5s hide timer
-                                *items = todos;
-                                todo_hide_deadline =
-                                    Some(Instant::now() + Duration::from_secs(5));
-                            } else {
-                                *items = todos;
-                            }
-                        }
-                    }
-                    Ok(UiCommand::ToolQueued { id, name, input }) => {
-                        if let Ok(mut pending) = pending_for_future.lock() {
-                            pending.push(PendingItem::Tool(ToolCard::new(id, &name, &input)));
-                        }
-                    }
-                    Ok(UiCommand::ToolStarted { id, name, input }) => {
-                        if let Ok(mut pending) = pending_for_future.lock() {
-                            if let Some(PendingItem::Tool(card)) = pending.iter_mut().find(
-                                |item| matches!(item, PendingItem::Tool(card) if card.id == id),
-                            ) {
-                                if card.input != input {
-                                    card.content =
-                                        Arc::new(crate::cli::format::tool_call_start_content(
-                                            &name, &input,
-                                        ));
-                                    card.input = input;
+                            let is_question_shown =
+                                !matches!(*input_slot.read(), InputSlot::TextInput);
+                            if is_question_shown && owner != question_owner.get() {
+                                // Turn-owned prompts retain priority. Otherwise,
+                                // explicit user navigation selects the owner.
+                                let displaced = if question_owner.get() == QuestionOwner::Turn {
+                                    owner
+                                } else {
+                                    question_owner.get()
+                                };
+                                let event = match displaced {
+                                    QuestionOwner::Repl => InputEvent::QuestionSuperseded,
+                                    QuestionOwner::Interaction => InputEvent::DismissInteraction,
+                                    QuestionOwner::Turn => unreachable!(),
+                                };
+                                let _ = input_tx_for_future.send(event);
+                                if question_owner.get() == QuestionOwner::Turn {
+                                    continue;
                                 }
-                                card.status = crate::cli::format::ToolStatus::Running;
+                            }
+                            question_owner.set(owner);
+                            focused_interaction.set(focus);
+                            // A request's immutable description belongs to
+                            // history. Only its first field presents it; the
+                            // live slot owns the current field's controls.
+                            // A revisited question was answered, so its
+                            // description is already in history.
+                            if question.index == 0 && question.initial_value.is_none() {
+                                if let Some(description) = &question.description {
+                                    let document = prompt_text::render_document(
+                                        description,
+                                        &question.presentation,
+                                        crate::render::query_terminal_width(),
+                                    );
+                                    write_history(&stdout_for_future, &mut history, [HistoryPart::Block(document)]);
+                                }
+                            }
+                            tasks_for_future
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .close();
+                            let slot = if question.force_fuzzy_select
+                                || question.options.len() > DIALPAD_MAX_OPTIONS
+                            {
+                                InputSlot::FuzzySelect(FuzzySelectState::new(question))
+                            } else {
+                                let cursor = if question.allow_custom_input && question.initial_text().is_some() {
+                                    question.options.len()
+                                } else {
+                                    question.initial_cursor()
+                                };
+                                dialpad_cursor.set(cursor);
+                                dialpad_input.set(question.initial_text().unwrap_or_default());
+                                dialpad_checked.set(question.initial_checked());
+                                InputSlot::DialPad(question)
+                            };
+                            input_slot.set(slot);
+                            if focused_interaction.read().is_none() {
+                                input_value.set(String::new());
                             }
                         }
-                    }
-                    Ok(UiCommand::ToolFinished { id }) => {
-                        // Only clear the transient overlay entry. The
-                        // finished card's permanent content is written to
-                        // scrollback by the render engine on the ordered
-                        // `output` channel — never from here — so the
-                        // overlay stays a pure projection.
-                        if let Ok(mut pending) = pending_for_future.lock() {
-                            pending
-                                .retain(|p| !matches!(p, PendingItem::Tool(c) if c.id == id));
+                        Ok(UiCommand::CloseInteraction) => {
+                            if focused_interaction.read().is_some() {
+                                focused_interaction.set(None);
+                                input_slot.set(InputSlot::TextInput);
+                            }
                         }
-                    }
-                    // Waiting for an answer has no spinner-driven redraw.
-                    // Input ownership changes must wake their own frame.
-                    Ok(UiCommand::InputUpsert { id, display, is_human, delivery }) => {
-                        if let Ok(mut pending) = pending_for_future.lock() {
-                            let row = PendingItem::Input { id, display, is_human, delivery };
-                            if let Some(existing) = pending.iter_mut().find(|item| matches!(item, PendingItem::Input { id: value, .. } if *value == id)) {
-                                *existing = row;
-                            } else { pending.push(row); }
+                        Ok(UiCommand::ClearQuestion { owner, question_id }) => {
+                            let matches = match &*input_slot.read() {
+                                InputSlot::DialPad(q) | InputSlot::FuzzySelect(FuzzySelectState { question: q, .. }) => question_id.is_none() || q.question_id == question_id,
+                                InputSlot::TextInput => false,
+                            };
+                            if matches && focused_interaction.read().is_none() && owner.is_none_or(|owner| owner == question_owner.get()) {
+                                input_slot.set(InputSlot::TextInput);
+                                input_value.set(String::new());
+                            }
                         }
-                        frame.set(frame.get().wrapping_add(1));
-                    }
-                    Ok(UiCommand::InputRemove(id)) => {
-                        if let Ok(mut pending) = pending_for_future.lock() {
-                            pending.retain(|item| !matches!(item, PendingItem::Input { id: value, .. } if *value == id));
+                        Ok(UiCommand::SetTip(tip)) => footer_tips.write().set(tip),
+                        Ok(UiCommand::SetCacheTip(view)) => {
+                            footer_tips.write().status(StatusSource::Cache, view.tip);
+                            tasks_for_future
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .set_cache_advice(view.advice, view.actionable);
+                            frame.set(frame.get().wrapping_add(1));
                         }
-                        frame.set(frame.get().wrapping_add(1));
+                        Ok(UiCommand::SetWorkspacePosition(label)) => {
+                            footer_tips.write().position(label);
+                        }
+                        Ok(UiCommand::SetStatusTip(source, tip)) => {
+                            footer_tips.write().status(source, tip);
+                            frame.set(frame.get().wrapping_add(1));
+                        }
+                        Ok(UiCommand::BeginTurn) => {
+                            footer_tips.write().begin_turn();
+                            tasks_for_future
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .turn_began();
+                        }
+                        Ok(UiCommand::SetTurnResult { text, turn, work }) => {
+                            turn_result.set(Some((turn, text)));
+                            turn_result_work = work;
+                            // A fire or another process may have changed the jobs.
+                            tasks_for_future
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .refresh_scheduled();
+                        }
+                        Ok(UiCommand::UpdateTodos(todos)) => {
+                            if let Ok(mut items) = todo_items_for_future.lock() {
+                                let has_incomplete = todos
+                                    .iter()
+                                    .any(|t| t.status != runtime::TodoStatus::Completed);
+                                if todos.is_empty() {
+                                    // Empty list → hide immediately
+                                    items.clear();
+                                    todo_hide_deadline = None;
+                                } else if has_incomplete {
+                                    // Has open todos → show, cancel any hide timer
+                                    *items = todos;
+                                    todo_hide_deadline = None;
+                                } else if todo_hide_deadline.is_none() {
+                                    // All terminal → start 5s hide timer
+                                    *items = todos;
+                                    todo_hide_deadline =
+                                        Some(Instant::now() + Duration::from_secs(5));
+                                } else {
+                                    *items = todos;
+                                }
+                            }
+                        }
+                        Ok(UiCommand::ToolQueued { id, name, input }) => {
+                            if let Ok(mut pending) = pending_for_future.lock() {
+                                pending.push(PendingItem::Tool(ToolCard::new(id, &name, &input)));
+                            }
+                        }
+                        Ok(UiCommand::ToolStarted { id, name, input }) => {
+                            if let Ok(mut pending) = pending_for_future.lock() {
+                                if let Some(PendingItem::Tool(card)) = pending.iter_mut().find(
+                                    |item| matches!(item, PendingItem::Tool(card) if card.id == id),
+                                ) {
+                                    if card.input != input {
+                                        card.content =
+                                            Arc::new(crate::cli::format::tool_call_start_content(
+                                                &name, &input,
+                                            ));
+                                        card.input = input;
+                                    }
+                                    card.status = crate::cli::format::ToolStatus::Running;
+                                }
+                            }
+                        }
+                        Ok(UiCommand::ToolFinished { id }) => {
+                            // Only clear the transient overlay entry. The
+                            // finished card's permanent content is written to
+                            // scrollback by the render engine on the ordered
+                            // `output` channel — never from here — so the
+                            // overlay stays a pure projection.
+                            if let Ok(mut pending) = pending_for_future.lock() {
+                                pending
+                                    .retain(|p| !matches!(p, PendingItem::Tool(c) if c.id == id));
+                            }
+                        }
+                        // Waiting for an answer has no spinner-driven redraw.
+                        // Input ownership changes must wake their own frame.
+                        Ok(UiCommand::InputUpsert { id, display, is_human, delivery }) => {
+                            if let Ok(mut pending) = pending_for_future.lock() {
+                                let row = PendingItem::Input { id, display, is_human, delivery };
+                                if let Some(existing) = pending.iter_mut().find(|item| matches!(item, PendingItem::Input { id: value, .. } if *value == id)) {
+                                    *existing = row;
+                                } else { pending.push(row); }
+                            }
+                            frame.set(frame.get().wrapping_add(1));
+                        }
+                        Ok(UiCommand::InputRemove(id)) => {
+                            if let Ok(mut pending) = pending_for_future.lock() {
+                                pending.retain(|item| !matches!(item, PendingItem::Input { id: value, .. } if *value == id));
+                            }
+                            frame.set(frame.get().wrapping_add(1));
+                        }
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => break,
                     }
-                    Err(smol::channel::TryRecvError::Empty | smol::channel::TryRecvError::Closed) => break,
                 }
             }
 
             // Auto-hide the TodoSlot 5s after all todos are completed.
             // Refresh elapsed time only in an open running detail, once a second.
             // An invisible task entry introduces no idle rendering churn.
+            let shows_running_detail = tasks_for_future
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .shows_running_detail();
             if task_clock_tick.elapsed() >= Duration::from_secs(1) {
                 task_clock_tick = Instant::now();
-                if tasks_for_future
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .shows_running_detail()
-                {
+                if shows_running_detail {
                     frame.set(frame.get().wrapping_add(1));
                 }
             }
@@ -2445,18 +2581,26 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             }
 
             // One lifecycle snapshot drives the status and footer. Foreground
-            // activity owns the fast cadence; visible background work reuses
-            // this clock at 400ms. It never records model/task progress.
+            // activity owns the fast cadence; visible background work has its
+            // own at 400ms. Neither records model/task progress.
             // Identical idle State::set calls starve keyboard delivery in iocraft.
             let idx = frame.get();
-            let state = spinner_for_future.engine_state();
+            let (state, work) = spinner_for_future.lifecycle();
+            let now = Instant::now();
+            // A turn that has just started shows its first frame at once.
+            let is_animating = Animating::when(state).is_some();
+            let is_animation_due = is_animating && now >= animation_due;
+            if is_animation_due {
+                animation_due = now + ANIMATION_INTERVAL;
+            }
             if state == EngineState::Idle && background_animation.get() {
-                if background_tick.elapsed() >= Duration::from_millis(400) {
+                let since = background_since.get_or_insert(now);
+                if now.duration_since(*since) >= BACKGROUND_ANIMATION_INTERVAL {
                     background_frame.set(background_frame.get().wrapping_add(1));
-                    background_tick = Instant::now();
+                    *since = now;
                 }
             } else {
-                background_tick = Instant::now();
+                background_since = None;
             }
             if is_preview_changed || history != previous_history {
                 is_preview_changed |= prose_preview_for_future
@@ -2464,12 +2608,32 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .position_after_history(&history);
             }
-            if (animation_tick && state == EngineState::Running) || is_preview_changed {
+            if is_animation_due || is_preview_changed {
                 frame.set(idx.wrapping_add(1));
+            }
+            // A result line stays until later work starts. The state cannot
+            // say when that is: the line and its own turn's idle state come
+            // from two threads, and the line can be first.
+            if work != turn_result_work && turn_result.read().is_some() {
+                turn_result.set(None);
             }
             if foreground_state.get() != state {
                 foreground_state.set(state);
             }
+            // Everything on screen that changes with time alone. Whatever sets
+            // one of these wakes this loop: a command, an engine state change,
+            // or the frame a key press caused.
+            deadline = [
+                // The status row reads `Sampled` state on this deadline alone.
+                is_animating.then_some(animation_due),
+                background_since.map(|since| since + BACKGROUND_ANIMATION_INTERVAL),
+                shows_running_detail.then(|| task_clock_tick + Duration::from_secs(1)),
+                todo_hide_deadline,
+                footer_hint.read().as_ref().map(|(_, deadline)| *deadline),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             // Give iocraft a chance to paint the preview (or perform a pending
             // terminal handoff) before taking another ready output batch.
             smol::future::yield_now().await;
@@ -2624,6 +2788,24 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let task_focus = browser.focus;
     drop(browser);
 
+    // The host sends only a bounded summary when the journal changes.
+    // Neither keystrokes nor animation frames need to revisit its requests.
+    let reviewing = focused_interaction.read().is_some();
+    let attention = if task_panel.is_some() || (question.is_some() && !reviewing) {
+        AttentionSlot::Empty
+    } else {
+        reviews.get()
+    };
+    let attention_line = hooks.use_memo(
+        || attention.render(w, reviewing),
+        (
+            attention,
+            w,
+            reviewing,
+            crate::render::ColorSupport::detect(),
+        ),
+    );
+
     let todos = if task_panel.is_some() {
         Vec::new()
     } else {
@@ -2694,14 +2876,18 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     // Match the editor's reserved cursor column and trailing empty lines.
     // This memo invalidates only on draft/width, never spinner or task ticks.
     let desired_text_rows = hooks.use_memo(
-        {
-            let content = format!("{val}\u{2588}");
-            move || {
-                element! { Text(content) }
-                    .render(Some(w.saturating_sub(3).max(1)))
-                    .height()
-                    .max(1)
+        || {
+            let width = w.saturating_sub(3).max(1);
+            // Printable ASCII and the cursor each occupy one column. Keep
+            // iocraft authoritative for every other draft and for wrapping.
+            if val.len() < width && val.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+                return 1;
             }
+            let content = format!("{val}\u{2588}");
+            element! { Text(content) }
+                .render(Some(width))
+                .height()
+                .max(1)
         },
         (&val, w),
     );
@@ -2761,6 +2947,11 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             },
             Slot {
                 minimum_full_rows: 0,
+                full: attention_line.clone(),
+                summary: attention_line,
+            },
+            Slot {
+                minimum_full_rows: 0,
                 full: footer_text,
                 summary: footer_summary,
             },
@@ -2793,6 +2984,9 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             .starts_with(crate::render::activity::spinner_frame(
                 background_frame.get(),
             ));
+    // A frame may have moved a deadline the loop sleeps on: a key press sets a
+    // timed hint or opens a task clock, and the flag above starts an animation.
+    wake.notify();
     if task_panel.is_some() {
         // The browser chooses its visible rows from the shared allocation.
         // Its lazy output cache survives both projections; fixed controls are
@@ -2881,6 +3075,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             // TodoSlot owns semantic spans; separator grey is not its
             // fallback for terminal-foreground counts or descriptions.
             #(row_text("todo", layout.todo.content, layout.todo.rows))
+            #(row_text("attention", layout.attention.content, layout.attention.rows))
             #((layout.separators > 0).then(|| element! {
                 View(height: row_height(layout.separators), flex_shrink: 0.0, background_color: input_background) {
                     #(input_background.is_none().then(|| element! { Text(content: sep.clone(), color: chrome_border, wrap: TextWrap::NoWrap) }))
@@ -2895,29 +3090,11 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             #(row_text("controls", controls, visible.controls))
             // The editor stays mounted even with zero allocated rows so a
             // shrink/grow cannot discard its cursor, draft or edit ownership.
-            View(height: row_height(visible.editor), flex_shrink: 0.0, overflow: Overflow::Hidden, background_color: input_background) {
-            #(if task_panel.is_some() {
-                element! { View(flex_direction: FlexDirection::Row) {} }
-            } else if matches!(current_input_slot, InputSlot::DialPad(_)) {
-                // DialPad: no input row — all interaction is via
-                // arrow keys and digit shortcuts shown in the panel.
-                element! {
-                    View(flex_direction: FlexDirection::Row) {}
-                }
-            } else if matches!(current_input_slot, InputSlot::FuzzySelect(_)) {
-                // FuzzySelect owns keyboard input — render filter as
-                // static text so TextInput's on_change doesn't compete.
-                let filter_display = match &current_input_slot {
-                    InputSlot::FuzzySelect(fs) if !fs.filter.is_empty() => fs.filter.clone(),
-                    _ => String::new(),
-                };
-                element! {
-                    View(flex_direction: FlexDirection::Row) {
-                        Text(content: prompt_label, color: input_foreground)
-                        Text(content: filter_display, color: input_foreground)
-                    }
-                }
-            } else {
+            View(height: row_height(visible.editor), flex_direction: FlexDirection::Column, flex_shrink: 0.0, overflow: Overflow::Hidden, background_color: input_background) {
+            // A question changes focus, never the editor's component identity.
+            // Keep its cursor and pasted draft while the question owns the keys.
+            View(height: row_height(if task_panel.is_none() && matches!(current_input_slot, InputSlot::TextInput) { visible.editor } else { 0 }), overflow: Overflow::Hidden) {
+            #({
                 let tasks_for_edit = Arc::clone(&tasks);
                 let mut input_history = input_history::InputHistory {
                     history: prompt_history,
@@ -2940,7 +3117,9 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     if matches!(browser.focus, TaskFocus::Footer | TaskFocus::Tip) && edits_draft {
                         browser.close();
                     }
-                    if !reviewable || browser.focus != TaskFocus::Input
+                    if matches!(event, TerminalEvent::Key(KeyEvent {code, modifiers, ..})
+                        if review_shortcut(*code, *modifiers, reviews.get()))
+                        || !reviewable || browser.focus != TaskFocus::Input
                         || !matches!(*input_slot.read(), InputSlot::TextInput) {
                         return Some(TextInputEdit { value: input_value.read().clone(), cursor_offset: cursor });
                     }
@@ -2953,25 +3132,23 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             if (*code == KeyCode::Enter && !modifiers.contains(KeyModifiers::SHIFT))
                                 || (*code == KeyCode::Tab && !modifiers.contains(KeyModifiers::CONTROL)
                                     && !current.starts_with('/')) => {
-                            if let Some(event) = enter_key_event_for_value(current) {
+                            let store = paste_store.read().clone();
+                            if let Some(event) = enter_key_event_for_value(current, &store) {
                                 if !*has_submitted.read() { has_submitted.set(true); }
                                 let event = match event {
                                     InputEvent::Exit => { should_exit.set(true); InputEvent::Exit }
-                                    InputEvent::Submit { text, .. } => {
-                                        let store = paste_store.read().clone();
-                                        let (expanded, pasted) = expand_paste_placeholders(&text, &store);
-                                        let display = expanded.clone();
+                                    InputEvent::Submit { text, display, pasted } => {
                                         paste_store.write().clear();
                                         next_paste_id.set(1);
-                                        let trimmed = expanded.trim();
+                                        let trimmed = text.trim();
                                         // Commands belong to the terminal editor. Model
                                         // input arrives from the engine after admission,
                                         // in the same order for terminal and ACP callers.
                                         if trimmed.starts_with('/') || trimmed.starts_with('!') {
                                             input_history::append(&mut input_history.history.write(), trimmed);
                                         }
-                                        if *code == KeyCode::Tab { InputEvent::Queue { text: expanded, display, pasted } }
-                                        else { InputEvent::Submit { text: expanded, display, pasted } }
+                                        if *code == KeyCode::Tab { InputEvent::Queue { text, display, pasted } }
+                                        else { InputEvent::Submit { text, display, pasted } }
                                     }
                                     _ => unreachable!("plain input cannot answer a panel"),
                                 };
@@ -3049,7 +3226,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         TextInput(
                             color: input_foreground,
                             value: val,
-                            has_focus: reviewable && matches!(task_focus, TaskFocus::Input | TaskFocus::Footer | TaskFocus::Tip),
+                            has_focus: reviewable && matches!(current_input_slot, InputSlot::TextInput) && matches!(task_focus, TaskFocus::Input | TaskFocus::Footer | TaskFocus::Tip),
                             multiline: true,
                             auto_grow: false,
                             on_edit: Some(on_edit),
@@ -3060,6 +3237,17 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     }
                 }
             })
+            }
+            #(if task_panel.is_none() {
+                if let InputSlot::FuzzySelect(fs) = &current_input_slot {
+                    Some(element! {
+                        View(flex_direction: FlexDirection::Row, height: row_height(visible.editor)) {
+                            Text(content: prompt_label, color: input_foreground)
+                            Text(content: fs.filter.clone(), color: input_foreground)
+                        }
+                    })
+                } else { None }
+            } else { None })
             }
             // Separator
             #((layout.separators > 0).then(|| element! {
@@ -3117,9 +3305,10 @@ pub fn spawn_repl_ui(
     turn_result: Option<(&crate::render::StyledLine, u32)>,
 ) -> ReplHandle {
     let (output_tx, output_rx) = smol::channel::bounded(OUTPUT_CHANNEL_CAPACITY);
-    let (ui_tx, ui_rx) = smol::channel::bounded::<UiCommand>(16);
     let (input_tx, input_rx) = mpsc::sync_channel::<InputEvent>(16);
-    let spinner = ActivityState::new();
+    let (wake, wake_listener) = wake::channel();
+    let (ui_tx, ui_rx) = wake::queue::<UiCommand>(&wake, 16);
+    let spinner = ActivityState::new(&wake);
 
     let stderr_redir: Arc<Mutex<Option<stderr_redirect::StderrRedirect>>> =
         Arc::new(Mutex::new(None));
@@ -3137,7 +3326,9 @@ pub fn spawn_repl_ui(
         initial_history,
         output_rx,
         terminal_handoff: Arc::new(Mutex::new(None)),
-        ui_rx,
+        ui_rx: Arc::new(Mutex::new(ui_rx)),
+        wake,
+        wake_listener,
         input_tx: input_tx.clone(),
         spinner: spinner.clone(),
         permission_mode: permission_mode.to_string(),
@@ -3163,7 +3354,7 @@ pub fn spawn_repl_ui(
 
             // Activate stderr redirect before entering raw mode so that
             // any library writing to fd 2 is captured and routed through
-            // the iocraft stdout handle by the tick loop.
+            // the iocraft stdout handle by the UI loop when they arrive.
             if let Ok(mut guard) = stderr_redir.lock() {
                 *guard = stderr_redirect::StderrRedirect::activate();
             }
@@ -3183,7 +3374,10 @@ pub fn spawn_repl_ui(
 
     ReplHandle {
         output: OutputSender { tx: output_tx },
-        ui: UiCommandSender { tx: ui_tx },
+        ui: UiCommandSender {
+            tx: ui_tx,
+            activity: spinner.clone(),
+        },
         input_rx,
         spinner,
         ui_thread: Some(join_handle),
@@ -3330,7 +3524,7 @@ mod tests {
     #[test]
     fn enter_in_normal_mode_routes_submit() {
         assert_eq!(
-            enter_key_event_for_value("hello"),
+            enter_key_event_for_value("hello", &std::collections::HashMap::new()),
             Some(InputEvent::Submit {
                 text: "hello".to_string(),
                 display: "hello".to_string(),
@@ -3603,20 +3797,32 @@ mod tests {
 
     #[test]
     fn exit_command_routes_as_exit_event() {
-        assert_eq!(enter_key_event_for_value("/exit"), Some(InputEvent::Exit));
-        assert_eq!(enter_key_event_for_value("/quit"), Some(InputEvent::Exit));
+        assert_eq!(
+            enter_key_event_for_value("/exit", &std::collections::HashMap::new()),
+            Some(InputEvent::Exit)
+        );
+        assert_eq!(
+            enter_key_event_for_value("/quit", &std::collections::HashMap::new()),
+            Some(InputEvent::Exit)
+        );
     }
 
     #[test]
     fn empty_input_returns_none() {
-        assert_eq!(enter_key_event_for_value(""), None);
-        assert_eq!(enter_key_event_for_value("   "), None);
+        assert_eq!(
+            enter_key_event_for_value("", &std::collections::HashMap::new()),
+            None
+        );
+        assert_eq!(
+            enter_key_event_for_value("   ", &std::collections::HashMap::new()),
+            None
+        );
     }
 
     #[test]
     fn slash_commands_route_as_submit() {
         assert_eq!(
-            enter_key_event_for_value("/status"),
+            enter_key_event_for_value("/status", &std::collections::HashMap::new()),
             Some(InputEvent::Submit {
                 text: "/status".to_string(),
                 display: "/status".to_string(),
@@ -3624,7 +3830,7 @@ mod tests {
             })
         );
         assert_eq!(
-            enter_key_event_for_value("/cost"),
+            enter_key_event_for_value("/cost", &std::collections::HashMap::new()),
             Some(InputEvent::Submit {
                 text: "/cost".to_string(),
                 display: "/cost".to_string(),

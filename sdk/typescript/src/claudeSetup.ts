@@ -4,8 +4,9 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'n
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
-import { atomicWrite, findOnPath, journalLine, prepareSharedSetup, setupConfigRoot, setupFailure, SetupStop, shellWord,
-  splitShellWords, type SetupOptions, type SetupResult } from './a2aSetup';
+import { atomicWrite, attachment, attachmentEnvironment, findOnPath, findWindowsCommand, journalLine, notAttached, prepareSharedSetup,
+  recordAttachment, setupConfigRoot, setupFailure, SetupStop, shellWord, splitShellWords, windowsCommandArgv, windowsCommandStop,
+  type SetupOptions, type SetupResult } from './a2aSetup';
 import { validateClaudeAutojoinConfig, type ClaudeAutojoinConfig } from './claudeAutojoin';
 
 const execute = promisify(execFile);
@@ -25,6 +26,11 @@ interface HookCommand { type?: unknown; command?: unknown; timeout?: unknown; as
 interface HookGroup { hooks?: HookCommand[] }
 type Settings = { hooks?: Record<string, HookGroup[]> } & Record<string, unknown>;
 type Standing = 'current' | 'ours_other_sdk' | 'foreign';
+
+/** The bridge config setup keeps for Claude Code under its config root. */
+export function claudeBridgeConfig(root: string): string {
+  return path.join(root, 'claude', 'autojoin.json');
+}
 
 /** Where Claude Code keeps its user-scope configuration. */
 export function claudeUserFiles(environment: NodeJS.ProcessEnv = process.env): { global: string; settings: string } {
@@ -88,34 +94,54 @@ export async function setupClaude(options: ClaudeSetupOptions): Promise<SetupRes
   const changed: string[] = [];
   let journal: string | undefined;
   try {
-    const environment = options.environment ?? process.env;
+    const environment = attachmentEnvironment(options, 'claude', 'CLAUDE_CONFIG_DIR');
     const callerArgv = options.callerArgv ?? [process.execPath, options.entry, '--setup-claude'];
     if (!path.isAbsolute(options.entry) || !existsSync(options.entry)) throw new Error('The bridge entry must be an existing absolute path');
     const root = setupConfigRoot(options);
     journal = path.join(root, 'setup.jsonl');
     const files = claudeUserFiles(environment);
     const claudeDirectory = path.join(root, 'claude');
-    const configFile = path.join(claudeDirectory, 'autojoin.json');
+    const configFile = claudeBridgeConfig(root);
     const node = process.execPath;
     const expected = { type: 'stdio', command: node, args: [options.entry, '--claude', '--config', configFile], env: {} };
-
-    let claude = options.claudeArgv;
-    if (claude === undefined) {
-      const command = options.claudeCommand ?? findOnPath('claude', environment);
-      if (command === undefined || !path.isAbsolute(command) || !existsSync(command) || /\.(cmd|bat)$/i.test(command)) {
-        throw new SetupStop('needs_input', 'The claude command was not found', [
-          'Claude Code\'s command-line program "claude" was not found on PATH as a directly runnable file.',
-          'Install Claude Code first, or pass the absolute path of its executable with --claude-command.'],
-        [{ why: 'Run again naming the claude executable', argv: [...callerArgv, '--claude-command', '/ABSOLUTE/PATH/claude'] }]);
-      }
-      claude = [command];
-    }
 
     // Look before writing anything: an attachment this command did not make is never edited.
     const before = readJson<{ mcpServers?: Record<string, unknown> }>(files.global);
     const settingsBefore = readJson<Settings>(files.settings);
     const registered = registrationStanding(before?.value.mcpServers?.[SERVER], expected, configFile);
     const hooksBefore = bridgeHooks(settingsBefore?.value ?? {}, node, options.entry, configFile);
+    if (options.update && (registered === 'absent' || registered === 'foreign')) {
+      return notAttached('claude', registered === 'absent' ? [
+        `Claude Code has no "${SERVER}" entry in ${files.global}, so there is nothing to move.`,
+        ...(attachment(root, 'claude') === undefined ? ['If Claude Code was attached with CLAUDE_CONFIG_DIR set, run this command with the same variable.'] : []),
+        'To attach Claude Code, run the setup command for it.'] : [
+        `The "${SERVER}" entry in ${files.global} was not made by this command, so it was left as it is.`]);
+    }
+
+    let claude = options.claudeArgv;
+    if (claude === undefined) {
+      const windows = process.platform === 'win32';
+      const command = options.claudeCommand
+        ?? (windows ? findWindowsCommand('claude', environment.PATH ?? environment.Path ?? '') : findOnPath('claude', environment));
+      // An update may run from a shell without claude on PATH: the attachment names the command it was made through.
+      const recorded = options.update && command === undefined ? attachment(root, 'claude')?.command : undefined;
+      const usable = command !== undefined && path.isAbsolute(command) && existsSync(command);
+      if (recorded && existsSync(recorded[0])) claude = recorded;
+      else if (windows) {
+        // Node cannot start the script npm installs as "claude"; the program or script behind it is what runs.
+        claude = usable ? windowsCommandArgv(command) : undefined;
+        if (!claude) {
+          throw windowsCommandStop('claude', '--claude-command', command, options.claudeCommand !== undefined, callerArgv,
+            { install: 'Install Claude Code first', real: 'claude.exe, or the script that the claude command of the installed npm package starts' });
+        }
+      } else if (!usable) {
+        throw new SetupStop('needs_input', 'The claude command was not found', [
+          'Claude Code\'s command-line program "claude" was not found on PATH as a directly runnable file.',
+          'Install Claude Code first, or pass the absolute path of its executable with --claude-command.'],
+        [{ why: 'Run again naming the claude executable', argv: [...callerArgv, '--claude-command', '/ABSOLUTE/PATH/claude'] }]);
+      } else claude = [command];
+    }
+
     if (registered === 'foreign' || hooksBefore.some(hook => hook.standing === 'foreign')) {
       throw new SetupStop('refused', 'Claude Code already has a different A2A attachment', [
         'Claude Code is already attached to the agent network by something this command did not install'
@@ -214,8 +240,11 @@ export async function setupClaude(options: ClaudeSetupOptions): Promise<SetupRes
       throw new Error(`The hooks read back from ${files.settings} are not the three this command installs`);
     }
 
+    // Which installation this is, for a later update run from another shell.
+    const home = environment.CLAUDE_CONFIG_DIR || null;
+    recordAttachment(root, 'claude', { home, command: claude });
     const state = !changed.length ? 'already_installed' : moved ? 'moved_to_this_sdk' : 'installed';
-    journalLine(journal, { frontend: 'claude', step: 'done', state, entry: options.entry });
+    journalLine(journal, { frontend: 'claude', step: 'done', state, entry: options.entry, home });
     return {
       ok: true, frontend: 'claude', state, changed,
       verified: [...shared.verified, `bridge config ${configFile}`,
@@ -224,7 +253,10 @@ export async function setupClaude(options: ClaudeSetupOptions): Promise<SetupRes
       notVerified: ['No Claude Code session was started and no agent name was issued by this command.'],
       instructions: state === 'already_installed' ? [
         'Claude Code is already attached through this SDK; nothing was changed.',
-        'To check a live session, call the tool scode_agent_list inside Claude Code: a list of agents means that session has joined.'] : [
+        'To check a live session, call the tool scode_agent_list inside Claude Code: a list of agents means that session has joined.']
+        // An update moved an attachment that was already in use: only what changes for its sessions is worth saying.
+        : options.update ? ['Restart the Claude Code sessions that are open: until then they keep the bridge they started with. '
+          + 'New sessions use this one, and every session keeps its agent name.'] : [
         'Start a new Claude Code session in any project folder. Sessions that are already open keep what they started with until they are restarted.',
         'Inside that session, call the tool scode_agent_list. A list of agents means the session has joined. An answer of "not_submitted" names what is still missing, and the bridge keeps retrying by itself.',
         'Other agents then see the session in their agent list as "Claude Code · <machine> · <folder>", under a name starting with "claude-".',

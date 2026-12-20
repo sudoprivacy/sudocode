@@ -15,6 +15,18 @@ import tempfile
 import threading
 
 ROOT = Path(__file__).resolve().parents[2]
+# The scode a release installs. It keeps every command line it is given beside
+# itself, and answers `a2a` as the test asks.
+SCODE = """#!/bin/sh
+[ $# -eq 0 ] || printf '%s\\n' "$*" >> "$0.calls"
+if [ "${1:-}" = a2a ]; then
+    [ /dev/stdin -ef /dev/null ] || echo "standard input is not empty" >> "$0.calls"
+    printf '%s' "${MIRROR_TEST_A2A_SAYS:-}"
+    echo "error: unexpected argument" >&2
+    exit "${MIRROR_TEST_A2A_EXIT:-0}"
+fi
+echo VERSION
+"""
 
 
 def main():
@@ -111,9 +123,10 @@ else:
     for name in ("SCODE_VERSION", "SCODE_INSTALL_DIR"):
         env.pop(name, None)
 
-    def run(args, *, success=True, extra=None):
+    def run(args, *, success=True, extra=None, stdin=None):
         result = subprocess.run(
-            args, env={**env, **(extra or {})}, capture_output=True, text=True, timeout=60
+            args, env={**env, **(extra or {})}, capture_output=True, text=True, timeout=60,
+            input=stdin,
         )
         assert (result.returncode == 0) == success, result.stdout + result.stderr
         return result
@@ -122,7 +135,7 @@ else:
         dist = root / version
         dist.mkdir()
         for target in ("linux-x64", "linux-arm64", "macos-x64", "macos-arm64"):
-            content = f"#!/bin/sh\necho {version}\n".encode()
+            content = SCODE.replace("VERSION", version).encode()
             with tarfile.open(dist / f"scode-{target}.tar.gz", "w:gz") as archive:
                 info = tarfile.TarInfo(f"scode-{target}/scode")
                 info.size, info.mode = len(content), 0o755
@@ -243,6 +256,57 @@ else:
     result = publish("stage", "v0.2.32", success=False)
     assert "refusing to replace immutable object" in result.stderr
     assert pointer.read_text().strip() == "v0.2.32"
+    # An scode older than the first with `a2a update` reads those words as a
+    # prompt. Every install above was of one: none was given anything but the
+    # version check.
+    assert set(calls(installed)) == {"--version"}, calls(installed)
+    attachments(root, public, run, prepare, f"scode-{target_os}-{arch}.tar.gz")
+
+
+def calls(directory):
+    record = directory / "scode.calls"
+    return record.read_text().splitlines() if record.exists() else []
+
+
+def attachments(root, public, run, prepare, archive):
+    """From the first release that can, the installed scode moves what is attached."""
+    moved = "agent network attachments: moved to this version's bridge\n  Start a new session.\n"
+
+    def install(directory, version, *, success=True, extra=None, piped=False):
+        flags = ["--prefix", str(directory), "--no-sudo", "--version", version]
+        if piped:
+            # As `curl ... | sh` runs it: the shell reads the script from its input.
+            return run(["sh", "-s", "--", *flags], success=success, extra=extra,
+                       stdin=(ROOT / "install.sh").read_text())
+        return run(["sh", str(ROOT / "install.sh"), *flags], success=success, extra=extra)
+
+    for version, asked in [
+        ("v0.2.46", False), ("v0.2.47-rc.1", True), ("v0.2.47", True),
+        ("v0.2.100", True), ("v0.10.0", True), ("v1.0.0", True),
+    ]:
+        prepare(version)
+        directory = root / f"attached-{version}"
+        result = install(directory, version, extra={"MIRROR_TEST_A2A_SAYS": moved})
+        expected = ["--version", "a2a update --plain"] if asked else ["--version"]
+        assert calls(directory) == expected, (version, calls(directory))
+        # What scode says is shown after the install is reported as working.
+        assert result.stdout.endswith(f"{version}\n" + (moved if asked else "")), result.stdout
+        assert "unexpected argument" not in result.stderr, result.stderr
+
+    directory = root / "attached-v0.2.47"
+    # A step that fails, or an scode that does not know the command, leaves a good install.
+    result = install(directory, "v0.2.47", extra={"MIRROR_TEST_A2A_EXIT": "2"})
+    assert result.stdout.endswith("v0.2.47\n"), result.stdout
+    assert "unexpected argument" not in result.stderr, result.stderr
+    # The step cannot read the script the shell is still running.
+    install(directory, "v0.2.47", piped=True)
+    assert calls(directory) == ["--version", "a2a update --plain"] * 3, calls(directory)
+    # A release that does not install moves nothing with the scode that is still there.
+    prepare("v0.2.48")
+    (public / "github/v0.2.48" / archive).write_bytes(b"corrupt release")
+    result = install(directory, "v0.2.48", success=False)
+    assert "checksum mismatch" in result.stderr, result.stderr
+    assert calls(directory) == ["--version", "a2a update --plain"] * 3, calls(directory)
 
 
 if __name__ == "__main__":

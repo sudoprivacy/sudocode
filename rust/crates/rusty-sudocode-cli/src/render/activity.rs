@@ -8,9 +8,15 @@ use std::{
     time::Instant,
 };
 
-use engine_events::{CompactionProgress, CompactionStatus, EngineState};
+use engine_events::{
+    CompactionDetail, CompactionPhase, CompactionProgress, CompactionStatus, EngineState,
+};
 
-use super::{spinner_progress::SpinnerProgress, text_layout};
+use super::{
+    spinner_progress::SpinnerProgress,
+    text_layout,
+    wake::{shared_with_loop, Animating, Sampled, Wake, Watched},
+};
 
 mod brand_spinner;
 pub(crate) use brand_spinner::frame as spinner_frame;
@@ -38,98 +44,177 @@ struct TurnMetadata {
 struct CompactionActivity {
     id: String,
     start: Instant,
+    detail: Option<CompactionDetail>,
 }
 
-/// Shared renderer projection fed by the session's ordered engine event bridge.
-#[derive(Clone)]
-pub(crate) struct ActivityState {
-    pub(crate) progress: Arc<SpinnerProgress>,
-    lifecycle: Arc<Mutex<EngineState>>,
-    phase: Arc<Mutex<ActivityPhase>>,
-    metadata: Arc<Mutex<TurnMetadata>>,
-    compaction: Arc<Mutex<Option<CompactionActivity>>>,
+impl CompactionActivity {
+    fn label(&self, available: usize) -> String {
+        let mut label = String::from("Compacting context");
+        let Some(detail) = self.detail else {
+            return text_layout::truncate_to_width(&format!("{label}…"), available);
+        };
+        let mut append = |part: &str| {
+            if text_layout::display_width(&label) + 3 + text_layout::display_width(part)
+                <= available
+            {
+                let _ = write!(label, " · {part}");
+            }
+        };
+        if detail.attempt > 1 {
+            append(&format!("Attempt {}", detail.attempt));
+        }
+        match detail.phase {
+            CompactionPhase::Waiting => append("Waiting for model"),
+            CompactionPhase::Thinking => append("Thinking"),
+            CompactionPhase::Summarizing => {
+                if let Some(section) = detail.section {
+                    append(&format!("Section {section}/{}", detail.section_count));
+                } else {
+                    append("Summarizing");
+                }
+                let tokens = u32::try_from(detail.summary_bytes.div_ceil(4)).unwrap_or(u32::MAX);
+                append(&format!("↓ ~{} tokens", compact_tokens(tokens)));
+            }
+            CompactionPhase::Validating => append("Checking summary"),
+            CompactionPhase::Saving => append("Saving checkpoint"),
+        }
+        text_layout::truncate_to_width(&label, available)
+    }
+}
+
+/// The engine's lifecycle, in the order the event bridge saw it.
+#[derive(Clone, Copy, PartialEq)]
+struct Lifecycle {
+    state: EngineState,
+    /// How many times the engine has left idle.
+    work: u64,
+}
+
+shared_with_loop! {
+    /// Shared renderer projection fed by the session's ordered engine event bridge.
+    ///
+    /// The renderer loop sleeps while idle. The lifecycle decides what an idle
+    /// screen shows, so a change to it wakes the loop. Only the status row of
+    /// a running turn shows the rest, and that row redraws on its own deadline.
+    #[derive(Clone)]
+    pub(crate) struct ActivityState {
+        lifecycle: Watched<Lifecycle>,
+        progress: Sampled<SpinnerProgress>,
+        phase: Sampled<Mutex<ActivityPhase>>,
+        metadata: Sampled<Mutex<TurnMetadata>>,
+        compaction: Sampled<Mutex<Option<CompactionActivity>>>,
+    }
 }
 
 impl ActivityState {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(wake: &Wake) -> Self {
         Self {
-            progress: Arc::new(SpinnerProgress::new()),
-            lifecycle: Arc::new(Mutex::new(EngineState::Idle)),
-            phase: Arc::new(Mutex::new(ActivityPhase::Working)),
-            metadata: Arc::new(Mutex::new(TurnMetadata {
+            lifecycle: Watched::new(
+                Lifecycle {
+                    state: EngineState::Idle,
+                    work: 0,
+                },
+                wake,
+            ),
+            progress: Sampled::new(SpinnerProgress::new()),
+            phase: Sampled::new(Mutex::new(ActivityPhase::Working)),
+            metadata: Sampled::new(Mutex::new(TurnMetadata {
                 start: Instant::now(),
                 model: None,
                 token_budget: None,
             })),
-            compaction: Arc::new(Mutex::new(None)),
+            compaction: Sampled::new(Mutex::new(None)),
         }
+    }
+
+    /// The activity clock and byte count, for the threads that record them.
+    pub(crate) fn progress(&self) -> &Arc<SpinnerProgress> {
+        self.progress.writer()
     }
 
     /// Prepare counters before submission; only engine events activate a turn.
     pub(crate) fn prepare_turn(&self, model: &str, token_budget: Option<u32>) {
-        self.progress.reset();
-        *self.compaction.lock().unwrap() = None;
-        *self.phase.lock().unwrap() = ActivityPhase::Working;
-        *self.metadata.lock().unwrap() = TurnMetadata {
+        self.progress.writer().reset();
+        self.compaction.set(None);
+        self.phase.set(ActivityPhase::Working);
+        self.metadata.set(TurnMetadata {
             start: Instant::now(),
             model: Some(model.to_string()),
             token_budget,
-        };
+        });
     }
 
+    /// The state, and how many times the engine has left idle.
+    ///
+    /// The event bridge writes the state and the UI loop reads it, while
+    /// other threads send the loop messages about the same work. Either can
+    /// reach the loop first. The count never goes back, so a message that
+    /// carries it names its work whichever arrives first.
     #[inline]
-    pub(crate) fn engine_state(&self) -> EngineState {
-        *self.lifecycle.lock().unwrap()
+    pub(crate) fn lifecycle(&self) -> (EngineState, u64) {
+        let lifecycle = self.lifecycle.get();
+        (lifecycle.state, lifecycle.work)
     }
 
     /// Called only by the event bridge, including while the renderer is idle.
     #[inline]
     pub(crate) fn observe_engine_state(&self, state: EngineState) {
         if state == EngineState::Idle {
-            *self.compaction.lock().unwrap() = None;
+            self.compaction.set(None);
         }
-        let mut lifecycle = self.lifecycle.lock().unwrap();
-        if *lifecycle != state {
-            *lifecycle = state;
-            self.progress.record_activity();
-        }
+        self.lifecycle.update(|was| {
+            if was.state == state {
+                return was;
+            }
+            self.progress.writer().record_activity();
+            Lifecycle {
+                state,
+                work: was.work + u64::from(was.state == EngineState::Idle),
+            }
+        });
     }
 
     /// The same engine event identifies manual and automatic maintenance.
     /// Match terminal events by operation id so a stale result cannot clear
     /// a newer operation. Stream/retry presentation never owns this lifetime.
     pub(crate) fn observe_compaction(&self, progress: &CompactionProgress) {
-        let mut active = self.compaction.lock().unwrap();
+        let mut active = self.compaction.writer().lock().unwrap();
         match progress.status {
             CompactionStatus::Started => {
                 *active = Some(CompactionActivity {
                     id: progress.id.clone(),
                     start: Instant::now(),
+                    detail: None,
                 });
+            }
+            CompactionStatus::InProgress => {
+                if let Some(current) = active.as_mut().filter(|value| value.id == progress.id) {
+                    current.detail = progress.detail;
+                }
             }
             _ if active.as_ref().is_some_and(|value| value.id == progress.id) => {
                 *active = None;
-                *self.phase.lock().unwrap() = ActivityPhase::Working;
+                self.phase.set(ActivityPhase::Working);
             }
             _ => {}
         }
-        self.progress.record_activity();
+        self.progress.writer().record_activity();
     }
 
     pub(crate) fn set_reasoning(&self, on: bool) {
-        *self.phase.lock().unwrap() = if on {
+        self.phase.set(if on {
             ActivityPhase::Reasoning
         } else {
             ActivityPhase::Working
-        };
+        });
     }
 
     pub(crate) fn set_retry(&self, attempt: u32, max_retries: u32, reason: &str) {
-        *self.phase.lock().unwrap() = ActivityPhase::Retry {
+        self.phase.set(ActivityPhase::Retry {
             attempt,
             max_retries,
             reason: reason.to_string(),
-        };
+        });
     }
 
     /// Render one status content variant; lifecycle still owns the footer.
@@ -142,27 +227,21 @@ impl ActivityState {
     ) -> String {
         // Questions and approvals already own InputSlot. Remove the working
         // row while waiting rather than adding a second instruction above it.
-        if state != EngineState::Running {
+        let Some(animating) = Animating::when(state) else {
             return String::new();
-        }
-        if let Some(compaction) = &*self.compaction.lock().unwrap() {
-            // Compaction has no trustworthy percentage, token rate or ETA.
-            // Keep its identity visible even when a long model name would
-            // otherwise consume the row's width budget.
-            return progress_line(
+        };
+        if let Some(compaction) = &*self.compaction.read(&animating).lock().unwrap() {
+            // Keep whole fields on narrow screens. Section position measures
+            // structure only and must never feed the token-budget ETA.
+            return activity_line(
                 frame_index,
-                "Compacting context…",
-                ProgressValues {
-                    model: None,
-                    elapsed: compaction.start.elapsed().as_secs_f64(),
-                    bytes: 0,
-                    token_budget: None,
-                },
+                |available| compaction.label(available),
+                &format!(" ({}s)", compaction.start.elapsed().as_secs()),
                 width,
                 false,
             );
         }
-        let phase = self.phase.lock().unwrap();
+        let phase = self.phase.read(&animating).lock().unwrap();
         let content = match &*phase {
             ActivityPhase::Retry {
                 attempt,
@@ -179,18 +258,19 @@ impl ActivityState {
             }
             ActivityPhase::Working => StatusContent::Working,
         };
+        let progress = self.progress.read(&animating);
         let reasoning = matches!(content, StatusContent::Reasoning);
         let warning =
-            matches!(content, StatusContent::Retry { .. }) || self.progress.is_stalled(reasoning);
+            matches!(content, StatusContent::Retry { .. }) || progress.is_stalled(reasoning);
         let label = content.label();
-        let metadata = self.metadata.lock().unwrap();
+        let metadata = self.metadata.read(&animating).lock().unwrap();
         progress_line(
             frame_index,
             &label,
             ProgressValues {
                 model: metadata.model.as_deref(),
                 elapsed: metadata.start.elapsed().as_secs_f64(),
-                bytes: self.progress.response_bytes(),
+                bytes: progress.response_bytes(),
                 token_budget: metadata.token_budget,
             },
             width,
@@ -311,11 +391,26 @@ pub(super) fn progress_line(
     width: usize,
     warning: bool,
 ) -> String {
-    let details = progress_details(values);
+    activity_line(
+        frame_index,
+        |available| text_layout::truncate_to_width(&text_layout::single_line(label), available),
+        &progress_details(values),
+        width,
+        warning,
+    )
+}
+
+fn activity_line(
+    frame_index: usize,
+    label: impl FnOnce(usize) -> String,
+    details: &str,
+    width: usize,
+    warning: bool,
+) -> String {
     let logo = spinner_frame(frame_index);
-    let reserved = text_layout::display_width(logo) + 1 + text_layout::display_width(&details);
-    let label = text_layout::single_line(label);
-    let label = text_layout::truncate_to_width(&label, width.saturating_sub(reserved));
+    let reserved = text_layout::display_width(logo) + 1 + text_layout::display_width(details);
+    let available = width.saturating_sub(reserved);
+    let label = label(available);
 
     let mut spans = crate::render::StyledLine::muted();
     spans.push_role(logo, TextRole::Brand);
@@ -327,7 +422,7 @@ pub(super) fn progress_line(
             TextRole::Body
         },
     );
-    spans.push(&details);
+    spans.push(details);
     let line = spans.to_string();
     // On extremely narrow terminals even metadata cannot fit. Keep one row.
     if reserved > width {

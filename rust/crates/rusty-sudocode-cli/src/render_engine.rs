@@ -551,7 +551,7 @@ impl EngineEventRenderer {
                 self.resume_spinner();
                 RenderOutcome::Continue
             }
-            EngineEvent::InputDeferred(_) => RenderOutcome::Continue,
+            EngineEvent::InputDeferred(_) | EngineEvent::InteractionDeliveryReturned(_) => RenderOutcome::Continue,
             EngineEvent::Notice { text } => {
                 if !text.is_empty() {
                     self.write_block(&text, OutputBlock::Notice);
@@ -617,7 +617,7 @@ impl EngineEventRenderer {
             // No transcript output: the REPL event bridge projects lifecycle
             // into live chrome; deltas above update response progress and phase.
             EngineEvent::PermissionDenied { .. }
-            | EngineEvent::HostContextRequest { .. }
+            | EngineEvent::ManagedMcpUpdate { .. } | EngineEvent::ManagedMcpRequest { .. } | EngineEvent::HostContextRequest { .. }
             | EngineEvent::TurnStarted { .. }
             | EngineEvent::SessionDisplay(_)
             | EngineEvent::State(_)
@@ -627,6 +627,9 @@ impl EngineEventRenderer {
             | EngineEvent::InputState(_)
             | EngineEvent::PromptAccepted { .. }
             | EngineEvent::InteractionResolved { .. }
+            | EngineEvent::Interactions(_)
+            | EngineEvent::InteractionInput(_)
+            | EngineEvent::InteractionError { .. }
             | EngineEvent::ModelResolved { .. }
             | EngineEvent::Usage(_)
             | EngineEvent::PromptCache(_)

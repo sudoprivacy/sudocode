@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use agent_client_protocol::role::acp::Client;
 use agent_client_protocol::ConnectionTo;
-use agent_client_protocol_schema::{ClientRequest, ExtRequest};
+use agent_client_protocol_schema::{AgentNotification, ClientRequest, ExtRequest};
 use engine_core::engine_events::{CompletionAction, CompletionReceipt};
 use engine_core::{
     EngineAttachment, EngineCommand, EngineDelegate, EngineEvent, EngineHandle, EngineSession,
@@ -156,6 +156,18 @@ impl SessionDriver {
             });
     }
 
+    fn notify_client(&self, notification: AgentNotification) {
+        let connection = self
+            .connection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .connection
+            .clone();
+        if let Some(connection) = connection {
+            let _ = connection.send_notification(notification);
+        }
+    }
+
     fn on_event(self: &Arc<Self>, session_id: &str, event: EngineEvent) {
         if let EngineEvent::Attention(state) = &event {
             // Request removal, including cancellation, owns reply teardown.
@@ -163,16 +175,7 @@ impl SessionDriver {
             self.retain_interactions(|id, pending| {
                 !pending.is_attention || state.requests.iter().any(|request| request.id == id)
             });
-            if let Some(connection) = self
-                .connection
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .connection
-                .clone()
-            {
-                let _ = connection
-                    .send_notification(crate::attention_control::notification(session_id, state));
-            }
+            self.notify_client(crate::attention_control::notification(session_id, state));
             return;
         }
         if let EngineEvent::SessionChanged { session_id } = &event {
@@ -217,20 +220,20 @@ impl SessionDriver {
         }
         self.publish_input_update(session_id, &event);
         match event {
+            EngineEvent::Interactions(snapshot) => {
+                self.notify_client(crate::interaction_control::notification(
+                    session_id, &snapshot,
+                ));
+                return;
+            }
+            EngineEvent::InteractionError { message } => {
+                self.notify_client(crate::interaction_control::error_notification(
+                    session_id, &message,
+                ));
+                return;
+            }
             EngineEvent::CommandResult { id, result } => {
-                {
-                    let mut state = self
-                        .connection
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if state.pending_configuration == Some(id) {
-                        state.pending_configuration = None;
-                        if result.is_err() {
-                            state.disconnect();
-                        }
-                    }
-                }
-                self.requests.resolve(id, result);
+                self.finish_control_request(id, result);
                 return;
             }
             EngineEvent::CompletionRequest {
@@ -257,6 +260,22 @@ impl SessionDriver {
             _ => {}
         }
         self.route_event(session_id, event);
+    }
+
+    fn finish_control_request(&self, id: u64, result: Result<Value, String>) {
+        {
+            let mut state = self
+                .connection
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.pending_configuration == Some(id) {
+                state.pending_configuration = None;
+                if result.is_err() {
+                    state.disconnect();
+                }
+            }
+        }
+        let _ = self.requests.resolve(id, result);
     }
 
     fn answer_interaction(self: &Arc<Self>, session_id: &str, event: &EngineEvent) -> bool {
@@ -467,6 +486,7 @@ impl SessionDriver {
                 | EngineEvent::SessionDisplay(_)
                 | EngineEvent::InputState(_)
                 | EngineEvent::InputCommitted(_)
+                | EngineEvent::ManagedMcpRequest { .. }
                 | EngineEvent::State(_)
                 | EngineEvent::PermissionRequest { .. }
                 | EngineEvent::QuestionRequest { .. }
@@ -660,7 +680,9 @@ impl SessionDriver {
             if !self.native_input.swap(true, Ordering::Relaxed) {
                 // Native hosts consume completions through the same engine input queue.
                 state.tasks = true;
-                self.configure_connection(&mut state);
+                if !self.has_native_renderer() {
+                    drop(self.configure_connection(&mut state));
+                }
             }
         }
         let driver = Arc::clone(self);
@@ -724,6 +746,32 @@ impl SessionDriver {
         .map_err(|error| error.to_string())?
     }
 
+    pub(crate) async fn interactions(
+        self: &Arc<Self>,
+        action: engine_core::engine_events::InteractionAction,
+        connection: ConnectionTo<Client>,
+    ) -> Result<Value, String> {
+        if matches!(
+            action,
+            engine_core::engine_events::InteractionAction::Configure {
+                delivery: engine_core::engine_events::InteractionDeliveryOwner::Host,
+                ..
+            }
+        ) {
+            return Err("ACP sessions use the engine input coordinator".into());
+        }
+        self.connection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .connection = Some(connection);
+        let driver = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            driver.request(|id| EngineCommand::Interactions { id, action })
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+
     pub(crate) async fn cancel_subagent(
         self: &Arc<Self>,
         agent_id: String,
@@ -767,25 +815,22 @@ impl SessionDriver {
     }
 
     /// Publish connection/protocol state and its causal event barrier together.
-    fn configure_connection(&self, state: &mut ConnectionState) {
-        if self.attachment.is_none() {
-            return;
-        }
-        let id = self.requests.next_id();
+    fn configure_connection(
+        &self,
+        state: &mut ConnectionState,
+    ) -> Result<engine_core::CommandReply, String> {
         state.abort_transport();
-        state.pending_configuration = Some(id);
-        if self
-            .send(EngineCommand::Completion {
+        self.requests.begin(|id| {
+            state.pending_configuration = Some(id);
+            self.send(EngineCommand::Completion {
                 id: Some(id),
                 action: CompletionAction::Configure {
                     tasks: state.tasks,
                     connected: state.connection.is_some(),
                 },
             })
-            .is_err()
-        {
-            state.disconnect();
-        }
+            .inspect_err(|_| state.disconnect())
+        })
     }
 
     pub(crate) fn set_task_protocol(&self, tasks: bool) {
@@ -794,14 +839,17 @@ impl SessionDriver {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.tasks = tasks;
-        self.configure_connection(&mut state);
+        if !self.has_native_renderer() {
+            drop(self.configure_connection(&mut state));
+        }
     }
 
     pub(crate) fn has_native_renderer(&self) -> bool {
         self.attachment.is_none()
     }
 
-    pub(crate) fn bind(self: &Arc<Self>, connection: ConnectionTo<Client>) {
+    pub(crate) fn bind_native(self: &Arc<Self>, connection: ConnectionTo<Client>) {
+        debug_assert!(self.has_native_renderer());
         {
             let mut state = self
                 .connection
@@ -809,20 +857,40 @@ impl SessionDriver {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.connection = Some(connection);
             state.keepalive = Some(Arc::clone(self));
-            self.configure_connection(&mut state);
         }
-        // Install the destination before enabling events, including the
-        // engine's current unresolved interaction on a late initialization.
+        if let Some(handle) = self
+            .handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            handle.observe_output(true);
+        }
+    }
+
+    pub(crate) async fn bind(
+        self: &Arc<Self>,
+        connection: ConnectionTo<Client>,
+    ) -> Result<(), String> {
         if self.has_native_renderer() {
-            if let Some(handle) = self
-                .handle
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
-            {
-                handle.observe_output(true);
-            }
+            self.bind_native(connection);
+            return Ok(());
         }
+        let receiver = {
+            let mut state = self
+                .connection
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.connection = Some(connection);
+            state.keepalive = Some(Arc::clone(self));
+            self.configure_connection(&mut state)?
+        };
+        // Setup is ordered with durable controls. Only this dependent host
+        // operation waits; the engine pump keeps serving input/status/cancel.
+        tokio::task::spawn_blocking(move || receiver.wait(Some(Duration::from_secs(30))))
+            .await
+            .map_err(|error| error.to_string())??;
+        Ok(())
     }
 
     pub(crate) fn unbind(&self) {
@@ -841,7 +909,9 @@ impl SessionDriver {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.disconnect();
-        self.configure_connection(&mut state);
+        if !self.has_native_renderer() {
+            drop(self.configure_connection(&mut state));
+        }
     }
 
     fn deliver(

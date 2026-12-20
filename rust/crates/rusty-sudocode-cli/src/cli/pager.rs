@@ -11,47 +11,57 @@ use std::env;
 use std::io::{self, IsTerminal, Write};
 use std::process::{Command, Stdio};
 
+use crate::repl_ui::OutputSender;
+
 /// Pager command used when `$PAGER` is unset. `less -R` interprets ANSI
 /// escape sequences so the colorized `/diff` output renders correctly.
 const DEFAULT_PAGER: &str = "less -R";
 
-/// Print `text` to stdout, spawning `$PAGER` when stdout is a TTY and the
-/// output is taller than the terminal viewport.
-pub(crate) fn print_with_pager(text: &str) {
-    print_with_pager_threshold(text, 0);
-}
-
-/// As [`print_with_pager`], but accounts for `extra_trailing_rows` lines
-/// the caller plans to print after `text` when deciding whether to paginate.
-pub(crate) fn print_with_pager_threshold(text: &str, extra_trailing_rows: usize) {
+fn pager_for(text: &str) -> Option<(String, Vec<String>)> {
     if !io::stdout().is_terminal() {
-        println!("{text}");
-        return;
+        return None;
     }
 
     let term_height = crossterm::terminal::size()
         .ok()
         .map_or(0, |(_, rows)| usize::from(rows));
 
-    if fits_in_viewport(text, term_height, extra_trailing_rows) {
-        println!("{text}");
-        return;
+    if fits_in_viewport(text, term_height, 0) {
+        return None;
     }
+    select_pager(|key| env::var(key).ok())
+}
 
-    let Some((program, args)) = select_pager(|key| env::var(key).ok()) else {
+/// Keep the editor in charge of inline output. Only an external pager needs
+/// the terminal handoff that suspends input and restores it afterward.
+pub(crate) fn print_with_pager(text: &str, output: Option<&OutputSender>) -> io::Result<()> {
+    if let Some((program, args)) = pager_for(text) {
+        let mut suspension = output.map(OutputSender::suspend).transpose()?;
+        let displayed = run_pager(text, &program, &args);
+        if let Some(ref mut suspension) = suspension {
+            suspension.finish()?;
+        }
+        if displayed {
+            return Ok(());
+        }
+    }
+    if let Some(output) = output {
+        output.println(text);
+    } else {
         println!("{text}");
-        return;
-    };
+    }
+    Ok(())
+}
 
-    let Ok(mut child) = Command::new(&program)
-        .args(&args)
+fn run_pager(text: &str, program: &str, args: &[String]) -> bool {
+    let Ok(mut child) = Command::new(program)
+        .args(args)
         .stdin(Stdio::piped())
         .spawn()
     else {
         // Pager binary missing or otherwise unavailable; fall through to
         // direct printing so the user still sees the content.
-        println!("{text}");
-        return;
+        return false;
     };
 
     if let Some(mut stdin) = child.stdin.take() {
@@ -61,6 +71,7 @@ pub(crate) fn print_with_pager_threshold(text: &str, extra_trailing_rows: usize)
         }
     }
     let _ = child.wait();
+    true
 }
 
 /// Returns `true` when `text` fits inside the visible viewport and no

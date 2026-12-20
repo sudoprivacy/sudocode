@@ -1,5 +1,5 @@
-//! `scode a2a setup` hands the work to the bridge package and never starts a
-//! session, whatever is typed after `a2a`.
+//! `scode a2a setup` and `scode a2a update` hand the work to the bridge package
+//! and never start a session, whatever is typed after `a2a`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -49,8 +49,9 @@ if (args[0] === '--verify') {{
   console.error('Package integrity mismatch: dist/server.cjs'); process.exit(1);
 }}
 fs.writeFileSync(path.join(__dirname, 'setup-ran'), '');
-console.log(JSON.stringify({{ ok: args.includes('--issuer'), argv: args }}));
-process.exit(args.includes('--issuer') ? 0 : 1);
+const ok = args.includes('--issuer') || args[0] === '--update-attachments';
+console.log(JSON.stringify({{ ok, argv: args }}));
+process.exit(ok ? 0 : 1);
 "
         ),
     )
@@ -292,6 +293,352 @@ fn a_package_that_fails_its_integrity_check_sets_nothing_up() {
     assert!(
         !package.join("dist").join("setup-ran").exists(),
         "setup must not run on a package that fails its check"
+    );
+    fs::remove_dir_all(home).expect("cleanup");
+}
+
+/// Setup's default folder in `home`, as an earlier `scode a2a setup` leaves it.
+fn attached(home: &Path) -> PathBuf {
+    let root = home
+        .join(".config")
+        .join("sudocode")
+        .join("acp")
+        .join("a2a");
+    fs::create_dir_all(&root).expect("config root");
+    root
+}
+
+#[test]
+fn an_update_with_nothing_attached_is_silent_and_needs_no_node() {
+    let home = temp_home("update-clean");
+    let elsewhere = home.join("no such root");
+    for args in [
+        vec!["a2a".into(), "update".into()],
+        vec![
+            "a2a".into(),
+            "update".into(),
+            "--config-root".into(),
+            elsewhere.to_string_lossy().into_owned(),
+        ],
+    ] {
+        // No Node.js anywhere on PATH: the command must not look for it.
+        let output = scode(&home)
+            .env("PATH", &home)
+            .args(&args)
+            .output()
+            .expect("scode runs");
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        assert!(
+            output.stdout.is_empty() && output.stderr.is_empty(),
+            "{args:?} printed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert!(
+        !home.join(".config").exists() && !home.join(".local").exists(),
+        "nothing is created on a machine that never attached anything"
+    );
+    fs::remove_dir_all(home).expect("cleanup");
+}
+
+#[test]
+fn an_update_hands_over_to_the_package_naming_this_scode() {
+    let Some(node) = node() else {
+        eprintln!("skipped: no node on PATH");
+        return;
+    };
+    let home = temp_home("update-handover");
+    attached(&home);
+    let package = fixture_package(&home, true);
+    let output = scode(&home)
+        .env("PATH", node.parent().expect("node has a folder"))
+        .args([
+            "a2a",
+            "update",
+            "--codex-command",
+            "/opt/codex/bin/codex",
+            "--sdk",
+        ])
+        .arg(&package)
+        .output()
+        .expect("scode runs");
+    let report = json(&output);
+    assert_eq!(output.status.code(), Some(0), "{report}");
+    let argv: Vec<&str> = report["argv"]
+        .as_array()
+        .expect("argv")
+        .iter()
+        .map(|value| value.as_str().expect("a string"))
+        .collect();
+    assert_eq!(argv[0], "--update-attachments", "{argv:?}");
+    let value = |flag: &str| {
+        let at = argv.iter().position(|word| *word == flag);
+        at.map(|at| argv[at + 1])
+    };
+    assert_eq!(value("--codex-command"), Some("/opt/codex/bin/codex"));
+    assert_eq!(
+        value("--config-root"),
+        None,
+        "the default root is the package's to choose"
+    );
+    // The package moves an attachment only when its agents run this scode.
+    assert_eq!(
+        Path::new(value("--scode").expect("this scode is named"))
+            .canonicalize()
+            .expect("it exists"),
+        Path::new(env!("CARGO_BIN_EXE_scode"))
+            .canonicalize()
+            .expect("the test binary")
+    );
+    let caller: Vec<String> =
+        serde_json::from_str(value("--caller-argv").expect("what was typed")).expect("a list");
+    assert_eq!(
+        caller[1..4],
+        ["a2a", "update", "--codex-command"],
+        "{caller:?}"
+    );
+    fs::remove_dir_all(home).expect("cleanup");
+}
+
+#[test]
+fn an_update_that_cannot_start_the_package_says_so_in_the_update_shape() {
+    let home = temp_home("update-no-node");
+    let root = home.join("chosen root");
+    fs::create_dir_all(&root).expect("config root");
+    let output = scode(&home)
+        .env("PATH", &home)
+        .args(["a2a", "update", "--config-root"])
+        .arg(&root)
+        .output()
+        .expect("scode runs");
+    assert_eq!(output.status.code(), Some(1));
+    let report = json(&output);
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["state"], "needs_action");
+    assert_eq!(report["frontends"], serde_json::json!([]));
+    assert_eq!(report["error"], "Node.js was not found");
+    let next: Vec<&str> = report["next"][0]["argv"]
+        .as_array()
+        .expect("argv")
+        .iter()
+        .map(|value| value.as_str().expect("a string"))
+        .collect();
+    assert_eq!(
+        next[next.len() - 2..],
+        ["--node", "/ABSOLUTE/PATH/node"],
+        "{next:?}"
+    );
+    assert_eq!(next[1..3], ["a2a", "update"], "{next:?}");
+    fs::remove_dir_all(home).expect("cleanup");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_update_started_as_another_user_moves_nothing() {
+    use std::os::unix::fs::MetadataExt;
+    let home = temp_home("update-other-user");
+    // A folder of another user: the system's root folder, unless the tests run as its owner.
+    let foreign = Path::new("/");
+    if fs::metadata(foreign).expect("/").uid() == fs::metadata(&home).expect("home").uid() {
+        eprintln!("skipped: the tests run as the owner of /");
+        fs::remove_dir_all(home).expect("cleanup");
+        return;
+    }
+    // No Node.js on PATH: the refusal comes before anything is started.
+    let output = scode(&home)
+        .env("PATH", &home)
+        .args(["a2a", "update", "--config-root"])
+        .arg(foreign)
+        .output()
+        .expect("scode runs");
+    assert_eq!(output.status.code(), Some(1));
+    let report = json(&output);
+    assert_eq!(report["state"], "needs_action");
+    assert_eq!(report["error"], "/ belongs to another user");
+    assert!(
+        report["instructions"][1]
+            .as_str()
+            .expect("what to do")
+            .contains("without sudo"),
+        "{report}"
+    );
+    let next: Vec<&str> = report["next"][0]["argv"]
+        .as_array()
+        .expect("argv")
+        .iter()
+        .map(|value| value.as_str().expect("a string"))
+        .collect();
+    assert_eq!(
+        next[1..],
+        ["a2a", "update", "--config-root", "/"],
+        "{next:?}"
+    );
+    fs::remove_dir_all(home).expect("cleanup");
+}
+
+/// A stand-in bridge package that passes its integrity check and ends an
+/// update with `report` on its output and `code`.
+fn reporting_package(home: &Path, report: &str, code: i32) -> PathBuf {
+    let package = home.join("package");
+    fs::create_dir_all(package.join("dist")).expect("package folder");
+    fs::write(package.join("dist").join("report"), report).expect("fixture report");
+    fs::write(
+        package.join("dist").join("server.cjs"),
+        format!(
+            r"const fs = require('node:fs'), path = require('node:path');
+if (process.argv[2] === '--verify') {{ console.log(JSON.stringify({{ verified: true }})); process.exit(0); }}
+process.stdout.write(fs.readFileSync(path.join(__dirname, 'report')));
+process.exit({code});
+"
+        ),
+    )
+    .expect("fixture entry");
+    package
+}
+
+/// `scode a2a update --plain` against a package that ends with `report` and `code`.
+fn plain_update(home: &Path, node: &Path, report: &str, code: i32) -> (Output, PathBuf) {
+    attached(home);
+    let package = reporting_package(home, report, code);
+    let output = scode(home)
+        .env("PATH", node.parent().expect("node has a folder"))
+        .args(["a2a", "update", "--plain", "--sdk"])
+        .arg(&package)
+        .output()
+        .expect("scode runs");
+    (output, package)
+}
+
+#[test]
+fn a_person_is_told_an_update_in_plain_lines() {
+    let Some(node) = node() else {
+        eprintln!("skipped: no node on PATH");
+        return;
+    };
+    let home = temp_home("update-plain");
+    let (moved, _) = plain_update(
+        &home,
+        &node,
+        r#"{"ok":true,"state":"moved","frontends":[],"next":[],
+            "instructions":["Claude Code: Start a new Claude Code session."]}"#,
+        0,
+    );
+    assert_eq!(moved.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&moved.stdout).replace("\r\n", "\n"),
+        "agent network attachments: moved to this version's bridge\n  Claude Code: Start a new Claude Code session.\n"
+    );
+
+    let (waiting, _) = plain_update(
+        &home,
+        &node,
+        r#"{"ok":false,"state":"needs_action","frontends":[],
+            "instructions":["Codex: Still loaded: codex-a (/work/a)."],
+            "next":[{"why":"Run again once the old bridge has stopped","argv":["scode","a2a","update","--plain"]}]}"#,
+        1,
+    );
+    assert_eq!(
+        waiting.status.code(),
+        Some(1),
+        "the package's exit code stays this command's"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&waiting.stdout).replace("\r\n", "\n"),
+        "agent network attachments: action needed\n  Codex: Still loaded: codex-a (/work/a).\n  Run again once the old bridge has stopped: scode a2a update --plain\n"
+    );
+    fs::remove_dir_all(home).expect("cleanup");
+}
+
+#[test]
+fn an_update_in_order_tells_a_person_nothing() {
+    let home = temp_home("update-plain-in-order");
+    // Nothing attached: no Node.js is looked for, as without the flag.
+    let clean = scode(&home)
+        .env("PATH", &home)
+        .args(["a2a", "update", "--plain"])
+        .output()
+        .expect("scode runs");
+    assert_eq!(clean.status.code(), Some(0));
+    assert!(clean.stdout.is_empty() && clean.stderr.is_empty());
+
+    let Some(node) = node() else {
+        eprintln!("skipped: no node on PATH");
+        fs::remove_dir_all(home).expect("cleanup");
+        return;
+    };
+    let (current, _) = plain_update(
+        &home,
+        &node,
+        r#"{"ok":true,"state":"up_to_date","frontends":[],"instructions":["Nothing to move."],"next":[]}"#,
+        0,
+    );
+    assert_eq!(current.status.code(), Some(0));
+    assert!(
+        current.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&current.stdout)
+    );
+    fs::remove_dir_all(home).expect("cleanup");
+}
+
+#[test]
+fn a_failure_without_a_result_is_still_told_to_a_person() {
+    let Some(node) = node() else {
+        eprintln!("skipped: no node on PATH");
+        return;
+    };
+    let home = temp_home("update-plain-broken");
+    let (broken, _) = plain_update(&home, &node, "TypeError: boom", 3);
+    assert_eq!(broken.status.code(), Some(3));
+    let told = String::from_utf8_lossy(&broken.stdout).replace("\r\n", "\n");
+    let lines: Vec<&str> = told.lines().collect();
+    assert_eq!(
+        lines[0], "agent network attachments: result unknown",
+        "{told}"
+    );
+    assert!(
+        lines.len() == 2
+            && lines[1].starts_with(
+                "  The update ended without a readable result (exit 3). For its report: "
+            )
+            && lines[1].contains(" a2a update --sdk "),
+        "{told}"
+    );
+    assert!(
+        !told.contains("--plain") && !told.contains("boom"),
+        "the command it names prints the report: {told}"
+    );
+    fs::remove_dir_all(home).expect("cleanup");
+}
+
+#[test]
+fn a_refusal_before_the_package_starts_is_told_in_plain_lines() {
+    let home = temp_home("update-plain-no-node");
+    let root = home.join("chosen");
+    fs::create_dir_all(&root).expect("config root");
+    let output = scode(&home)
+        .env("PATH", &home)
+        .args(["a2a", "update", "--plain", "--config-root"])
+        .arg(&root)
+        .output()
+        .expect("scode runs");
+    assert_eq!(output.status.code(), Some(1));
+    let told = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
+    let lines: Vec<&str> = told.lines().collect();
+    assert_eq!(
+        lines[0], "agent network attachments: action needed",
+        "{told}"
+    );
+    assert!(
+        lines.len() > 2 && lines[1..].iter().all(|line| line.starts_with("  ")),
+        "what to do follows, indented: {told}"
+    );
+    let next = lines[lines.len() - 1];
+    assert!(
+        next.contains(" a2a update --plain --config-root ")
+            && next.ends_with("--node /ABSOLUTE/PATH/node"),
+        "{told}"
     );
     fs::remove_dir_all(home).expect("cleanup");
 }

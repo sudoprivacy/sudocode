@@ -1,4 +1,5 @@
 {
+  "streaming": true,
   "auth_modes": {
     "subscription": {
       "claude": {

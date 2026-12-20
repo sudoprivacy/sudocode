@@ -108,6 +108,8 @@ pub use command_requests::{CommandReply, CommandRequests, LifecycleGuard};
 pub use lifecycle::LifecycleEvents;
 pub mod background_completion;
 pub mod input_queue;
+mod interaction_control;
+mod interactions;
 mod requests;
 mod session;
 mod session_inputs;

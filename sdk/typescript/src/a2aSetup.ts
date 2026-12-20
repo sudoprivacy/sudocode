@@ -12,7 +12,7 @@ const execute = promisify(execFile);
 /** One exact command the caller can run next, and why. */
 export interface SetupStep { why: string; argv: string[] }
 
-export type SetupState = 'installed' | 'already_installed' | 'moved_to_this_sdk' | 'needs_input' | 'refused' | 'failed';
+export type SetupState = 'installed' | 'already_installed' | 'moved_to_this_sdk' | 'not_attached' | 'needs_input' | 'refused' | 'failed';
 
 /** What a setup command prints: one object a person or a model can act on
  * without reading documentation. `instructions` are plain sentences in the
@@ -44,6 +44,9 @@ export interface SetupOptions {
   scode?: string;
   configRoot?: string;
   environment?: NodeJS.ProcessEnv;
+  /** Only move an attachment this command made earlier to this SDK. An absent
+   * or foreign attachment is reported as `not_attached`; nothing is created. */
+  update?: boolean;
 }
 
 /** Setup stopped before or without completing, with what the caller should do. */
@@ -118,11 +121,129 @@ export function findOnPath(name: string, environment: NodeJS.ProcessEnv): string
   return undefined;
 }
 
-export function setupConfigRoot(options: SetupOptions): string {
+/** Whether two paths name one file. Windows ignores letter case, and one
+ * program can reach this command under more than one spelling of its drive. */
+export function samePath(a: string, b: string): boolean {
+  return process.platform === 'win32' ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : a === b;
+}
+
+/** The first program or script called `name` in a Windows search path. Within
+ * one folder, in the order Windows itself tries them. */
+export function findWindowsCommand(name: string, searchPath: string): string | undefined {
+  for (const entry of searchPath.split(';')) {
+    const directory = entry.replace(/^"|"$/g, '');
+    if (!directory || !path.isAbsolute(directory)) continue;
+    for (const extension of ['.com', '.exe', '.bat', '.cmd', '.ps1']) {
+      const file = path.join(directory, name + extension);
+      try { if (statSync(file).isFile()) return file; } catch { /* Not here; keep looking. */ }
+    }
+  }
+  return undefined;
+}
+
+/** The line by which a shim that npm wrote starts its script: Node, the
+ * script beside the shim, then every argument and nothing else. */
+const NPM_CMD_SHIM = /(?:"%_prog%"|"%~dp0\\node\.exe"|\bnode)\s+"%(?:~dp0|dp0%)\\([^"%]+\.[cm]?js)"\s+%\*/i;
+const NPM_PS1_SHIM = /&\s+"(?:\$basedir\/)?node\$exe"\s+"\$basedir\/([^"$]+\.[cm]?js)"\s+\$args/;
+/** The same for a command whose package ships a program: the program beside the shim, then every argument. */
+const NPM_CMD_PROGRAM_SHIM = /^"%(?:~dp0|dp0%)\\([^"%]+\.exe)"\s+%\*\s*$/im;
+const NPM_PS1_PROGRAM_SHIM = /&\s+"\$basedir\/([^"$]+\.exe)"\s+\$args/;
+
+/** How Node can start a Windows command file without a shell: it refuses a
+ * `.cmd` and cannot run a `.ps1`. A program is started as it is, a script
+ * through this Node, and a shim npm wrote through the script it names.
+ * Undefined for any other script, since what it runs cannot be read from it. */
+export function windowsCommandArgv(file: string): string[] | undefined {
+  const extension = path.extname(file).toLowerCase();
+  if (extension === '.exe' || extension === '.com') return [file];
+  if (/^\.[cm]?js$/.test(extension)) return [process.execPath, file];
+  if (extension !== '.cmd' && extension !== '.ps1') return undefined;
+  let text: string;
+  try {
+    if (statSync(file).size > 65536) return undefined;
+    text = readFileSync(file, 'utf8');
+  } catch { return undefined; }
+  const beside = (named: string): string => path.join(path.dirname(file), ...named.split(/[\\/]+/));
+  const exists = (target: string): boolean => { try { return statSync(target).isFile(); } catch { return false; } };
+  const script = (extension === '.cmd' ? NPM_CMD_SHIM : NPM_PS1_SHIM).exec(text);
+  if (script) return exists(beside(script[1])) ? [process.execPath, beside(script[1])] : undefined;
+  const program = (extension === '.cmd' ? NPM_CMD_PROGRAM_SHIM : NPM_PS1_PROGRAM_SHIM).exec(text);
+  return program && exists(beside(program[1])) ? [beside(program[1])] : undefined;
+}
+
+/** What setup says on Windows when it has no command to start a frontend with:
+ * `script` is the file it found or was given and cannot follow, if there is one. */
+export function windowsCommandStop(command: 'claude' | 'codex', flag: string, script: string | undefined, named: boolean,
+  callerArgv: string[], advice: { install: string; real: string }): SetupStop {
+  const next = [...callerArgv.filter((arg, index) => arg !== flag && callerArgv[index - 1] !== flag), flag, `C:\\ABSOLUTE\\PATH\\${command}.exe`];
+  return script !== undefined && existsSync(script)
+    ? new SetupStop('needs_input', `The ${command} command at ${script} is a script this command cannot follow`, [
+      `${script} is ${named ? `what ${flag} names` : `the first ${command} on PATH`}. Node.js cannot start a script like it directly, so this command has to know the program behind it.`,
+      'It can read the shims that npm writes, and this is not one of them.',
+      `Pass the real program with ${flag}: ${advice.real}.`],
+    [{ why: `Run again naming the real ${command} program`, argv: next }])
+    : new SetupStop('needs_input', `The ${command} command was not found`, [
+      `No ${command} program or script was found on PATH.`,
+      `${advice.install}, or pass the absolute path of its real program with ${flag}: ${advice.real}.`],
+    [{ why: `Run again naming the ${command} program`, argv: next }]);
+}
+
+/** The operator record setup keeps under its config root: which enrollment
+ * tool and which scode the attached agents run. */
+export function operatorRecord(root: string): string {
+  return path.join(root, 'operator', 'operator.json');
+}
+
+export function setupConfigRoot(options: Pick<SetupOptions, 'configRoot'>): string {
   const root = options.configRoot ?? path.join(os.homedir(), '.config', 'sudocode', 'acp', 'a2a');
   if (!path.isAbsolute(root)) throw new SetupStop('needs_input', '--config-root must be an absolute path', [
     'Pass --config-root with an absolute folder, or omit it to use the default under your home folder.']);
   return root;
+}
+
+/** Which installation of the frontend this config root attached, for a later
+ * update: the home it was selected with (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`;
+ * null for the frontend's default) and, where nothing else keeps it, the
+ * command it was registered through. */
+export interface Attachment { home: string | null; command?: string[] }
+
+/** The record setup left, or undefined for an attachment made before it existed. */
+export function attachment(root: string, frontend: 'claude' | 'codex'): Attachment | undefined {
+  try {
+    const record = JSON.parse(readFileSync(path.join(root, frontend, 'attachment.json'), 'utf8')) as
+      { version?: unknown; home?: unknown; command?: unknown };
+    if (record.version !== 1 || !(record.home === null || (typeof record.home === 'string' && path.isAbsolute(record.home)))) return undefined;
+    const command = Array.isArray(record.command) && record.command.length && record.command.every(word => typeof word === 'string' && word)
+      ? record.command as string[] : undefined;
+    return { home: record.home, ...(command ? { command } : {}) };
+  } catch { return undefined; }
+}
+
+/** Keep the record in step with what setup just attached. True when it was written. */
+export function recordAttachment(root: string, frontend: 'claude' | 'codex', attached: Attachment): boolean {
+  const wanted: Attachment = { home: attached.home, ...(attached.command ? { command: attached.command } : {}) };
+  if (JSON.stringify(attachment(root, frontend)) === JSON.stringify(wanted)) return false;
+  const directory = path.join(root, frontend);
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  atomicWrite(path.join(directory, 'attachment.json'), JSON.stringify({ version: 1, ...wanted }, null, 2) + '\n', 0o600);
+  return true;
+}
+
+/** The environment that selects the frontend installation to work on. Setup
+ * follows the caller. An update follows the record, so it moves the
+ * installation that was attached whatever the caller's shell selects. */
+export function attachmentEnvironment(options: SetupOptions, frontend: 'claude' | 'codex', variable: string): NodeJS.ProcessEnv {
+  const environment = options.environment ?? process.env;
+  const home = options.update ? attachment(setupConfigRoot(options), frontend)?.home : undefined;
+  if (home === undefined) return environment;
+  const selected = { ...environment };
+  if (home === null) delete selected[variable]; else selected[variable] = home;
+  return selected;
+}
+
+/** What an update reports when there is nothing of this command's to move. */
+export function notAttached(frontend: 'claude' | 'codex', instructions: string[]): SetupResult {
+  return { ok: true, frontend, state: 'not_attached', changed: [], verified: [], notVerified: [], instructions, next: [] };
 }
 
 function retry(options: SetupOptions, frontend: 'claude' | 'codex', extra: string[]): string[] {
@@ -201,9 +322,9 @@ function scodeExecutable(options: SetupOptions, frontend: 'claude' | 'codex'): s
 export async function prepareSharedSetup(options: SetupOptions, frontend: 'claude' | 'codex'): Promise<SharedSetup> {
   const root = setupConfigRoot(options);
   const journal = path.join(root, 'setup.jsonl');
-  const operatorDirectory = path.join(root, 'operator');
+  const operatorFile = operatorRecord(root);
+  const operatorDirectory = path.dirname(operatorFile);
   const grantFile = path.join(operatorDirectory, 'node-grant.json');
-  const operatorFile = path.join(operatorDirectory, 'operator.json');
   const changed: string[] = [];
   const verified: string[] = [];
 
@@ -233,6 +354,11 @@ export async function prepareSharedSetup(options: SetupOptions, frontend: 'claud
     return { root, journal, enrollmentArgv: [process.execPath, options.entry, '--enroll-codex', '--config', operatorFile], changed, verified };
   }
 
+  if (options.update) {
+    throw new SetupStop('needs_input', 'The enrollment grant or operator record of this attachment is missing', [
+      `${grantFile} and ${operatorFile} belong to the attachment, and at least one of them is gone, so it cannot be moved as it is.`,
+      `Run the setup command for ${frontend === 'claude' ? 'Claude Code' : 'Codex'} again. It recreates what is missing and keeps every agent name.`]);
+  }
   // Resolve every input before the first write, so a missing one changes nothing.
   const dataDirectory = nodeDataDirectory(options, frontend);
   const enroll = enrollmentTool(options, frontend);

@@ -149,6 +149,11 @@ work; Enter or Esc resumes that retained queue. A second Ctrl+C within 800 ms
 exits. Session management commands require an idle turn and return immediately
 when work is active.
 
+Exit (`/exit`, `/quit`, Ctrl+D or the second Ctrl+C) ends a running turn; a
+slash or `!` command that is already running finishes first. Input submitted
+before the exit that had not started does not run, and exit prints how many
+such inputs there were.
+
 For an interactive peer, `send` accepts `delivery: "steer"` (default) or
 `delivery: "queue"`. Peer provenance and message bodies remain intact. Other
 hosts deliver at their turn boundaries. Delivery intent never grants a peer
@@ -178,6 +183,10 @@ machine-local overrides. Legacy global `scode.json` and project `.scode.json`
 remain readable. Existing files keep their names; no duplicate config file or
 automatic migration is introduced. The account selection (`auth_profile`)
 remains owned by global `settings.json` and project `settings.local.json`.
+
+Responses stream by default. Set `"streaming": false` in `sudocode.json`
+to show each response after it completes. Through a Claude Messages gateway,
+this requests a complete JSON response.
 
 ### Standalone sessions and the local Nexus node
 
@@ -401,7 +410,17 @@ Foreground tools use the same row and show available progress first. Quiet
 tools show `Running Bash…` or `Running 2 tools…`. Long descriptions truncate
 before the time/token details.
 Manual and automatic context compaction use this same foreground row:
-`Compacting context…` and elapsed time, without a guessed percentage or ETA.
+The row shows `Compacting context`, elapsed time, and the current stage
+(waiting for the model, thinking when observed, generating the summary,
+checking it, or saving the checkpoint). For example,
+`Compacting context · Section 3/8 · ↓ ~1.2k tokens (12s)` means the model
+has started the third recognized section of the summary. Sections vary in
+length. The count estimates received output from UTF-8 bytes, not time
+remaining. With no recognized outline the row shows `Summarizing` and
+the estimate. A provider that buffers its answer can stay at waiting until
+the response arrives. A new request shows its attempt number and resets the
+section and output counts. Narrow screens drop details before the timer.
+The final report includes the elapsed time through validation.
 Queued messages remain visible above it. With no pending input the footer
 shows `Esc/Ctrl+C cancel`; with pending input it shows `Esc flush` and
 `Ctrl+C cancel` separately. Flushing requests delivery of pending input;
@@ -547,7 +566,53 @@ and text questions always accept typed answers. The terminal shows a `[+]` row
 for short lists. Searchable lists use Enter to select a match, or submit the
 filter text when no option matches and custom input is allowed.
 
-`AskUserQuestion` can wait alongside independent reads. Questions and permission
+The experimental `nonblockingInteractions` setting lets questions, plan reviews,
+and model tool permissions return pending requests while the agent continues
+independent work. It is off by default and still undergoing acceptance.
+One row above the input shows pending plan approvals, questions, and tool
+permissions, including while the agent is working. Press **Shift+Left** or
+**Alt+Q** to open the first request. Press either shortcut again to cycle
+through pending requests. Finish an answer before switching requests or
+press **Esc** to discard unfinished answers and return to the chat draft.
+Use `/questions` to see request IDs and open the first request,
+`/questions <id>` to review a specific one, or `/questions cancel <id>`
+to cancel an obsolete request.
+Review preserves the unsent draft and cursor. An explicit answer is
+saved with the session and delivered through the normal input queue; ordinary
+chat text does not answer a question. Pending requests survive `--resume`.
+Pending plans allow read-only investigation and plan revision. Implementation
+waits for approval of the exact saved document. Approval can preserve context
+or clear exploration while retaining the approved plan and decision.
+In the review, choose **2** to keep context or **1** to clear exploration.
+Typing "approve" in chat leaves the plan pending.
+Publishing a revised plan supersedes earlier pending reviews and undelivered
+approvals. Their queued replies cannot execute or clear context. Dismissing
+a review grants no write permission; read-only work and a new review remain
+available.
+`/questions` uses the same command registry as `/help` and Tab completion.
+These controls remain available during a running turn.
+Permission approval resumes the captured operation through the normal hooks
+and policy checks; a denial never runs it. If an interruption leaves execution
+uncertain, recovery reports that uncertainty without repeating the operation.
+Delegated workers use the same inbox for questions and permissions. When a
+worker needs human input, a synchronous spawn or blocking `pid_output` returns
+control to the parent so it can continue independent work. The reply goes to
+that live worker; the parent never executes the child's operation. Closing
+the session or cancelling the worker retires its outstanding requests. After
+a process loss, an orphaned worker request cannot authorize a new execution.
+
+With interactions enabled, an ACP direct host call that needs permission
+returns `pendingInteraction` and releases the host's session lane. Answer it
+through `_sudocode/session/interactions`, then use the same method with
+`action: "result"` and `interaction_id` to read its saved outcome. This path
+retains the original call identity and does not invoke a model. A pending
+receipt is not evidence that the operation executed.
+
+Delegated and direct routes are implemented experimentally; their acceptance,
+shared-context ownership, and the Mosswork consumer remain incomplete. Keep
+the experiment disabled in production until those checks pass.
+
+With the experiment disabled, `AskUserQuestion` can wait alongside independent reads. Questions and permission
 requests share one input queue, so only one prompt owns the editor at a time;
 other results continue to render while it waits. When one call asks several
 questions, ← or Shift+Tab returns to the previous question with its answer
@@ -680,9 +745,10 @@ During review, `Ctrl+O` opens the same frozen description through `$PAGER`,
 including content beyond the terminal's scrollback limit. Closing the pager
 restores the pending choice and feedback without answering the question.
 
-Live slots share one row budget. InputSlot has priority: when a long draft or
+Live slots share one row budget. InputSlot has priority. When a long draft or
 small window leaves insufficient space, PendingSlot, StatusSlot, TodoSlot and
-FooterSlot fold into explicit summaries rather than silently disappearing.
+FooterSlot fold into explicit summaries. AttentionSlot uses at most one row
+for pending reviews and releases it when the last request is answered.
 Growing the window restores their full contents. Long drafts scroll within the
 same editor, preserving the complete text and cursor.
 

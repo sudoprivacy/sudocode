@@ -53,6 +53,7 @@ pub struct McpHttpConnection {
     client: Client,
     endpoint: Url,
     headers: BTreeMap<String, String>,
+    emit_progress: bool,
     session_id: Option<String>,
 }
 
@@ -87,12 +88,36 @@ impl McpHttpConnection {
                 format!("invalid MCP HTTP url `{}`: {error}", transport.url),
             )
         })?;
-        Ok(Self {
+        Ok(Self::new(client, endpoint, headers, true))
+    }
+
+    pub(crate) fn new(
+        client: Client,
+        endpoint: Url,
+        headers: BTreeMap<String, String>,
+        emit_progress: bool,
+    ) -> Self {
+        Self {
             client,
             endpoint,
             headers,
+            emit_progress,
             session_id: None,
-        })
+        }
+    }
+
+    pub(crate) fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref().filter(|s| !s.is_empty())
+    }
+
+    pub(crate) async fn initialized(&mut self, version: String) -> io::Result<()> {
+        self.headers.insert("mcp-protocol-version".into(), version);
+        self.post(
+            "notifications/initialized",
+            crate::managed_mcp::INITIALIZED.to_vec(),
+        )
+        .await?;
+        Ok(())
     }
 
     /// POST a JSON-RPC request to the endpoint and read the matching response.
@@ -102,7 +127,7 @@ impl McpHttpConnection {
     /// arrives. A `Mcp-Session-Id` response header is recorded **only on
     /// `initialize`** (the spec assigns it there) and echoed on subsequent
     /// requests.
-    async fn post_and_read<TParams, TResult>(
+    pub(super) async fn post_and_read<TParams, TResult>(
         &mut self,
         method: &str,
         id: JsonRpcId,
@@ -116,6 +141,39 @@ impl McpHttpConnection {
         let body = serde_json::to_vec(&request)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
 
+        let response = self.post(method, body).await?;
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if content_type.contains("text/event-stream") {
+            return read_sse_stream::<TResult>(
+                response,
+                id,
+                MAX_RESPONSE_BYTES,
+                self.emit_progress,
+            )
+            .await;
+        }
+
+        // JSON branch (also the fallback when Content-Type is missing/unknown:
+        // probing would require reading the whole body, which the spec allows a
+        // server to keep open past the response — so we attempt JSON and, on
+        // failure, surface a message that names the actual Content-Type).
+        let bytes = read_limited(response, MAX_RESPONSE_BYTES).await?;
+        serde_json::from_slice::<JsonRpcResponse<TResult>>(&bytes).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "MCP HTTP response is not a JSON-RPC response (Content-Type: {content_type:?}, expected `application/json` or `text/event-stream`): {error}"
+                ),
+            )
+        })
+    }
+    async fn post(&mut self, method: &str, body: Vec<u8>) -> io::Result<reqwest::Response> {
         let mut request_headers = build_header_map(&self.headers)?;
         request_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         request_headers.insert(ACCEPT, HeaderValue::from_static(ACCEPTED));
@@ -155,30 +213,7 @@ impl McpHttpConnection {
             }
         }
 
-        let content_type = response
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-
-        if content_type.contains("text/event-stream") {
-            return read_sse_stream::<TResult>(response, id, MAX_RESPONSE_BYTES).await;
-        }
-
-        // JSON branch (also the fallback when Content-Type is missing/unknown:
-        // probing would require reading the whole body, which the spec allows a
-        // server to keep open past the response — so we attempt JSON and, on
-        // failure, surface a message that names the actual Content-Type).
-        let bytes = read_limited(response, MAX_RESPONSE_BYTES).await?;
-        serde_json::from_slice::<JsonRpcResponse<TResult>>(&bytes).map_err(|error| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "MCP HTTP response is not a JSON-RPC response (Content-Type: {content_type:?}, expected `application/json` or `text/event-stream`): {error}"
-                ),
-            )
-        })
+        Ok(response)
     }
 }
 
@@ -191,6 +226,7 @@ async fn read_sse_stream<TResult: DeserializeOwned>(
     response: reqwest::Response,
     id: JsonRpcId,
     max_bytes: usize,
+    emit_progress: bool,
 ) -> io::Result<JsonRpcResponse<TResult>> {
     let mut stream = response.bytes_stream();
     let mut parser = IncrementalSseParser::new();
@@ -215,7 +251,7 @@ async fn read_sse_stream<TResult: DeserializeOwned>(
                     if let Ok(notification) =
                         serde_json::from_str::<JsonRpcNotification>(&event.data)
                     {
-                        if notification.method == "notifications/progress" {
+                        if emit_progress && notification.method == "notifications/progress" {
                             if let Some(params) = notification.params {
                                 if let Ok(progress) =
                                     serde_json::from_value::<McpProgressNotification>(params)
@@ -240,7 +276,7 @@ async fn read_sse_stream<TResult: DeserializeOwned>(
                     if let Ok(notification) =
                         serde_json::from_str::<JsonRpcNotification>(&event.data)
                     {
-                        if notification.method == "notifications/progress" {
+                        if emit_progress && notification.method == "notifications/progress" {
                             if let Some(params) = notification.params {
                                 if let Ok(progress) =
                                     serde_json::from_value::<McpProgressNotification>(params)
@@ -368,7 +404,19 @@ fn build_header_map(headers: &BTreeMap<String, String>) -> io::Result<HeaderMap>
     Ok(map)
 }
 
-fn reqwest_error_to_io(error: &reqwest::Error) -> io::Error {
+pub(crate) fn reqwest_error_to_io(error: &reqwest::Error) -> io::Error {
+    use std::error::Error;
+    let mut cause = error.source();
+    while let Some(detail) = cause {
+        if detail
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("certificate")
+        {
+            return io::Error::other("MCP TLS certificate rejected");
+        }
+        cause = detail.source();
+    }
     io::Error::other(format!("MCP HTTP error: {error}"))
 }
 

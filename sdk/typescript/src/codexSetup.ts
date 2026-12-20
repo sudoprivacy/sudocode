@@ -84,14 +84,18 @@ async function checkNativeReceiver(native:CodexConnectionConfig,peerInputVersion
 }
 
 /** Read-only preflight for an existing native daemon. No daemon start, thread
- * discovery, enrollment, queue submission or global configuration write. */
-export async function checkCodexNative(file:string,entry:string):Promise<{
+ * discovery, enrollment, queue submission or global configuration write.
+ * `environment` selects the Codex installation when the runtime pins none and
+ * it is not the caller's own. */
+export async function checkCodexNative(file:string,entry:string,environment?:NodeJS.ProcessEnv):Promise<{
   checked:true; peerInputVersion:2|3; requiredCapability:'durableQueueAddOnce'|'mailboxInventory';
   checkedAt:'preflight'|'attach'; version:1; a2aJourneyVerified:false;
 }> {
   const before=digest(readFileSync(file));
   const {native,peerInputVersion}=codexMcpInstallationCommands(file,entry);
-  await checkNativeReceiver(native,peerInputVersion);
+  const env=native.env||!environment?undefined:Object.fromEntries(Object.entries(environment)
+    .filter((pair):pair is [string,string]=>typeof pair[1]==='string'&&!pair[0].includes('=')));
+  await checkNativeReceiver(env?{...native,env}:native,peerInputVersion);
   if(digest(readFileSync(file))!==before)throw new Error('The selected runtime changed during native preflight; run the check for its new configuration');
   // v3 preflight proves only a reachable server; each thread's mailbox
   // inventory is checked when that thread attaches.

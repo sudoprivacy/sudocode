@@ -1012,6 +1012,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(code);
             }
         }
+        CliAction::A2aUpdate(args) => {
+            let typed: Vec<String> = env::args().collect();
+            let code = cli::a2a::run_update(&args, &typed);
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
         CliAction::Doctor { fix, output_format } => {
             // Repair before reporting, so the report a user reads is the state
             // they are actually left in rather than the one just replaced.
@@ -1269,7 +1276,9 @@ fn run_cache_stats(output_format: CliOutputFormat) -> Result<(), Box<dyn std::er
         None => println!("  prompt read     unknown (legacy input-token coverage)"),
     }
     println!("  interval data   per-session in JSON; response completion, expiry unconfirmed");
-    println!("  TTL advice      unpinned sessions follow it (cache_ttl_1h pins); decisions and forward scenarios in JSON");
+    println!(
+        "  TTL advice      unpinned sessions follow it (cache_ttl_1h pins); decisions and forward scenarios in JSON"
+    );
     println!("  TTL default     {}", ttl_default_label());
     println!("  breaks          {unexpected} unexpected, {expected} expected");
     if !by_cause.is_empty() {
@@ -2248,7 +2257,8 @@ fn run_resume_command(
                 })),
             })
         }
-        SlashCommand::Bughunter { .. }
+        SlashCommand::Questions { .. }
+        | SlashCommand::Bughunter { .. }
         | SlashCommand::Commit { .. }
         | SlashCommand::Pr { .. }
         | SlashCommand::Issue { .. }
@@ -2490,6 +2500,12 @@ enum CoordinatorEvent {
     InputError(String),
     BackgroundTask(engine_events::BackgroundTaskEvent),
     BackgroundTaskError(String),
+    Interactions(engine_events::InteractionSnapshot),
+    InteractionError(String),
+    CommandResult {
+        id: u64,
+        result: Result<serde_json::Value, String>,
+    },
     /// A peer's message, plus the acknowledgement its receiver waits on.
     ///
     /// The receiver must not advance its durable cursor past a message that is
@@ -2923,7 +2939,9 @@ impl Drop for ReplTurnCancelMonitor {
 /// sub-agent or background result is a one-line notice.
 fn echo_input(output: &repl_ui::OutputSender, input: &engine_events::InputView) {
     match input.source {
-        input_queue::QueuedKind::Subagent | input_queue::QueuedKind::Background => {
+        input_queue::QueuedKind::Subagent
+        | input_queue::QueuedKind::Background
+        | input_queue::QueuedKind::Interaction(_) => {
             output.println(&input.display);
         }
         _ => output.user_prompt(input.echo()),
@@ -3164,6 +3182,10 @@ fn run_repl_iocraft_dispatch(
     // Esc flushes pending input; Ctrl+C always sends Cancel across the seam.
     // There is no separate raw-mode HookAbortMonitor.
     let commands = cli.engine_handle.commands.clone();
+    let mut questions = cli::interactions::Questions::new(cli.engine_handle.command_requests());
+    if runtime::experiments::is_enabled(runtime::experiments::Experiment::NonblockingInteractions) {
+        questions.configure(&commands);
+    }
     let _ = commands.send(EngineCommand::BackgroundTask {
         action: engine_events::BackgroundTaskAction::Watch,
     });
@@ -3268,7 +3290,23 @@ fn run_repl_iocraft_dispatch(
                 }
                 // Background work keeps publishing while the parent is idle.
                 // Its UI uses the same seam as every other engine consumer.
+                if let EngineEvent::CommandResult { id, result } = event {
+                    if let Some(result) = requests.resolve(id, result) {
+                        let _ = completion_tx.send(CoordinatorEvent::CommandResult { id, result });
+                    }
+                    continue;
+                }
                 match &event {
+                    EngineEvent::Interactions(snapshot) => {
+                        let _ =
+                            completion_tx.send(CoordinatorEvent::Interactions(snapshot.clone()));
+                        continue;
+                    }
+                    EngineEvent::InteractionError { message } => {
+                        let _ =
+                            completion_tx.send(CoordinatorEvent::InteractionError(message.clone()));
+                        continue;
+                    }
                     EngineEvent::AgentDirectory(result) => {
                         event_ui.agent_directory(result.clone());
                         continue;
@@ -3279,7 +3317,6 @@ fn run_repl_iocraft_dispatch(
                     }
                     EngineEvent::State(state) => {
                         activity.observe_engine_state(*state);
-                        event_ui.activity_changed();
                     }
                     EngineEvent::TurnStarted {
                         label,
@@ -3325,10 +3362,6 @@ fn run_repl_iocraft_dispatch(
                             .send(CoordinatorEvent::BackgroundTaskError(message.clone()));
                         continue;
                     }
-                    EngineEvent::CommandResult { id, result } => {
-                        requests.resolve(*id, result.clone());
-                        continue;
-                    }
                     EngineEvent::SessionChanged { .. }
                     | EngineEvent::Subagent(_)
                     | EngineEvent::SubagentCompletionReady(_) => continue,
@@ -3350,7 +3383,6 @@ fn run_repl_iocraft_dispatch(
             }
             requests.close();
             activity.observe_engine_state(engine_events::EngineState::Idle);
-            event_ui.activity_changed();
             let _ = completion_tx.send(CoordinatorEvent::EngineClosed);
         })
         .expect("spawn REPL engine event bridge");
@@ -3363,12 +3395,20 @@ fn run_repl_iocraft_dispatch(
     let cli_shared = Arc::new(Mutex::new(cli));
     let session_start = Instant::now();
 
+    // An exit request waits its turn in the event channel like any other
+    // input. This is set the moment it is forwarded, so the coordinator can
+    // leave input that is still ahead of it unstarted.
+    let exit_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // Bridge: forward iocraft InputEvents as CoordinatorEvent::Human.
     let coord_tx_input = coord_tx.clone();
+    let exit_forwarded = Arc::clone(&exit_requested);
     let _input_bridge = thread::Builder::new()
         .name("input-bridge".into())
         .spawn(move || {
             while let Ok(evt) = input_rx.recv() {
+                if matches!(evt, repl_ui::InputEvent::Exit) {
+                    exit_forwarded.store(true, std::sync::atomic::Ordering::Release);
+                }
                 if coord_tx_input.send(CoordinatorEvent::Human(evt)).is_err() {
                     break;
                 }
@@ -3408,6 +3448,8 @@ fn run_repl_iocraft_dispatch(
     // Coordinator loop on the current thread. All events arrive through
     // `coord_rx` — no timeout-based polling needed.
     let mut runner_handle: Option<thread::JoinHandle<()>> = None;
+    // Persisting the initial prompt does not finish its peer operation. Keep
+    // that receipt until terminal handling; shutdown drops it without an ACK.
     // Pending interactive slash command state: when a slash command needs
     // user selection (e.g. `/model` without args), we show a question via
     // iocraft's InputSlot and store the callback here. The coordinator
@@ -3425,6 +3467,7 @@ fn run_repl_iocraft_dispatch(
     // session; the choice waits in `pending_settings` until the turn ends.
     let mut mid_turn_selection: Option<SlashSelectionHandler> = None;
     let pending_settings = cli::turn_settings::SharedPendingSettings::default();
+    let mut unstarted_inputs = 0_usize;
     // The engine reserves the next idle boundary; neither frontend owns a
     // second scheduling queue or can start work around this reservation.
     let mut next_turn_lease: Option<engine_core::LifecycleGuard> = None;
@@ -3465,9 +3508,33 @@ fn run_repl_iocraft_dispatch(
             {
                 CoordinatorEvent::Human(repl_ui::InputEvent::Exit)
             }
-            event => event,
+            other => other,
         };
+        // Once exit is requested, input ahead of the request has not started
+        // and stays that way. Engine events keep their order.
+        if exit_requested.load(std::sync::atomic::Ordering::Acquire) {
+            if let CoordinatorEvent::Human(input) = &event {
+                if matches!(
+                    input,
+                    repl_ui::InputEvent::Submit { .. } | repl_ui::InputEvent::Queue { .. }
+                ) {
+                    unstarted_inputs += 1;
+                }
+                if !matches!(input, repl_ui::InputEvent::Exit) {
+                    continue;
+                }
+            }
+        }
         match event {
+            CoordinatorEvent::Interactions(snapshot) => {
+                questions.update(snapshot, &repl_ui_cmd, &repl_output);
+            }
+            CoordinatorEvent::InteractionError(message) => {
+                repl_output.println(&format!("Question delivery failed: {message}"));
+            }
+            CoordinatorEvent::CommandResult { id, result } => {
+                questions.result(id, result, &repl_output);
+            }
             CoordinatorEvent::EngineClosed => unreachable!("normalized to the common exit path"),
             CoordinatorEvent::TurnStarted {
                 label,
@@ -3556,6 +3623,23 @@ fn run_repl_iocraft_dispatch(
                 }
             }
             CoordinatorEvent::Human(input_event) => match input_event {
+                repl_ui::InputEvent::OpenInteractions(from) => {
+                    if pending_slash_selection.is_none()
+                        && mid_turn_selection.is_none()
+                        && pending_question_answer.lock().unwrap().is_none()
+                    {
+                        questions.open(
+                            cli::interactions::ReviewTarget::Shortcut(from),
+                            &commands,
+                            &repl_ui_cmd,
+                            &repl_output,
+                        );
+                    }
+                }
+                repl_ui::InputEvent::DismissInteraction => questions.dismiss(&repl_ui_cmd),
+                repl_ui::InputEvent::InteractionAnswer { focus, answer } => {
+                    questions.answer(&focus, answer, &commands, &repl_ui_cmd);
+                }
                 repl_ui::InputEvent::Exit => {
                     mailbox_abort.abort();
                     drop(pending_slash_selection.take());
@@ -3608,6 +3692,7 @@ fn run_repl_iocraft_dispatch(
                     }
                 }
                 repl_ui::InputEvent::Cancel => {
+                    questions.dismiss(&repl_ui_cmd);
                     mid_turn_selection = None;
                     pending_slash_selection = None;
                     selection_lease = None;
@@ -3636,16 +3721,8 @@ fn run_repl_iocraft_dispatch(
                     // The turn owns LiveCli while awaiting its answer. Pager
                     // inspection needs only terminal ownership, never that lock
                     // or an engine command. Resume the same question and draft.
-                    match repl_output.suspend() {
-                        Ok(mut suspension) => {
-                            print_with_pager(&document);
-                            if let Err(error) = suspension.finish() {
-                                repl_output.println(&format!("Could not restore review: {error}"));
-                            }
-                        }
-                        Err(error) => {
-                            repl_output.println(&format!("Could not open review: {error}"));
-                        }
+                    if let Err(error) = print_with_pager(&document, Some(&repl_output)) {
+                        repl_output.println(&format!("Could not display review: {error}"));
                     }
                 }
                 event
@@ -3705,6 +3782,40 @@ fn run_repl_iocraft_dispatch(
                     // command (`Ok(None)`) runs as a prompt and is echoed there.
                     if !matches!(parsed, Ok(None)) && !is_queued_command {
                         echo_input(&repl_output, &human(text.clone()).input.view());
+                    }
+                    if let Ok(Some(SlashCommand::Questions {
+                        interaction_id,
+                        cancel,
+                    })) = &parsed
+                    {
+                        if !runtime::experiments::is_enabled(
+                            runtime::experiments::Experiment::NonblockingInteractions,
+                        ) {
+                            repl_output.println(
+                                "/questions requires nonblockingInteractions to be enabled.",
+                            );
+                        } else if pending_slash_selection.is_none()
+                            && pending_question_answer.lock().unwrap().is_none()
+                        {
+                            if *cancel {
+                                // The shared command parser requires this ID.
+                                if let Some(id) = interaction_id.as_deref() {
+                                    questions.cancel(id, &commands, &repl_ui_cmd, &repl_output);
+                                }
+                            } else {
+                                questions.open(
+                                    cli::interactions::ReviewTarget::Command(
+                                        interaction_id.clone(),
+                                    ),
+                                    &commands,
+                                    &repl_ui_cmd,
+                                    &repl_output,
+                                );
+                            }
+                        } else {
+                            repl_output.println("Finish or dismiss the active selection before reviewing another request.");
+                        }
+                        continue;
                     }
                     // Task inspection is local UI, so it remains available
                     // during work without taking the session lock.
@@ -3919,6 +4030,11 @@ fn run_repl_iocraft_dispatch(
                     if is_slash {
                         (session_display, effort_resolver) =
                             picker_context(&cli_shared.lock().expect("LiveCli mutex poisoned"));
+                        questions.refresh(
+                            session_display.session_id.clone(),
+                            &commands,
+                            &repl_ui_cmd,
+                        );
                         if pending_slash_selection.is_some() {
                             selection_lease = lease;
                         }
@@ -3971,6 +4087,11 @@ fn run_repl_iocraft_dispatch(
                             repl_ui_cmd.begin_turn();
                         }
                         repl_ui_cmd.set_cache_tip(cli.cache_ttl_tip());
+                        questions.refresh(
+                            cli.lifecycle.session_handle().id,
+                            &commands,
+                            &repl_ui_cmd,
+                        );
                         (session_display, effort_resolver) = picker_context(&cli);
                         if pending_slash_selection.is_none() {
                             selection_lease = None;
@@ -4021,6 +4142,11 @@ fn run_repl_iocraft_dispatch(
     // receiver seat before process exit. No queued receipt remains in RAM.
     mailbox_abort.abort();
     drop(coord_rx);
+    unstarted_inputs += input_state
+        .pending
+        .iter()
+        .filter(|item| !item.active && item.source == engine_events::InputSource::Human)
+        .count();
     peer_receipts.clear();
     drop(selection_lease);
     drop(next_turn_lease);
@@ -4045,6 +4171,14 @@ fn run_repl_iocraft_dispatch(
     // On Windows PTYs that do not exit promptly, the join closure abandons
     // the thread after a bounded wait and process exit remains the fallback.
     (repl_join)();
+    if unstarted_inputs > 0 {
+        let inputs = if unstarted_inputs == 1 {
+            "input"
+        } else {
+            "inputs"
+        };
+        println!("{unstarted_inputs} {inputs} typed before exit did not run.");
+    }
 
     // Unwrap the Arc and finalize telemetry. If the runner thread
     // still holds a clone, force-exit — session is already persisted.
@@ -4707,7 +4841,7 @@ impl LiveCli {
 
     /// Drive one turn across the seam: send the prompt, pump events into the
     /// renderer, and answer permission / question requests using the supplied
-    /// prompters (the SAME `CliPermissionPrompter` / `IocraftQuestionPrompter`
+    /// prompters (the SAME `CliPermissionPrompter` / session prompt relay
     /// the old paths installed on the runtime — now consulted above the seam).
     /// `output` routes the renderer to the iocraft `OutputSender` or bare stdout
     /// (`None`). Returns the captured `TurnComplete` (`None` on error before
@@ -5394,6 +5528,10 @@ impl LiveCli {
                 self.out_println(render_repl_help());
                 false
             }
+            SlashCommand::Questions { .. } => {
+                self.out_println("/questions requires the default interactive REPL with nonblockingInteractions enabled.");
+                false
+            }
             SlashCommand::Status => {
                 self.print_status()?;
                 false
@@ -5512,7 +5650,7 @@ impl LiveCli {
                 false
             }
             SlashCommand::Diff => {
-                self.out_suspend(Self::print_diff)??;
+                print_with_pager(&render_diff_report()?, self.iocraft_output.as_ref())?;
                 false
             }
             SlashCommand::Undo => {
@@ -5738,7 +5876,7 @@ impl LiveCli {
             None, // #148: REPL /status doesn't carry flag provenance
             &self.lifecycle.current_billing_account().describe(),
         );
-        self.out_suspend(|| print_with_pager(&report))
+        print_with_pager(&report, self.iocraft_output.as_ref())
     }
 
     fn print_prompt_history(&mut self, count: Option<&str>) {
@@ -6324,11 +6462,6 @@ impl LiveCli {
                 println!("{}", serde_json::to_string_pretty(&envelope)?);
             }
         }
-        Ok(())
-    }
-
-    fn print_diff() -> Result<(), Box<dyn std::error::Error>> {
-        print_with_pager(&render_diff_report()?);
         Ok(())
     }
 

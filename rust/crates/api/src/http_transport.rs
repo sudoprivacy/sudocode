@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 use telemetry::{AnalyticsEvent, SessionTracer};
 
 use crate::error::ApiError;
-use crate::http_client::{configured_http_client, TimeoutConfig};
+use crate::http_client::HttpClients;
 use crate::request_scope::{RequestScope, TransportState};
 
 /// Callback interface for surfacing HTTP retry attempts to the UI layer.
@@ -26,6 +26,7 @@ pub trait RetryNotifier: Send + Sync {
 const REQUEST_ID_HEADER: &str = "request-id";
 const ALT_REQUEST_ID_HEADER: &str = "x-request-id";
 const ONEAPI_REQUEST_ID_HEADER: &str = "x-oneapi-request-id";
+const SESSION_ID_HEADER: &str = "X-Session-Id";
 /// A gateway's per-client correlation id. Separate from the ids above because
 /// it indexes a *different* ledger — see [`client_trace_from_headers`].
 const CLIENT_REQUEST_ID_HEADER: &str = "x-client-request-id";
@@ -82,6 +83,10 @@ impl RetryPolicy {
             .map_or(self.max_backoff, |delay| delay.min(self.max_backoff)))
     }
 
+    pub(crate) fn cap_retry_after(&self, delay: Duration) -> Duration {
+        delay.min(self.max_backoff)
+    }
+
     /// Compute the next retry sleep for `attempt`, honoring a server-provided
     /// `Retry-After` delay when present. The base is the larger of the
     /// exponential backoff and the `Retry-After` value (capped at
@@ -93,7 +98,7 @@ impl RetryPolicy {
     ) -> Result<Duration, ApiError> {
         let backoff = self.backoff_for_attempt(attempt)?;
         let base = match retry_after {
-            Some(requested) => backoff.max(requested.min(self.max_backoff)),
+            Some(requested) => backoff.max(self.cap_retry_after(requested)),
             None => backoff,
         };
         Ok(base + jitter_for_base(base))
@@ -106,8 +111,7 @@ impl RetryPolicy {
 
 #[derive(Clone)]
 pub struct HttpTransport {
-    inner: reqwest::Client,
-    timeout: TimeoutConfig,
+    clients: std::sync::Arc<HttpClients>,
     nexus: Option<crate::nexus_transport::NexusTransport>,
     session_tracer: Option<SessionTracer>,
     retry_notifier: Option<std::sync::Arc<dyn RetryNotifier>>,
@@ -142,7 +146,6 @@ impl ResponseStart {
 impl std::fmt::Debug for HttpTransport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HttpTransport")
-            .field("inner", &self.inner)
             .field("session_tracer", &self.session_tracer)
             .field("retry_notifier", &self.retry_notifier.is_some())
             .finish_non_exhaustive()
@@ -158,13 +161,28 @@ impl Default for HttpTransport {
 impl HttpTransport {
     #[must_use]
     pub fn new() -> Self {
-        let (inner, timeout) = configured_http_client();
         Self {
-            inner,
-            timeout,
+            clients: std::sync::Arc::new(HttpClients::from_env()),
             nexus: None,
             session_tracer: None,
             retry_notifier: None,
+        }
+    }
+
+    pub(crate) fn add_session_header(
+        &self,
+        headers: &mut Vec<(String, String)>,
+        request: &crate::MessageRequest,
+    ) {
+        if self.nexus.is_some() {
+            return;
+        }
+        if let Some(id) = request
+            .metadata
+            .as_ref()
+            .and_then(crate::RequestMetadata::gateway_session_id)
+        {
+            headers.push((SESSION_ID_HEADER.into(), id.to_owned()));
         }
     }
 
@@ -198,7 +216,7 @@ impl HttpTransport {
     /// and other operations that don't go through the standard retry path.
     #[must_use]
     pub fn raw(&self) -> &reqwest::Client {
-        &self.inner
+        self.clients.regular()
     }
 
     pub fn record_analytics(&self, event: AnalyticsEvent) {
@@ -371,7 +389,7 @@ impl HttpTransport {
                     request_id: attempt.request_id.to_string(),
                     path: attempt.path.to_string(),
                     started_ms: attempt.start_timestamp_ms,
-                    idle_timeout: self.timeout.read_timeout,
+                    idle_timeout: self.clients.timeout.read_timeout,
                     tracer: self.session_tracer.clone(),
                     notifier: self.retry_notifier.clone(),
                 },
@@ -436,7 +454,15 @@ impl HttpTransport {
         if let Some(nexus) = &self.nexus {
             nexus.send(url, headers, body, request_id).await
         } else {
-            let mut builder = self.inner.post(url);
+            let client = if headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case(SESSION_ID_HEADER))
+            {
+                self.clients.session().await?
+            } else {
+                self.clients.regular()
+            };
+            let mut builder = client.post(url);
             for (name, value) in headers {
                 builder = builder.header(name.as_str(), value.as_str());
             }

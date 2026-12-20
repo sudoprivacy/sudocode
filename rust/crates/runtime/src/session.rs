@@ -362,6 +362,13 @@ impl CompactionAchievement {
     }
 }
 
+fn restricted_from_json(object: &BTreeMap<String, JsonValue>) -> bool {
+    object
+        .get("restricted_history")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false)
+}
+
 fn compaction_report_from_json(
     object: &BTreeMap<String, JsonValue>,
 ) -> Result<Option<crate::compact::CompactionReport>, SessionError> {
@@ -444,6 +451,9 @@ pub struct Session {
     /// one-shot prompt. Older transcripts omit the field and remain
     /// interactive for backwards compatibility.
     pub mode: SessionMode,
+    // A summary can retain a protected result after its ToolUse block is gone.
+    // This bit only limits recording. It never grants access to a server.
+    restricted_history: bool,
     prompt_snapshot: Option<SessionPromptSnapshot>,
     prompt_snapshot_dirty: bool,
     /// Repairs projected during a read-only load, awaiting the active writer.
@@ -468,6 +478,7 @@ impl PartialEq for Session {
             && self.maintenance_usage == other.maintenance_usage
             && self.compaction_achievement == other.compaction_achievement
             && self.last_compaction_report == other.last_compaction_report
+            && self.restricted_history == other.restricted_history
             && self.compaction == other.compaction
             && self.fork == other.fork
             && self.identity == other.identity
@@ -541,6 +552,7 @@ impl Session {
             updated_at_ms: now,
             messages: Vec::new(),
             compaction: None,
+            restricted_history: false,
             maintenance_usage: Vec::new(),
             compaction_achievement: None,
             last_compaction_report: None,
@@ -562,6 +574,19 @@ impl Session {
     }
 
     #[inline]
+    #[must_use]
+    pub fn restricted_history(&self) -> bool {
+        self.restricted_history || self.messages().iter().flat_map(|m| &m.blocks).any(|block| {
+            matches!(block,
+                ContentBlock::ToolUse { name, .. } if crate::managed_tools::protected_history(name)
+            )
+        })
+    }
+
+    pub fn restrict_history(&mut self) {
+        self.restricted_history = true;
+    }
+
     #[must_use]
     pub fn prompt_snapshot(&self) -> Option<&SessionPromptSnapshot> {
         self.prompt_snapshot.as_ref()
@@ -785,6 +810,37 @@ impl Session {
         if !self.backend().fenced_locks() {
             return Err("completion_storage_exclusion_unavailable".into());
         }
+        // A runtime rebuild may already have staged a new model or prompt.
+        // Admit the durable checkpoint under the writer lock before a sidecar
+        // can accidentally commit those edits and invalidate its own journal.
+        if let Some(binding) = self.persistence.as_ref().filter(|binding| {
+            !binding.rebound
+                && self.restored_history_head.is_some()
+                && self.restored_digest.is_some()
+        }) {
+            let writer = self.writer_for(&binding.path).map_err(|e| e.to_string())?;
+            if !writer.has_history()? {
+                let _write = writer.write()?;
+                let length = self
+                    .transcript_length(&binding.path.to_string_lossy())
+                    .map_err(|e| e.to_string())?;
+                if length == 0 {
+                    return Err("source_context_unconfirmed".into());
+                }
+                self.admit_replayed_checkpoint(&binding.path, &writer, length)
+                    .map_err(|e| e.to_string())?;
+            }
+            return Ok(writer);
+        }
+        self.persisted_writer()
+    }
+
+    /// Sidecars share the transcript's writer lifetime and commit barrier.
+    /// Stream-backed sidecars must additionally use their backend's conditional
+    /// writes; a local mutex does not exclude writers on another host.
+    pub(crate) fn persisted_writer(
+        &self,
+    ) -> Result<Arc<crate::session_writer::SessionWriter>, String> {
         self.ensure_context_persisted()
             .map_err(|error| error.to_string())?;
         let path = self.persistence_path().ok_or("session has no transcript")?;
@@ -1911,6 +1967,7 @@ impl Session {
             updated_at_ms: now,
             messages: self.messages.clone(),
             compaction: self.compaction.clone(),
+            restricted_history: self.restricted_history,
             maintenance_usage: self.maintenance_usage.clone(),
             compaction_achievement: self.compaction_achievement.clone(),
             last_compaction_report: self.last_compaction_report.clone(),
@@ -2058,6 +2115,7 @@ impl Session {
             session_id,
             created_at_ms,
             updated_at_ms,
+            restricted_history: restricted_from_json(object),
             messages,
             compaction,
             maintenance_usage,
@@ -2137,6 +2195,7 @@ impl Session {
         let mut compaction = None;
         let mut maintenance_usage = Vec::new();
         let mut compaction_achievement = None;
+        let mut restricted_history = false;
         let mut last_compaction_report = None;
         let mut fork = None;
         let mut workspace_root = None;
@@ -2172,6 +2231,7 @@ impl Session {
                         .map(CompactionAchievement::from_json)
                         .transpose()?;
                     last_compaction_report = compaction_report_from_json(object)?;
+                    restricted_history = restricted_from_json(object);
                     version = required_u32(object, "version")?;
                     session_id = Some(required_string(object, "session_id")?);
                     created_at_ms = Some(required_u64(object, "created_at_ms")?);
@@ -2256,6 +2316,7 @@ impl Session {
         Ok(Self {
             version,
             session_id: session_id.unwrap_or_else(generate_session_id),
+            restricted_history,
             created_at_ms: created_at_ms.unwrap_or(now),
             updated_at_ms: updated_at_ms.unwrap_or(created_at_ms.unwrap_or(now)),
             messages,
@@ -2647,6 +2708,9 @@ impl Session {
                 "mode".to_string(),
                 JsonValue::String(self.mode.as_str().to_string()),
             );
+        }
+        if self.restricted_history {
+            object.insert("restricted_history".into(), JsonValue::Bool(true));
         }
         self.insert_maintenance_metadata(&mut object)?;
         Ok(JsonValue::Object(object))

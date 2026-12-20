@@ -38,7 +38,13 @@ pub use runtime::attention::{AttentionRequest, AttentionState, RequestPhase};
 pub use runtime::background_tasks::{
     BackgroundTask, BackgroundTaskEvent, BackgroundTaskKind, BackgroundTaskStatus,
 };
-pub use runtime::turn_input::{InputDelivery, InputEcho, InputSource, InputView, TurnInput};
+pub use runtime::compaction_scope::{CompactionDetail, CompactionPhase};
+pub use runtime::session_interactions::{
+    Interaction, InteractionReply, InteractionRequest, InteractionSnapshot, InteractionStatus,
+};
+pub use runtime::turn_input::{
+    InputDelivery, InputEcho, InputSource, InputView, InteractionReceipt, TurnInput,
+};
 pub use runtime::{
     // Prompt-cache + auto-compaction telemetry (AssistantEvent::PromptCache,
     // TurnSummary::auto_compaction).
@@ -64,6 +70,7 @@ pub use runtime::{
     QuestionField,
     QuestionKind,
     QuestionOption,
+    QuestionPresentation,
     QuestionPromptAnswer,
     QuestionPromptRequest,
     // What the HTTP transport is doing while it retries a failed request.
@@ -124,6 +131,8 @@ pub struct PromptContext {
     pub trace_id: String,
     pub expected_context: Option<ContextRef>,
     pub image_policy: ImageInputPolicy,
+    /// Explicitly scoped to this foreground prompt, never a session setting.
+    pub managed_mcp: Option<runtime::managed_tools::Binding>,
     /// Inputs acknowledged only after the initial prompt has been persisted.
     pub inputs: Vec<TurnInput>,
 }
@@ -317,9 +326,27 @@ pub struct TurnComplete {
 /// — `PartialEq` is all any consumer (tests included) needs.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EngineEvent {
+    /// Durable pending requests are independent of the active turn's state.
+    Interactions(InteractionSnapshot),
+    /// A resolved interaction for a host that owns the session's input queue.
+    /// Preserve its source receipt until the runtime commits the input.
+    InteractionInput(TurnInput),
+    InteractionError {
+        message: String,
+    },
     /// Resolve caller-owned context at execution time, including queued turns.
     HostContextRequest {
         id: RequestId,
+    },
+    ManagedMcpRequest {
+        id: RequestId,
+        operation: runtime::managed_tools::Operation,
+        params: serde_json::Value,
+    },
+    /// Only the projected summary reaches the renderer.
+    ManagedMcpUpdate {
+        id: String,
+        summary: serde_json::Value,
     },
     InputState(InputState),
     /// New human input accepted once, in session admission order. Editors
@@ -340,6 +367,9 @@ pub enum EngineEvent {
     InteractionResolved {
         id: RequestId,
     },
+    /// Return a decision's transient input lease to its durable journal. This
+    /// is neither transcript commitment nor acknowledgement of the decision.
+    InteractionDeliveryReturned(InteractionReceipt),
     CommandResult {
         id: u64,
         result: Result<serde_json::Value, String>,
@@ -506,6 +536,35 @@ pub enum EngineEvent {
     },
 }
 
+/// Control of durable requests; approval never changes the session's policy.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum InteractionAction {
+    Configure {
+        enabled: bool,
+        #[serde(default)]
+        delivery: InteractionDeliveryOwner,
+    },
+    Snapshot,
+    Result {
+        interaction_id: String,
+    },
+    Reply {
+        interaction_id: String,
+        revision: u64,
+        reply: InteractionReply,
+    },
+}
+
+/// Exactly one existing input coordinator owns reply admission per attachment.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InteractionDeliveryOwner {
+    #[default]
+    Engine,
+    Host,
+}
+
 /// Renderer → engine. The sole inward type crossing the seam.
 ///
 /// Input was historically the worst source of "weird access points" — moss's
@@ -526,12 +585,24 @@ pub enum EngineCommand {
     ReplayInteractions {
         request_id: Option<u64>,
     },
+    /// Internal continuation for an approved host operation; never model input.
+    ResumeDirectInteraction {
+        receipt: InteractionReceipt,
+    },
+    Interactions {
+        id: u64,
+        action: InteractionAction,
+    },
     /// Refresh navigation without running a model or blocking cancellation.
     RefreshAgents,
     /// Answer the matching host-context request. Failure forbids a stale turn.
     HostContextAnswer {
         id: RequestId,
         context: Result<String, String>,
+    },
+    ManagedMcpAnswer {
+        id: RequestId,
+        reply: Option<runtime::managed_tools::Reply>,
     },
     /// Read current runtime metadata without starting or interrupting a turn.
     /// The reply is a [`EngineEvent::CommandResult`] with this request ID.

@@ -1,13 +1,14 @@
 //! `scode a2a setup <frontend>`: attach Claude Code or Codex to the agent network.
+//! `scode a2a update`: move what setup attached to this scode's bridge package.
 //!
-//! The setup logic lives in the bridge package (`sdk/typescript`), which is
-//! also what the frontend runs afterwards. A release build of scode carries
-//! that package, so this command needs nothing else transferred to the machine
-//! and the two versions always match. It starts no session and calls no model.
+//! The logic lives in the bridge package (`sdk/typescript`), which is also
+//! what the frontend runs afterwards. A release build of scode carries that
+//! package, so these commands need nothing else transferred to the machine
+//! and the two versions always match. They start no session and call no model.
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use serde_json::json;
 
@@ -77,8 +78,32 @@ pub(crate) struct A2aSetupArgs {
     pub(crate) sdk: Option<PathBuf>,
 }
 
-/// Why setup stopped before the bridge package could take over, in the same
-/// shape the package itself reports, so a caller reads one format.
+#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
+pub(crate) struct A2aUpdateArgs {
+    /// Where setup keeps its files (default: ~/.config/sudocode/acp/a2a)
+    #[arg(long, value_name = "DIR")]
+    pub(crate) config_root: Option<PathBuf>,
+    /// The claude executable (default: PATH)
+    #[arg(long, value_name = "FILE")]
+    pub(crate) claude_command: Option<PathBuf>,
+    /// The real codex executable, not a launcher (default: PATH, then the one
+    /// the attachment already uses)
+    #[arg(long, value_name = "FILE")]
+    pub(crate) codex_command: Option<PathBuf>,
+    /// The Node.js executable, version 20 or newer (default: PATH)
+    #[arg(long, value_name = "FILE")]
+    pub(crate) node: Option<PathBuf>,
+    /// Use this bridge package folder instead of the one built into scode
+    #[arg(long, value_name = "DIR")]
+    pub(crate) sdk: Option<PathBuf>,
+    /// For a person: print a few plain lines instead of the JSON object, and
+    /// nothing when all is in order
+    #[arg(long)]
+    pub(crate) plain: bool,
+}
+
+/// Why a command stopped before the bridge package could take over, in the
+/// same shape the package itself reports, so a caller reads one format.
 struct Stop {
     state: &'static str,
     error: String,
@@ -87,13 +112,16 @@ struct Stop {
 }
 
 impl Stop {
-    fn print(&self, frontend: A2aFrontend) {
-        let next: Vec<_> = self
-            .next
+    fn next(&self) -> Vec<serde_json::Value> {
+        self.next
             .iter()
             .map(|(why, argv)| json!({ "why": why, "argv": argv }))
-            .collect();
-        let report = json!({
+            .collect()
+    }
+
+    /// As the result of setting up one frontend.
+    fn print(&self, frontend: A2aFrontend) {
+        print_report(&json!({
             "ok": false,
             "frontend": frontend.name(),
             "state": self.state,
@@ -101,16 +129,45 @@ impl Stop {
             "verified": [],
             "notVerified": [],
             "instructions": self.instructions,
-            "next": next,
+            "next": self.next(),
             "changedAnything": false,
             "error": self.error,
+        }));
+    }
+
+    /// As the result of an update, which names no single frontend: the report
+    /// for a program, or for a person the lines `scode update` shows.
+    fn tell_update(&self, plain: bool) {
+        let report = json!({
+            "ok": false,
+            "state": "needs_action",
+            "frontends": [],
+            "instructions": self.instructions,
+            "next": self.next(),
+            "error": self.error,
         });
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report).expect("a JSON value serializes")
-        );
+        if !plain {
+            print_report(&report);
+        } else if let Some(summary) = update_summary(report.to_string().as_bytes()) {
+            println!("{summary}");
+        }
     }
 }
+
+fn print_report(report: &serde_json::Value) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(report).expect("a JSON value serializes")
+    );
+}
+
+fn text(path: Option<&PathBuf>) -> Option<String> {
+    path.map(|path| path.to_string_lossy().into_owned())
+}
+
+/// Where setup keeps its files unless told otherwise. The bridge package
+/// decides this (`setupConfigRoot`); a test holds the two together.
+const DEFAULT_CONFIG_ROOT: [&str; 4] = [".config", "sudocode", "acp", "a2a"];
 
 fn home() -> Option<PathBuf> {
     std::env::var_os("HOME")
@@ -144,7 +201,7 @@ fn node_major(node: &Path) -> Option<u32> {
         .ok()
 }
 
-fn find_node(args: &A2aSetupArgs, typed: &[String]) -> Result<PathBuf, Stop> {
+fn find_node(named: Option<&PathBuf>, typed: &[String]) -> Result<PathBuf, Stop> {
     let retry = |extra: &[&str]| {
         typed
             .iter()
@@ -152,12 +209,12 @@ fn find_node(args: &A2aSetupArgs, typed: &[String]) -> Result<PathBuf, Stop> {
             .chain(extra.iter().map(ToString::to_string))
             .collect::<Vec<_>>()
     };
-    let Some(node) = args.node.clone().or_else(|| on_path("node")) else {
+    let Some(node) = named.cloned().or_else(|| on_path("node")) else {
         return Err(Stop {
             state: "needs_input",
             error: "Node.js was not found".into(),
             instructions: vec![
-                "The bridge that attaches Claude Code is a Node.js program, and `node` is not on PATH.".into(),
+                "The bridge is a Node.js program, and `node` is not on PATH.".into(),
                 "Install Node.js 20 or newer, or pass the absolute path of an existing one with --node.".into(),
             ],
             next: vec![(
@@ -237,8 +294,8 @@ fn unpack(versions: &Path, files: &[(&str, &[u8])]) -> Result<PathBuf, String> {
     installed.map(|()| package)
 }
 
-fn bridge_entry(args: &A2aSetupArgs, typed: &[String]) -> Result<PathBuf, Stop> {
-    let package = if let Some(sdk) = &args.sdk {
+fn bridge_entry(sdk: Option<&PathBuf>, typed: &[String]) -> Result<PathBuf, Stop> {
+    let package = if let Some(sdk) = sdk {
         sdk.clone()
     } else if BUNDLED_SDK.is_empty() {
         return Err(Stop {
@@ -317,36 +374,13 @@ pub(crate) fn run_setup(args: &A2aSetupArgs, typed: &[String]) -> i32 {
         .print(args.frontend);
         return 1;
     }
-    let (node, entry) =
-        match find_node(args, typed).and_then(|node| Ok((node, bridge_entry(args, typed)?))) {
-            Ok(found) => found,
-            Err(stop) => {
-                stop.print(args.frontend);
-                return 1;
-            }
-        };
-    // A copied or truncated package is refused before it registers anything.
-    let verified = Command::new(&node).arg(&entry).arg("--verify").output();
-    if !verified
-        .as_ref()
-        .is_ok_and(|output| output.status.success())
-    {
-        Stop {
-            state: "failed",
-            error: format!(
-                "the bridge package at {} failed its integrity check: {}",
-                entry.display(),
-                verified.map_or_else(|e| e.to_string(), |o| String::from_utf8_lossy(&o.stderr).trim().to_string())
-            ),
-            instructions: vec![
-                "The bridge package's files do not match its manifest, so nothing was set up.".into(),
-                "Remove the package's version folder and run the same command again; scode writes a fresh copy.".into(),
-            ],
-            next: Vec::new(),
+    let (node, entry) = match verified_bridge(args.node.as_ref(), args.sdk.as_ref(), typed) {
+        Ok(found) => found,
+        Err(stop) => {
+            stop.print(args.frontend);
+            return 1;
         }
-        .print(args.frontend);
-        return 1;
-    }
+    };
 
     let mut forwarded: Vec<String> = vec![format!("--setup-{}", args.frontend.name())];
     let mut pass = |flag: &str, value: Option<String>| {
@@ -354,18 +388,14 @@ pub(crate) fn run_setup(args: &A2aSetupArgs, typed: &[String]) -> i32 {
             forwarded.extend([flag.to_string(), value]);
         }
     };
-    let text = |path: &Option<PathBuf>| {
-        path.as_ref()
-            .map(|path| path.to_string_lossy().into_owned())
-    };
     pass("--issuer", args.issuer.clone());
-    pass("--node-data-dir", text(&args.node_data_dir));
-    pass("--nexus-enroll", text(&args.nexus_enroll));
-    pass("--claude-command", text(&args.claude_command));
-    pass("--codex-command", text(&args.codex_command));
-    pass("--command-entry", text(&args.command_entry));
+    pass("--node-data-dir", text(args.node_data_dir.as_ref()));
+    pass("--nexus-enroll", text(args.nexus_enroll.as_ref()));
+    pass("--claude-command", text(args.claude_command.as_ref()));
+    pass("--codex-command", text(args.codex_command.as_ref()));
+    pass("--command-entry", text(args.command_entry.as_ref()));
     pass("--port", args.port.map(|port| port.to_string()));
-    pass("--config-root", text(&args.config_root));
+    pass("--config-root", text(args.config_root.as_ref()));
     // The package looks for scode in the usual places. Only when it would find
     // none is this executable named, so a shared entry that gets repointed
     // stays the one the agents follow.
@@ -377,7 +407,7 @@ pub(crate) fn run_setup(args: &A2aSetupArgs, typed: &[String]) -> i32 {
     }) || on_path("scode").is_some();
     pass(
         "--scode",
-        text(&args.scode).or_else(|| {
+        text(args.scode.as_ref()).or_else(|| {
             (!usual)
                 .then(|| {
                     std::env::current_exe()
@@ -395,20 +425,244 @@ pub(crate) fn run_setup(args: &A2aSetupArgs, typed: &[String]) -> i32 {
     if args.approve_tools {
         forwarded.push("--approve-tools".to_string());
     }
-    let mut command = Command::new(&node);
-    command.arg(&entry).args(&forwarded);
-    match command.status() {
-        Ok(status) => status.code().unwrap_or(1),
-        Err(error) => {
-            Stop {
-                state: "failed",
-                error: format!("could not start {}: {error}", node.display()),
-                instructions: vec!["Node.js could not be started; nothing was set up.".into()],
-                next: Vec::new(),
-            }
-            .print(args.frontend);
-            1
+    hand_over(&node, &entry, &forwarded).unwrap_or_else(|stop| {
+        stop.print(args.frontend);
+        1
+    })
+}
+
+/// Node.js and the bridge entry it will run, checked against the package's manifest.
+fn verified_bridge(
+    node: Option<&PathBuf>,
+    sdk: Option<&PathBuf>,
+    typed: &[String],
+) -> Result<(PathBuf, PathBuf), Stop> {
+    let node = find_node(node, typed)?;
+    let entry = bridge_entry(sdk, typed)?;
+    // A copied or truncated package is refused before it registers anything.
+    let verified = Command::new(&node).arg(&entry).arg("--verify").output();
+    if verified
+        .as_ref()
+        .is_ok_and(|output| output.status.success())
+    {
+        return Ok((node, entry));
+    }
+    Err(Stop {
+        state: "failed",
+        error: format!(
+            "the bridge package at {} failed its integrity check: {}",
+            entry.display(),
+            verified.map_or_else(|e| e.to_string(), |o| String::from_utf8_lossy(&o.stderr).trim().to_string())
+        ),
+        instructions: vec![
+            "The bridge package's files do not match its manifest, so nothing was changed.".into(),
+            "Remove the package's version folder and run the same command again; scode writes a fresh copy.".into(),
+        ],
+        next: Vec::new(),
+    })
+}
+
+/// Let the package do the work; its exit code is this command's.
+fn hand_over(node: &Path, entry: &Path, forwarded: &[String]) -> Result<i32, Stop> {
+    match Command::new(node).arg(entry).args(forwarded).status() {
+        Ok(status) => Ok(status.code().unwrap_or(1)),
+        Err(error) => Err(could_not_start(node, &error)),
+    }
+}
+
+fn could_not_start(node: &Path, error: &std::io::Error) -> Stop {
+    Stop {
+        state: "failed",
+        error: format!("could not start {}: {error}", node.display()),
+        instructions: vec!["Node.js could not be started; nothing was changed.".into()],
+        next: Vec::new(),
+    }
+}
+
+/// The owner of `root` when that is not the user this command runs as.
+#[cfg(unix)]
+fn other_owner(root: &Path) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let owner = fs::metadata(root).ok()?.uid();
+    (owner != nix::unistd::geteuid().as_raw()).then_some(owner)
+}
+
+#[cfg(not(unix))]
+fn other_owner(_root: &Path) -> Option<u32> {
+    None
+}
+
+/// Move what setup attached to this scode's bridge package; the returned value
+/// is the process exit code.
+pub(crate) fn run_update(args: &A2aUpdateArgs, typed: &[String]) -> i32 {
+    // Most machines that run scode never attached anything. There is nothing
+    // to move then, and no reason to need Node.js or to say anything.
+    let root = args.config_root.clone().or_else(|| {
+        home().map(|home| {
+            DEFAULT_CONFIG_ROOT
+                .iter()
+                .fold(home, |path, part| path.join(part))
+        })
+    });
+    let Some(root) = root.filter(|root| root.is_dir()) else {
+        return 0;
+    };
+    // `sudo scode update` keeps the caller's home on some systems. Moving their
+    // attachments as root would leave files they can no longer write.
+    if let Some(owner) = other_owner(&root) {
+        Stop {
+            state: "refused",
+            error: format!("{} belongs to another user", root.display()),
+            instructions: vec![
+                format!(
+                    "{} belongs to user {owner}, and this command was started as another user, for example through sudo. Nothing was moved.",
+                    root.display()
+                ),
+                "Run it again as the user who owns the attachments, without sudo.".into(),
+            ],
+            next: vec![(
+                "Run again as the user who owns the attachments".into(),
+                typed.to_vec(),
+            )],
         }
+        .tell_update(args.plain);
+        return 1;
+    }
+    let handed =
+        verified_bridge(args.node.as_ref(), args.sdk.as_ref(), typed).and_then(|(node, entry)| {
+            let mut forwarded = vec!["--update-attachments".to_string()];
+            let mut pass = |flag: &str, value: Option<String>| {
+                if let Some(value) = value {
+                    forwarded.extend([flag.to_string(), value]);
+                }
+            };
+            pass("--config-root", text(args.config_root.as_ref()));
+            pass("--claude-command", text(args.claude_command.as_ref()));
+            pass("--codex-command", text(args.codex_command.as_ref()));
+            // The bridge has to match the scode the attached agents run. The
+            // package moves an attachment only when that scode is this one.
+            pass(
+                "--scode",
+                std::env::current_exe()
+                    .ok()
+                    .map(|exe| exe.to_string_lossy().into_owned()),
+            );
+            pass(
+                "--caller-argv",
+                Some(serde_json::to_string(typed).expect("strings serialize")),
+            );
+            if args.plain {
+                tell_plainly(&node, &entry, &forwarded, typed)
+            } else {
+                hand_over(&node, &entry, &forwarded)
+            }
+        });
+    handed.unwrap_or_else(|stop| {
+        stop.tell_update(args.plain);
+        1
+    })
+}
+
+/// Let the package do the work and tell a person what it reported. Its exit
+/// code is this command's.
+fn tell_plainly(
+    node: &Path,
+    entry: &Path,
+    forwarded: &[String],
+    typed: &[String],
+) -> Result<i32, Stop> {
+    let output = Command::new(node)
+        .arg(entry)
+        .args(forwarded)
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|error| could_not_start(node, &error))?;
+    let code = output.status.code().unwrap_or(1);
+    match update_summary(&output.stdout) {
+        Some(summary) => println!("{summary}"),
+        // A failure that reported nothing a person can read is still told.
+        None if code != 0 => {
+            let report: Vec<String> = typed
+                .iter()
+                .filter(|word| *word != "--plain")
+                .map(|word| shell_word(word))
+                .collect();
+            println!(
+                "agent network attachments: result unknown\n  The update ended without a readable result (exit {code}). For its report: {}",
+                report.join(" ")
+            );
+        }
+        None => {}
+    }
+    Ok(code)
+}
+
+/// Quote one word for a POSIX shell; plain paths stay readable.
+fn shell_word(word: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c);
+    if !word.is_empty() && word.chars().all(plain) {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
+/// What a person should read of an update result, or nothing when all is in order.
+fn update_summary(report: &[u8]) -> Option<String> {
+    let report: serde_json::Value = serde_json::from_slice(report).ok()?;
+    let heading = match report.get("state")?.as_str()? {
+        "up_to_date" => return None,
+        "moved" => "moved to this version's bridge",
+        "other_scode" => "left as they are",
+        _ => "action needed",
+    };
+    let mut lines = vec![format!("agent network attachments: {heading}")];
+    let list = |name: &str| report.get(name).and_then(|value| value.as_array()).cloned();
+    for line in list("instructions").unwrap_or_default() {
+        lines.push(format!("  {}", line.as_str()?));
+    }
+    for step in list("next").unwrap_or_default() {
+        let argv: Vec<String> = step
+            .get("argv")?
+            .as_array()?
+            .iter()
+            .filter_map(|word| word.as_str().map(shell_word))
+            .collect();
+        lines.push(format!(
+            "  {}: {}",
+            step.get("why")?.as_str()?,
+            argv.join(" ")
+        ));
+    }
+    Some(lines.join("\n"))
+}
+
+/// The first release whose scode has `a2a update`. `install.sh` carries the
+/// same number; a test holds the two together.
+const UPDATE_SINCE: (u64, u64, u64) = (0, 2, 47);
+
+/// Whether the release `tag` installs an scode that has `a2a update`. An older
+/// scode reads those words as a prompt, so it must never be given them. A
+/// pre-release counts as its version; a tag that names no version does not.
+fn has_update(tag: &str) -> bool {
+    let version = tag.split(['-', '+']).next().unwrap_or_default();
+    super::update::parse_semver(version).is_some_and(|version| version >= UPDATE_SINCE)
+}
+
+/// After scode replaced itself with the release `tag` at `exe`: let the new
+/// executable move what is attached, and say what a person has to know. The
+/// update itself has already succeeded, so nothing here is an error of it.
+pub(crate) fn after_update(exe: &Path, tag: &str) {
+    if !has_update(tag) {
+        return;
+    }
+    let moved = Command::new(exe)
+        .args(["a2a", "update"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    if let Some(summary) = moved.ok().and_then(|output| update_summary(&output.stdout)) {
+        println!("{summary}");
     }
 }
 
@@ -421,23 +675,8 @@ mod tests {
         if !BUNDLED_SDK.is_empty() {
             return;
         }
-        let args = A2aSetupArgs {
-            frontend: A2aFrontend::Claude,
-            issuer: None,
-            node_data_dir: None,
-            nexus_enroll: None,
-            scode: None,
-            claude_command: None,
-            codex_command: None,
-            approve_tools: false,
-            command_entry: None,
-            port: None,
-            config_root: None,
-            node: None,
-            sdk: None,
-        };
         let typed = ["scode", "a2a", "setup", "claude"].map(String::from);
-        let stop = bridge_entry(&args, &typed).expect_err("no package to use");
+        let stop = bridge_entry(None, &typed).expect_err("no package to use");
         assert_eq!(stop.state, "needs_input");
         assert_eq!(
             stop.next[0].1,
@@ -521,22 +760,7 @@ mod tests {
         let directory =
             std::env::temp_dir().join(format!("scode-a2a-not-a-package-{}", std::process::id()));
         fs::create_dir_all(&directory).unwrap();
-        let args = A2aSetupArgs {
-            frontend: A2aFrontend::Claude,
-            issuer: None,
-            node_data_dir: None,
-            nexus_enroll: None,
-            scode: None,
-            claude_command: None,
-            codex_command: None,
-            approve_tools: false,
-            command_entry: None,
-            port: None,
-            config_root: None,
-            node: None,
-            sdk: Some(directory.clone()),
-        };
-        let stop = bridge_entry(&args, &[]).expect_err("not a package");
+        let stop = bridge_entry(Some(&directory), &[]).expect_err("not a package");
         assert_eq!(stop.state, "needs_input");
         assert!(
             stop.error.contains("is not a bridge package"),
@@ -544,5 +768,121 @@ mod tests {
             stop.error
         );
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn the_default_config_root_is_the_one_the_package_uses() {
+        let package =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../sdk/typescript/src/a2aSetup.ts");
+        let source = fs::read_to_string(&package).expect("the bridge package's setup source");
+        let parts = DEFAULT_CONFIG_ROOT
+            .map(|part| format!("'{part}'"))
+            .join(", ");
+        assert!(
+            source.contains(&format!("path.join(os.homedir(), {parts})")),
+            "setupConfigRoot in {} no longer defaults to ~/{}",
+            package.display(),
+            DEFAULT_CONFIG_ROOT.join("/")
+        );
+    }
+
+    #[test]
+    fn an_update_in_order_says_nothing_after_scode_updated() {
+        assert_eq!(update_summary(b""), None, "nothing is attached");
+        assert_eq!(
+            update_summary(br#"{"ok":true,"state":"up_to_date","frontends":[],"instructions":["x"],"next":[]}"#),
+            None
+        );
+        assert_eq!(update_summary(b"updated scode fixture"), None);
+        assert_eq!(update_summary(br#"{"ok":true}"#), None);
+    }
+
+    #[test]
+    fn an_update_that_did_something_is_told_in_plain_lines() {
+        let moved = update_summary(
+            br#"{"ok":true,"state":"moved","frontends":[],"next":[],
+                "instructions":["Claude Code: Start a new Claude Code session."]}"#,
+        )
+        .expect("a move is reported");
+        assert_eq!(
+            moved,
+            "agent network attachments: moved to this version's bridge\n  Claude Code: Start a new Claude Code session."
+        );
+
+        let waiting = update_summary(
+            br#"{"ok":false,"state":"needs_action","frontends":[],
+                "instructions":["Codex: Still loaded: codex-a (/work/a b)."],
+                "next":[{"why":"Run again once the old bridge has stopped",
+                         "argv":["/opt/my tools/scode","a2a","update"]}]}"#,
+        )
+        .expect("a refusal is reported");
+        assert_eq!(
+            waiting,
+            "agent network attachments: action needed\n  Codex: Still loaded: codex-a (/work/a b).\n  Run again once the old bridge has stopped: '/opt/my tools/scode' a2a update"
+        );
+
+        let other = update_summary(
+            br#"{"ok":true,"state":"other_scode","frontends":[],"instructions":["Nothing was moved."],
+                "next":[{"why":"Update the scode the attached agents run","argv":["/usr/local/bin/scode","update"]}]}"#,
+        )
+        .expect("another scode's attachments are named");
+        assert!(
+            other.starts_with("agent network attachments: left as they are\n"),
+            "{other}"
+        );
+        assert!(
+            other.ends_with(
+                "  Update the scode the attached agents run: /usr/local/bin/scode update"
+            ),
+            "{other}"
+        );
+    }
+
+    #[test]
+    fn only_a_release_that_has_the_command_is_asked_to_move_attachments() {
+        for tag in [
+            "v0.2.47",
+            "0.2.47",
+            "v0.2.47-rc.1",
+            "v0.2.100",
+            "v0.10.0",
+            "v1.0.0",
+        ] {
+            assert!(has_update(tag), "{tag}");
+        }
+        for tag in [
+            "v0.2.46",
+            "v0.2.46-rc.2",
+            "v0.2.9",
+            "v0.1.99",
+            "nightly",
+            "v0.2",
+            "",
+        ] {
+            assert!(!has_update(tag), "{tag}");
+        }
+    }
+
+    #[test]
+    fn the_installer_asks_the_same_releases() {
+        let installer = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../install.sh");
+        let source = fs::read_to_string(&installer).expect("the installer");
+        let (major, minor, patch) = UPDATE_SINCE;
+        let named = format!("A2A_UPDATE_SINCE=\"{major}.{minor}.{patch}\"");
+        assert!(
+            source.lines().any(|line| line == named),
+            "{} and UPDATE_SINCE name different first releases with `a2a update`",
+            installer.display()
+        );
+    }
+
+    #[test]
+    fn a_word_is_quoted_only_when_a_shell_would_split_or_expand_it() {
+        assert_eq!(shell_word("/usr/local/bin/scode"), "/usr/local/bin/scode");
+        assert_eq!(shell_word("--port=23262"), "--port=23262");
+        assert_eq!(shell_word("a b"), "'a b'");
+        assert_eq!(shell_word("it's"), "'it'\\''s'");
+        assert_eq!(shell_word("$HOME"), "'$HOME'");
+        assert_eq!(shell_word(""), "''");
     }
 }

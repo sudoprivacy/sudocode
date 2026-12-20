@@ -1,6 +1,6 @@
 use std::fmt::{Debug, Formatter};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -629,6 +629,7 @@ pub struct SessionTracer {
     sequence: Arc<AtomicU64>,
     sink: Arc<dyn TelemetrySink>,
     response_archive: Option<Arc<dyn ResponseArchive>>,
+    restricted: Arc<AtomicBool>,
 }
 
 impl Debug for SessionTracer {
@@ -647,6 +648,7 @@ impl SessionTracer {
             sequence: Arc::new(AtomicU64::new(0)),
             sink,
             response_archive: None,
+            restricted: Arc::default(),
         }
     }
 
@@ -661,10 +663,21 @@ impl SessionTracer {
         self
     }
 
+    /// Once sensitive content may enter this history, subsequent requests and
+    /// sibling tracer clones must not opt back into body capture.
+    pub fn restrict_content(&self) {
+        self.restricted.store(true, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn content_restricted(&self) -> bool {
+        self.restricted.load(Ordering::Acquire)
+    }
+
     #[inline]
     #[must_use]
     pub fn has_response_archive(&self) -> bool {
-        self.response_archive.is_some()
+        self.response_archive.is_some() && !self.content_restricted()
     }
 
     #[must_use]
@@ -672,6 +685,9 @@ impl SessionTracer {
         &self,
         metadata: ResponseCaptureMetadata,
     ) -> Option<Box<dyn ResponseRecorder>> {
+        if !self.has_response_archive() {
+            return None;
+        }
         let archive = self.response_archive.as_ref()?;
         let request_id = metadata.request_id.clone();
         match archive.begin(metadata) {
@@ -690,6 +706,16 @@ impl SessionTracer {
     }
 
     pub fn record(&self, name: impl Into<String>, attributes: Map<String, Value>) {
+        let mut attributes = attributes;
+        if self.content_restricted() {
+            // Providers can echo tool results in any error field, including
+            // nested causes. Retain counters, flags and local correlation IDs.
+            attributes.retain(|key, value| {
+                value.is_number()
+                    || value.is_boolean()
+                    || (key == "request_id" && value.is_string())
+            });
+        }
         let record = SessionTraceRecord {
             session_id: self.session_id.clone(),
             sequence: self.sequence.fetch_add(1, Ordering::Relaxed),
@@ -775,12 +801,20 @@ impl SessionTracer {
             attempt,
             method: method.into(),
             path: path.into(),
-            error: error.into(),
+            error: if self.content_restricted() {
+                "model_request_failed".into()
+            } else {
+                error.into()
+            },
             retryable,
             start_timestamp_ms,
             end_timestamp_ms,
             duration_ms,
-            attributes,
+            attributes: if self.content_restricted() {
+                Map::new()
+            } else {
+                attributes
+            },
         });
     }
 
@@ -793,6 +827,9 @@ impl SessionTracer {
         body: Value,
     ) {
         // Only record once - no duplicate SessionTrace
+        if self.content_restricted() {
+            return;
+        }
         self.sink.record(TelemetryEvent::HttpRequestDebug {
             session_id: self.session_id.clone(),
             request_id: request_id.into(),
@@ -816,6 +853,9 @@ impl SessionTracer {
         body: Value,
     ) {
         // Only record once - no duplicate SessionTrace
+        if self.content_restricted() {
+            return;
+        }
         self.sink.record(TelemetryEvent::HttpResponseDebug {
             session_id: self.session_id.clone(),
             request_id: request_id.into(),
@@ -889,7 +929,9 @@ impl SessionTracer {
 
     pub fn record_analytics(&self, event: AnalyticsEvent) {
         // Only record once - no duplicate SessionTrace
-        self.sink.record(TelemetryEvent::Analytics(event));
+        if !self.content_restricted() {
+            self.sink.record(TelemetryEvent::Analytics(event));
+        }
     }
 
     pub fn record_session_started(

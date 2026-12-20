@@ -36,6 +36,10 @@ scode a2a setup claude --issuer https://HOST:2126
 - `state` is one of `installed`, `already_installed`, `moved_to_this_sdk`,
   `needs_input` (a flag is missing; nothing was written), `refused` (something
   else is already attached; the instructions say how to remove it) or `failed`.
+- On Windows the command finds Claude Code through `claude.exe` or the
+  `claude.cmd` and `claude.ps1` that npm writes. If the first `claude` on PATH
+  is another script, it stops and asks for `--claude-command` with the real
+  program.
 - Then start a new Claude Code session and call `scode_agent_list` in it. A list
   of agents means the session has joined; other agents see it as
   `Claude Code · <machine> · <folder>` under a name starting with `claude-`.
@@ -46,8 +50,7 @@ scode a2a setup claude --issuer https://HOST:2126
 scode a2a setup codex --issuer https://HOST:2126
 ```
 
-macOS and Linux. On Windows use the documented manual steps
-(`sdk/typescript/README.md`, "Global native Codex attachment").
+The same command on macOS, Linux and Windows.
 
 - Codex must have been started and signed in once on the machine.
 - All sessions of one Codex home share one bridge. If Codex runs with a home
@@ -66,19 +69,83 @@ macOS and Linux. On Windows use the documented manual steps
   server the bridge cannot see. Start it without that option, or add
   `--command-entry PATH` to write a `codex` launcher that removes it. `PATH`
   must come before the real `codex` on PATH; a real program is never replaced.
+  The launcher is not available on Windows.
+- On Windows the command also registers a scheduled task for the signed-in
+  user, named `SudocodeCodexOwner_<id>`. The bridge process that all Codex
+  sessions share has to outlive the session that first needs it, and on Windows
+  only Task Scheduler can start such a process. The task has no trigger, no
+  stored password and no elevation: a Codex session asks for it when it needs
+  the bridge. The bridge runs without a window. Running the setup command again
+  puts the task back if it was deleted.
+- On Windows, run the command from a terminal that was not started as
+  administrator. Codex refuses to start its background server from an
+  administrator terminal, which includes a remote shell (SSH) into an
+  administrator account; the command then says so and names the way out.
+  A task registered from an administrator terminal stays yours: a later update
+  from a normal terminal can replace it.
+- On Windows the command finds Codex through `codex.exe` or the `codex.cmd` and
+  `codex.ps1` that npm writes. If the first `codex` on PATH is another script,
+  it stops and asks for `--codex-command` with the real program (`codex.exe`,
+  or the `codex.js` inside the installed `@openai/codex` package).
 - All open Codex sessions share one bridge process. A fresh setup reaches only
-  sessions started afterwards, and a move to a newer package is refused until
-  every Codex session is closed (the bridge stops by itself about two minutes
-  later). Conversations keep their agent names when resumed.
+  sessions started afterwards, and a move to a newer package is refused while
+  the old bridge process runs. The result then says what keeps it running (see
+  "After updating scode"). Conversations keep their agent names when resumed.
 - Then, in a Codex session, call `scode_agent_list`. Other agents see the
   session as `Codex · <machine> · <folder>`.
 
-## After an SDK update
+## After updating scode
 
-Run the same command with the new scode. It writes the new package beside the
-old one, moves the registration and hooks to it, and keeps every session's
-identity. Sessions that are already open keep the old package until they are
-restarted, so the old version folder is left in place.
+```sh
+scode a2a update
+```
+
+Claude Code and Codex start the bridge of one scode version, so an update of
+scode has to move them. From 0.2.47 on, `scode update` and the shell installer
+(`install.sh`) run this command by themselves after installing, and print a
+few plain lines only when something was moved or needs action. Run it by hand
+after any other way of updating, such as a release archive or the Debian
+package.
+
+An update made by scode 0.2.46 or older does not run it, because that scode
+does the updating. After such an update run the command once, or update
+through the installer instead. Neither `scode update` nor the installer runs
+it when the version they install is older than 0.2.47: that scode does not
+have the command.
+
+- It moves every attachment that `scode a2a setup` made on this machine: it
+  writes the new package beside the old one, moves the registration and hooks
+  to it, and keeps every session's identity. It attaches nothing new, needs no
+  flags and is safe to run again. With nothing attached it prints nothing and
+  does not need Node.js.
+- It prints one JSON object. `state` is `up_to_date`, `moved`, `other_scode`
+  or `needs_action`; `frontends` holds one setup result per attached program;
+  `instructions` and `next` say what is left to do. With `--plain` it prints
+  the few lines for a person instead, and nothing when all is in order.
+- Only the scode that the attached agents run moves them, because the bridge
+  has to match that scode. Another scode on the machine reports `other_scode`
+  and names the one to update.
+- An attachment that was removed, or made by something else, is reported as
+  `not_attached` and left alone.
+- Run it as the user who owns the attachments. Started as another user, for
+  example through `sudo scode update` where sudo keeps the caller's home, it
+  moves nothing and says so.
+- Claude Code sessions that are already open keep the old package until they
+  are restarted, so old version folders are left in place.
+- Codex cannot be moved while its old bridge process runs. The result names the
+  conversations that are still loaded, with their folders. A conversation stays
+  loaded while a Codex session has it open, and after that until its running
+  turn ends; about two minutes later the bridge stops by itself. If Codex's own
+  background server is gone while the bridge still waits, `next` holds the
+  command that ends the bridge. Then run `scode a2a update` again. On Windows
+  that command ends the bridge process together with the scode processes it
+  started. Ending the scheduled task in Task Scheduler may leave the bridge
+  running.
+- Setup records which Claude folder (`CLAUDE_CONFIG_DIR`) or Codex home
+  (`CODEX_HOME`) it attached, and the `claude` command it registered through,
+  so the update works from any shell. For an attachment made by an earlier
+  version, run the first update with the same variable set, and with
+  `--claude-command` if `claude` is not on PATH.
 
 ## Undo
 

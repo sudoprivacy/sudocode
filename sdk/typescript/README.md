@@ -97,6 +97,19 @@ edits one. Everything it writes lives under the config root (default
 `~/.config/sudocode/acp/a2a`), with a `setup.jsonl` journal and a copy of
 `settings.json` as it was before the hooks were added.
 
+`--update-attachments` (`scode a2a update`) is what an updater runs. It calls
+the same setup for each frontend that has a bridge config in the config root,
+in a mode that only moves: an attachment that is absent, removed or made by
+something else is reported as `not_attached`, and a missing grant is reported
+instead of requested again. It prints one object with `ok`, `state`
+(`up_to_date`, `moved`, `other_scode`, `needs_action`), `frontends` (one setup
+result each), `instructions` and `next`. Given `--scode FILE`, it moves nothing
+unless the operator record names that scode, because the bridge has to match
+the scode the attached agents run. Setup records the Claude folder or Codex
+home it attached in `<config root>/<frontend>/attachment.json`, and for Claude
+Code the command it registered through, so the update works on that one
+whatever the caller's shell selects or has on PATH.
+
 The rest of this section describes what the command installs.
 
 `--claude --config FILE` is a user-scope MCP entry that needs no launch flag.
@@ -220,7 +233,12 @@ preparation command before installing the MCP entry, review the generated
 current-user Task Scheduler XML and run its returned `installationArgv` once.
 Preparation writes a plan; it does not register or start the task. Registration
 does not silently overwrite an existing task. The action uses the signed-in user's token
-without a password, elevation or a scheduled trigger. When an MCP entry needs
+without a password, elevation or a scheduled trigger. The task grants that user
+full control, so a task registered from an administrator terminal can still be
+replaced from a normal one. It starts the owner
+through the console host's headless mode (`conhost.exe --headless`): started
+directly, the owner would get a terminal window on the desktop for as long as
+it runs. When an MCP entry needs
 the shared owner, it requests that action once and authenticates the same
 exclusive loopback endpoint. The existing native-root inventory still decides
 when the owner can retire. A missing task reports the preparation step; it
@@ -274,19 +292,28 @@ functions and cached paths. Rehashing cannot move an entry ahead of another
 directory in that terminal's PATH. A plain native command remains available by its original
 absolute path. Its incompatible CLI overrides still select native private mode.
 
-### One command (macOS and Linux)
+### One command
 
 `scode a2a setup codex --issuer https://HOST:2126`, or directly
 `node dist/server.cjs --setup-codex --issuer https://HOST:2126`, does the whole
 attachment: the enrollment grant and operator record if they are absent, the
-runtime config (v3 mailbox, `node-namespace`, no pinned environment), Codex's
-background server, and the global MCP entry, each read back. It prints the
+runtime config (v3 mailbox, `node-namespace`), Codex's background server, on
+Windows the owner's scheduled task, and the global MCP entry, each read back.
+The runtime config pins no environment, with one exception: on Windows with
+`CODEX_HOME` set, it keeps that home and the system variables a Windows program
+needs, because Task Scheduler starts the owner without the session's
+environment. On Windows `--command-entry` is refused, and the native command is
+`codex.exe` or the script behind the shim npm wrote. It prints the
 same JSON result as `--setup-claude`. `--approve-tools` allows the bridge's
 four tools in Codex's `config.toml`; `--command-entry PATH` writes the
 launcher described above; `--port N` selects the owner's port. A move to a
 newer package keeps the port, the token and existing tool approvals (which
 `codex mcp add` would otherwise drop), and is refused while an owner is
-listening. Codex starts an MCP server without `CODEX_HOME`, so a home
+listening. The refusal is built from that owner's own status: it names the
+loaded conversations with their folders, or says that a session is open
+without one, or, when Codex's server is gone and the owner still waits, holds
+the command that ends the owner (`kill -TERM`, its ordinary shutdown). Setup
+stops nothing itself. Codex starts an MCP server without `CODEX_HOME`, so a home
 selected that way is stored in the registration (`--env CODEX_HOME=…`), and
 setup refuses to register unless `codex app-server daemon version` names the
 same server socket in the environment the bridge will get. An attachment it did not make is refused with the steps to remove

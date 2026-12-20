@@ -38,7 +38,7 @@
 //! on completion or cancellation. Synchronous compatibility callers use the
 //! same bridge with `block_in_place`; the normal tool loop awaits replies.
 
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -46,7 +46,7 @@ use tokio::sync::mpsc as tokio_mpsc;
 use tokio::sync::oneshot;
 
 use engine_events::{
-    ContentBlock, EngineCommand, EngineEvent, EngineState, PermissionMode,
+    ContentBlock, EngineCommand, EngineEvent, EngineState, InputAction, PermissionMode,
     PermissionPromptDecision, PermissionRequest, QuestionPromptAnswer, QuestionPromptRequest,
     TurnComplete,
 };
@@ -55,6 +55,7 @@ use runtime::{
     TokenUsage,
 };
 
+use crate::interaction_control::InteractionControls;
 use crate::requests::{PendingAnswer, RequestTable};
 use crate::subagent_completion::{CompletionState, EventSink};
 
@@ -79,9 +80,17 @@ pub trait EngineDelegate: Send + Sync + 'static {
     }
     /// Bind out-of-turn lifecycle changes to this pump's existing event route.
     fn attach_lifecycle(&self, _events: crate::LifecycleEvents) {}
+    /// Called at session composition, never while a turn owns the runtime lock.
+    fn interaction_journal(
+        &self,
+    ) -> Result<Option<Arc<runtime::session_interactions::InteractionJournal>>, String> {
+        Ok(None)
+    }
     fn agent_directory(&self) -> Result<serde_json::Value, String> {
         Err("Agent directory is unavailable for this host".into())
     }
+
+    fn bind_managed_mcp(&self, _turn: &Arc<runtime::managed_tools::Turn>) {}
 
     /// Whether this session requires fresh caller-owned context before each turn.
     fn requires_host_context(&self) -> bool {
@@ -178,6 +187,17 @@ pub trait EngineDelegate: Send + Sync + 'static {
     ) -> Result<runtime::external_a2a::ExternalToolResult, DirectToolError> {
         Err(DirectToolError::Refused(
             "this engine does not run direct tool calls".into(),
+        ))
+    }
+
+    fn continue_direct_interaction(
+        &self,
+        _receipt: engine_events::InteractionReceipt,
+        _journal: Arc<runtime::session_interactions::InteractionJournal>,
+        _prompter: &mut dyn PermissionPrompter,
+    ) -> Result<(), DirectToolError> {
+        Err(DirectToolError::Refused(
+            "this engine does not resume direct interactions".into(),
         ))
     }
 
@@ -387,9 +407,90 @@ enum ShutdownReason {
     Disconnected,
 }
 
-fn forward_engine_commands(
-    cmd_rx: std_mpsc::Receiver<EngineCommand>,
-) -> tokio_mpsc::UnboundedReceiver<EngineCommand> {
+/// One command stream with a single lookahead slot across a turn boundary.
+/// A command received just after the terminal event still belongs to the
+/// next idle dispatch, even if the finalizer task has not returned yet.
+struct SessionCommands {
+    // Only the admission request waits. No management command has run yet.
+    after_delivery: Option<(u64, u64)>,
+    receiver: tokio_mpsc::UnboundedReceiver<EngineCommand>,
+    pending: Option<EngineCommand>,
+    /// A direct prompt that arrived while an interaction binding was in flight.
+    /// The idle pump dispatches it once the binding is done.
+    waiting: Option<EngineCommand>,
+}
+
+impl SessionCommands {
+    // Turn completion wakes a delivery scan before the host receives its
+    // reply. A following /compact may race that scan. Wait for just this
+    // worker, then submit the original request to the full lifecycle fence.
+    async fn next_idle(
+        &mut self,
+        delegate: &Arc<dyn EngineDelegate>,
+        sink: &EventSink,
+        controls: &mut InteractionControls,
+    ) -> Option<EngineCommand> {
+        let (id, token) = match self.after_delivery.take() {
+            Some(waiting) => waiting,
+            None => match next_session_command(delegate, self, sink, controls).await? {
+                EngineCommand::Input {
+                    id,
+                    action:
+                        InputAction::AcquireLifecycle {
+                            token,
+                            allow_inputs: false,
+                            after_turn: false,
+                        },
+                } if controls.delivering_only() => (id, token),
+                command => return Some(command),
+            },
+        };
+        if controls.is_active() {
+            tokio::select! {
+                biased;
+                cmd = self.recv() => {
+                    // A timed-out host releases its token even without a reply.
+                    let released = matches!(&cmd, Some(EngineCommand::Input {
+                        action: InputAction::ReleaseLifecycle { token: released }, ..
+                    }) if *released == token);
+                    if released || matches!(cmd, None | Some(EngineCommand::Cancel | EngineCommand::Close)) {
+                        let _ = sink.send(EngineEvent::CommandResult {
+                            id, result: Err("Session operation cancelled before admission".into()),
+                        });
+                    } else {
+                        self.after_delivery = Some((id, token));
+                    }
+                    return cmd;
+                }
+                () = controls.finished(sink) => {}
+            }
+        }
+        Some(EngineCommand::Input {
+            id,
+            action: InputAction::AcquireLifecycle {
+                token,
+                allow_inputs: false,
+                after_turn: false,
+            },
+        })
+    }
+
+    async fn recv(&mut self) -> Option<EngineCommand> {
+        match self.pending.take() {
+            Some(command) => Some(command),
+            None => self.receiver.recv().await,
+        }
+    }
+
+    fn try_recv(&mut self) -> Result<EngineCommand, tokio_mpsc::error::TryRecvError> {
+        match self.pending.take() {
+            Some(command) => Ok(command),
+            None => self.receiver.try_recv(),
+        }
+    }
+}
+
+fn forward_engine_commands(cmd_rx: std_mpsc::Receiver<EngineCommand>) -> SessionCommands {
     let (tcmd_tx, tcmd_rx) = tokio_mpsc::unbounded_channel::<EngineCommand>();
     std::thread::Builder::new()
         .name("engine-cmd-forward".into())
@@ -402,25 +503,76 @@ fn forward_engine_commands(
         })
         .expect("spawn engine-cmd-forward thread");
 
-    tcmd_rx
+    SessionCommands {
+        after_delivery: None,
+        receiver: tcmd_rx,
+        pending: None,
+        waiting: None,
+    }
+}
+
+const CONTROL_BUSY: &str =
+    "Interaction control is still changing the session; retry this operation";
+
+/// Whether an interaction binding is requested or in flight. Until its storage
+/// work is done, a binding holds model execution.
+fn binding_holds_execution(controls: &InteractionControls, sink: &EventSink) -> bool {
+    controls.binding_pending() || sink.inputs.interaction_binding_pending()
+}
+
+/// A cancel reaches a prompt that still waits for a binding: it never runs,
+/// and its sender gets the answer a prompt that did not run always gets.
+fn cancel_waiting(commands: &mut SessionCommands, sink: &EventSink) {
+    if let Some(command) = commands.waiting.take() {
+        let _ = sink.reject_prompt(
+            "Cancelled before it started; nothing was run".into(),
+            TurnInput::from_command(command).ids(),
+        );
+    }
 }
 
 async fn next_session_command(
-    tcmd_rx: &mut tokio_mpsc::UnboundedReceiver<EngineCommand>,
+    delegate: &Arc<dyn EngineDelegate>,
+    tcmd_rx: &mut SessionCommands,
     evt_tx: &EventSink,
+    controls: &mut InteractionControls,
 ) -> Option<EngineCommand> {
+    let tasks = delegate.background_tasks().unwrap_or_default();
     loop {
         // A control already in the channel precedes an automatically resumed batch.
         if let Ok(command) = tcmd_rx.try_recv() {
             return Some(command);
         }
+        // The binding is done. The prompt it held back runs before the next
+        // control starts, or a management command would be refused for
+        // arriving beside that control.
+        if tcmd_rx.waiting.is_some() && !binding_holds_execution(controls, evt_tx) {
+            return tcmd_rx.waiting.take();
+        }
+        controls.start_next(delegate, evt_tx);
+        // A host lifecycle keeps the binding from starting, and its holder
+        // may be the sender of the waiting prompt: neither would end. The
+        // prompt is refused, as it was before it could wait.
+        if controls.binding_blocked() {
+            if let Some(command) = tcmd_rx.waiting.take() {
+                let _ = evt_tx
+                    .reject_prompt(CONTROL_BUSY.into(), TurnInput::from_command(command).ids());
+            }
+        }
         if let Some((command, state)) = evt_tx.inputs.next_prompt() {
             let _ = evt_tx.send(EngineEvent::InputState(state));
             return Some(command);
         }
+        if !delegate.tool_control().1 && evt_tx.inputs.can_start_direct() {
+            if let Some(receipt) = controls.take_direct() {
+                return Some(EngineCommand::ResumeDirectInteraction { receipt });
+            }
+        }
         tokio::select! {
             command = tcmd_rx.recv() => return command,
-            () = evt_tx.completions.delivery_changed() => evt_tx.completions.deliver(evt_tx),
+            () = tasks.control_changed() => controls.retry(),
+            () = controls.finished(evt_tx), if controls.is_active() => {}
+            () = evt_tx.completions.delivery_changed() => controls.deliver_completions(),
             () = evt_tx.inputs.changed() => {}
         }
     }
@@ -432,7 +584,7 @@ async fn drive(
     cmd_rx: std_mpsc::Receiver<EngineCommand>,
     evt_tx: EventSink,
 ) {
-    let subagents = SubagentRelay::new(evt_tx.clone());
+    let mut controls = InteractionControls::default();
     let _runtime_observation =
         delegate.observe_runtime_status(evt_tx.runtime_status_reader(Arc::downgrade(&delegate)));
 
@@ -446,10 +598,13 @@ async fn drive(
     let _ = evt_tx.send(EngineEvent::State(EngineState::Idle));
 
     let mut shutdown = ShutdownReason::Disconnected;
-    while let Some(cmd) = next_session_command(&mut tcmd_rx, &evt_tx).await {
+    while let Some(cmd) = tcmd_rx.next_idle(&delegate, &evt_tx, &mut controls).await {
         flush_prompt_history(delegate.as_ref(), &evt_tx);
         let tasks = delegate.background_tasks().unwrap_or_default();
         match cmd {
+            EngineCommand::Interactions { id, action } => {
+                controls.command(id, action, false, &evt_tx);
+            }
             EngineCommand::RefreshAgents => refresh_agents(&delegate, &evt_tx),
             EngineCommand::Attention { request_id } => {
                 handle_attention(request_id, &evt_tx);
@@ -460,28 +615,25 @@ async fn drive(
                 read_session(command, &delegate, Some(&requests), &tasks, &evt_tx);
             }
             EngineCommand::Input { id, action } => {
-                handle_input(delegate.as_ref(), id, action, &evt_tx);
+                handle_input(delegate.as_ref(), id, action, &evt_tx, &mut controls);
             }
             EngineCommand::Steer { inputs } => {
                 let _ = evt_tx.send(EngineEvent::InputDeferred(inputs));
             }
-            EngineCommand::Completion { id, action } => handle_completion(id, action, &evt_tx),
+            EngineCommand::Completion { id, action } => controls.completion(id, action, &evt_tx),
             EngineCommand::CancelSubagent {
                 request_id,
                 agent_id,
             } => handle_subagent_cancel(request_id, &agent_id, &evt_tx),
             command @ (EngineCommand::Prompt { .. } | EngineCommand::Management { .. }) => {
-                let Some(input) = admit_turn(command, delegate.as_ref(), &evt_tx) else {
-                    continue;
-                };
-                if let Some(reason) = run_one_turn(
+                if let Some(reason) = run_prompt_command(
                     &delegate,
-                    input,
+                    command,
                     &evt_tx,
                     &mut tcmd_rx,
-                    &subagents,
                     &requests,
                     &tasks,
+                    &mut controls,
                 )
                 .await
                 {
@@ -492,23 +644,24 @@ async fn drive(
             command @ (EngineCommand::SetModel { .. }
             | EngineCommand::SetPermissionMode { .. }
             | EngineCommand::SlashCommand { .. }) => {
-                change_setting(delegate.as_ref(), command, &evt_tx);
+                change_idle_setting(delegate.as_ref(), command, &evt_tx, &mut controls);
             }
             EngineCommand::BackgroundTask { action } => {
                 handle_background_task(action, &tasks, &evt_tx);
             }
-            EngineCommand::DirectTool {
-                request_id,
-                name,
-                input,
-            } => {
-                let call = DirectCall {
-                    request_id,
-                    name,
-                    input,
-                };
-                if let Some(reason) =
-                    run_direct_tool(&delegate, call, &evt_tx, &mut tcmd_rx, &requests, &tasks).await
+            command @ (EngineCommand::DirectTool { .. }
+            | EngineCommand::ResumeDirectInteraction { .. }) => {
+                let call = DirectCall::from_command(command);
+                if let Some(reason) = run_direct_tool(
+                    &delegate,
+                    call,
+                    &evt_tx,
+                    &mut tcmd_rx,
+                    &requests,
+                    &tasks,
+                    &mut controls,
+                )
+                .await
                 {
                     shutdown = reason;
                     break;
@@ -517,11 +670,13 @@ async fn drive(
             // Cancellation also reaches a lifecycle operation, such as manual
             // compaction, that holds the session's shared abort signal.
             EngineCommand::Cancel => {
+                cancel_waiting(&mut tcmd_rx, &evt_tx);
                 cancel_input_queue(&evt_tx);
                 delegate.abort_signal().abort();
             }
             command @ (EngineCommand::PermissionAnswer { .. }
             | EngineCommand::QuestionAnswer { .. }
+            | EngineCommand::ManagedMcpAnswer { .. }
             | EngineCommand::HostContextAnswer { .. }) => requests.answer(command, &evt_tx),
             EngineCommand::Close => {
                 shutdown = ShutdownReason::ExplicitClose;
@@ -529,25 +684,47 @@ async fn drive(
             }
         }
     }
+    if let Some(tasks) = delegate.background_tasks() {
+        tasks.begin_shutdown();
+    }
+    delegate.abort_signal().abort();
+    controls.close(&evt_tx).await;
     requests.cancel_all(&evt_tx);
     finish_engine_session(delegate.as_ref(), &evt_tx, shutdown);
 }
 
-fn admit_turn(
+/// Run a prompt or management command, or keep it until a binding is done.
+async fn run_prompt_command(
+    delegate: &Arc<dyn EngineDelegate>,
     command: EngineCommand,
-    delegate: &dyn EngineDelegate,
-    sink: &EventSink,
-) -> Option<TurnInput> {
-    let (input, context) = TurnInput::from_command(command);
-    if let Err(message) = sink.completions.begin(context.as_ref()) {
-        // Admission precedes the turn and leaves the previous transaction intact.
-        let _ = sink.reject_prompt(message, input.inputs.iter().map(|input| input.id).collect());
+    evt_tx: &EventSink,
+    tcmd_rx: &mut SessionCommands,
+    requests: &RequestTable,
+    tasks: &runtime::background_tasks::BackgroundTasks,
+    controls: &mut InteractionControls,
+) -> Option<ShutdownReason> {
+    if tcmd_rx.waiting.is_some() {
+        // One prompt waits. A sender that stacks another behind it is told
+        // so, and the first keeps its place.
+        let _ = evt_tx.reject_prompt(CONTROL_BUSY.into(), TurnInput::from_command(command).ids());
         return None;
     }
-    if let Some(context) = &context {
-        delegate.set_trace_id(&context.trace_id);
+    if binding_holds_execution(controls, evt_tx) {
+        // As `next_prompt` does for queued input: the sender sees a turn that
+        // starts a moment later, not a refusal to retry.
+        tcmd_rx.waiting = Some(command);
+        return None;
     }
-    Some(input)
+    // A management command does not run beside a control that is no binding,
+    // such as a scan for replies. That one is refused, not held.
+    if matches!(command, EngineCommand::Management { .. })
+        && evt_tx.inputs.has_interaction_controls()
+    {
+        let _ = evt_tx.reject_prompt(CONTROL_BUSY.into(), TurnInput::from_command(command).ids());
+        return None;
+    }
+    let input = TurnInput::from_command(command);
+    run_one_turn(delegate, input, evt_tx, tcmd_rx, requests, tasks, controls).await
 }
 
 #[inline]
@@ -585,6 +762,22 @@ fn finish_engine_session(
     }
 }
 
+fn change_idle_setting(
+    delegate: &dyn EngineDelegate,
+    command: EngineCommand,
+    evt_tx: &EventSink,
+    controls: &mut InteractionControls,
+) {
+    if evt_tx.inputs.has_interaction_controls() {
+        let _ = evt_tx.send(EngineEvent::Error {
+            message: "Interaction control is still changing the session; retry this setting".into(),
+        });
+    } else {
+        change_setting(delegate, command, evt_tx);
+        controls.refresh(evt_tx);
+    }
+}
+
 fn change_setting(delegate: &dyn EngineDelegate, command: EngineCommand, sink: &EventSink) {
     let result = match command {
         EngineCommand::SetModel { model } => delegate
@@ -606,13 +799,6 @@ fn change_setting(delegate: &dyn EngineDelegate, command: EngineCommand, sink: &
         Err(message) => {
             let _ = sink.send(EngineEvent::Error { message });
         }
-    }
-}
-
-fn handle_completion(id: Option<u64>, action: engine_events::CompletionAction, sink: &EventSink) {
-    let result = sink.completions.command(action);
-    if let Some(id) = id {
-        let _ = sink.send(EngineEvent::CommandResult { id, result });
     }
 }
 
@@ -713,19 +899,9 @@ fn handle_input(
     id: u64,
     action: engine_events::InputAction,
     sink: &EventSink,
+    controls: &mut InteractionControls,
 ) -> bool {
-    let result = if matches!(
-        action,
-        engine_events::InputAction::Submit { .. }
-            | engine_events::InputAction::Flush
-            | engine_events::InputAction::FlushOrCancel
-    ) && delegate.tool_control().1
-    {
-        Err("Tool execution is paused by the user".to_owned())
-    } else {
-        sink.inputs
-            .action(action, delegate.turn_input_inbox().as_ref())
-    };
+    let result = admit_input(delegate, action, sink);
     let (result, cancelled) = match result {
         Ok(crate::session_inputs::InputActionResult {
             receipt,
@@ -760,6 +936,10 @@ fn handle_input(
                     );
                 }
             }
+            if lifecycle_released {
+                controls.refresh(sink);
+                controls.retry();
+            }
             (Ok(receipt), cancelled)
         }
         Err(error) => (Err(error), false),
@@ -768,12 +948,34 @@ fn handle_input(
     cancelled
 }
 
+/// Every engine-owned input, including an interaction reply, uses the same
+/// pause and lifecycle admission checks before it can schedule model work.
+pub(crate) fn admit_input(
+    delegate: &dyn EngineDelegate,
+    action: engine_events::InputAction,
+    sink: &EventSink,
+) -> Result<crate::session_inputs::InputActionResult, String> {
+    if matches!(
+        action,
+        engine_events::InputAction::Submit { .. }
+            | engine_events::InputAction::Flush
+            | engine_events::InputAction::FlushOrCancel
+    ) && delegate.tool_control().1
+    {
+        Err("Tool execution is paused by the user".to_owned())
+    } else {
+        sink.inputs
+            .action(action, delegate.turn_input_inbox().as_ref())
+    }
+}
+
 struct TurnInput {
     blocks: Vec<ContentBlock>,
     management: Option<(String, engine_events::ManagementContext)>,
     image_policy: engine_events::ImageInputPolicy,
     inputs: Vec<engine_events::TurnInput>,
     shown: Vec<engine_events::InputEcho>,
+    context: Option<engine_events::PromptContext>,
 }
 
 impl TurnInput {
@@ -789,8 +991,12 @@ impl TurnInput {
         )
     }
 
-    fn from_command(command: EngineCommand) -> (Self, Option<engine_events::PromptContext>) {
-        let (blocks, context, management, shown) = match command {
+    fn ids(&self) -> Vec<u64> {
+        self.inputs.iter().map(|input| input.id).collect()
+    }
+
+    fn from_command(command: EngineCommand) -> Self {
+        let (blocks, mut context, management, shown) = match command {
             EngineCommand::Prompt {
                 blocks,
                 context,
@@ -808,60 +1014,71 @@ impl TurnInput {
             .map_or(engine_events::ImageInputPolicy::Native, |context| {
                 context.image_policy
             });
-        (
-            Self {
-                blocks,
-                management,
-                image_policy,
-                inputs: context
-                    .as_ref()
-                    .map_or_else(Vec::new, |context| context.inputs.clone()),
-                shown,
-            },
+        Self {
+            blocks,
+            management,
+            image_policy,
+            inputs: context
+                .as_mut()
+                .map_or_else(Vec::new, |context| std::mem::take(&mut context.inputs)),
+            shown,
             context,
-        )
+        }
     }
 }
 
-fn report_turn_worker_result(
-    evt_tx: &EventSink,
-    result: Result<Result<TurnComplete, RuntimeError>, tokio::task::JoinError>,
-) {
+enum TurnOutcome {
+    Rejected(String),
+    Finished(Result<Box<TurnComplete>, RuntimeError>),
+}
+
+fn report_turn_worker_result(evt_tx: &EventSink, result: TurnOutcome, input_ids: Vec<u64>) {
     match result {
-        Ok(Ok(complete)) => {
-            let _ = evt_tx.send(EngineEvent::TurnComplete(complete));
+        TurnOutcome::Rejected(message) => {
+            let _ = evt_tx.reject_prompt(message, input_ids);
         }
-        Ok(Err(error)) => {
+        TurnOutcome::Finished(Ok(complete)) => {
+            let _ = evt_tx.send(EngineEvent::TurnComplete(*complete));
+        }
+        TurnOutcome::Finished(Err(error)) => {
             let _ = evt_tx.send(EngineEvent::TurnFailed {
                 message: error.to_string(),
                 context_window: error.is_context_window_blocked(),
             });
         }
-        Err(join_error) => {
-            let _ = evt_tx.send(EngineEvent::TurnFailed {
-                message: format!("engine turn panicked: {join_error}"),
-                context_window: false,
-            });
-        }
     }
 }
 
-fn spawn_turn_worker(
-    delegate: &Arc<dyn EngineDelegate>,
+fn execute_turn_worker(
+    worker: &dyn EngineDelegate,
     mut input: TurnInput,
-    evt_tx: &EventSink,
-    table: &RequestTable,
-    subagents: &SubagentRelay,
-    tasks: &runtime::background_tasks::BackgroundTasks,
-) -> tokio::task::JoinHandle<Result<TurnComplete, RuntimeError>> {
-    let worker = delegate.clone();
-    let turn_tx = evt_tx.clone();
-    let turn_table = table.clone();
-    let subagents = subagents.clone();
-    let turn_tasks = tasks.clone();
-    tokio::task::spawn_blocking(move || {
+    turn_tx: &EventSink,
+    turn_table: &RequestTable,
+    turn_tasks: runtime::background_tasks::BackgroundTasks,
+    admitted: &mut bool,
+) -> TurnOutcome {
+    if let Err(message) = turn_tx.completions.begin(input.context.as_ref()) {
+        return TurnOutcome::Rejected(message);
+    }
+    *admitted = true;
+    let result = (|| {
+        if let Some(context) = &input.context {
+            if !context.trace_id.is_empty() {
+                worker.set_trace_id(&context.trace_id);
+            }
+        }
+        let model = turn_tx
+            .inputs
+            .enabled()
+            .then(|| worker.model_name())
+            .flatten();
+        let _ = turn_tx.send(EngineEvent::TurnStarted {
+            label: input.label(),
+            model,
+            inputs: input.ids(),
+        });
         let mut observer = ObserverAdapter::with_sink(turn_tx.clone())
-            .with_subagent_relay(subagents)
+            .with_subagent_relay(SubagentRelay::new(turn_tx.clone()))
             .with_background_tasks(turn_tasks);
         observer.initial_inputs = input
             .inputs
@@ -870,8 +1087,8 @@ fn spawn_turn_worker(
             .collect();
         observer.shown = std::mem::take(&mut input.shown);
         let mut prompter = PrompterAdapter {
-            tx: turn_tx,
-            table: turn_table,
+            tx: turn_tx.clone(),
+            table: turn_table.clone(),
         };
         if input.management.is_none() && worker.requires_host_context() {
             let (answer_tx, answer_rx) = oneshot::channel();
@@ -885,8 +1102,86 @@ fn spawn_turn_worker(
                 .map_err(RuntimeError::new)?;
             worker.apply_host_context(context)?;
         }
-        execute_input(worker.as_ref(), input, &mut observer, &mut prompter)
+        if let Some(binding) = input.context.as_mut().and_then(|c| c.managed_mcp.take()) {
+            let turn = runtime::managed_tools::Turn::start(
+                binding,
+                Arc::new(PrompterAdapter {
+                    tx: turn_tx.clone(),
+                    table: turn_table.clone(),
+                }),
+            );
+            observer.managed_mcp = Some(turn);
+        }
+        execute_input(worker, input, &mut observer, &mut prompter)
+    })();
+    TurnOutcome::Finished(result.map(Box::new))
+}
+
+fn spawn_turn_worker(
+    delegate: Arc<dyn EngineDelegate>,
+    input: TurnInput,
+    sink: EventSink,
+    table: RequestTable,
+    inbox: Option<runtime::turn_input::TurnInputInbox>,
+    tasks: runtime::background_tasks::BackgroundTasks,
+) -> tokio::task::JoinHandle<()> {
+    // The same blocking worker owns admission, execution and durable completion.
+    // The command pump remains available through all three stages.
+    tokio::task::spawn_blocking(move || {
+        let input_ids = input.ids();
+        let mut admitted = false;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            execute_turn_worker(
+                delegate.as_ref(),
+                input,
+                &sink,
+                &table,
+                tasks,
+                &mut admitted,
+            )
+        }))
+        .unwrap_or_else(|panic| {
+            let message = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or("unknown panic");
+            if admitted {
+                TurnOutcome::Finished(Err(RuntimeError::new(format!(
+                    "engine turn panicked: {message}"
+                ))))
+            } else {
+                TurnOutcome::Rejected(format!("engine admission panicked: {message}"))
+            }
+        });
+        table.close_turn(&sink);
+        if let Some(inbox) = inbox {
+            let unapplied = inbox.finish();
+            if !unapplied.is_empty() {
+                let _ = sink.send(EngineEvent::InputDeferred(unapplied));
+            }
+        }
+        flush_prompt_history(delegate.as_ref(), &sink);
+        if sink.inputs.enabled() {
+            if let Some(view) = delegate.display_snapshot() {
+                let _ = sink.send(EngineEvent::SessionDisplay(Box::new(view)));
+            }
+        }
+        report_turn_worker_result(&sink, result, input_ids);
+        let _ = sink.send(EngineEvent::State(EngineState::Idle));
     })
+}
+
+fn report_finalizer_result(result: Result<(), tokio::task::JoinError>, evt_tx: &EventSink) {
+    if let Err(error) = result {
+        // A panicked finalizer does not prove that its durable completion
+        // failed. Preserve that uncertainty for recovery.
+        let _ = evt_tx.reject_prompt(
+            format!("engine completion failed: {error}; inspect the saved session before retrying"),
+            Vec::new(),
+        );
+        let _ = evt_tx.send(EngineEvent::State(EngineState::Idle));
+    }
 }
 
 /// Drive a single [`EngineCommand::Prompt`]: install the adapters, run the turn
@@ -897,14 +1192,12 @@ async fn run_one_turn(
     delegate: &Arc<dyn EngineDelegate>,
     input: TurnInput,
     evt_tx: &EventSink,
-    tcmd_rx: &mut tokio_mpsc::UnboundedReceiver<EngineCommand>,
-    subagents: &SubagentRelay,
+    tcmd_rx: &mut SessionCommands,
     requests: &RequestTable,
     tasks: &runtime::background_tasks::BackgroundTasks,
+    controls: &mut InteractionControls,
 ) -> Option<ShutdownReason> {
     let table = requests.turn();
-    let label = input.label();
-
     let abort = delegate.abort_signal();
     abort.reset();
     let inbox = delegate.turn_input_inbox();
@@ -912,28 +1205,41 @@ async fn run_one_turn(
     if let Some(inbox) = &inbox {
         inbox.begin();
     }
-    let model = evt_tx
-        .inputs
-        .enabled()
-        .then(|| delegate.model_name())
-        .flatten();
-    let input_ids = input.inputs.iter().map(|input| input.id).collect();
-    let _ = evt_tx.send(EngineEvent::TurnStarted {
-        label,
-        model,
-        inputs: input_ids,
-    });
+    if let Some(state) = evt_tx.inputs.reserve_turn() {
+        let _ = evt_tx.send(EngineEvent::InputState(state));
+    }
     let _ = evt_tx.send(EngineEvent::State(EngineState::Running));
 
-    let mut handle = spawn_turn_worker(delegate, input, evt_tx, &table, subagents, tasks);
+    let mut handle = spawn_turn_worker(
+        delegate.clone(),
+        input,
+        evt_tx.clone(),
+        table.clone(),
+        inbox.clone(),
+        tasks.clone(),
+    );
 
     let mut shutdown = None;
+    let mut deferred = None;
     loop {
+        if shutdown.is_none() {
+            controls.start_next(delegate, evt_tx);
+        }
         tokio::select! {
             biased;
-            cmd = tcmd_rx.recv(), if shutdown.is_none() => match cmd {
+            cmd = tcmd_rx.recv(), if shutdown.is_none() && deferred.is_none() => match cmd {
+                Some(command) if !evt_tx.inputs.is_running() => {
+                    // EventSink releases the shared input phase only after
+                    // durable terminal processing, before notifying the host.
+                    // Retain the first follow-up in FIFO order and let the
+                    // finalizer return before dispatching it as idle work.
+                    deferred = Some(command);
+                }
+                Some(EngineCommand::Interactions { id, action }) => {
+                    controls.command(id, action, true, evt_tx);
+                }
                 Some(EngineCommand::Input { id, action }) => {
-                    if handle_input(delegate.as_ref(), id, action, evt_tx) {
+                    if handle_input(delegate.as_ref(), id, action, evt_tx, controls) {
                         table.close_turn(evt_tx);
                     }
                 }
@@ -948,15 +1254,17 @@ async fn run_one_turn(
                 }
                 Some(command @ (EngineCommand::PermissionAnswer { .. }
                     | EngineCommand::QuestionAnswer { .. }
+                    | EngineCommand::ManagedMcpAnswer { .. }
                     | EngineCommand::HostContextAnswer { .. })) => table.answer(command, evt_tx),
                 Some(EngineCommand::BackgroundTask { action }) => handle_background_task(action, tasks, evt_tx),
                 Some(command @ (EngineCommand::HistoryPage { .. } | EngineCommand::ReplayInteractions { .. } | EngineCommand::RuntimeStatus { .. })) => read_session(command, delegate, Some(&table), tasks, evt_tx),
                 Some(EngineCommand::RefreshAgents) => refresh_agents(delegate, evt_tx),
                 Some(EngineCommand::Attention { request_id }) => handle_attention(request_id, evt_tx),
-                Some(EngineCommand::Completion { id, action }) => handle_completion(id, action, evt_tx),
+                Some(EngineCommand::Completion { id, action }) => controls.completion(id, action, evt_tx),
                 Some(EngineCommand::CancelSubagent { request_id, agent_id }) => handle_subagent_cancel(request_id, &agent_id, evt_tx),
                 // Both paths abort and reap; only explicit Close persists.
                 command @ (Some(EngineCommand::Close) | None) => {
+                    evt_tx.interactions.begin_close();
                     shutdown = Some(if command.is_some() {
                         ShutdownReason::ExplicitClose
                     } else {
@@ -978,38 +1286,20 @@ async fn run_one_turn(
                 // turns). Ignore it rather than interleave.
                 Some(_) => {}
             },
-            () = evt_tx.completions.delivery_changed() => evt_tx.completions.deliver(evt_tx),
+            () = evt_tx.completions.delivery_changed() => controls.deliver_completions(),
+            () = tasks.control_changed(), if shutdown.is_none() => controls.retry(),
+            () = controls.finished(evt_tx), if controls.is_active() => {}
             result = &mut handle => {
-                finish_turn_worker(delegate.as_ref(), evt_tx, &table, inbox.as_ref(), result);
+                report_finalizer_result(result, evt_tx);
                 break;
             }
         }
     }
+    if let Some(command) = deferred {
+        debug_assert!(tcmd_rx.pending.is_none());
+        tcmd_rx.pending = Some(command);
+    }
     shutdown
-}
-
-fn finish_turn_worker(
-    delegate: &dyn EngineDelegate,
-    sink: &EventSink,
-    table: &RequestTable,
-    inbox: Option<&runtime::turn_input::TurnInputInbox>,
-    result: Result<Result<TurnComplete, RuntimeError>, tokio::task::JoinError>,
-) {
-    flush_prompt_history(delegate, sink);
-    table.close_turn(sink);
-    if let Some(inbox) = inbox {
-        let unapplied = inbox.finish();
-        if !unapplied.is_empty() {
-            let _ = sink.send(EngineEvent::InputDeferred(unapplied));
-        }
-    }
-    if sink.inputs.enabled() {
-        if let Some(view) = delegate.display_snapshot() {
-            let _ = sink.send(EngineEvent::SessionDisplay(Box::new(view)));
-        }
-    }
-    report_turn_worker_result(sink, result);
-    let _ = sink.send(EngineEvent::State(EngineState::Idle));
 }
 
 /// Why a direct tool call has no result. Only a refusal proves that nothing
@@ -1024,10 +1314,33 @@ pub enum DirectToolError {
 }
 
 /// One [`EngineCommand::DirectTool`].
-struct DirectCall {
-    request_id: u64,
-    name: String,
-    input: String,
+enum DirectCall {
+    Immediate {
+        request_id: u64,
+        name: String,
+        input: String,
+    },
+    Resolved {
+        receipt: engine_events::InteractionReceipt,
+    },
+}
+
+impl DirectCall {
+    fn from_command(command: EngineCommand) -> Self {
+        match command {
+            EngineCommand::DirectTool {
+                request_id,
+                name,
+                input,
+            } => DirectCall::Immediate {
+                request_id,
+                name,
+                input,
+            },
+            EngineCommand::ResumeDirectInteraction { receipt } => DirectCall::Resolved { receipt },
+            _ => unreachable!(),
+        }
+    }
 }
 
 /// A direct call that arrives while other work holds the engine is refused, not
@@ -1039,6 +1352,88 @@ fn refuse_busy(request_id: u64, sink: &EventSink) {
     });
 }
 
+fn spawn_direct_worker(
+    delegate: &Arc<dyn EngineDelegate>,
+    call: DirectCall,
+    receipt: Option<engine_events::InteractionReceipt>,
+    table: &RequestTable,
+    evt_tx: &EventSink,
+) -> tokio::task::JoinHandle<
+    Result<Option<runtime::external_a2a::ExternalToolResult>, DirectToolError>,
+> {
+    let worker = Arc::clone(delegate);
+    let mut prompter = PrompterAdapter {
+        tx: evt_tx.clone(),
+        table: table.clone(),
+    };
+    let _ = evt_tx.send(EngineEvent::State(EngineState::Running));
+    let direct_sink = evt_tx.clone();
+    tokio::task::spawn_blocking(move || {
+        let result = match call {
+            DirectCall::Immediate { name, input, .. } => worker
+                .run_direct_tool(&name, &input, &mut prompter)
+                .map(Some),
+            DirectCall::Resolved { receipt } => {
+                let journal = prompter
+                    .tx
+                    .interactions
+                    .journal()
+                    .map_err(DirectToolError::Refused)?
+                    .ok_or_else(|| {
+                        DirectToolError::Refused("interactions are no longer configured".into())
+                    })?;
+                worker
+                    .continue_direct_interaction(receipt, journal, &mut prompter)
+                    .map(|()| None)
+            }
+        };
+        if let Some(receipt) = receipt {
+            if matches!(result, Ok(None)) {
+                direct_sink.interactions.return_delivery(receipt);
+            }
+            if let Ok(Some(journal)) = direct_sink.interactions.journal() {
+                if let Ok(snapshot) = journal.snapshot() {
+                    let _ = direct_sink.send(EngineEvent::Interactions(snapshot));
+                }
+            }
+        }
+        result
+    })
+}
+
+fn direct_result(
+    result: Result<
+        Result<Option<runtime::external_a2a::ExternalToolResult>, DirectToolError>,
+        tokio::task::JoinError,
+    >,
+    has_request: bool,
+) -> Result<serde_json::Value, String> {
+    match result {
+        Ok(Ok(Some(result))) => Ok(serde_json::json!({
+            "content": result.content,
+            "isError": result.is_error,
+            "pendingInteraction": result.pending,
+            "_meta": { "sudocode": { "directA2a": { "audit": result.audit } } },
+        })),
+        Ok(Ok(None)) => {
+            // Completion and a foreign live claimant both return
+            // the transient delivery lease. The journal determines
+            // whether another attempt can run; errors wait for an
+            // explicit retry instead of spinning the idle pump.
+            Ok(serde_json::Value::Null)
+        }
+        Ok(Err(DirectToolError::Refused(reason))) => {
+            if has_request {
+                Ok(serde_json::json!({ "refused": reason }))
+            } else {
+                Err(reason)
+            }
+        }
+        Ok(Err(DirectToolError::Unknown(detail))) => Err(detail),
+        Err(join_error) => Err(format!("direct tool call panicked: {join_error}")),
+    }
+}
+
 /// Run one [`EngineCommand::DirectTool`] on a blocking task while servicing its
 /// permission prompts through the same request table a turn uses. Returns the
 /// shutdown reason if a close or disconnection arrived meanwhile.
@@ -1046,37 +1441,52 @@ async fn run_direct_tool(
     delegate: &Arc<dyn EngineDelegate>,
     call: DirectCall,
     evt_tx: &EventSink,
-    tcmd_rx: &mut tokio_mpsc::UnboundedReceiver<EngineCommand>,
+    tcmd_rx: &mut SessionCommands,
     requests: &RequestTable,
     tasks: &runtime::background_tasks::BackgroundTasks,
+    controls: &mut InteractionControls,
 ) -> Option<ShutdownReason> {
+    let request_id = match &call {
+        DirectCall::Immediate { request_id, .. } => Some(*request_id),
+        DirectCall::Resolved { .. } => None,
+    };
+    let receipt = match &call {
+        DirectCall::Resolved { receipt } => Some(*receipt),
+        DirectCall::Immediate { .. } => None,
+    };
+    if let Err(message) = evt_tx.inputs.begin_direct() {
+        if let Some(id) = request_id {
+            let _ = evt_tx.send(EngineEvent::CommandResult {
+                id,
+                result: Ok(serde_json::json!({"refused": message})),
+            });
+        } else {
+            let _ = evt_tx.send(EngineEvent::InteractionError { message });
+        }
+        return None;
+    }
     let table = requests.turn();
     let abort = delegate.abort_signal();
     abort.reset();
-    let DirectCall {
-        request_id,
-        name,
-        input,
-    } = call;
-    let worker = Arc::clone(delegate);
-    let mut prompter = PrompterAdapter {
-        tx: evt_tx.clone(),
-        table: table.clone(),
-    };
-    let _ = evt_tx.send(EngineEvent::State(EngineState::Running));
-    let mut handle =
-        tokio::task::spawn_blocking(move || worker.run_direct_tool(&name, &input, &mut prompter));
+    let mut handle = spawn_direct_worker(delegate, call, receipt, &table, evt_tx);
     let mut shutdown = None;
     loop {
+        if shutdown.is_none() {
+            controls.start_next(delegate, evt_tx);
+        }
         tokio::select! {
             biased;
             cmd = tcmd_rx.recv(), if shutdown.is_none() => match cmd {
                 Some(EngineCommand::Input { id, action }) => {
-                    if handle_input(delegate.as_ref(), id, action, evt_tx) { table.close_turn(evt_tx); }
+                    if handle_input(delegate.as_ref(), id, action, evt_tx, controls) { table.close_turn(evt_tx); }
                 }
                 Some(command @ (EngineCommand::PermissionAnswer { .. }
                     | EngineCommand::QuestionAnswer { .. }
+                    | EngineCommand::ManagedMcpAnswer { .. }
                     | EngineCommand::HostContextAnswer { .. })) => table.answer(command, evt_tx),
+                Some(EngineCommand::Interactions { id, action }) => {
+                    controls.command(id, action, true, evt_tx);
+                }
                 Some(EngineCommand::Steer { inputs }) => {
                     let _ = evt_tx.send(EngineEvent::InputDeferred(inputs));
                 }
@@ -1086,9 +1496,10 @@ async fn run_direct_tool(
 
                 Some(EngineCommand::RefreshAgents) => refresh_agents(delegate, evt_tx),
                 Some(EngineCommand::Attention { request_id }) => handle_attention(request_id, evt_tx),
-                Some(EngineCommand::Completion { id, action }) => handle_completion(id, action, evt_tx),
+                Some(EngineCommand::Completion { id, action }) => controls.completion(id, action, evt_tx),
                 Some(EngineCommand::CancelSubagent { request_id, agent_id }) => handle_subagent_cancel(request_id, &agent_id, evt_tx),
                 command @ (Some(EngineCommand::Close) | None) => {
+                    evt_tx.interactions.begin_close();
                     shutdown = Some(if command.is_some() {
                         ShutdownReason::ExplicitClose
                     } else {
@@ -1107,27 +1518,24 @@ async fn run_direct_tool(
                 // does, rather than interleave.
                 Some(_) => {}
             },
+            () = tasks.control_changed(), if shutdown.is_none() => controls.retry(),
+            () = controls.finished(evt_tx), if controls.is_active() => {}
             result = &mut handle => {
                 flush_prompt_history(delegate.as_ref(), evt_tx);
                 table.close_turn(evt_tx);
-                let result = match result {
-                    Ok(Ok(result)) => Ok(serde_json::json!({
-                        "content": result.content,
-                        "isError": result.is_error,
-                        "_meta": { "sudocode": { "directA2a": { "audit": result.audit } } },
-                    })),
-                    Ok(Err(DirectToolError::Refused(reason))) => {
-                        Ok(serde_json::json!({ "refused": reason }))
-                    }
-                    Ok(Err(DirectToolError::Unknown(detail))) => Err(detail),
-                    Err(join_error) => Err(format!("direct tool call panicked: {join_error}")),
-                };
+                let result = direct_result(result, request_id.is_some());
                 // A permission prompt moves the reported state; the session is
                 // idle again either way. Say so before the reply, while the
                 // caller still holds the session's event listener, so the next
                 // turn cannot receive this call's state.
                 let _ = evt_tx.send(EngineEvent::State(EngineState::Idle));
-                let _ = evt_tx.send(EngineEvent::CommandResult { id: request_id, result });
+                evt_tx.inputs.finish_direct();
+                controls.scan();
+                if let Some(id) = request_id {
+                    let _ = evt_tx.send(EngineEvent::CommandResult { id, result });
+                } else if let Err(message) = result {
+                    let _ = evt_tx.send(EngineEvent::InteractionError { message });
+                }
                 break;
             }
         }
@@ -1138,7 +1546,7 @@ async fn run_direct_tool(
 fn execute_input(
     delegate: &dyn EngineDelegate,
     input: TurnInput,
-    observer: &mut dyn RuntimeObserver,
+    observer: &mut ObserverAdapter,
     prompter: &mut PrompterAdapter,
 ) -> Result<TurnComplete, RuntimeError> {
     if let Some((line, build)) = input.management {
@@ -1157,8 +1565,16 @@ fn execute_input(
     } else {
         delegate.prepare_inputs(input.inputs, input.image_policy)?
     };
+    prompter
+        .tx
+        .interactions
+        .refresh(delegate, &prompter.tx)
+        .map_err(RuntimeError::new)?;
     // Host context and image preparation can rebuild the runtime. Install the
-    // question bridge only once preparation has selected the runtime to execute.
+    // question bridge and catalog on the actual runtime selected to execute.
+    if let Some(turn) = &observer.managed_mcp {
+        delegate.bind_managed_mcp(turn);
+    }
     delegate.set_question_prompter(Box::new(QuestionAdapter {
         tx: prompter.tx.clone(),
         table: prompter.table.clone(),
@@ -1183,6 +1599,8 @@ fn turn_label(blocks: &[ContentBlock]) -> String {
 ///
 /// Only the shared driver constructs observers, for model and management work.
 struct ObserverAdapter {
+    managed_mcp: Option<Arc<runtime::managed_tools::Turn>>,
+    managed_calls: std::collections::BTreeSet<String>,
     tx: EventSink,
     subagents: Option<SubagentRelay>,
     tasks: runtime::background_tasks::BackgroundTasks,
@@ -1191,11 +1609,34 @@ struct ObserverAdapter {
     shown: Vec<engine_events::InputEcho>,
 }
 
+#[async_trait::async_trait]
+impl runtime::managed_tools::Host for PrompterAdapter {
+    async fn request(
+        &self,
+        operation: runtime::managed_tools::Operation,
+        params: serde_json::Value,
+    ) -> Option<runtime::managed_tools::Reply> {
+        let (tx, rx) = oneshot::channel();
+        let _lease = self
+            .table
+            .begin_request(&self.tx, PendingAnswer::ManagedMcp(tx), |id| {
+                EngineEvent::ManagedMcpRequest {
+                    id,
+                    operation,
+                    params,
+                }
+            });
+        rx.await.ok().flatten()
+    }
+}
+
 impl ObserverAdapter {
     fn with_sink(tx: EventSink) -> Self {
         Self {
             tasks: runtime::background_tasks::BackgroundTasks::default(),
             tx,
+            managed_mcp: None,
+            managed_calls: std::collections::BTreeSet::new(),
             subagents: None,
             initial_inputs: Vec::new(),
             shown: Vec::new(),
@@ -1235,6 +1676,30 @@ impl SubagentRelay {
 }
 
 impl RuntimeObserver for ObserverAdapter {
+    fn interaction_journal(
+        &self,
+    ) -> Result<Option<Arc<runtime::session_interactions::InteractionJournal>>, RuntimeError> {
+        self.tx.interactions.journal().map_err(RuntimeError::new)
+    }
+
+    fn input_context_action(
+        &self,
+        inputs: &[runtime::turn_input::InputEcho],
+    ) -> Result<Option<runtime::image_input::ToolContextAction>, RuntimeError> {
+        self.tx
+            .interactions
+            .input_context_action(inputs)
+            .map_err(RuntimeError::new)
+    }
+    fn validate_input_echoes(
+        &self,
+        inputs: &[runtime::turn_input::InputEcho],
+    ) -> Result<(), RuntimeError> {
+        self.tx
+            .interactions
+            .validate_inputs(inputs)
+            .map_err(RuntimeError::new)
+    }
     fn prompt_echoes(&self) -> Vec<runtime::turn_input::InputEcho> {
         self.shown
             .iter()
@@ -1247,6 +1712,13 @@ impl RuntimeObserver for ObserverAdapter {
             .collect()
     }
     fn on_prompt_committed(&mut self) {
+        // Host-owned input queues have already echoed these inputs. Their
+        // interaction receipts still retire only after this durable commit.
+        for echo in &self.shown {
+            if matches!(echo.source, engine_events::InputSource::Interaction(_)) {
+                let _ = self.tx.commit_interaction(echo.source);
+            }
+        }
         for input in std::mem::take(&mut self.initial_inputs) {
             let _ = self.tx.send(EngineEvent::InputCommitted(input));
         }
@@ -1254,6 +1726,22 @@ impl RuntimeObserver for ObserverAdapter {
     fn on_input_committed(&mut self, input: &runtime::turn_input::InputView) {
         let _ = self.tx.send(EngineEvent::InputCommitted(input.clone()));
     }
+    fn on_interaction_delivery_returned(&mut self, receipt: engine_events::InteractionReceipt) {
+        self.initial_inputs
+            .retain(|input| input.source != engine_events::InputSource::Interaction(receipt));
+        self.shown
+            .retain(|input| input.source != engine_events::InputSource::Interaction(receipt));
+        let _ = self
+            .tx
+            .send(EngineEvent::InteractionDeliveryReturned(receipt));
+    }
+    fn compaction_sink(&self) -> Option<runtime::compaction_scope::CompactionSink> {
+        let tx = self.tx.clone();
+        Some(Arc::new(move |event| {
+            let _ = tx.send(EngineEvent::Compaction(event));
+        }))
+    }
+
     fn on_compaction(&mut self, event: &runtime::CompactionProgress) {
         let _ = self.tx.send(EngineEvent::Compaction(event.clone()));
     }
@@ -1277,6 +1765,20 @@ impl RuntimeObserver for ObserverAdapter {
     }
 
     fn on_tool_use(&mut self, id: &str, name: &str, input: &str) {
+        if let Some(turn) = self
+            .managed_mcp
+            .as_ref()
+            .filter(|t| t.intercepts(name, input))
+        {
+            self.managed_calls.insert(id.to_owned());
+            if let Some(summary) = turn.started(id, name, input) {
+                let _ = self.tx.send(EngineEvent::ManagedMcpUpdate {
+                    id: id.into(),
+                    summary,
+                });
+            }
+            return;
+        }
         let _ = self.tx.send(EngineEvent::ToolCall {
             id: id.into(),
             name: name.into(),
@@ -1285,6 +1787,9 @@ impl RuntimeObserver for ObserverAdapter {
     }
 
     fn on_tool_started(&mut self, id: &str, name: &str, input: &str) {
+        if self.managed_calls.contains(id) {
+            return;
+        }
         let _ = self.tx.send(EngineEvent::ToolStarted {
             id: id.into(),
             name: name.into(),
@@ -1300,6 +1805,19 @@ impl RuntimeObserver for ObserverAdapter {
         output: &str,
         is_error: bool,
     ) {
+        if self.managed_calls.remove(tool_use_id) {
+            if let Some(summary) = self
+                .managed_mcp
+                .as_ref()
+                .and_then(|turn| turn.finished(tool_use_id))
+            {
+                let _ = self.tx.send(EngineEvent::ManagedMcpUpdate {
+                    id: tool_use_id.into(),
+                    summary,
+                });
+            }
+            return;
+        }
         let _ = self.tx.send(EngineEvent::ToolResult {
             assistant_message_id: assistant_message_id.map(str::to_owned),
             id: tool_use_id.into(),
@@ -1324,6 +1842,9 @@ impl RuntimeObserver for ObserverAdapter {
     }
 
     fn on_permission_denied(&mut self, id: &str, name: &str, input: &str, reason: &str) {
+        if self.managed_calls.contains(id) {
+            return;
+        }
         let _ = self.tx.send(EngineEvent::PermissionDenied {
             id: id.into(),
             name: name.into(),
@@ -1407,15 +1928,54 @@ struct PrompterAdapter {
 }
 
 impl PermissionPrompter for PrompterAdapter {
+    fn submit_permission(
+        &mut self,
+        source: &str,
+        request: &PermissionRequest,
+        origin: runtime::session_interactions::InteractionOrigin,
+    ) -> Result<Option<runtime::session_interactions::Interaction>, String> {
+        self.tx.interactions.submit_from(
+            source,
+            engine_events::InteractionRequest::Permission(request.clone()),
+            origin,
+            &self.tx,
+        )
+    }
+
+    fn check_session_gate(&self, tool_name: &str, required: PermissionMode) -> Result<(), String> {
+        self.tx.interactions.check_plan_gate(tool_name, required)
+    }
     fn delegation_sink(&self) -> Option<runtime::PermissionPromptSink> {
         let bridge = self.clone();
         let attention = self.tx.clone();
         let changed = self.clone();
-        Some(runtime::PermissionPromptSink::new(
+        let legacy = runtime::PermissionPromptSink::new(
             move |request, agent| bridge.permission(request, agent),
             move || attention.attention(),
             move || changed.table.refresh(&changed.tx),
-        ))
+        );
+        match self
+            .tx
+            .interactions
+            .worker_sink(self.tx.clone(), legacy.clone())
+        {
+            Ok(Some(sink)) => return Some(sink),
+            Ok(None) => {}
+            Err(reason) => {
+                let attention = self.tx.clone();
+                let changed = self.clone();
+                return Some(runtime::PermissionPromptSink::new(
+                    move |_, _| {
+                        Box::pin(std::future::ready(PermissionPromptDecision::Deny {
+                            reason: reason.clone(),
+                        }))
+                    },
+                    move || attention.attention(),
+                    move || changed.table.refresh(&changed.tx),
+                ));
+            }
+        }
+        Some(legacy)
     }
 
     fn decide(&mut self, request: &PermissionRequest) -> PermissionPromptDecision {
@@ -1463,6 +2023,16 @@ struct QuestionAdapter {
 }
 
 impl QuestionPrompter for QuestionAdapter {
+    fn submit_question(
+        &mut self,
+        source: &str,
+        request: &QuestionPromptRequest,
+    ) -> Result<Option<runtime::session_interactions::Interaction>, String> {
+        self.tx
+            .interactions
+            .submit_question(source, request, &self.tx)
+    }
+
     fn ask(
         &mut self,
         request: &QuestionPromptRequest,
@@ -1493,7 +2063,6 @@ impl QuestionPrompter for QuestionAdapter {
 
 /// One bounded discovery at a time, never on the command pump or render thread.
 fn refresh_agents(delegate: &Arc<dyn EngineDelegate>, sink: &EventSink) {
-    use std::sync::atomic::Ordering;
     if sink.directory_inflight.swap(true, Ordering::AcqRel) {
         return;
     }

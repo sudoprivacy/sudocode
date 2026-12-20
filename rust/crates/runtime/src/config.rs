@@ -171,6 +171,8 @@ pub struct SudoCodeConfig {
     /// `cache_control` block, so changing it mid-session rewrites the prefix
     /// it was holding.
     pub cache_ttl_1h: Option<bool>,
+    /// Whether interactive response bodies are delivered incrementally. Defaults to true.
+    pub streaming: Option<bool>,
 }
 
 impl SudoCodeConfig {
@@ -2167,6 +2169,7 @@ fn parse_sudocode_from_object(
     let models = parse_sudocode_models_section(root_obj, sentinel, extra_bodies)?;
     let web_search = parse_web_search_section(root_obj);
     let cache_ttl_1h = root_obj.get("cache_ttl_1h").and_then(JsonValue::as_bool);
+    let streaming = root_obj.get("streaming").and_then(JsonValue::as_bool);
 
     Ok(SudoCodeConfig {
         auth_modes,
@@ -2177,6 +2180,7 @@ fn parse_sudocode_from_object(
         selected_account: None,
         auth_profile_conflicts: Vec::new(),
         cache_ttl_1h,
+        streaming,
     })
 }
 

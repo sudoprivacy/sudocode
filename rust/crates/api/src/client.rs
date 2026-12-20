@@ -589,6 +589,7 @@ impl MessageStream {
                         // Compaction owns its replay decision and already records
                         // partial usage in its parent budget before retrying.
                         ApiError::PartialStream {
+                            retry_after: self.scope.continuation_retry_after(&error),
                             source: Box::new(error),
                             request_id: self.last_request_id.clone(),
                         }
@@ -656,7 +657,14 @@ impl MessageStream {
                 || matches!(&event, StreamEvent::MessageDelta(delta) if delta.delta.stop_reason.is_some())
                 || matches!(&event, StreamEvent::MessageStart(start) if start.message.stop_reason.is_some());
             record_compaction_stream_event(&event)?;
+            let start = matches!(
+                &event,
+                StreamEvent::MessageStart(_) | StreamEvent::ContentBlockStart(_)
+            );
             accumulator.push(event);
+            if runtime::compaction_scope::is_active() {
+                accumulator.report_summary_progress(start);
+            }
         }
         if runtime::compaction_scope::is_active() && !saw_terminal {
             return Err(ApiError::incomplete_stream(
@@ -755,6 +763,7 @@ mod tests {
 
         SudoCodeConfig {
             cache_ttl_1h: None,
+            streaming: None,
             auth_modes,
             models,
             web_search: runtime::WebSearchConfig::default(),

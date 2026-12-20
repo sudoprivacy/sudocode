@@ -29,6 +29,7 @@ mod styled_line;
 pub(crate) mod styled_text;
 mod table;
 pub(crate) mod text_layout;
+pub(crate) mod wake;
 mod word_wrap;
 
 pub(crate) use styled_line::StyledLine;
@@ -219,7 +220,7 @@ impl SpinnerRef {
     /// for the iocraft REPL path, sharing the same activity clock.
     pub fn from_activity_state(state: &activity::ActivityState) -> Self {
         Self {
-            progress: Arc::clone(&state.progress),
+            progress: Arc::clone(state.progress()),
             is_thinking: Arc::new(AtomicBool::new(false)),
             is_paused: Arc::new(AtomicBool::new(false)),
             draw_lock: Arc::new(Mutex::new(())),

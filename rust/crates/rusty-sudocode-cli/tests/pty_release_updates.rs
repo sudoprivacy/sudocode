@@ -175,6 +175,25 @@ fn prepare_installed(env: &common::TestEnv, installed: &std::path::Path) {
     );
 }
 
+/// The executable a release would install, built from `source`.
+fn replacement_release(root: &std::path::Path, source: &str) -> Vec<u8> {
+    let file = root.join("replacement.rs");
+    std::fs::write(&file, source).unwrap();
+    let replacement = root.join(if cfg!(windows) {
+        "replacement.exe"
+    } else {
+        "replacement"
+    });
+    assert!(std::process::Command::new("rustc")
+        .arg(&file)
+        .arg("-o")
+        .arg(&replacement)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::read(&replacement).unwrap()
+}
+
 #[test]
 fn selecting_update_installs_the_checked_archive_and_restarts_with_original_arguments() {
     use sha2::{Digest, Sha256};
@@ -187,9 +206,8 @@ fn selecting_update_installs_the_checked_archive_and_restarts_with_original_argu
     };
     let installed = root.join(exe_name);
     prepare_installed(&env, &installed);
-    let source = root.join("replacement.rs");
-    std::fs::write(
-        &source,
+    let payload = replacement_release(
+        root,
         r#"fn main() {
         let args = std::env::args().skip(1).collect::<Vec<_>>().join("|");
         let record = std::path::PathBuf::from(std::env::var("SCODE_UPDATE_RECORD").unwrap());
@@ -198,21 +216,7 @@ fn selecting_update_installs_the_checked_archive_and_restarts_with_original_argu
             std::env::current_dir().unwrap().display(), std::env::var("HOME").unwrap())).unwrap();
         println!("updated scode fixture");
     }"#,
-    )
-    .unwrap();
-    let replacement = root.join(if cfg!(windows) {
-        "replacement.exe"
-    } else {
-        "replacement"
-    });
-    assert!(std::process::Command::new("rustc")
-        .arg(&source)
-        .arg("-o")
-        .arg(&replacement)
-        .status()
-        .unwrap()
-        .success());
-    let payload = std::fs::read(&replacement).unwrap();
+    );
     let (name, archive) = payload_archive(&payload);
     let checksum = format!("{:x}  {name}\n", Sha256::digest(&archive));
     let mirror = Mirror::with_files(
@@ -271,6 +275,134 @@ fn selecting_update_installs_the_checked_archive_and_restarts_with_original_argu
             .unwrap()
             .starts_with(&expected),
         "updated executable must retain an isolated HOME"
+    );
+}
+
+#[test]
+fn an_update_brings_the_attachments_along_and_does_not_fail_on_them() {
+    use sha2::{Digest, Sha256};
+    let env = common::TestEnv::new("release-attachments");
+    let root = env.workspace_root();
+    let installed = root.join(if cfg!(windows) { "scode.exe" } else { "scode" });
+    prepare_installed(&env, &installed);
+    // The new release answers `a2a update` the way the bridge package does when
+    // Codex still has a conversation loaded: a result that needs action, exit 1.
+    let payload = replacement_release(
+        root,
+        r##"fn main() {
+        let args = std::env::args().skip(1).collect::<Vec<_>>();
+        let record = std::path::PathBuf::from(std::env::var("SCODE_UPDATE_RECORD").unwrap());
+        if args == ["a2a", "update"] {
+            assert!(!record.exists(), "the attachments are moved before the restart");
+            std::fs::write(record.with_extension("a2a"), std::env::current_exe().unwrap().display().to_string()).unwrap();
+            println!("{}", r#"{"ok":false,"state":"needs_action","frontends":[],
+                "instructions":["Codex: Still loaded: codex-a (/work/a)."],
+                "next":[{"why":"Run again once the old bridge has stopped","argv":["scode","a2a","update"]}]}"#);
+            std::process::exit(1);
+        }
+        std::fs::write(&record, args.join("|")).unwrap();
+        println!("updated scode fixture");
+    }"##,
+    );
+    let (name, archive) = payload_archive(&payload);
+    let checksum = format!("{:x}  {name}\n", Sha256::digest(&archive));
+    let mirror = Mirror::with_files(
+        "v999.0.0",
+        true,
+        HashMap::from([
+            (format!("/release/v999.0.0/{name}"), archive),
+            (
+                "/release/v999.0.0/SHA256SUMS.txt".into(),
+                checksum.into_bytes(),
+            ),
+        ]),
+    );
+    let record = root.join("restart arguments.txt");
+    let mut child = spawn_installed(&env, &installed, &mirror.base, &["update", "--yes"]);
+    child.expect("checksum verified").unwrap_or_else(|error| {
+        panic!(
+            "update: {error}; requests={}\n{}",
+            mirror.requests.load(Ordering::SeqCst),
+            child.render(screen_contents)
+        )
+    });
+    // `expect` takes a pattern, so the brackets and the full stop are escaped.
+    for line in [
+        "agent network attachments: action needed",
+        r"Codex: Still loaded: codex-a \(/work/a\)\.",
+        "Run again once the old bridge has stopped: scode a2a update",
+        "updated scode fixture",
+    ] {
+        child
+            .expect(line)
+            .unwrap_or_else(|error| panic!("{line}: {error}\n{}", child.render(screen_contents)));
+    }
+    assert_eq!(
+        child.expect_eof().unwrap(),
+        0,
+        "an attachment that has to wait is not a failed update"
+    );
+    assert_eq!(std::fs::read(&installed).unwrap(), payload);
+    assert_eq!(std::fs::read_to_string(&record).unwrap(), "--version");
+    assert_eq!(
+        std::path::Path::new(&std::fs::read_to_string(record.with_extension("a2a")).unwrap())
+            .canonicalize()
+            .unwrap(),
+        installed.canonicalize().unwrap(),
+        "the new executable moves the attachments, not the one being replaced"
+    );
+}
+
+#[test]
+fn an_older_release_is_never_given_words_it_would_read_as_a_prompt() {
+    use sha2::{Digest, Sha256};
+    let env = common::TestEnv::new("release-older");
+    let root = env.workspace_root();
+    let installed = root.join(if cfg!(windows) { "scode.exe" } else { "scode" });
+    prepare_installed(&env, &installed);
+    // A release from before `a2a update` existed: whatever it is given, it runs.
+    let payload = replacement_release(
+        root,
+        r#"fn main() {
+        let args = std::env::args().skip(1).collect::<Vec<_>>().join("|");
+        let record = std::path::PathBuf::from(std::env::var("SCODE_UPDATE_RECORD").unwrap());
+        let earlier = std::fs::read_to_string(&record).unwrap_or_default();
+        std::fs::write(&record, format!("{earlier}{args}\n")).unwrap();
+        println!("older scode fixture");
+    }"#,
+    );
+    let (name, archive) = payload_archive(&payload);
+    let checksum = format!("{:x}  {name}\n", Sha256::digest(&archive));
+    let mirror = Mirror::with_files(
+        "v999.0.0",
+        true,
+        HashMap::from([
+            (format!("/release/v0.2.44/{name}"), archive),
+            (
+                "/release/v0.2.44/SHA256SUMS.txt".into(),
+                checksum.into_bytes(),
+            ),
+        ]),
+    );
+    let mut child = spawn_installed(
+        &env,
+        &installed,
+        &mirror.base,
+        &["update", "--version", "v0.2.44", "--yes"],
+    );
+    child.expect("older scode fixture").unwrap_or_else(|error| {
+        panic!(
+            "update: {error}; requests={}\n{}",
+            mirror.requests.load(Ordering::SeqCst),
+            child.render(screen_contents)
+        )
+    });
+    assert_eq!(child.expect_eof().unwrap(), 0);
+    assert_eq!(std::fs::read(&installed).unwrap(), payload);
+    assert_eq!(
+        std::fs::read_to_string(root.join("restart arguments.txt")).unwrap(),
+        "--version\n",
+        "the older scode is started once, to show its version"
     );
 }
 

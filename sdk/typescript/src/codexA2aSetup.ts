@@ -4,10 +4,14 @@ import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
-import { atomicWrite, journalLine, prepareSharedSetup, setupConfigRoot, setupFailure, SetupStop, shellWord, splitShellWords,
+import { atomicWrite, attachment, attachmentEnvironment, findWindowsCommand, journalLine, notAttached, prepareSharedSetup, recordAttachment,
+  samePath, setupConfigRoot, setupFailure, SetupStop, shellWord, splitShellWords, windowsCommandArgv, windowsCommandStop,
   type SetupOptions, type SetupResult, type SetupStep } from './a2aSetup';
-import { codexMcpInstallationCommands, prepareCodexMcp, type CodexMcpConfig } from './codexMcp';
+import { readBindings } from './codexBindings';
+import { codexMcpInstallationCommands, observeCodexOwner, prepareCodexMcp, type CodexMcpConfig } from './codexMcp';
 import { checkCodexNative } from './codexSetup';
+import { prepareWindowsOwnerTask, registerWindowsOwnerTask, systemExecutable, windowsOwnerAction, windowsOwnerTaskName,
+  windowsOwnerTaskStanding } from './windowsCodexOwner';
 
 const execute = promisify(execFile);
 const SERVER = 'nexus_scode';
@@ -27,6 +31,11 @@ export interface CodexSetupOptions extends SetupOptions {
 }
 
 type Standing = 'absent' | 'current' | 'ours_other_sdk' | 'foreign';
+
+/** The bridge config setup keeps for Codex under its config root. */
+export function codexBridgeConfig(root: string): string {
+  return path.join(root, 'codex', 'runtime.json');
+}
 
 function smallText(file: string): string | undefined {
   try {
@@ -55,8 +64,15 @@ function nativeArgv(candidate: string): string[] {
   return /\.[cm]?js$/.test(real) ? [process.execPath, real] : [real];
 }
 
-/** The first native `codex` on PATH, and the first launcher of ours that shadows it. */
-function findCodex(environment: NodeJS.ProcessEnv): { argv?: string[]; launcher?: string } {
+/** The first native `codex` on PATH, and the first launcher of ours that shadows it.
+ * On Windows the first codex on PATH decides: a later one is never used in
+ * its place, so `unreadable` names a script whose program cannot be read. */
+function findCodex(environment: NodeJS.ProcessEnv): { argv?: string[]; launcher?: string; unreadable?: string } {
+  if (process.platform === 'win32') {
+    const file = findWindowsCommand('codex', environment.PATH ?? environment.Path ?? '');
+    const argv = file === undefined ? undefined : windowsCommandArgv(file);
+    return argv ? { argv } : file === undefined ? {} : { unreadable: file };
+  }
   let launcher: string | undefined;
   for (const directory of (environment.PATH ?? environment.Path ?? '').split(path.delimiter)) {
     if (!directory || !path.isAbsolute(directory)) continue;
@@ -76,6 +92,68 @@ function portInUse(port: number): Promise<boolean> {
     socket.once('connect', () => done(true));
     socket.once('error', () => done(false));
   });
+}
+
+/** Windows starts the bridge's owner through a per-user scheduled task: a
+ * process that Codex starts cannot outlive Codex there. How the task Windows
+ * holds for this config stands against this package. */
+async function ownerTaskStanding(configFile: string, entry: string): Promise<Standing> {
+  if (!existsSync(configFile)) return 'absent';
+  const standing = await windowsOwnerTaskStanding(windowsOwnerTaskName(configFile), windowsOwnerAction(configFile, entry));
+  return standing === 'other' ? 'ours_other_sdk' : standing;
+}
+
+/** Whether two command lines are the same, word by word; a path may differ the way `samePath` allows. */
+function sameWords(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((word, index) => word === b[index]
+    || (path.isAbsolute(word) && path.isAbsolute(b[index]) && samePath(word, b[index])));
+}
+
+/** Why a move has to wait: what the running bridge of the other package still
+ * serves, asked of that bridge itself. Nothing is stopped here. */
+async function bridgeInUse(configFile: string, stateDirectory: string, serverRunning: boolean, callerArgv: string[]): Promise<SetupStop> {
+  const resume = 'Then run this command again, and resume the conversations afterwards. They keep their agent names.';
+  let owner: Awaited<ReturnType<typeof observeCodexOwner>> | undefined;
+  try { owner = await observeCodexOwner(configFile); } catch { /* It does not answer; say so. */ }
+  if (!owner) {
+    return new SetupStop('refused', 'Codex sessions are still open on the old bridge', [
+      'The bridge that serves the open Codex sessions is still running, and it cannot be replaced while any session uses it.',
+      'Close every Codex session. Wait about two minutes: Codex unloads the conversations and the bridge stops by itself.',
+      resume,
+      'The running bridge did not answer a status request, so the conversations that are still loaded cannot be named here.'],
+    [{ why: 'Run again once every Codex session is closed', argv: callerArgv }]);
+  }
+  const again: SetupStep = { why: 'Run again once the old bridge has stopped', argv: callerArgv };
+  if (!serverRunning) {
+    // Windows has no signal the owner could end itself on, and ending its scheduled task can leave it running:
+    // that ends the console host it was started under. So the command names the owner, with what it started.
+    const windows = process.platform === 'win32';
+    // Rows the bridge still holds are its last reading of a server that is gone.
+    return new SetupStop('refused', 'The old bridge is still running without Codex\'s background server', [
+      'The old bridge is still running, but Codex\'s background server is not. Without that server no conversation is loaded, and the bridge cannot confirm this by itself, so it keeps waiting.',
+      owner.ownerPid === null ? 'Close every Codex session that is still open, then end the bridge process.'
+        : windows ? 'Close every Codex session that is still open. Then stop the bridge with the first command under "next": Windows ends it together with the processes it started. If it reports that one of them could not be ended, that one had already ended by itself.'
+          : 'Close every Codex session that is still open. Then stop the bridge with the first command under "next"; it ends cleanly.',
+      resume],
+    [...(owner.ownerPid === null ? [] : [{ why: `Stop the old bridge (process ${owner.ownerPid})`,
+      argv: windows ? [systemExecutable('taskkill.exe'), '/PID', String(owner.ownerPid), '/T', '/F'] : ['kill', '-TERM', String(owner.ownerPid)] }]), again]);
+  }
+  if (!owner.agents.length) {
+    return new SetupStop('refused', 'A Codex session is still open on the old bridge', [
+      'The old bridge is still running, but no conversation is loaded in it. That happens while a Codex session is open without a conversation of its own.',
+      'Close every Codex session. The bridge then stops by itself within a few seconds.',
+      resume], [again]);
+  }
+  let bindings: ReturnType<typeof readBindings> | undefined;
+  try { bindings = readBindings(stateDirectory); } catch { /* The names alone still help. */ }
+  const loaded = owner.agents.map(agent => `${agent.actor || 'a conversation without an agent name yet'} (${bindings?.get(agent.threadId)?.workspace ?? 'folder unknown'})`);
+  const one = loaded.length === 1;
+  return new SetupStop('refused', `Codex still has ${one ? 'a conversation' : `${loaded.length} conversations`} loaded on the old bridge`, [
+    `The old bridge is still running because Codex has ${one ? 'a conversation' : `${loaded.length} conversations`} loaded, and it cannot be replaced before ${one ? 'that one is' : 'they are'} unloaded.`,
+    `Still loaded: ${loaded.join('; ')}.`,
+    'A conversation stays loaded while a Codex session has it open, and after that until its running turn ends. Close those sessions, and let the turns finish or interrupt them.',
+    'About two minutes later Codex unloads the conversations and the bridge stops by itself.',
+    resume], [again]);
 }
 
 /** The tools of ours that Codex's config already lets it call without asking. */
@@ -98,18 +176,20 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
   const changed: string[] = [];
   let journal: string | undefined;
   try {
-    const environment = options.environment ?? process.env;
+    const environment = attachmentEnvironment(options, 'codex', 'CODEX_HOME');
     const callerArgv = options.callerArgv ?? [process.execPath, options.entry, '--setup-codex'];
     if (!path.isAbsolute(options.entry) || !existsSync(options.entry)) throw new Error('The bridge entry must be an existing absolute path');
-    if (process.platform === 'win32') {
-      throw new SetupStop('refused', 'One-command Codex setup does not cover Windows yet', [
-        'On Windows the bridge owner runs as a Task Scheduler task, which this command does not prepare.',
-        'Use the documented steps instead: --init-codex-operator, --init-codex and --install-codex (see the package README, "Global native Codex attachment").']);
+    if (process.platform === 'win32' && options.commandEntry !== undefined) {
+      throw new SetupStop('refused', '--command-entry is not available on Windows yet', [
+        'This command does not write a codex launcher on Windows.',
+        'A launcher only matters if you start Codex with "-c approvals_reviewer=user": with that option Codex runs a private server the bridge cannot see. Start Codex without it.',
+        'Run this command again without --command-entry.']);
     }
     const root = setupConfigRoot(options);
     journal = path.join(root, 'setup.jsonl');
     const codexDirectory = path.join(root, 'codex');
-    const configFile = path.join(codexDirectory, 'runtime.json');
+    const configFile = codexBridgeConfig(root);
+    const existing = existsSync(configFile) ? JSON.parse(readFileSync(configFile, 'utf8')) as CodexMcpConfig : undefined;
     const node = process.execPath;
     const run = async (argv: string[], record = true): Promise<{ stdout: string; stderr: string }> => {
       if (record) journalLine(journal!, { frontend: 'codex', step: 'codex-cli', argv });
@@ -120,8 +200,18 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
     const found = findCodex(environment);
     let codex = options.codexArgv;
     if (codex === undefined && options.codexCommand !== undefined && path.isAbsolute(options.codexCommand)
-        && existsSync(options.codexCommand) && !launcherWords(options.codexCommand)) codex = nativeArgv(options.codexCommand);
+        && existsSync(options.codexCommand) && !launcherWords(options.codexCommand)) {
+      codex = process.platform === 'win32' ? windowsCommandArgv(options.codexCommand) : nativeArgv(options.codexCommand);
+    }
     codex ??= found.argv;
+    // An update may run from a shell without codex on PATH: the attachment names the command it uses.
+    if (codex === undefined && options.update && existing?.native?.codexArgv?.length && existsSync(existing.native.codexArgv[0])) {
+      codex = existing.native.codexArgv;
+    }
+    if ((!codex || !codex.length || !path.isAbsolute(codex[0])) && process.platform === 'win32') {
+      throw windowsCommandStop('codex', '--codex-command', options.codexCommand ?? found.unreadable, options.codexCommand !== undefined, callerArgv,
+        { install: 'Install Codex and sign in once', real: 'codex.exe, or the codex.js inside the installed @openai/codex package' });
+    }
     if (!codex || !codex.length || !path.isAbsolute(codex[0])) {
       throw new SetupStop('needs_input', 'The codex command was not found', [
         'The Codex command-line program "codex" was not found on PATH.',
@@ -129,6 +219,12 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
       [{ why: 'Run again naming the codex executable', argv: [...callerArgv, '--codex-command', '/ABSOLUTE/PATH/codex'] }]);
     }
     const codexHome = environment.CODEX_HOME || path.join(os.homedir(), '.codex');
+    const hint = (): string[] => attachment(setupConfigRoot(options), 'codex') === undefined
+      ? ['If Codex was attached with CODEX_HOME set, run this command with the same variable.'] : [];
+    if (options.update && path.isAbsolute(codexHome) && !existsSync(codexHome)) {
+      return notAttached('codex', [`Codex's settings folder ${codexHome} does not exist, so there is nothing to move.`, ...hint(),
+        'To attach Codex, run the setup command for it.']);
+    }
     if (!path.isAbsolute(codexHome) || !existsSync(codexHome) || !statSync(codexHome).isDirectory()) {
       throw new SetupStop('needs_input', 'Codex has not been used on this machine yet', [
         `Codex keeps its settings in ${codexHome}, which does not exist.`,
@@ -144,6 +240,21 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
     for (const name of ['PATH', 'Path', 'HOME', 'USERPROFILE', 'SystemRoot', 'TMPDIR', 'TEMP', 'TMP']) {
       if (environment[name] !== undefined) bridgeEnvironment[name] = environment[name];
     }
+    if (process.platform === 'win32') {
+      // What a Windows program expects to find, whatever case its name was stored in.
+      const basics = new Set(['PATH', 'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR', 'COMSPEC', 'PATHEXT', 'USERPROFILE', 'USERNAME', 'USERDOMAIN',
+        'HOMEDRIVE', 'HOMEPATH', 'APPDATA', 'LOCALAPPDATA', 'PROGRAMDATA', 'TEMP', 'TMP']);
+      for (const [name, value] of Object.entries(environment)) {
+        if (value !== undefined && basics.has(name.toUpperCase()) && !Object.keys(bridgeEnvironment).some(kept => kept.toUpperCase() === name.toUpperCase())) {
+          bridgeEnvironment[name] = value;
+        }
+      }
+    }
+    // Task Scheduler starts the owner without this session's environment. A home
+    // selected through CODEX_HOME is therefore kept in the bridge config for it,
+    // with the same variables this command checks the bridge's reach with.
+    const ownerEnvironment = process.platform === 'win32' && pinnedHome
+      ? Object.fromEntries(Object.entries(bridgeEnvironment).filter((pair): pair is [string, string] => typeof pair[1] === 'string')) : undefined;
 
     // Look before writing anything: an attachment this command did not make is never edited.
     const registration = async (): Promise<Standing> => {
@@ -156,10 +267,11 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
       const entry = JSON.parse(text) as { enabled?: unknown; transport?: { type?: unknown; command?: unknown; args?: unknown; env?: unknown; cwd?: unknown } };
       const transport = entry.transport;
       const args = Array.isArray(transport?.args) ? transport.args as unknown[] : [];
-      if (transport?.type !== 'stdio' || args.length !== 4 || args[1] !== '--codex' || args[2] !== '--config' || args[3] !== configFile) return 'foreign';
+      if (transport?.type !== 'stdio' || args.length !== 4 || args[1] !== '--codex' || args[2] !== '--config'
+          || typeof args[3] !== 'string' || !samePath(args[3], configFile)) return 'foreign';
       const carried = JSON.stringify(transport.env ?? {}) === JSON.stringify(pinnedHome ? { CODEX_HOME: pinnedHome } : {});
-      return transport.command === node && args[0] === options.entry && carried && transport.cwd == null && entry.enabled !== false
-        ? 'current' : 'ours_other_sdk';
+      return typeof transport.command === 'string' && samePath(transport.command, node) && typeof args[0] === 'string' && samePath(args[0], options.entry)
+        && carried && transport.cwd == null && entry.enabled !== false ? 'current' : 'ours_other_sdk';
     };
     const launcherStanding = (file: string | undefined): Standing => {
       const words = file ? launcherWords(file) : undefined;
@@ -168,6 +280,12 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
       return words[0] === node && words[1] === options.entry ? 'current' : 'ours_other_sdk';
     };
     const registered = await registration();
+    if (options.update && (registered === 'absent' || registered === 'foreign')) {
+      return notAttached('codex', registered === 'absent' ? [
+        `Codex has no "${SERVER}" entry in ${codexConfig}, so there is nothing to move.`, ...hint(),
+        'To attach Codex, run the setup command for it.'] : [
+        `The "${SERVER}" entry in ${codexConfig} was not made by this command, so it was left as it is.`]);
+    }
     const launcher = options.commandEntry ?? found.launcher;
     const launched = launcherStanding(launcher);
     if (registered === 'foreign' || launched === 'foreign') {
@@ -184,8 +302,7 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
     }
 
     // The bridge's owner serves every open session. Nothing of it is replaced while it runs.
-    const existing = existsSync(configFile) ? JSON.parse(readFileSync(configFile, 'utf8')) as CodexMcpConfig : undefined;
-    if (existing && (existing.mode !== 'codex-autojoin' || existing.stateDirectory !== path.join(codexDirectory, 'codex-agents'))) {
+    if (existing && (existing.mode !== 'codex-autojoin' || !samePath(existing.stateDirectory, path.join(codexDirectory, 'codex-agents')))) {
       throw new SetupStop('refused', 'The Codex bridge config in the config root is not one this command wrote', [
         `${configFile} exists but does not keep its state under ${codexDirectory}.`,
         'Move that file aside, or choose another folder with --config-root, then run again.']);
@@ -199,12 +316,23 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
       throw new SetupStop('needs_input', '--port must be a number from 1024 to 65535', []);
     }
     const moving = registered === 'ours_other_sdk' || launched === 'ours_other_sdk';
+    const task: Standing = process.platform === 'win32' ? await ownerTaskStanding(configFile, options.entry) : 'current';
+    if (options.update && !moving && task === 'current') {
+      return { ok: true, frontend: 'codex', state: 'already_installed', changed,
+        verified: [`the "${SERVER}" MCP entry, read back through codex mcp get`], notVerified: [],
+        instructions: ['Codex is already attached through this SDK; nothing was changed.'], next: [], journal };
+    }
+    // Codex's own background server is what the bridge reads the open conversations from.
+    const serverSocket = async (env: NodeJS.ProcessEnv): Promise<string | undefined> => {
+      try {
+        const report = JSON.parse((await execute(codex![0], [...codex!.slice(1), 'app-server', 'daemon', 'version'],
+          { env, encoding: 'utf8', timeout: 60000, windowsHide: true })).stdout) as { status?: unknown; socketPath?: unknown };
+        return report.status === 'running' && typeof report.socketPath === 'string' ? report.socketPath : undefined;
+      } catch { return undefined; }
+    };
     if ((moving || registered === 'absent') && await portInUse(port)) {
-      throw moving ? new SetupStop('refused', 'Codex sessions are still open on the old bridge', [
-        'The bridge that serves the open Codex sessions is still running, and it cannot be replaced while any session uses it.',
-        'Close every Codex session. Wait about two minutes: Codex unloads the conversations and the bridge stops by itself.',
-        'Then run this command again, and resume the conversations afterwards. They keep their agent names.'],
-      [{ why: 'Run again once every Codex session is closed', argv: callerArgv }])
+      throw moving && existing
+        ? await bridgeInUse(configFile, existing.stateDirectory, await serverSocket(environment) !== undefined, callerArgv)
         : new SetupStop('needs_input', `Port ${port} on this machine is already in use`, [
           `The bridge needs a free local port and ${port} is taken by another program.`, 'Pass another port with --port.'],
         [{ why: 'Run again with a free port', argv: [...callerArgv, '--port', String(port + 1)] }]);
@@ -225,36 +353,44 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
     const shared = await prepareSharedSetup(options, 'codex');
     changed.push(...shared.changed);
 
+    // The owner's environment is written once per home, so a PATH that differs between two shells is not a change.
+    const keptEnvironment = process.platform !== 'win32' ? existing?.native.env
+      : existing?.native.env?.CODEX_HOME !== undefined && pinnedHome && samePath(existing.native.env.CODEX_HOME, pinnedHome)
+        ? existing.native.env : ownerEnvironment;
     // The bridge config. Its folder keeps every conversation's identity, so it is never recreated.
     if (!existing) {
       journalLine(journal, { frontend: 'codex', step: 'config', file: configFile });
-      prepareCodexMcp(configFile, codex, shared.enrollmentArgv, [], options.entry, port, 'node-namespace', undefined, 3);
+      prepareCodexMcp(configFile, ownerEnvironment ? { codexArgv: codex, env: ownerEnvironment } : codex, shared.enrollmentArgv, [],
+        options.entry, port, 'node-namespace', undefined, 3);
       changed.push(`created bridge config ${configFile}`);
-    } else if (JSON.stringify(existing.native.codexArgv) !== JSON.stringify(codex)
-        || JSON.stringify(existing.enrollmentArgv) !== JSON.stringify(shared.enrollmentArgv)) {
+    } else if (!sameWords(existing.native.codexArgv, codex) || !sameWords(existing.enrollmentArgv, shared.enrollmentArgv)
+        || JSON.stringify(existing.native.env) !== JSON.stringify(keptEnvironment)) {
       journalLine(journal, { frontend: 'codex', step: 'config', file: configFile, replaced: true });
-      atomicWrite(configFile, JSON.stringify({ ...existing, native: { ...existing.native, codexArgv: codex },
+      atomicWrite(configFile, JSON.stringify({ ...existing, native: { ...existing.native, codexArgv: codex, env: keptEnvironment },
         enrollmentArgv: shared.enrollmentArgv }, null, 2) + '\n', 0o600);
       changed.push(`updated bridge config ${configFile}`);
     }
     const commands = codexMcpInstallationCommands(configFile, options.entry);
 
-    // Codex's own background server is what the bridge reads the open conversations from.
-    const serverSocket = async (env: NodeJS.ProcessEnv): Promise<string | undefined> => {
-      try {
-        const report = JSON.parse((await execute(codex![0], [...codex!.slice(1), 'app-server', 'daemon', 'version'],
-          { env, encoding: 'utf8', timeout: 60000, windowsHide: true })).stdout) as { status?: unknown; socketPath?: unknown };
-        return report.status === 'running' && typeof report.socketPath === 'string' ? report.socketPath : undefined;
-      } catch { return undefined; }
-    };
     let socket = await serverSocket(environment);
     if (socket === undefined) {
-      await run(commands.nativePreparationArgv);
+      try { await run(commands.nativePreparationArgv); } catch (error) {
+        // Codex's own rule on Windows: every session shares this server, so it must not hold administrator rights.
+        if (!/non-elevated terminal/i.test(String((error as { stderr?: unknown }).stderr))) throw error;
+        throw new SetupStop('refused', 'Codex does not start its background server from an administrator terminal', [
+          'This terminal runs as administrator. Codex refuses to start its background server from one, because every Codex session shares that server and it must not hold administrator rights.',
+          'Run this command again from a terminal that was not started as administrator. A remote shell (SSH) into an administrator account always runs as administrator.',
+          'Or start the server from such a terminal with the first command under "next". Once it runs, this command no longer has to start it, and works from this terminal too.',
+          'Nothing was registered with Codex. What is listed under "changed" is kept and used by the next run.'],
+        [{ why: 'In a terminal that was not started as administrator: start Codex\'s background server', argv: commands.nativePreparationArgv },
+          { why: 'Then run setup again', argv: callerArgv }]);
+      }
       socket = await serverSocket(environment);
       if (socket === undefined) throw new Error('Codex reported that its background server did not start ("codex app-server daemon version" is not "running")');
       changed.push('started Codex\'s background server (codex app-server daemon start)');
     }
-    await checkCodexNative(configFile, options.entry);
+    // The same installation as every other call here, also when an update follows the record.
+    await checkCodexNative(configFile, options.entry, environment === process.env ? undefined : environment);
     // The bridge must read the same server this command just checked. If it
     // reached another one, it would enroll agents for that server's sessions.
     const reached = await serverSocket(bridgeEnvironment);
@@ -263,6 +399,21 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
         `This command uses the Codex server at ${socket}. Started by Codex, the bridge would use ${reached ?? 'no running server'}.`,
         'Nothing was registered with Codex, so no session can attach to the wrong server.',
         'This happens when Codex is selected in a way the bridge cannot follow. Start Codex with its default home, or set CODEX_HOME to the home it uses, then run this command again.']);
+    }
+
+    // Windows: the scheduled task that starts the owner, in place before any session can ask for it.
+    const taskName = process.platform === 'win32' ? windowsOwnerTaskName(configFile) : undefined;
+    if (taskName !== undefined && task !== 'current') {
+      const prepared = prepareWindowsOwnerTask(configFile, options.entry, true);
+      journalLine(journal, { frontend: 'codex', step: 'owner-task', task: taskName, file: prepared.taskFile, replaced: task !== 'absent' });
+      try { await registerWindowsOwnerTask(prepared); } catch (error) {
+        const failed = error as { stderr?: unknown; message?: unknown };
+        throw new Error(`Windows did not register the bridge's scheduled task ${taskName}: ${String(failed.stderr || failed.message).trim()}`, { cause: error });
+      }
+      if (await ownerTaskStanding(configFile, options.entry) !== 'current') {
+        throw new Error(`The scheduled task ${taskName} read back from Windows is not the one this command registers`);
+      }
+      changed.push(`${task === 'absent' ? 'registered' : 'moved'} the bridge's scheduled task ${taskName}`);
     }
 
     // The global MCP entry. `codex mcp add` replaces an entry and drops its tool approvals, so those are kept by hand.
@@ -306,26 +457,33 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
     }
     const hasLauncher = launcherStanding(launcher) === 'current';
 
+    // Which installation this is, for a later update run from another shell. The bridge config keeps the codex command.
+    recordAttachment(root, 'codex', { home: pinnedHome ?? null });
     const state = !changed.length ? 'already_installed' : moving ? 'moved_to_this_sdk' : 'installed';
-    journalLine(journal, { frontend: 'codex', step: 'done', state, entry: options.entry });
+    journalLine(journal, { frontend: 'codex', step: 'done', state, entry: options.entry, home: pinnedHome ?? null });
     const next: SetupStep[] = [];
-    const instructions: string[] = state === 'already_installed' ? ['Codex is already attached through this SDK; nothing was changed.'] : [
-      'Close every Codex session that is open now, then start or resume them. A session opened before this setup does not have the bridge\'s tools.'];
-    instructions.push(
+    const instructions: string[] = state === 'already_installed' ? ['Codex is already attached through this SDK; nothing was changed.']
+      : state === 'moved_to_this_sdk' ? ['Start or resume your Codex conversations. They use this bridge now and keep their agent names.']
+        : ['Close every Codex session that is open now, then start or resume them. A session opened before this setup does not have the bridge\'s tools.'];
+    // An update moved an attachment that was already in use: only what changes for its sessions is worth
+    // saying, and it has no flags to grant approvals or install a launcher.
+    if (!options.update) instructions.push(
       'In a Codex session, call the tool scode_agent_list. A list of agents means the session has joined. An answer of "not_submitted" names what is still missing, and the bridge keeps retrying by itself.',
       'Other agents then see the session in their agent list as "Codex · <machine> · <folder>".');
-    if (unapproved.length) {
+    if (unapproved.length && !options.update) {
       instructions.push(`Codex asks before it calls ${unapproved.join(', ')}. Until those are allowed, a message cannot wake an idle session: choose "always allow" the first time each is asked, or run the command under "next".`);
       next.push({ why: 'Allow the bridge\'s four tools now, so messages can wake an idle session', argv: [...callerArgv.filter(arg => arg !== '--approve-tools'), '--approve-tools'] });
     }
-    if (!hasLauncher) {
-      instructions.push('If you start Codex with "-c approvals_reviewer=user", Codex runs a private server the bridge cannot see. Start it without that option, or run this command again with --command-entry PATH to install a launcher that removes it.');
+    if (!hasLauncher && !options.update) {
+      instructions.push('If you start Codex with "-c approvals_reviewer=user", Codex runs a private server the bridge cannot see. Start it without that option'
+        + (process.platform === 'win32' ? '.' : ', or run this command again with --command-entry PATH to install a launcher that removes it.'));
     }
-    if (state !== 'already_installed') instructions.push('Running this same command again is safe and reports the current state.');
+    if (state !== 'already_installed' && !options.update) instructions.push('Running this same command again is safe and reports the current state.');
     return {
       ok: true, frontend: 'codex', state, changed,
       verified: [...shared.verified, `bridge config ${configFile} (port ${port})`,
         `Codex's background server is running, and the bridge will reach the same one (${socket})`,
+        ...(taskName !== undefined ? [`the bridge's scheduled task ${taskName}, read back from Windows`] : []),
         `the "${SERVER}" MCP entry, read back through codex mcp get`,
         ...(hasLauncher ? [`the codex launcher at ${launcher}`] : []),
         ...(approved.size ? [`Codex may call ${[...approved].sort().join(', ')} without asking`] : [])],

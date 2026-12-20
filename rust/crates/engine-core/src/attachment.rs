@@ -276,6 +276,12 @@ impl EngineDelegate for DeferredDelegate {
         ))))
     }
 
+    fn bind_managed_mcp(&self, turn: &Arc<runtime::managed_tools::Turn>) {
+        if let Ok(delegate) = self.get() {
+            delegate.bind_managed_mcp(turn);
+        }
+    }
+
     fn requires_host_context(&self) -> bool {
         self.get()
             .is_ok_and(|delegate| delegate.requires_host_context())
@@ -343,10 +349,25 @@ impl EngineDelegate for DeferredDelegate {
             delegate.set_trace_id(trace);
         }
     }
+    fn continue_direct_interaction(
+        &self,
+        receipt: engine_events::InteractionReceipt,
+        journal: Arc<runtime::session_interactions::InteractionJournal>,
+        prompter: &mut dyn PermissionPrompter,
+    ) -> Result<(), DirectToolError> {
+        self.get()
+            .map_err(DirectToolError::Refused)?
+            .continue_direct_interaction(receipt, journal, prompter)
+    }
     fn set_question_prompter(&self, prompter: Box<dyn QuestionPrompter>) {
         if let Ok(delegate) = self.get() {
             delegate.set_question_prompter(prompter);
         }
+    }
+    fn interaction_journal(
+        &self,
+    ) -> Result<Option<Arc<runtime::session_interactions::InteractionJournal>>, String> {
+        self.get()?.interaction_journal()
     }
     fn abort_signal(&self) -> HookAbortSignal {
         self.get()

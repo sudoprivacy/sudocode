@@ -91,6 +91,24 @@ threshold. It must not size a request using a display name, a config alias, or
 an older model recorded in a resumed transcript. Configured token limits match
 full deployment IDs before trying the provider-prefix basename fallback.
 
+## Model session affinity
+
+The Anthropic Messages and OpenAI-compatible Chat Completions and Responses
+clients send `X-Session-Id` by default, including on streaming requests.
+The configured endpoint, including a third-party provider, can use this ID
+to correlate requests in the same conversation. The gateway controls routing.
+`X-Request-ID` still identifies individual requests.
+
+Tool turns, retries and resuming the same session preserve the model session
+ID. Forks and subagents have their own IDs. On SudoRouter, a summary request
+uses its separate compaction ID and keeps the existing account affinity header.
+Requests without a valid session ID of at least eight characters omit the header.
+
+Use a direct model endpoint. Requests carrying the header follow redirects
+only within the original scheme, host and effective port. The header is
+omitted for token counting, model discovery, OAuth token requests, MCP,
+Nexus mounts and the dedicated Codex and Gemini clients.
+
 ## Empty streamed responses
 
 The engine retries a response once when it ends without text or tool content,

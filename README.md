@@ -129,7 +129,9 @@ curl -fsSL https://raw.githubusercontent.com/sudoprivacy/sudocode/main/install.s
 
 The installer selects the host architecture and verifies the archive's SHA-256
 against the release checksum manifest. To inspect it first, download
-[`install.sh`](install.sh); `sh install.sh --help` lists its options.
+[`install.sh`](install.sh); `sh install.sh --help` lists its options. Running it
+again updates scode, and from 0.2.47 on also moves Claude Code and Codex
+sessions that are [attached to the agent network](docs/a2a-join-a-machine.md#after-updating-scode).
 
 | Platform | Release architectures | Installation options |
 | --- | --- | --- |
@@ -296,12 +298,16 @@ documents transport and hosting.
 
 ## Build and contribute
 
-Use stable Rust and the build prerequisites in
-[CONTRIBUTING.md](CONTRIBUTING.md#prerequisites):
+Install [rustup and the native build tools](CONTRIBUTING.md#prerequisites).
+The repository pins the Rust version. See [First contribution](CONTRIBUTING.md#first-contribution)
+for a short offline CLI test and fork instructions.
 
 ```sh
 git clone https://github.com/sudoprivacy/sudocode.git
-cd sudocode/rust
+cd sudocode
+# Optional on a cold cache with Python 3.11+ to skip nexus-vfs history
+python3 -B .github/scripts/seed_vfs.py
+cd rust
 cargo build --locked --release -p rusty-sudocode-cli --bin scode
 ./target/release/scode --help
 ```
@@ -318,9 +324,9 @@ are needed for live model calls; compiling the CLI does not require them.
 | Find planned work and acceptance evidence | [Roadmap](sudo-code-roadmap.html) |
 
 User-facing changes use real PTY workflows; rendering changes also have browser
-interaction and scoped performance checks. The managed acceptance hook selects
-applicable local checks, CI covers complementary hosts, and `main` lands through
-the merge queue. See the [test policy](CONTRIBUTING.md#test-policy) for details.
+interaction and scoped performance checks. GitHub-hosted CI runs offline checks
+for contributors on any machine. Signed local acceptance is optional. Changes
+land through the merge queue. See the [test policy](CONTRIBUTING.md#test-policy).
 
 Issues and discussion are welcome in any language. Canonical project
 documentation is in English.

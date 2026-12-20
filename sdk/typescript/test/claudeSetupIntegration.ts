@@ -7,11 +7,22 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 
 const root = path.resolve(__dirname, '../..');
-const { splitShellWords } = require(path.join(root, 'dist/index.cjs')) as typeof import('../src/index');
+const { splitShellWords, windowsCommandArgv } = require(path.join(root, 'dist/index.cjs')) as typeof import('../src/index');
 const server = path.join(root, 'dist/server.cjs');
 const claudeArgv = [process.execPath, path.join(root, 'test/fixtures/claude-setup-cli.mjs')];
 const enrollArgv = [process.execPath, path.join(root, 'test/fixtures/nexus-enroll-initialize.mjs')];
 const posix = process.platform !== 'win32';
+/** What a request for the claude command ends with. */
+const namedClaude = ['--claude-command', posix ? '/ABSOLUTE/PATH/claude' : 'C:\\ABSOLUTE\\PATH\\claude.exe'];
+/** The files npm 10 writes on Windows for a command: one whose target is a script, and one whose target is a program. */
+const npmShimHead = '@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n';
+const npmScriptShim = (target: string): string => npmShimHead + '\r\nIF EXIST "%dp0%\\node.exe" (\r\n  SET "_prog=%dp0%\\node.exe"\r\n) ELSE (\r\n'
+  + '  SET "_prog=node"\r\n  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\n'
+  + `endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\${target}" %*\r\n`;
+const npmProgramShim = (target: string): string => npmShimHead + `"%dp0%\\${target}"   %*\r\n`;
+const npmProgramShimPs1 = (target: string): string => '#!/usr/bin/env pwsh\n$basedir=Split-Path $MyInvocation.MyCommand.Definition -Parent\n\n$exe=""\n'
+  + 'if ($PSVersionTable.PSVersion -lt "6.0" -or $IsWindows) {\n  $exe=".exe"\n}\n# Support pipeline input\nif ($MyInvocation.ExpectingInput) {\n'
+  + `  $input | & "$basedir/${target}"   $args\n} else {\n  & "$basedir/${target}"   $args\n}\nexit $LASTEXITCODE\n`;
 const digest = (file: string) => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 
 interface Result {
@@ -55,6 +66,26 @@ async function setup(target: Home, extra: string[] = [], options: { entry?: stri
   assert.equal(code, result.ok ? 0 : 1, 'the exit code follows ok');
   for (const key of ['changed', 'verified', 'notVerified', 'instructions', 'next'] as const) assert(Array.isArray(result[key]), `${key} is always a list`);
   return { code, result };
+}
+
+interface Update { ok: boolean; state: string; frontends: Result[]; instructions: string[]; next: Array<{ why: string; argv: string[] }>; error?: string }
+
+/** What `scode a2a update` runs: move what setup attached, attach nothing new. */
+async function update(target: Home, options: { entry?: string; env?: Record<string, string>; unset?: string[]; seams?: boolean; scode?: string } = {}): Promise<Update> {
+  const argv = [options.entry ?? server, '--update-attachments', '--config-root', target.configRoot,
+    ...(options.seams === false ? [] : ['--claude-argv', JSON.stringify(claudeArgv)]), ...(options.scode ? ['--scode', options.scode] : [])];
+  const env: Record<string, string> = { ...target.env, ...options.env };
+  for (const name of options.unset ?? []) delete env[name];
+  const child = spawn(process.execPath, argv, { env, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  let stdout = '', stderr = '';
+  child.stdout.on('data', bytes => stdout += String(bytes));
+  child.stderr.on('data', bytes => stderr += String(bytes));
+  const [code] = await once(child, 'close');
+  let result: Update;
+  try { result = JSON.parse(stdout) as Update; } catch { throw new Error(`update did not print one JSON object (exit ${code}): ${stdout}\n${stderr}`); }
+  assert.equal(code, result.ok ? 0 : 1, 'the exit code follows ok');
+  assert.equal(result.ok, result.frontends.every(frontend => frontend.ok), 'ok means every attachment is in order');
+  return result;
 }
 
 const calls = (target: Home): string[][] => fs.existsSync(target.log)
@@ -158,6 +189,129 @@ async function main(): Promise<void> {
     assert.deepEqual(calls(fresh).slice(1).map(call => call.slice(0, 2)), [['mcp', 'remove'], ['mcp', 'add-json']]);
     assert.equal((await setup(fresh, [], { entry: newerServer })).result.state, 'already_installed');
 
+    // An update moves what setup attached, and nothing else. On a machine where
+    // nothing was set up it creates nothing.
+    const clean = home(base, 'never-set-up');
+    const nothing = await update(clean);
+    assert.equal(nothing.state, 'up_to_date');
+    assert.deepEqual(nothing.frontends, []);
+    assert.match(nothing.instructions.join(' '), /Nothing is attached/);
+    assert(!fs.existsSync(clean.configRoot) && !fs.existsSync(clean.global) && !fs.existsSync(clean.settings) && !calls(clean).length);
+
+    // After an scode update: the attachment an older package made is moved, and its identities stay.
+    const updating = home(base, 'updating');
+    assert.equal((await setup(updating, ['--issuer', 'https://founder.example:2126'])).result.state, 'installed');
+    const identity = path.join(updating.configRoot, 'claude', 'sessions', 'bindings', 'session.json');
+    fs.mkdirSync(path.dirname(identity), { recursive: true });
+    fs.writeFileSync(identity, '{"actor":"claude-kept"}');
+    // Setup recorded which Claude folder it attached and through which command, so the update
+    // finds both from a shell that selects neither.
+    const record = path.join(updating.configRoot, 'claude', 'attachment.json');
+    assert.deepEqual(JSON.parse(fs.readFileSync(record, 'utf8')), { version: 1, home: updating.claude, command: claudeArgv });
+    const updated = await update(updating, { entry: newerServer, unset: ['CLAUDE_CONFIG_DIR'] });
+    assert.equal(updated.state, 'moved', JSON.stringify(updated));
+    assert(!fs.existsSync(path.join(updating.home, '.claude.json')) && !fs.existsSync(path.join(updating.home, '.claude')),
+      'the default Claude folder of the caller\'s shell is not touched');
+    assert.equal(updated.frontends.length, 1);
+    assert.equal(updated.frontends[0].state, 'moved_to_this_sdk');
+    assert.deepEqual(updated.instructions, ['Claude Code: Restart the Claude Code sessions that are open: until then they keep the bridge they started with. '
+      + 'New sessions use this one, and every session keeps its agent name.'], 'one line, naming the program: this attachment was already in use');
+    assertInstalled(updating, newerServer);
+    assert.equal(fs.readFileSync(identity, 'utf8'), '{"actor":"claude-kept"}');
+    assert.deepEqual(calls(updating).slice(1).map(call => call.slice(0, 2)), [['mcp', 'remove'], ['mcp', 'add-json']]);
+    const settled = await update(updating, { entry: newerServer });
+    assert.equal(settled.state, 'up_to_date');
+    assert.equal(settled.frontends[0].state, 'already_installed');
+    assert.equal(calls(updating).length, 3, 'an update with nothing to move calls nothing');
+
+    // An attachment made before that record existed is found through the caller's shell, and recorded then.
+    fs.rmSync(record);
+    const newest = path.join(base, 'newest sdk', 'dist');
+    fs.mkdirSync(newest, { recursive: true });
+    for (const name of ['server.cjs', 'index.cjs']) fs.copyFileSync(path.join(root, 'dist', name), path.join(newest, name));
+    const newestServer = path.join(newest, 'server.cjs');
+    const backfilled = await update(updating, { entry: newestServer });
+    assert.equal(backfilled.state, 'moved', JSON.stringify(backfilled));
+    assertInstalled(updating, newestServer);
+    assert.deepEqual(JSON.parse(fs.readFileSync(record, 'utf8')), { version: 1, home: updating.claude, command: claudeArgv });
+
+    // An update from a shell without claude on PATH uses the command the attachment was made through.
+    const offPath = { seams: false, env: { PATH: updating.home, Path: updating.home } };
+    const remembered = await update(updating, { ...offPath, entry: server });
+    assert.equal(remembered.state, 'moved', JSON.stringify(remembered));
+    assertInstalled(updating, server);
+    // Setup itself still asks for it: only an update works from what was recorded.
+    assert.equal((await setup(updating, [], offPath)).result.state, 'needs_input');
+    // An attachment made before the command was recorded asks for it, by the update command's own flag.
+    fs.writeFileSync(record, JSON.stringify({ version: 1, home: updating.claude }));
+    const unreachable = await update(updating, { ...offPath, entry: newestServer });
+    assert.equal(unreachable.state, 'needs_action');
+    assert.equal(unreachable.frontends[0].state, 'needs_input');
+    assert.deepEqual(unreachable.next[0].argv.slice(-2), namedClaude);
+    assert.deepEqual(unreachable.next[0].argv.slice(0, 3), [process.execPath, newestServer, '--update-attachments']);
+    assertInstalled(updating, server);
+
+    // The bridge has to match the scode the attached agents run. Another scode on
+    // the machine leaves the attachment alone and names the one to update.
+    const twoScodes = home(base, 'update-other-scode');
+    assert.equal((await setup(twoScodes, ['--issuer', 'https://founder.example:2126'])).result.state, 'installed');
+    const attachedBefore = [twoScodes.global, twoScodes.settings, path.join(twoScodes.configRoot, 'claude', 'autojoin.json')].map(digest);
+    const foreignScode = await update(twoScodes, { entry: newerServer, scode: claudeArgv[1] });
+    assert.equal(foreignScode.ok, true);
+    assert.equal(foreignScode.state, 'other_scode', JSON.stringify(foreignScode));
+    assert.deepEqual(foreignScode.frontends, []);
+    assert.deepEqual(foreignScode.next, [{ why: 'Update the scode the attached agents run', argv: [process.execPath, 'update'] }]);
+    assert.deepEqual([twoScodes.global, twoScodes.settings, path.join(twoScodes.configRoot, 'claude', 'autojoin.json')].map(digest), attachedBefore);
+    assert.equal(calls(twoScodes).length, 1);
+    // The same scode under another name is the same scode.
+    const alias = path.join(twoScodes.home, posix ? 'scode-alias' : 'scode-alias.exe');
+    if (posix) fs.symlinkSync(process.execPath, alias);
+    const sameScode = await update(twoScodes, { entry: newerServer, scode: posix ? alias : process.execPath });
+    assert.equal(sameScode.state, 'moved', JSON.stringify(sameScode));
+    assertInstalled(twoScodes, newerServer);
+
+    // A scode that is gone is named, with the way to choose another.
+    const agentRecordFile = path.join(twoScodes.configRoot, 'operator', 'operator.json');
+    const agentRecord = JSON.parse(fs.readFileSync(agentRecordFile, 'utf8')) as { scode: { scodeArgv: string[] } };
+    agentRecord.scode.scodeArgv[0] = path.join(twoScodes.home, 'removed-scode');
+    fs.writeFileSync(agentRecordFile, JSON.stringify(agentRecord));
+    const missingScode = await update(twoScodes, { entry: server, scode: process.execPath });
+    assert.equal(missingScode.state, 'other_scode');
+    assert.deepEqual(missingScode.next, []);
+    assert.match(missingScode.instructions.join(' '), /That file does not exist\. To choose another scode, move .*operator\.json aside and run the setup command again/);
+    assertInstalled(twoScodes, newerServer);
+
+    // An attachment the user removed is not put back, and one replaced by hand is left alone.
+    for (const kind of ['removed', 'replaced'] as const) {
+      const gone = home(base, 'update-' + kind);
+      assert.equal((await setup(gone, ['--issuer', 'https://founder.example:2126'])).result.state, 'installed');
+      fs.writeFileSync(gone.global, JSON.stringify(kind === 'removed' ? { mcpServers: {} } : { mcpServers: { nexus_scode: { type: 'stdio',
+        command: '/usr/bin/node', args: ['/old/server.cjs', '--claude', '--config', '/hand/made/autojoin.json'], env: {} } } }));
+      fs.writeFileSync(gone.settings, JSON.stringify({ theme: 'dark' }));
+      const kept = [gone.global, gone.settings, path.join(gone.configRoot, 'claude', 'autojoin.json')].map(digest);
+      const left = await update(gone, { entry: newerServer });
+      assert.equal(left.ok, true);
+      assert.equal(left.state, 'up_to_date', JSON.stringify(left));
+      assert.equal(left.frontends[0].state, 'not_attached');
+      assert.match(left.instructions.join(' '), kind === 'removed' ? /nothing to move/ : /was not made by this command, so it was left as it is/);
+      assert.deepEqual([gone.global, gone.settings, path.join(gone.configRoot, 'claude', 'autojoin.json')].map(digest), kept);
+      assert.equal(calls(gone).length, 1, 'only the original registration ever called claude');
+    }
+
+    // An update recreates nothing: a missing grant is reported with the command that restores it.
+    const damaged = home(base, 'update-no-grant');
+    assert.equal((await setup(damaged, ['--issuer', 'https://founder.example:2126'])).result.state, 'installed');
+    const grantFile = path.join(damaged.configRoot, 'operator', 'node-grant.json');
+    fs.rmSync(grantFile);
+    const untouched = [damaged.global, damaged.settings].map(digest);
+    const stopped = await update(damaged, { entry: newerServer });
+    assert.equal(stopped.state, 'needs_action');
+    assert.equal(stopped.frontends[0].state, 'needs_input');
+    assert.match(stopped.frontends[0].error!, /enrollment grant or operator record of this attachment is missing/);
+    assert.match(stopped.instructions.join(' '), /Run the setup command for Claude Code again/);
+    assert(!fs.existsSync(grantFile), 'no grant was requested');
+    assert.deepEqual([damaged.global, damaged.settings].map(digest), untouched);
+
     // The user's own settings and hooks are kept, with their indentation and mode.
     const lived = home(base, 'lived-in');
     const own = { theme: 'dark', env: { A: '1' }, hooks: {
@@ -229,7 +383,60 @@ async function main(): Promise<void> {
     const noClaude = home(base, 'no-claude');
     const missing = await setup(noClaude, ['--issuer', 'https://founder.example:2126'], { seams: false, env: { PATH: noClaude.home, Path: noClaude.home } });
     assert.equal(missing.result.state, 'needs_input');
-    assert.deepEqual(missing.result.next[0].argv.slice(-2), ['--claude-command', '/ABSOLUTE/PATH/claude']);
+    assert.deepEqual(missing.result.next[0].argv.slice(-2), namedClaude);
+
+    if (!posix) {
+      const seams = ['--issuer', 'https://founder.example:2126', '--nexus-enroll-argv', JSON.stringify(enrollArgv), '--scode', process.execPath];
+      // Claude Code as npm installs it: found through its shim on PATH, and started through the script the shim names.
+      const viaShim = home(base, 'npm-shim');
+      const npm = path.join(viaShim.home, 'npm');
+      const packaged = path.join(npm, 'node_modules', '@anthropic-ai', 'claude-code');
+      fs.mkdirSync(packaged, { recursive: true });
+      fs.writeFileSync(path.join(packaged, 'package.json'), '{"type":"module"}');
+      fs.copyFileSync(claudeArgv[1], path.join(packaged, 'cli.js'));
+      fs.writeFileSync(path.join(npm, 'claude.cmd'), npmScriptShim('node_modules\\@anthropic-ai\\claude-code\\cli.js'));
+      const followed = await setup(viaShim, seams, { seams: false, env: { PATH: npm, Path: npm } });
+      assert.equal(followed.result.state, 'installed', JSON.stringify(followed.result));
+      assertInstalled(viaShim, server);
+      assert.deepEqual(calls(viaShim).map(call => call.slice(0, 2).join(' ')), ['mcp add-json']);
+      assert.deepEqual(JSON.parse(fs.readFileSync(path.join(viaShim.configRoot, 'claude', 'attachment.json'), 'utf8')),
+        { version: 1, home: viaShim.claude, command: [process.execPath, path.join(packaged, 'cli.js')] });
+      // A script that is not such a shim is named, and no claude later on PATH is used in its place.
+      const viaWrapper = home(base, 'wrapper');
+      const wrapped = path.join(viaWrapper.home, 'bin');
+      fs.mkdirSync(wrapped);
+      fs.writeFileSync(path.join(wrapped, 'claude.cmd'), '@echo off\r\ncall "%~dp0..\\tools\\claude.cmd" %*\r\n');
+      const both = [wrapped, npm].join(';');
+      const unfollowed = await setup(viaWrapper, seams, { seams: false, env: { PATH: both, Path: both } });
+      assert.equal(unfollowed.result.state, 'needs_input', JSON.stringify(unfollowed.result));
+      assert.equal(unfollowed.result.error, `The claude command at ${path.join(wrapped, 'claude.cmd')} is a script this command cannot follow`);
+      assert.deepEqual(unfollowed.result.next[0].argv.slice(-2), namedClaude);
+      assert(!fs.existsSync(viaWrapper.configRoot) && !fs.existsSync(viaWrapper.log), 'nothing was written and nothing was started');
+      // Naming the shim, or the script itself, is the way out.
+      for (const named of [path.join(npm, 'claude.cmd'), path.join(packaged, 'cli.js')]) {
+        const target = home(base, 'named-' + path.extname(named).slice(1));
+        const attached = await setup(target, [...seams, '--claude-command', named], { seams: false, env: { PATH: wrapped, Path: wrapped } });
+        assert.equal(attached.result.state, 'installed', JSON.stringify(attached.result));
+        assertInstalled(target, server);
+      }
+    }
+
+    // A shim npm wrote for a program, as opposed to a script, starts that program: the same rule on every system.
+    const programs = path.join(base, 'npm programs');
+    const program = path.join(programs, 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe');
+    fs.mkdirSync(path.dirname(program), { recursive: true });
+    fs.writeFileSync(program, 'MZ');
+    fs.writeFileSync(path.join(programs, 'claude.cmd'), npmProgramShim('node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe'));
+    fs.writeFileSync(path.join(programs, 'claude.ps1'), npmProgramShimPs1('node_modules/@anthropic-ai/claude-code/bin/claude.exe'));
+    assert.deepEqual(windowsCommandArgv(path.join(programs, 'claude.cmd')), [program]);
+    assert.deepEqual(windowsCommandArgv(path.join(programs, 'claude.ps1')), [program]);
+    // One that passes arguments of its own is not such a shim: following it would drop them.
+    fs.writeFileSync(path.join(programs, 'own.cmd'), npmShimHead + '"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe" --profile work %*\r\n');
+    fs.writeFileSync(path.join(programs, 'own.ps1'), '& "$basedir/node_modules/@anthropic-ai/claude-code/bin/claude.exe" --profile work $args\n');
+    for (const own of ['own.cmd', 'own.ps1']) assert.equal(windowsCommandArgv(path.join(programs, own)), undefined, own + ': a script with arguments of its own is not followed');
+    // And a shim whose program is gone is not used.
+    fs.rmSync(program);
+    assert.equal(windowsCommandArgv(path.join(programs, 'claude.cmd')), undefined);
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }

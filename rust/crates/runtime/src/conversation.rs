@@ -8,6 +8,7 @@ use futures::stream::Stream;
 use serde_json::{Map, Value};
 use telemetry::SessionTracer;
 
+mod interaction_continuation;
 mod response;
 mod tool_context;
 mod tool_execution;
@@ -543,18 +544,62 @@ pub trait ApiClient: Send {
 /// `engine_events::EngineEvent`s forwards all seven `AssistantEvent` variants,
 /// so every hook below must be forwarded from the loop.
 pub trait RuntimeObserver {
+    /// Engine-owned durable interaction authority, shared with the scheduler.
+    /// Renderers never supply executable operations through message text.
+    fn interaction_journal(
+        &self,
+    ) -> Result<Option<Arc<crate::session_interactions::InteractionJournal>>, RuntimeError> {
+        Ok(None)
+    }
+
     /// How the turn's initial prompt was drawn, saved with it for replay.
     fn prompt_echoes(&self) -> Vec<crate::turn_input::InputEcho> {
         Vec::new()
     }
+    /// Only the engine's durable decision can request a context transition.
+    /// Ordinary message text and tool-looking JSON have no effect here.
+    fn input_context_action(
+        &self,
+        _inputs: &[crate::turn_input::InputEcho],
+    ) -> Result<Option<crate::image_input::ToolContextAction>, RuntimeError> {
+        Ok(None)
+    }
+    /// Validate engine-owned reply receipts immediately before transcript
+    /// admission, for initial input and later steering alike.
+    fn validate_input_echoes(
+        &self,
+        inputs: &[crate::turn_input::InputEcho],
+    ) -> Result<(), RuntimeError> {
+        if inputs
+            .iter()
+            .any(|input| matches!(input.source, crate::turn_input::InputSource::Interaction(_)))
+        {
+            return Err(RuntimeError::new(
+                "interaction inputs require an engine-owned delivery controller",
+            ));
+        }
+        Ok(())
+    }
     /// The initial user blocks, including attachments, reached durable history.
     fn on_prompt_committed(&mut self) {}
     fn on_input_committed(&mut self, _input: &crate::turn_input::InputView) {}
+    /// The existing journal retains a decision that cannot execute in this
+    /// context yet. Its input lease must not block unrelated user messages.
+    fn on_interaction_delivery_returned(
+        &mut self,
+        _receipt: crate::turn_input::InteractionReceipt,
+    ) {
+    }
     /// Non-fatal runtime maintenance notices, forwarded through the engine seam.
     fn on_notice(&mut self, _text: &str) {}
 
     /// Context maintenance lifecycle, including failures before a model request.
     fn on_compaction(&mut self, _event: &CompactionProgress) {}
+
+    /// An owned sink for live updates inside the async summary request.
+    fn compaction_sink(&self) -> Option<crate::compaction_scope::CompactionSink> {
+        None
+    }
 
     /// A provider block opened, before its content is available.
     fn on_response_block_start(&mut self, _thinking: bool) {}
@@ -918,6 +963,12 @@ impl ToolDispatchContext {
     reason = "Tool futures are polled on the owning thread and deliberately do not require Send."
 )]
 pub trait ToolExecutor: Send {
+    /// The turn-scoped dispatcher owns authorization and rejection of attempts
+    /// to access a managed server, including via a generic MCP wrapper.
+    fn managed_mcp(&self, _name: &str, _input: &str) -> Option<Arc<crate::managed_tools::Turn>> {
+        None
+    }
+
     /// Tool selection only; this does not grant dispatch-time permission.
     fn is_tool_enabled(&self, _tool_name: &str) -> bool {
         true
@@ -1022,7 +1073,9 @@ enum RuntimeErrorKind {
     InvalidCompactionSummary,
     /// The provider stream failed after delivering events. The partial reply
     /// and every tool result are saved, so the turn can continue from them.
-    StreamInterrupted,
+    StreamInterrupted {
+        retry_after: Option<std::time::Duration>,
+    },
     /// The request was rejected — locally by the API client's preflight or
     /// by the provider — because it does not fit the model's context window.
     ContextWindowBlocked,
@@ -1103,17 +1156,24 @@ impl RuntimeError {
 
     /// A provider stream that failed after delivering events.
     #[must_use]
-    pub fn stream_interrupted(message: impl Into<String>) -> Self {
+    pub fn stream_interrupted(
+        message: impl Into<String>,
+        retry_after: Option<std::time::Duration>,
+    ) -> Self {
         Self {
             message: message.into(),
-            kind: RuntimeErrorKind::StreamInterrupted,
+            kind: RuntimeErrorKind::StreamInterrupted { retry_after },
             retryable: false,
         }
     }
 
     #[must_use]
-    pub fn is_stream_interrupted(&self) -> bool {
-        self.kind == RuntimeErrorKind::StreamInterrupted
+    fn stream_continuation_delay(&self) -> Option<std::time::Duration> {
+        let RuntimeErrorKind::StreamInterrupted { retry_after } = self.kind else {
+            return None;
+        };
+        let normal_delay = std::time::Duration::from_secs(1);
+        Some(normal_delay.max(retry_after.unwrap_or_default()))
     }
 
     /// Set the transport-retryable classification. Chainable so the api→runtime
@@ -1261,6 +1321,7 @@ impl CompactionTrigger {
 #[serde(rename_all = "snake_case")]
 pub enum CompactionStatus {
     Started,
+    InProgress,
     Completed,
     Failed,
     Cancelled,
@@ -1271,6 +1332,8 @@ pub struct CompactionProgress {
     pub id: String,
     pub trigger: &'static str,
     pub status: CompactionStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<crate::compaction_scope::CompactionDetail>,
     pub before_tokens: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub after_tokens: Option<usize>,
@@ -1292,6 +1355,7 @@ impl CompactionProgress {
             ),
             trigger,
             status: CompactionStatus::Started,
+            detail: None,
             before_tokens,
             after_tokens: None,
             report: None,
@@ -2190,7 +2254,14 @@ where
         let catalog = self.api_client.model_catalog();
         let (blocks, pending_notifications) = Self::prepend_pending_task_notifications(blocks)?;
         let turn_id = format!("turn-{}", uuid::Uuid::new_v4());
-        let turn = self.run_turn_with_blocks_inner(blocks, prompter, observer, turn_id.clone());
+        let mut input_reconciled = false;
+        let turn = self.run_turn_with_blocks_inner(
+            blocks,
+            prompter,
+            observer,
+            turn_id.clone(),
+            &mut input_reconciled,
+        );
         let summary = if let Some(catalog) = catalog {
             catalog.refresh_in_background();
             catalog.scope(turn).await
@@ -2214,7 +2285,7 @@ where
         // on success, which is the behaviour the CLI's call site had: a failed
         // turn leaves the session as the close-time save finds it, rather than
         // committing a half-turn as though it completed.
-        if summary.is_ok() {
+        if summary.is_ok() && !input_reconciled {
             self.ensure_session_persistence_allowed().map_err(|error| {
                 RuntimeError::new(format!(
                     "refusing to persist a stale session; durable history preserved: {error}"
@@ -2272,9 +2343,23 @@ where
     /// Reuse the engine's Started event ID for the report and usage receipts.
     pub async fn compact_with_method_for_run(
         &mut self,
-        mut config: CompactionConfig,
+        config: CompactionConfig,
         custom_instructions: Option<&str>,
         run_id: String,
+    ) -> Result<(CompactionResult, CompactionMethod), CompactionError> {
+        self.compact_with_method_for_scope(
+            config,
+            custom_instructions,
+            crate::compaction_scope::CompactionRequestScope::new(run_id),
+        )
+        .await
+    }
+
+    pub async fn compact_with_method_for_scope(
+        &mut self,
+        mut config: CompactionConfig,
+        custom_instructions: Option<&str>,
+        scope: crate::compaction_scope::CompactionRequestScope,
     ) -> Result<(CompactionResult, CompactionMethod), CompactionError> {
         config.max_estimated_tokens = 0;
         let source = self.session.clone();
@@ -2287,7 +2372,7 @@ where
                     allow_pruning: false,
                     allow_repeat_skip: true,
                 },
-                run_id,
+                scope,
             )
             .await?;
         Ok((result, CompactionMethod::LlmSummary))
@@ -2434,7 +2519,7 @@ where
         config: CompactionConfig,
         custom: Option<&str>,
         options: CompactionRunOptions,
-        run_id: String,
+        scope: crate::compaction_scope::CompactionRequestScope,
     ) -> Result<CompactionResult, CompactionError> {
         self.last_compaction_report = None;
         self.compaction_source_revision = None;
@@ -2473,7 +2558,8 @@ where
             let before = estimate_session_tokens(&source);
             let (budget, safe) = self.safe_history_budget(&source);
             self.set_compaction_report(CompactionReport {
-                run_id,
+                run_id: scope.run_id(),
+                elapsed_ms: None,
                 before_history: before,
                 after_history: if source_changed {
                     estimate_session_tokens(&self.session)
@@ -2512,7 +2598,7 @@ where
         let catalog = self.api_client.model_catalog();
         // Bound compaction state here so every caller keeps a small future.
         let operation =
-            Box::pin(self.run_compaction_inner(&source, config, custom, options, run_id));
+            Box::pin(self.run_compaction_inner(&source, config, custom, options, &scope));
         if let Some(catalog) = catalog {
             catalog.scope(operation).await
         } else {
@@ -2528,15 +2614,15 @@ where
         config: CompactionConfig,
         custom: Option<&str>,
         options: CompactionRunOptions,
-        run_id: String,
+        scope: &crate::compaction_scope::CompactionRequestScope,
     ) -> Result<CompactionResult, CompactionError> {
-        use crate::compaction_scope::CompactionRequestScope;
         let before = estimate_session_tokens(source);
         let (budget, safe) = self.safe_history_budget(source);
         let target = (before / 2).min(safe);
         let ideal = (before * 30 / 100).min(target);
         let mut report = CompactionReport {
-            run_id: run_id.clone(),
+            run_id: scope.run_id(),
+            elapsed_ms: None,
             before_history: before,
             after_history: before,
             target_history: Some(target),
@@ -2551,10 +2637,9 @@ where
             completed_responses: 0,
             estimate_source: "local_history_estimate_v1".into(),
         };
-        let scope = CompactionRequestScope::new(run_id);
         let abort = self.hook_abort_signal.clone();
         let operation =
-            self.run_compaction_attempts(source, config, custom, options, &scope, &mut report);
+            self.run_compaction_attempts(source, config, custom, options, scope, &mut report);
         let mut result = scope
             .scope(async {
                 tokio::select! {
@@ -2564,6 +2649,7 @@ where
                 }
             })
             .await;
+        report.elapsed_ms = Some(scope.elapsed_ms());
         let snapshot = scope.snapshot();
         report.attempts = snapshot.attempts as usize;
         report.completed_responses = snapshot.completed_responses as usize;
@@ -3089,9 +3175,13 @@ where
         if let Some(observer) = observer.as_deref_mut() {
             observer.on_compaction(&progress);
         }
-        let result = self
-            .compact_in_place_inner(config, trigger, progress.id.clone())
-            .await;
+        let scope = crate::compaction_scope::CompactionRequestScope::observed(
+            &progress,
+            observer
+                .as_deref()
+                .and_then(RuntimeObserver::compaction_sink),
+        );
+        let result = self.compact_in_place_inner(config, trigger, scope).await;
         // A durable commit wins over a cancellation arriving afterwards.
         progress.status = match self
             .last_compaction_report
@@ -3118,7 +3208,7 @@ where
         &mut self,
         config: CompactionConfig,
         trigger: CompactionTrigger,
-        run_id: String,
+        scope: crate::compaction_scope::CompactionRequestScope,
     ) -> Result<Option<AutoCompactionEvent>, CompactionError> {
         let source = self.session.clone();
         let before = estimate_session_tokens(&source);
@@ -3131,7 +3221,7 @@ where
                     allow_pruning: true,
                     allow_repeat_skip: trigger != CompactionTrigger::ProviderRejection,
                 },
-                run_id,
+                scope.clone(),
             )
             .await?;
         if result.compacted_session.messages == self.session.messages {
@@ -3162,6 +3252,7 @@ where
             return Err(CompactionError::ApiError("cancelled".into()));
         }
         if let Some(path) = self.session.persistence_path() {
+            scope.saving();
             if let Err(error) = result.compacted_session.save_compacted_to_path_checked(
                 &self.session,
                 path,

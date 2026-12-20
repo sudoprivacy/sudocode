@@ -395,6 +395,11 @@ const TEAMMATE_MODE_OPTIONS: &[&str] = &["tmux", "in-process", "auto"];
 /// here but missing there would validate and then fail to load.
 const EXPERIMENTAL_CHILDREN: &[FieldSchema] = &[
     FieldSchema::leaf(
+        "nonblockingInteractions",
+        FieldType::Bool,
+        "Session-owned pending interactions (experimental)",
+    ),
+    FieldSchema::leaf(
         "promptViewport",
         FieldType::Bool,
         "Graduated: shaded prompts are always on; this key is ignored",
@@ -433,6 +438,11 @@ pub const SUDOCODE_SCHEMA: &[FieldSchema] = &[
         "Authentication mode configurations",
     ),
     FieldSchema::leaf("models", FieldType::Object, "Model alias definitions"),
+    FieldSchema::leaf(
+        "streaming",
+        FieldType::Bool,
+        "Show response output as it arrives. Defaults to true",
+    ),
     FieldSchema::leaf(
         "cache_ttl_1h",
         FieldType::Bool,
@@ -684,7 +694,13 @@ mod tests {
 
     #[test]
     fn sudocode_schema_covers_known_keys() {
-        let expected = ["auth_modes", "models", "web_search", "cache_ttl_1h"];
+        let expected = [
+            "auth_modes",
+            "models",
+            "web_search",
+            "cache_ttl_1h",
+            "streaming",
+        ];
         let keys: Vec<&str> = SUDOCODE_SCHEMA.iter().map(|f| f.key).collect();
         for key in &expected {
             assert!(keys.contains(key), "SUDOCODE_SCHEMA missing key: {key}");

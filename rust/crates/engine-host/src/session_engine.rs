@@ -9,6 +9,7 @@
 //! report DATA a model switch returns (each renderer formats it its own way).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use engine_core::AuthMode;
@@ -226,6 +227,8 @@ impl SessionSource {
 }
 
 pub struct SessionEngine {
+    interaction_journal:
+        std::sync::Mutex<Option<std::sync::Arc<runtime::session_interactions::InteractionJournal>>>,
     agent_directory: std::sync::RwLock<runtime::attention::AgentDirectoryReader>,
     /// Observation metadata stays readable while a turn owns the model mutex.
     /// The session handle remains its writer, through `rebuild_locked` below.
@@ -308,6 +311,7 @@ impl SessionEngine {
     ) -> Result<Self, String> {
         let runtime_identity = SessionSource::new(&session);
         Ok(Self {
+            interaction_journal: std::sync::Mutex::default(),
             agent_directory: std::sync::RwLock::new(session.runtime.agent_directory.clone()),
             runtime_observation: session.host.runtime_observation.clone(),
             runtime_identity: std::sync::Arc::new(std::sync::RwLock::new(runtime_identity)),
@@ -804,8 +808,11 @@ impl SessionEngine {
         let before_tokens = estimate_session_tokens(session.runtime.session());
         let mut progress = runtime::CompactionProgress::started("manual", before_tokens);
         observer.on_compaction(&progress);
-        let result =
-            self.compact_cancellable_inner(&mut session, before_tokens, progress.id.clone());
+        let scope = runtime::compaction_scope::CompactionRequestScope::observed(
+            &progress,
+            observer.compaction_sink(),
+        );
+        let result = self.compact_cancellable_inner(&mut session, before_tokens, &scope);
         progress.report = session.runtime.last_compaction_report().cloned();
         progress.after_tokens = Some(estimate_session_tokens(session.runtime.session()));
         progress.status = match &result {
@@ -826,7 +833,7 @@ impl SessionEngine {
         &self,
         session: &mut AcpCliSession,
         before_tokens: usize,
-        run_id: String,
+        scope: &runtime::compaction_scope::CompactionRequestScope,
     ) -> Result<CompactionOutcome, String> {
         let _scope = runtime::WorkspaceRootScope::enter(&session.cwd);
         let abort_signal = session.abort_signal.clone();
@@ -836,11 +843,13 @@ impl SessionEngine {
         };
         // The runtime owns cancellation and finalizes known usage receipts
         // before returning. Dropping its future here would lose that billing.
-        let attempt = self.rt().block_on(
-            session
-                .runtime
-                .compact_with_method_for_run(config, None, run_id),
-        );
+        let attempt = self
+            .rt()
+            .block_on(
+                session
+                    .runtime
+                    .compact_with_method_for_scope(config, None, scope.clone()),
+            );
         if abort_signal.is_aborted() {
             return Self::finalize_cancelled_compaction(session, before_tokens);
         }
@@ -858,6 +867,7 @@ impl SessionEngine {
             .as_ref()
             .is_some_and(|report| report.outcome == runtime::CompactionOutcome::TargetMet);
         if changed {
+            scope.saving();
             Self::commit_compaction(session, &result)?;
         } else {
             if let Some(report) = result.report.clone() {
@@ -1220,6 +1230,27 @@ impl engine_core::EngineDelegate for SessionEngine {
         );
     }
 
+    fn interaction_journal(
+        &self,
+    ) -> Result<Option<std::sync::Arc<runtime::session_interactions::InteractionJournal>>, String>
+    {
+        let session = self.lock_session();
+        let mut current = self
+            .interaction_journal
+            .lock()
+            .map_err(|_| "interaction journal binding poisoned")?;
+        if let Some(journal) = current.as_ref() {
+            if journal.belongs_to(session.runtime.session(), &session.cwd)? {
+                return Ok(Some(journal.clone()));
+            }
+        }
+        let journal = runtime::session_interactions::InteractionJournal::open(
+            session.runtime.session(),
+            &session.cwd,
+        )?;
+        *current = Some(journal.clone());
+        Ok(Some(journal))
+    }
     fn agent_directory(&self) -> Result<serde_json::Value, String> {
         let read = self
             .agent_directory
@@ -1249,6 +1280,16 @@ impl engine_core::EngineDelegate for SessionEngine {
                 status,
             })
         }))
+    }
+
+    fn bind_managed_mcp(&self, turn: &std::sync::Arc<runtime::managed_tools::Turn>) {
+        let mut session = self.lock_session();
+        session.runtime.session_mut().restrict_history();
+        let client = session.runtime.api_client();
+        if let Some(tracer) = client.session_tracer() {
+            tracer.restrict_content();
+        }
+        client.managed_mcp.bind(turn);
     }
 
     fn requires_host_context(&self) -> bool {
@@ -1315,8 +1356,13 @@ impl engine_core::EngineDelegate for SessionEngine {
         {
             let session = self.lock_session();
             for input in inputs {
-                blocks
-                    .extend(input.prepare_blocks(session.runtime.session().fs_handle().as_ref())?);
+                blocks.extend(
+                    runtime::image_input::turn_input_blocks(
+                        &input,
+                        session.runtime.session().fs_handle().as_ref(),
+                    )
+                    .map_err(|error| runtime::RuntimeError::new(error.to_string()))?,
+                );
             }
         }
         self.prepare_prompt(blocks, image_policy)
@@ -1518,6 +1564,34 @@ impl engine_core::EngineDelegate for SessionEngine {
     fn turn_input_inbox(&self) -> Option<runtime::turn_input::TurnInputInbox> {
         Some(self.turn_inputs.clone())
     }
+    fn continue_direct_interaction(
+        &self,
+        receipt: engine_core::engine_events::InteractionReceipt,
+        journal: Arc<runtime::session_interactions::InteractionJournal>,
+        prompter: &mut dyn runtime::PermissionPrompter,
+    ) -> Result<(), engine_core::DirectToolError> {
+        let mut session = self.lock_session();
+        if !journal
+            .belongs_to(session.runtime.session(), &session.cwd)
+            .map_err(engine_core::DirectToolError::Refused)?
+        {
+            return Err(engine_core::DirectToolError::Refused(
+                "the approved direct call belongs to another session context".into(),
+            ));
+        }
+        let _scope = runtime::WorkspaceRootScope::enter(&session.cwd);
+        let runtime = session.runtime.runtime_mut().ok_or_else(|| {
+            engine_core::DirectToolError::Refused("the session runtime is not available".into())
+        })?;
+        self.rt()
+            .block_on(runtime.continue_direct_interaction(
+                receipt,
+                journal,
+                prompter,
+                self.background_tasks.clone(),
+            ))
+            .map_err(|error| engine_core::DirectToolError::Unknown(error.to_string()))
+    }
 
     fn abort_signal(&self) -> runtime::HookAbortSignal {
         self.compaction_abort_signal.clone()
@@ -1583,6 +1657,10 @@ impl engine_core::EngineDelegate for SessionEngine {
         // shared journal binding before releasing the session's writer.
         let _ = self.background_tasks.clone().with_completion(None);
         let session = self.lock_session();
+        self.interaction_journal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         session.runtime.api_client().flush_response_captures();
         let path = session.handle.path.clone();
         let saved = session
@@ -2185,7 +2263,11 @@ impl SessionLifecycle for SessionEngine {
         session.runtime.set_compaction_pending_input_tokens(0);
         let before = estimate_session_tokens(session.runtime.session());
         let run_id = runtime::CompactionProgress::started("manual", before).id;
-        self.compact_cancellable_inner(&mut session, before, run_id)
+        self.compact_cancellable_inner(
+            &mut session,
+            before,
+            &runtime::compaction_scope::CompactionRequestScope::new(run_id),
+        )
     }
 
     fn cancel_compaction(&self) {

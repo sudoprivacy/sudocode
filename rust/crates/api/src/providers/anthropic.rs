@@ -722,6 +722,7 @@ impl AnthropicClient {
         }
         headers.extend(self.request_profile.header_pairs());
         add_sudorouter_headers(&mut headers, &url, request, uses_session_metadata);
+        self.http.add_session_header(&mut headers, request);
         if diagnose_cache {
             // Merge into the existing opt-in list rather than adding a second
             // `anthropic-beta` header, which some proxies forward as only one.
@@ -1236,7 +1237,19 @@ impl MessageStream {
     }
 
     pub async fn next_event(&mut self) -> Result<Option<StreamEvent>, ApiError> {
-        let result = self.next_event_inner().await;
+        let mut result = self.next_event_inner().await;
+        if let Err(ApiError::Api {
+            retryable,
+            retry_after,
+            ..
+        }) = &mut result
+        {
+            if *retryable {
+                let headers = self.response.headers();
+                *retryable = !retry_disabled(headers);
+                *retry_after = (*retry_after).max(parse_retry_after(headers));
+            }
+        }
         if (result.is_err() || matches!(&result, Ok(None))) && self.observation.is_some() {
             // Persist consumed usage before a caller starts its retry. Waiting
             // for Drop can put this old attempt after the successful response.
@@ -1254,7 +1267,7 @@ impl MessageStream {
 
             if let Some(error) = self.parser.take_pending_error() {
                 self.done = true;
-                return Err(error);
+                return Err(self.record_refusal(error));
             }
 
             if self.done {
@@ -1509,6 +1522,12 @@ impl Drop for MessageStream {
     }
 }
 
+fn retry_disabled(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get("x-should-retry")
+        .is_some_and(|value| value == "false")
+}
+
 async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response, ApiError> {
     let status = response.status();
     if status.is_success() {
@@ -1517,6 +1536,7 @@ async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response
 
     let request_id = request_id_from_headers(response.headers());
     let retry_after = parse_retry_after(response.headers());
+    let retry_disabled = retry_disabled(response.headers());
     let body = response.text().await.unwrap_or_else(|_| String::new());
     let parsed_error = serde_json::from_str::<ProviderErrorEnvelope>(&body).ok();
     let mut error_type = parsed_error.as_ref().and_then(|error| error.error.kind());
@@ -1530,7 +1550,8 @@ async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response
     if session_conflict {
         error_type = Some("session_backend_conflict".to_owned());
     }
-    let retryable = !session_conflict
+    let retryable = !retry_disabled
+        && !session_conflict
         && (crate::error::is_retryable_http_status(status.as_u16())
             || crate::error::is_retryable_masked_400(status, &body));
 

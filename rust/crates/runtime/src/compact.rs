@@ -20,18 +20,21 @@ const NO_TOOLS_PREAMBLE: &str = "CRITICAL: Respond with TEXT ONLY. Do NOT call a
 - Tool calls will be REJECTED and will waste your only turn — you will fail the task.\n\
 - Your entire response must be plain text: a <summary> block.\n\n";
 
-const BASE_COMPACT_PROMPT: &str = "Create a concise checkpoint for continuing this coding task. Aim to keep the entire summary within 8,000 tokens while preserving the information needed to continue the task. Output only a <summary> block with these sections, using short bullets and (none) for empty sections:
+/// The prompt and observable section positions share a single outline.
+pub(crate) const SUMMARY_SECTIONS: &[&str] = &[
+    "1. Primary Request and Intent",
+    "2. Key Technical Concepts",
+    "3. Files and Code",
+    "4. Errors and Fixes",
+    "5. Pending Tasks",
+    "6. Current Work",
+    "7. Next Step",
+    "8. Critical Context",
+];
 
-1. Primary Request and Intent
-2. Key Technical Concepts
-3. Files and Code
-4. Errors and Fixes
-5. Pending Tasks
-6. Current Work
-7. Next Step
-8. Critical Context
-
-Preserve exact paths, commands, identifiers, important code fragments, user corrections, constraints and decisions with their rationale. Distinguish completed work from pending work. Keep the latest request and next action precise. If the conversation contains a previous summary, consolidate it with the newer history: retain still-valid facts, remove superseded details, and never copy the previous summary wholesale. Do not perform the task or call tools.";
+static BASE_COMPACT_PROMPT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!("Create a concise checkpoint for continuing this coding task. Aim to keep the entire summary within 8,000 tokens while preserving the information needed to continue the task. Output only a <summary> block with these sections, using short bullets and (none) for empty sections:\n\n{}\n\nPreserve exact paths, commands, identifiers, important code fragments, user corrections, constraints and decisions with their rationale. Distinguish completed work from pending work. Keep the latest request and next action precise. If the conversation contains a previous summary, consolidate it with the newer history: retain still-valid facts, remove superseded details, and never copy the previous summary wholesale. Do not perform the task or call tools.", SUMMARY_SECTIONS.join("\n"))
+});
 
 const NO_TOOLS_TRAILER: &str =
     "\n\nREMINDER: Do NOT call any tools. Respond with plain text only — \
@@ -405,6 +408,9 @@ pub struct CompactionReport {
     pub attempts: usize,
     pub completed_responses: usize,
     pub estimate_source: String,
+    /// Elapsed time through candidate validation, before durable installation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
 }
 
 pub(crate) const COMPACTION_POLICY_VERSION: &str = "strict-history-v2-estimator-v1";
@@ -614,6 +620,7 @@ impl PreparedCompaction {
             )
             .await?
         };
+        crate::compaction_scope::validating(summary.len());
         let (summary, agent_description) = match &self.description {
             Some(description) => description.split_response(summary),
             None => (summary, None),
@@ -983,7 +990,7 @@ fn build_compaction_prompt_with_metadata(
         ));
     } else {
         prompt.push_str(NO_TOOLS_PREAMBLE);
-        prompt.push_str(BASE_COMPACT_PROMPT);
+        prompt.push_str(&BASE_COMPACT_PROMPT);
     }
     if let Some(instructions) = custom_instructions {
         if !instructions.trim().is_empty() {

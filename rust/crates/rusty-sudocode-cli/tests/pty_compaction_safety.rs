@@ -109,7 +109,7 @@ impl Provider {
         ));
         let release = Arc::clone(&response_released);
         let stream_step = Arc::new(AtomicUsize::new(0));
-        let step = Arc::clone(&stream_step);
+        let fragment_gate = Arc::clone(&stream_step);
         let worker = thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 match listener.accept() {
@@ -119,7 +119,7 @@ impl Provider {
                         &captured,
                         read_only_dir.as_deref(),
                         &release,
-                        &step,
+                        &fragment_gate,
                         &stop,
                     ),
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {

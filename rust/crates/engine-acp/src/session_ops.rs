@@ -68,10 +68,14 @@ pub(crate) fn engine_event_to_session_update(
                         })),
                 )
             } else {
-                let status = if progress.status == CompactionStatus::Failed {
-                    ToolCallStatus::Failed
-                } else {
-                    ToolCallStatus::Completed
+                let status = match progress.status {
+                    CompactionStatus::Started | CompactionStatus::InProgress => {
+                        ToolCallStatus::InProgress
+                    }
+                    CompactionStatus::Failed => ToolCallStatus::Failed,
+                    CompactionStatus::Completed | CompactionStatus::Cancelled => {
+                        ToolCallStatus::Completed
+                    }
                 };
                 SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
                     progress.id.clone(),

@@ -657,7 +657,14 @@ impl MessageStream {
                 || matches!(&event, StreamEvent::MessageDelta(delta) if delta.delta.stop_reason.is_some())
                 || matches!(&event, StreamEvent::MessageStart(start) if start.message.stop_reason.is_some());
             record_compaction_stream_event(&event)?;
+            let start = matches!(
+                &event,
+                StreamEvent::MessageStart(_) | StreamEvent::ContentBlockStart(_)
+            );
             accumulator.push(event);
+            if runtime::compaction_scope::is_active() {
+                accumulator.report_summary_progress(start);
+            }
         }
         if runtime::compaction_scope::is_active() && !saw_terminal {
             return Err(ApiError::incomplete_stream(

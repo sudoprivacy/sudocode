@@ -1520,6 +1520,13 @@ impl RuntimeObserver for ObserverAdapter {
             .tx
             .send(EngineEvent::InteractionDeliveryReturned(receipt));
     }
+    fn compaction_sink(&self) -> Option<runtime::compaction_scope::CompactionSink> {
+        let tx = self.tx.clone();
+        Some(Arc::new(move |event| {
+            let _ = tx.send(EngineEvent::Compaction(event));
+        }))
+    }
+
     fn on_compaction(&mut self, event: &runtime::CompactionProgress) {
         let _ = self.tx.send(EngineEvent::Compaction(event.clone()));
     }

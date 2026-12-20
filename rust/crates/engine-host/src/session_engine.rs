@@ -749,8 +749,11 @@ impl SessionEngine {
         let before_tokens = estimate_session_tokens(session.runtime.session());
         let mut progress = runtime::CompactionProgress::started("manual", before_tokens);
         observer.on_compaction(&progress);
-        let result =
-            self.compact_cancellable_inner(&mut session, before_tokens, progress.id.clone());
+        let scope = runtime::compaction_scope::CompactionRequestScope::observed(
+            &progress,
+            observer.compaction_sink(),
+        );
+        let result = self.compact_cancellable_inner(&mut session, before_tokens, &scope);
         progress.report = session.runtime.last_compaction_report().cloned();
         progress.after_tokens = Some(estimate_session_tokens(session.runtime.session()));
         progress.status = match &result {
@@ -771,7 +774,7 @@ impl SessionEngine {
         &self,
         session: &mut AcpCliSession,
         before_tokens: usize,
-        run_id: String,
+        scope: &runtime::compaction_scope::CompactionRequestScope,
     ) -> Result<CompactionOutcome, String> {
         let _scope = runtime::WorkspaceRootScope::enter(&session.cwd);
         let abort_signal = session.abort_signal.clone();
@@ -781,11 +784,13 @@ impl SessionEngine {
         };
         // The runtime owns cancellation and finalizes known usage receipts
         // before returning. Dropping its future here would lose that billing.
-        let attempt = self.rt().block_on(
-            session
-                .runtime
-                .compact_with_method_for_run(config, None, run_id),
-        );
+        let attempt = self
+            .rt()
+            .block_on(
+                session
+                    .runtime
+                    .compact_with_method_for_scope(config, None, scope.clone()),
+            );
         if abort_signal.is_aborted() {
             return Self::finalize_cancelled_compaction(session, before_tokens);
         }
@@ -803,6 +808,7 @@ impl SessionEngine {
             .as_ref()
             .is_some_and(|report| report.outcome == runtime::CompactionOutcome::TargetMet);
         if changed {
+            scope.saving();
             Self::commit_compaction(session, &result)?;
         } else {
             if let Some(report) = result.report.clone() {
@@ -2106,7 +2112,11 @@ impl SessionLifecycle for SessionEngine {
         session.runtime.set_compaction_pending_input_tokens(0);
         let before = estimate_session_tokens(session.runtime.session());
         let run_id = runtime::CompactionProgress::started("manual", before).id;
-        self.compact_cancellable_inner(&mut session, before, run_id)
+        self.compact_cancellable_inner(
+            &mut session,
+            before,
+            &runtime::compaction_scope::CompactionRequestScope::new(run_id),
+        )
     }
 
     fn cancel_compaction(&self) {

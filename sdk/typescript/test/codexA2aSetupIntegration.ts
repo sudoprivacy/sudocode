@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -298,6 +299,31 @@ async function main(): Promise<void> {
       assert(!('SCODE_SETUP_PROXY_PORT' in runtime.native.env!), 'such as this test\'s own');
       delete runtime.native.env;
       assert.match(first.changed[4], /^registered the bridge's scheduled task SudocodeCodexOwner_[0-9a-f]{24}$/);
+      assertTask(taskOf(first), fresh, server);
+      // The task is the signed-in user's own to replace and remove, whichever terminal registered it: one started as
+      // administrator would otherwise leave it to administrators, and a later update from a normal terminal is refused.
+      const user = /S-1-5-21(?:-\d+)+/.exec(execFileSync(system('whoami.exe'), ['/user', '/fo', 'csv', '/nh'], { encoding: 'utf8', windowsHide: true }))![0];
+      const access = powershell(`$s=New-Object -ComObject Schedule.Service;$s.Connect();$s.GetFolder('\\').GetTask('${taskOf(first)}').GetSecurityDescriptor(4)`);
+      assert(access.includes(`(A;;FA;;;${user})`), 'the task grants its user full control: ' + access);
+      // And by doing it: a process without administrator rights registers the task again, as an update from a normal
+      // terminal does. Task Scheduler starts that process, since this test may itself run as administrator.
+      const asUser = 'SudocodeCodexOwner_' + randomBytes(12).toString('hex');
+      const answer = path.join(fresh.home, 'as-user.txt');
+      const escaped = (text: string): string => text.replace(/[&<>"]/g, mark => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[mark]!));
+      fs.writeFileSync(path.join(fresh.home, 'as-user.cmd'),
+        `@"${system('schtasks.exe')}" /Create /TN ${taskOf(first)} /XML "${fresh.config}.windows-owner.xml" /F > nul 2>&1\r\n@echo %ERRORLEVEL% > "${answer}"\r\n`);
+      fs.writeFileSync(path.join(fresh.home, 'as-user.xml'), Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(`<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Principals><Principal id="Owner"><UserId>${user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <Settings><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><ExecutionTimeLimit>PT1M</ExecutionTimeLimit></Settings>
+  <Actions Context="Owner"><Exec><Command>${escaped(system('conhost.exe'))}</Command><Arguments>${escaped(`--headless "${system('cmd.exe')}" /d /c "${path.join(fresh.home, 'as-user.cmd')}"`)}</Arguments></Exec></Actions>
+</Task>
+`, 'utf16le')]));
+      schtasks('/Create', '/TN', asUser, '/XML', path.join(fresh.home, 'as-user.xml'), '/F');
+      schtasks('/Run', '/TN', asUser);
+      await until('a process without administrator rights did not finish registering the task again', () => fs.existsSync(answer));
+      assert.equal(fs.readFileSync(answer, 'utf8').trim(), '0', 'the task\'s user replaces it without administrator rights');
+      schtasks('/Delete', '/TN', asUser, '/F');
       assertTask(taskOf(first), fresh, server);
     }
     assert.deepEqual({ ...runtime, endpoint: undefined }, { version: 1, mode: 'codex-autojoin', native: { codexArgv },

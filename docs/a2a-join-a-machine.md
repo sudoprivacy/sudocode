@@ -81,6 +81,8 @@ The same command on macOS, Linux and Windows.
   administrator. Codex refuses to start its background server from an
   administrator terminal, which includes a remote shell (SSH) into an
   administrator account; the command then says so and names the way out.
+  A task registered from an administrator terminal stays yours: a later update
+  from a normal terminal can replace it.
 - On Windows the command finds Codex through `codex.exe` or the `codex.cmd` and
   `codex.ps1` that npm writes. If the first `codex` on PATH is another script,
   it stops and asks for `--codex-command` with the real program (`codex.exe`,

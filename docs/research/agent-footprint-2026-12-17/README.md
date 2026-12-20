@@ -39,8 +39,9 @@ What the numbers say:
   much on the same model family. Codex used about 7 times as much, on a
   different model; see [Limits](#limits).
 - **Idle CPU.** Sudo Code used the most: 3.4 ms per second, against 1.2 and
-  1.5. All three stay under 0.5% of one core. The cause has since been removed
-  on `main`; see the [update](#update-2026-12-19-idle-cpu-on-main).
+  1.5. All three stay under 0.5% of one core. The cause has since been
+  removed, and the nightly build now uses the least of the three; see the
+  [update](#update-idle-cpu-after-the-idle-loop-change).
 - **Startup.** Sudo Code starts about 13 ms sooner than either. Codex started
   through its npm launcher (`node codex.js`) takes a median 104.6 ms, because
   the launcher starts Node first.
@@ -104,32 +105,60 @@ RSS counts every resident page, including pages of the binary that are shared
 and can be dropped. The physical footprint counts memory the process alone
 keeps alive. Both are shown because they answer different questions.
 
-## Update, 2026-12-19: idle CPU on `main`
+## Update: idle CPU after the idle loop change
 
 The idle cost above came from a fixed 80 ms timer in the interface loop.
 [#1715](https://github.com/sudoprivacy/sudocode/pull/1715) removed it: the loop
-now sleeps until something happens or a deadline it has set arrives. The idle
-window was measured again on the same machine with the same driver, five
-sessions per build, alternating which build ran first.
+now sleeps until something happens or a deadline it has set arrives. The
+nightly channel carries the change from `nightly 2026-12-20 (3610f28)`. No
+stable release carries it yet.
+
+### 20 December: the published nightly next to all three
+
+Five idle sessions per build, with the same driver on the same machine, in one
+sitting. The order rotated each round.
+
+| Build | Idle CPU (ms per second) | Idle memory, RSS (MiB) |
+| --- | ---: | ---: |
+| Sudo Code 0.2.46 | 3.6 [3.3–3.7] | 15.8 [12.3–21.8] |
+| Sudo Code nightly 2026-12-20 (3610f28) | 0.6 [0.6–0.9] | 20.0 [13.8–20.5] |
+| Claude Code 2.1.348 | 1.5 [1.2–2.1], and 146.5 in one session | 105.3 [76.2–144.7] |
+| Codex CLI 0.179.0 | 2.2 [1.8–3.9] | 108.5 [92.9–110.4] |
+
+- **Builds.** Sudo Code is the `scode-macos-x64.tar.gz` asset of release
+  v0.2.46 and of the nightly, each checked against its SHA-256 manifest.
+  Claude Code is the 2.1.348 binary of 17 December. Codex CLI is 0.179.0,
+  because 0.177.4 was no longer installed.
+- **One Claude Code session installed an update.** It read 146.5 ms per
+  second, and version 2.1.353 appeared on disk during its window. It counts in
+  the median and is left out of the range.
+- **Resolution.** `ps` reports CPU time in 10 ms steps. The nightly used 20 ms
+  in three of its 32-second windows and 30 ms in two, which read as 0.6 and
+  0.9.
+- **Configuration.** Sudo Code used a throwaway configuration root with a
+  placeholder endpoint. Claude Code and Codex CLI used the switches in the
+  table above. The idle window makes no model call.
+- **Load.** The load average was between 6 and 18.
+- **Not measured again.** The reply rows, the macOS footprint and startup.
+
+### 19 December: a local build of #1715
+
+Five sessions per build, alternating which build ran first.
 
 | Build | Idle CPU (ms per second) | Idle memory, RSS (MiB) |
 | --- | ---: | ---: |
 | Release 0.2.46 | 2.8 [2.8–3.1] | 20.2 [13.2–20.4] |
 | `main` after #1715 | 0.6 [0.6–0.6] | 20.3 [14.3–20.9] |
 
-- **Builds.** The 0.2.46 release asset, and a local `cargo build --release` of
-  commit `f985c22e3`, the head of #1715. Its Rust sources are the same as
-  `main` at `2d0763982`. No release carries the change yet.
-- **Resolution.** `ps` reports CPU time in 10 ms steps. The new build used
-  20 ms in each 32-second window, so every session reads 0.62.
-- **Configuration.** These sessions used a throwaway configuration root with a
-  placeholder endpoint. The idle window makes no model call in either setup.
-- **Not measured again.** Claude Code, Codex CLI and the reply rows. Release
-  0.2.46 read 3.4 on 17 December and 2.8 on 19 December; allow for that
-  day-to-day spread when comparing figures from different days.
+The second build is a local `cargo build --release` of commit `f985c22e3`, the
+head of #1715.
 
-The samples are under `idle_recheck_2026_12_19` in
-[`results.json`](results.json).
+Release 0.2.46 read 3.4 on 17 December, 2.8 on 19 December and 3.6 on
+20 December. Allow for that day-to-day spread when comparing figures from
+different days.
+
+The samples are under `idle_recheck_2026_12_19` and `idle_recheck_2026_12_20`
+in [`results.json`](results.json).
 
 ## Limits
 

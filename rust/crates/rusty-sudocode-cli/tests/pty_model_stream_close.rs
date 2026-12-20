@@ -57,7 +57,10 @@ enum ResponseKind {
     ChatPartial,
     ResponsesPartial,
     NativeDropThenContinue,
-    NativeGatewayInterruptedThenContinue,
+    NativeGatewayInterruptedThenContinue {
+        error_type: &'static str,
+        status: u16,
+    },
     ChatDropThenContinue,
     ResponsesDropThenContinue,
     ToolThenDrop,
@@ -113,11 +116,25 @@ impl ResponseKind {
         matches!(
             self,
             Self::NativeDropThenContinue
-                | Self::NativeGatewayInterruptedThenContinue
+                | Self::NativeGatewayInterruptedThenContinue { .. }
                 | Self::ChatDropThenContinue
                 | Self::ResponsesDropThenContinue
                 | Self::ToolThenDrop
         )
+    }
+
+    fn terminal_stream_error(self, index: usize) -> Option<String> {
+        let (Self::NativeGatewayInterruptedThenContinue { error_type, status }, 0) = (self, index)
+        else {
+            return None;
+        };
+        Some(format!(
+            "event: error\ndata: {}\n\n",
+            json!({"type":"error","error":{
+                "type":error_type,"code":status,
+                "message":"The upstream Claude stream ended before message_stop."
+            }})
+        ))
     }
 
     const fn is_refused(self) -> bool {
@@ -1814,12 +1831,11 @@ fn liveness_response(
     // the continuation and complete with different text.
     let drops_once = kind.drops_once();
     let tool_then_drop = matches!(kind, ResponseKind::ToolThenDrop) && index == 0;
-    let gateway_interrupted =
-        matches!(kind, ResponseKind::NativeGatewayInterruptedThenContinue) && index == 0;
+    let terminal_error = kind.terminal_stream_error(index);
     let partial = matches!(
         kind,
         ResponseKind::NativePartial | ResponseKind::ChatPartial | ResponseKind::ResponsesPartial
-    ) || (drops_once && index == 0 && !gateway_interrupted);
+    ) || (drops_once && index == 0 && terminal_error.is_none());
     let texts = if drops_once && index > 0 {
         ["CONTINUED_", "AFTER_", "DROP"]
     } else if disconnect.is_some() && index == 0 {
@@ -1850,14 +1866,8 @@ fn liveness_response(
                 | ResponseKind::ResponsesHeartbeat
         ) && index == 0);
     let (prefix, mut deltas, mut tail) = liveness_frames(kind, texts, tool_turn, tool_then_drop);
-    if gateway_interrupted {
-        tail = format!(
-            "event: error\ndata: {}\n\n",
-            json!({"type":"error","error":{
-                "type":"upstream_stream_interrupted","code":502,
-                "message":"The upstream Claude stream ended before message_stop."
-            }})
-        );
+    if let Some(error) = terminal_error {
+        tail = error;
     }
     if matches!(kind, ResponseKind::NativeDeferredOutput) {
         let notices = (1..=4).map(|sequence| {
@@ -2189,7 +2199,18 @@ fn heartbeat_only_streams_replay_before_the_first_provider_event() {
 fn dropped_stream_continues_from_the_partial_reply() {
     for kind in [
         ResponseKind::NativeDropThenContinue,
-        ResponseKind::NativeGatewayInterruptedThenContinue,
+        ResponseKind::NativeGatewayInterruptedThenContinue {
+            error_type: "upstream_stream_interrupted",
+            status: 502,
+        },
+        ResponseKind::NativeGatewayInterruptedThenContinue {
+            error_type: "upstream_stream_timeout",
+            status: 504,
+        },
+        ResponseKind::NativeGatewayInterruptedThenContinue {
+            error_type: "sdk_idle_timeout",
+            status: 504,
+        },
         ResponseKind::ChatDropThenContinue,
         ResponseKind::ResponsesDropThenContinue,
     ] {
@@ -2975,7 +2996,7 @@ impl ResponseKind {
                 | ResponseKind::ChatPartial
                 | ResponseKind::ResponsesPartial
                 | ResponseKind::NativeDropThenContinue
-                | ResponseKind::NativeGatewayInterruptedThenContinue
+                | ResponseKind::NativeGatewayInterruptedThenContinue { .. }
                 | ResponseKind::ChatDropThenContinue
                 | ResponseKind::ResponsesDropThenContinue
                 | ResponseKind::ToolThenDrop

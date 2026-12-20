@@ -235,7 +235,7 @@ fn rejections(events: &[EngineEvent]) -> Vec<&str> {
     events
         .iter()
         .filter_map(|event| match event {
-            EngineEvent::PromptRejected { message } => Some(message.as_str()),
+            EngineEvent::PromptRejected { message, .. } => Some(message.as_str()),
             _ => None,
         })
         .collect()
@@ -378,6 +378,7 @@ fn a_prompt_is_refused_when_a_host_lifecycle_keeps_the_binding_from_starting() {
         action: InputAction::AcquireLifecycle {
             token: 7,
             allow_inputs: true,
+            after_turn: false,
         },
     });
     session.send(EngineCommand::SetModel {

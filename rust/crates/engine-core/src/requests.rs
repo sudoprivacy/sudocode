@@ -188,7 +188,7 @@ impl RequestTable {
             }
             EngineCommand::ManagedMcpAnswer { id, reply } => {
                 if let Some(PendingAnswer::ManagedMcp(sender)) =
-                    self.take(id, tx, |a| matches!(a, PendingAnswer::ManagedMcp(_)))
+                    self.take(id, tx, |answer, _| matches!(answer, PendingAnswer::ManagedMcp(_)))
                 {
                     let _ = sender.send(reply);
                 }

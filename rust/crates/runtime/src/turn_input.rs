@@ -77,24 +77,6 @@ pub struct InputEcho {
 }
 
 impl TurnInput {
-    /// Resolve human references through the session filesystem; machine inputs
-    /// remain literal. Initial batches and active-turn steering use this path.
-    pub fn prepare_blocks(
-        &self,
-        fs: &dyn crate::FsBackend,
-    ) -> Result<Vec<crate::ContentBlock>, crate::RuntimeError> {
-        let mut blocks = if self.source == InputSource::Human {
-            crate::image_input::prompt_blocks(&self.text, fs)
-                .map_err(|error| crate::RuntimeError::new(error.to_string()))?
-        } else {
-            vec![crate::ContentBlock::Text {
-                text: self.text.clone(),
-            }]
-        };
-        blocks.extend(self.attachments.iter().cloned());
-        Ok(blocks)
-    }
-
     #[must_use]
     #[inline]
     pub fn view(&self) -> InputView {

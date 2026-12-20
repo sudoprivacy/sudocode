@@ -53,7 +53,8 @@ impl CommandRequests {
         Ok(reply)
     }
 
-    pub fn resolve(&self, id: u64, result: Reply) {
+    /// Return unclaimed results to the frontend for its asynchronous controls.
+    pub fn resolve(&self, id: u64, result: Reply) -> Option<Reply> {
         if let Some(waiter) = self
             .waiters
             .lock()
@@ -61,6 +62,9 @@ impl CommandRequests {
             .remove(&id)
         {
             let _ = waiter.send(result);
+            None
+        } else {
+            Some(result)
         }
     }
 

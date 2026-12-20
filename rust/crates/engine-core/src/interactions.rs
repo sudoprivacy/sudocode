@@ -500,7 +500,7 @@ impl SessionInteractions {
             // Hold the receipt lock until admission finishes: a running turn
             // can commit a steering input immediately.
             let state = {
-                let (_, state, _) = crate::session::admit_input(delegate, action, sink)?;
+                let state = crate::session::admit_input(delegate, action, sink)?.state;
                 delivery.emitted.insert(receipt);
                 state
             };

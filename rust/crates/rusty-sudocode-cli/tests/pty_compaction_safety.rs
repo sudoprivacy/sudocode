@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 use std::thread;
@@ -25,6 +25,7 @@ struct Provider {
     requests: Arc<Mutex<Vec<Value>>>,
     stopped: Arc<AtomicBool>,
     response_released: Arc<AtomicBool>,
+    stream_step: Arc<AtomicUsize>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
@@ -107,6 +108,8 @@ impl Provider {
             mode != "budget-revision-conflict" && !mode.starts_with("chrome-"),
         ));
         let release = Arc::clone(&response_released);
+        let stream_step = Arc::new(AtomicUsize::new(0));
+        let step = Arc::clone(&stream_step);
         let worker = thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 match listener.accept() {
@@ -116,6 +119,7 @@ impl Provider {
                         &captured,
                         read_only_dir.as_deref(),
                         &release,
+                        &step,
                         &stop,
                     ),
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -130,6 +134,7 @@ impl Provider {
             requests,
             stopped,
             response_released,
+            stream_step,
             worker: Some(worker),
         }
     }
@@ -148,6 +153,7 @@ fn serve(
     captured: &Mutex<Vec<Value>>,
     read_only_dir: Option<&std::path::Path>,
     response_released: &AtomicBool,
+    stream_step: &AtomicUsize,
     stopped: &AtomicBool,
 ) {
     // Back to blocking first, then the timeout.
@@ -204,6 +210,10 @@ fn serve(
             }
             thread::sleep(Duration::from_millis(10));
         }
+    }
+    if compaction && mode == "chrome-stream" {
+        serve_progress(&mut socket, number, stream_step, stopped);
+        return;
     }
     // A task turn gets the generic reply; the canned checkpoint bodies below are
     // for compaction. Both arrive streamed now, so the checkpoint instructions
@@ -299,6 +309,65 @@ fn anthropic_sse_body(message: &Value) -> String {
         write!(&mut body, "event: {event}\ndata: {data}\n\n").unwrap();
     }
     body
+}
+
+const SUMMARY_PREFIX: &str = "<summary>\n## 1. Primary Request and Intent\nSENSITIVE_PAYLOAD\n```\n2. Key Technical Concepts\n```\n**2. Key Tech";
+const SUMMARY_NEXT: &str = "nical Concepts**\n- retain PROJECT_ALPHA\n";
+const RETRY_PREFIX: &str = "<summary>Plain checkpoint without headings.\n";
+
+/// Hold each HTTP fragment until the terminal has displayed the last one.
+/// The first response is truncated so the retry must discard its counters.
+fn serve_progress(socket: &mut TcpStream, number: usize, step: &AtomicUsize, stopped: &AtomicBool) {
+    let (_, mut message) =
+        anthropic_checkpoint_response("chrome-stream", number, &Value::Null, true);
+    if number == 1 {
+        message["stop_reason"] = json!("max_tokens");
+    }
+    let body = anthropic_sse_body(&message);
+    let (start, _) = body.split_once("event: content_block_delta").unwrap();
+    let (_, end) = body.split_once("event: content_block_stop").unwrap();
+    let gate = |n| {
+        while step.load(Ordering::Relaxed) < n {
+            if stopped.load(Ordering::Relaxed) {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        true
+    };
+    if !gate(if number == 1 { 1 } else { 4 }) {
+        return;
+    }
+    write!(
+        socket,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{start}"
+    )
+    .unwrap();
+    let fragment = |text: &str| {
+        let data = json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}});
+        format!("event: content_block_delta\ndata: {data}\n\n")
+    };
+    if number == 1 {
+        socket
+            .write_all(fragment(SUMMARY_PREFIX).as_bytes())
+            .unwrap();
+        if !gate(2) {
+            return;
+        }
+        socket.write_all(fragment(SUMMARY_NEXT).as_bytes()).unwrap();
+        if !gate(3) {
+            return;
+        }
+    } else {
+        socket.write_all(fragment(RETRY_PREFIX).as_bytes()).unwrap();
+        if !gate(5) {
+            return;
+        }
+        socket
+            .write_all(fragment("CHECKPOINT_COMPLETE</summary>").as_bytes())
+            .unwrap();
+    }
+    write!(socket, "event: content_block_stop{end}").unwrap();
 }
 
 fn codex_checkpoint_sse(mode: &str, response: &Value) -> String {
@@ -3356,6 +3425,81 @@ fn chrome_is_compacting(view: &str) -> bool {
 fn chrome_exit(cli: &mut pty_expect::PtySession) {
     chrome_submit(cli, "/exit", "\r");
     assert_eq!(cli.expect_eof().unwrap(), 0);
+}
+
+#[test]
+fn compaction_chrome_follows_folded_sections_and_resets_on_retry() {
+    for automatic in [false, true] {
+        let provider = Provider::new("chrome-stream");
+        let (_env, path, mut cli) = chrome_compaction_session(&provider, automatic);
+        let observe = |step, expected: &str, absent: &str| {
+            provider.stream_step.store(step, Ordering::Relaxed);
+            common::expect_screen(
+                &cli,
+                |view| {
+                    chrome_is_compacting(view)
+                        && !view.contains("SENSITIVE_PAYLOAD")
+                        && view.lines().any(|line| {
+                            line.contains("Compacting context")
+                                && line.contains(expected)
+                                && !line.contains(absent)
+                                && !line.contains('%')
+                        })
+                },
+                Duration::from_secs(30),
+                expected,
+            );
+        };
+        provider.response_released.store(true, Ordering::Relaxed);
+        observe(0, "Waiting for model", "tokens");
+        observe(
+            1,
+            &format!(
+                "Section 1/8 · ↓ ~{} tokens",
+                SUMMARY_PREFIX.len().div_ceil(4)
+            ),
+            "Section 2",
+        );
+        observe(
+            2,
+            &format!(
+                "Section 2/8 · ↓ ~{} tokens",
+                (SUMMARY_PREFIX.len() + SUMMARY_NEXT.len()).div_ceil(4)
+            ),
+            "Attempt 2",
+        );
+        observe(3, "Attempt 2 · Waiting for model", "tokens");
+        observe(
+            4,
+            &format!(
+                "Attempt 2 · Summarizing · ↓ ~{} tokens",
+                RETRY_PREFIX.len().div_ceil(4)
+            ),
+            "Section",
+        );
+        provider.stream_step.store(5, Ordering::Relaxed);
+        common::expect_screen(
+            &cli,
+            |view| {
+                !chrome_is_compacting(view)
+                    && view.contains("/help")
+                    && !view.contains("SENSITIVE_PAYLOAD")
+                    && view.contains(if automatic {
+                        "ALPHA_CONTEXT_OK"
+                    } else {
+                        "Messages kept"
+                    })
+            },
+            Duration::from_secs(30),
+            "only the final result remains",
+        );
+        chrome_exit(&mut cli);
+        let saved = Session::load_from_path(&path).unwrap();
+        assert!(saved.compaction.is_some());
+        let report = saved.last_compaction_report.unwrap();
+        assert_eq!(report.attempts, 2);
+        assert!(report.elapsed_ms.is_some());
+    }
 }
 
 #[test]

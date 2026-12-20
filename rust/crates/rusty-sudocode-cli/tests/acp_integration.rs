@@ -1162,6 +1162,31 @@ fn assert_compaction_lifecycle(notifs: &[Value], status: &str) {
     assert!(start < end);
     let ended = &notifs[end]["params"]["update"];
     assert_eq!(started["toolCallId"], ended["toolCallId"]);
+    let updates: Vec<_> = notifs[start + 1..end]
+        .iter()
+        .map(|n| &n["params"]["update"])
+        .filter(|u| u["toolCallId"] == started["toolCallId"])
+        .collect();
+    for update in &updates {
+        assert_eq!(update["status"], "in_progress");
+        assert_eq!(update["rawOutput"]["status"], "in_progress");
+        assert!(update["rawOutput"].get("report").is_none());
+    }
+    if started["rawInput"]["trigger"] == "manual"
+        && status == "completed"
+        && ended["rawOutput"]["report"]["method"] == "llm_summary"
+    {
+        let phases: Vec<_> = updates
+            .iter()
+            .map(|u| u["rawOutput"]["detail"]["phase"].as_str().unwrap())
+            .collect();
+        assert_eq!(phases.first(), Some(&"waiting"));
+        assert!(phases.contains(&"summarizing"));
+        assert!(phases.ends_with(&["validating", "saving"]));
+        assert!(updates
+            .iter()
+            .any(|u| u["rawOutput"]["detail"]["summary_bytes"].as_u64().unwrap() > 0));
+    }
     assert_eq!(
         ended["status"],
         if status == "failed" {

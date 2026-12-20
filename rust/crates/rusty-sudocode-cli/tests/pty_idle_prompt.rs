@@ -166,8 +166,10 @@ fn child_stderr_shows_while_the_prompt_is_idle() {
     );
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod wakeups {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
     use std::time::{Duration, Instant};
 
     use super::common::{self, expect_input_line_cleared, run_turn, TestEnv};
@@ -191,28 +193,58 @@ mod wakeups {
     /// How long startup work or a finished turn may take to drain.
     const SETTLE_BUDGET: Duration = Duration::from_secs(45);
 
-    /// Times the process's threads have blocked and been scheduled again.
-    #[cfg(target_os = "linux")]
-    fn wakeups(pid: u32) -> u64 {
+    /// The scode process behind a session's terminal.
+    struct Agent {
+        /// The process the terminal started, which is a shell. A Unix shell
+        /// becomes scode. A Windows shell stays, and scode is its descendant.
+        terminal_pid: u32,
+        executable: PathBuf,
+    }
+
+    impl Agent {
+        fn of(sess: &pty_expect::PtySession, env: &TestEnv) -> Self {
+            Self {
+                terminal_pid: sess.process_id().expect("scode process id"),
+                executable: env.binary_path(),
+            }
+        }
+
+        /// The context switches each thread has made since it started, by
+        /// thread id. Every host compiles all three readers and runs its own.
+        fn switches(&self) -> HashMap<u64, u64> {
+            if cfg!(target_os = "linux") {
+                linux_switches(self.terminal_pid)
+            } else if cfg!(target_os = "macos") {
+                macos_switches(self.terminal_pid)
+            } else {
+                windows_switches(self)
+            }
+        }
+    }
+
+    /// Times each thread has blocked and been scheduled again.
+    fn linux_switches(pid: u32) -> HashMap<u64, u64> {
         std::fs::read_dir(format!("/proc/{pid}/task"))
             .expect("list scode threads")
             .filter_map(|task| {
+                let task = task.ok()?;
+                let thread = task.file_name().to_str()?.parse().ok()?;
                 // A thread may exit between the listing and the read.
-                std::fs::read_to_string(task.ok()?.path().join("status")).ok()
-            })
-            .map(|status| {
-                status
+                let status = std::fs::read_to_string(task.path().join("status")).ok()?;
+                let switches = status
                     .lines()
                     .find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"))
-                    .and_then(|count| count.trim().parse::<u64>().ok())
-                    .expect("thread status reports its voluntary context switches")
+                    .and_then(|count| count.trim().parse().ok())
+                    .expect("thread status reports its voluntary context switches");
+                Some((thread, switches))
             })
-            .sum()
+            .collect()
     }
 
     /// The task's context switches, from the accounting `top` reports as CSW.
-    #[cfg(target_os = "macos")]
-    fn wakeups(pid: u32) -> u64 {
+    /// The task keeps the switches of its threads that have exited, so this
+    /// is one total, reported as thread 0.
+    fn macos_switches(pid: u32) -> HashMap<u64, u64> {
         // `struct proc_taskinfo`: six 64-bit sizes and times, then twelve
         // 32-bit counters, of which the ninth is `pti_csw`. `4` is
         // `PROC_PIDTASKINFO`.
@@ -225,33 +257,78 @@ info = TaskInfo()
 size = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidinfo(
     int(sys.argv[1]), 4, ctypes.c_uint64(0), ctypes.byref(info), ctypes.sizeof(info))
 assert size == ctypes.sizeof(info), size
-print(info.count8)
+print(0, info.count8)
 "#;
-        let output = std::process::Command::new(common::resolve_python())
-            .args(["-c", READ_CONTEXT_SWITCHES, &pid.to_string()])
-            .output()
-            .expect("run the process accounting reader");
+        let mut reader = Command::new(common::resolve_python());
+        reader.args(["-c", READ_CONTEXT_SWITCHES, &pid.to_string()]);
+        thread_totals(reader)
+    }
+
+    /// Every context switch of each thread, from the system's performance
+    /// data. One reading starts PowerShell and takes a few seconds.
+    fn windows_switches(agent: &Agent) -> HashMap<u64, u64> {
+        let system = std::env::var_os("SystemRoot").expect("Windows sets SystemRoot");
+        let mut reader =
+            Command::new(Path::new(&system).join("System32/WindowsPowerShell/v1.0/powershell.exe"));
+        reader
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive"])
+            .args(["-ExecutionPolicy", "Bypass", "-File"])
+            .arg(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/idle_context_switches.ps1"),
+            )
+            .args(["-TerminalProcessId", &agent.terminal_pid.to_string()])
+            .arg("-Executable")
+            .arg(&agent.executable);
+        thread_totals(reader)
+    }
+
+    /// Run a reader that prints, on a line for each thread, the thread's id
+    /// and its total.
+    fn thread_totals(mut reader: Command) -> HashMap<u64, u64> {
+        let output = reader.output().expect("run the context switch reader");
         assert!(
             output.status.success(),
-            "process accounting failed: {}",
+            "the context switch reader failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .parse()
-            .expect("context switch count")
+            .lines()
+            .map(|line| {
+                let (thread, total) = line
+                    .trim()
+                    .split_once(' ')
+                    .expect("a thread id and its total");
+                (
+                    thread.parse().expect("thread id"),
+                    total.parse().expect("context switch total"),
+                )
+            })
+            .collect()
+    }
+
+    /// The context switches made between two readings. A thread that exits
+    /// takes its total with it, so a sum over the process can fall and hide
+    /// what the other threads did. Compared one by one, a thread that started
+    /// inside the window counts in full and one that left it does not count.
+    fn switches_between(before: &HashMap<u64, u64>, after: &HashMap<u64, u64>) -> u64 {
+        after
+            .iter()
+            .map(|(thread, total)| total.saturating_sub(before.get(thread).copied().unwrap_or(0)))
+            .sum()
     }
 
     /// Wait for a window in which the process is quiet. Work that is finishing
     /// ends; a timer that keeps running makes every window fail.
-    fn expect_quiet(pid: u32, budget: f64, context: &str) {
+    fn expect_quiet(agent: &Agent, budget: f64, context: &str) {
         let deadline = Instant::now() + SETTLE_BUDGET;
         let mut rates = Vec::new();
         while Instant::now() < deadline {
-            let (before, started) = (wakeups(pid), Instant::now());
+            // Each clock reading follows a reading of the counters, so a slow
+            // reader lengthens the window and leaves the rate as it is.
+            let (before, started) = (agent.switches(), Instant::now());
             std::thread::sleep(WINDOW);
-            // A thread that exits takes its count with it on Linux.
-            let woken = wakeups(pid).saturating_sub(before);
+            let woken = switches_between(&before, &agent.switches());
             #[allow(clippy::cast_precision_loss)]
             let rate = woken as f64 / started.elapsed().as_secs_f64();
             println!("IDLE_WAKEUPS context={context:?} per_second={rate:.1}");
@@ -275,12 +352,12 @@ print(info.count8)
         let env = TestEnv::new("idle-wakeups");
         let mut sess = env.spawn(&["--permission-mode", "read-only"]);
         expect_input_line_cleared(&sess, env.timeout(), "REPL input ready");
-        let pid = sess.process_id().expect("scode process id");
-        expect_quiet(pid, IDLE_WAKEUPS_PER_SECOND, "fresh prompt");
+        let agent = Agent::of(&sess, &env);
+        expect_quiet(&agent, IDLE_WAKEUPS_PER_SECOND, "fresh prompt");
 
         let prompt = env.prompt("What is 2+2? Answer briefly.", "single_turn_text");
         run_turn(&mut sess, &prompt, super::turn_budget(&env), "one turn");
-        expect_quiet(pid, IDLE_WAKEUPS_PER_SECOND, "after a turn");
+        expect_quiet(&agent, IDLE_WAKEUPS_PER_SECOND, "after a turn");
 
         // The sleeping loop still serves the keyboard.
         sess.send("still here").expect("type into the idle prompt");
@@ -308,7 +385,7 @@ print(info.count8)
             &[("SUDOCODE_ENABLE_MCP", "1")],
         );
         expect_input_line_cleared(&sess, env.timeout(), "REPL input ready");
-        let pid = sess.process_id().expect("scode process id");
+        let agent = Agent::of(&sess, &env);
 
         let prompt = env.prompt(
             "Use the parity echo MCP tool to echo the text 'hello from mcp parity', \
@@ -322,7 +399,7 @@ print(info.count8)
             "turn that starts the MCP servers",
         );
         expect_quiet(
-            pid,
+            &agent,
             IDLE_WAKEUPS_PER_SECOND,
             "after a turn, with three MCP servers running",
         );
@@ -372,7 +449,7 @@ print(info.count8)
 
         let mut sess = env.spawn(&["--permission-mode", "danger-full-access"]);
         expect_input_line_cleared(&sess, env.timeout(), "REPL input ready");
-        let pid = sess.process_id().expect("scode process id");
+        let agent = Agent::of(&sess, &env);
 
         // The task's footer icon animates, so the screen never settles and
         // `run_turn` cannot be used here.
@@ -395,7 +472,7 @@ print(info.count8)
         let running = |screen: &str| screen.contains("1 terminal");
         common::expect_screen(&sess, running, env.timeout(), "the footer counts the shell");
         expect_quiet(
-            pid,
+            &agent,
             RUNNING_TASK_WAKEUPS_PER_SECOND,
             "one background shell running",
         );
@@ -414,7 +491,7 @@ print(info.count8)
             "the turn that reports the finished shell",
         );
         expect_quiet(
-            pid,
+            &agent,
             IDLE_WAKEUPS_PER_SECOND,
             "after the background shell finished",
         );

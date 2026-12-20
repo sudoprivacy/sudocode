@@ -311,7 +311,7 @@ pub(crate) fn validating(bytes: usize) {
         scope.publish(|d, _| {
             d.phase = CompactionPhase::Validating;
             d.summary_bytes = bytes;
-        })
+        });
     });
 }
 

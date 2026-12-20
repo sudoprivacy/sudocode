@@ -78,9 +78,8 @@ pub struct MessageRequest {
     #[serde(skip)]
     pub thinking_enabled: bool,
 
-    /// Request metadata (Anthropic `metadata.user_id`). `#[serde(skip)]` for
-    /// the same reason as the two fields above: the Anthropic client injects
-    /// it into the body, and providers that have no such field never see it.
+    /// The provider may use this for gateway routing or Anthropic
+    /// `metadata.user_id`. Never serialize the internal fields directly.
     #[serde(skip)]
     pub metadata: Option<RequestMetadata>,
 }
@@ -110,6 +109,12 @@ pub struct RequestMetadata {
 }
 
 impl RequestMetadata {
+    /// The gateway accepts session headers of at least eight characters.
+    pub(crate) fn gateway_session_id(&self) -> Option<&str> {
+        let id = self.session_id.as_str();
+        (id.len() >= 8 && runtime::session_control::validate_session_id(id).is_ok()).then_some(id)
+    }
+
     /// Build the identity for a conversation from its session id.
     ///
     /// Every client that opens a request goes through here, so the main loop

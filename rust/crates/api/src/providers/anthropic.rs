@@ -722,6 +722,7 @@ impl AnthropicClient {
         }
         headers.extend(self.request_profile.header_pairs());
         add_sudorouter_headers(&mut headers, &url, request, uses_session_metadata);
+        self.http.add_session_header(&mut headers, request);
         if diagnose_cache {
             // Merge into the existing opt-in list rather than adding a second
             // `anthropic-beta` header, which some proxies forward as only one.

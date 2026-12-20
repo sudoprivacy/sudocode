@@ -201,6 +201,13 @@ pub fn build_http_client_with_opts(
     config: &ProxyConfig,
     timeout: &TimeoutConfig,
 ) -> Result<reqwest::Client, ApiError> {
+    Ok(client_builder(config, timeout)?.build()?)
+}
+
+fn client_builder(
+    config: &ProxyConfig,
+    timeout: &TimeoutConfig,
+) -> Result<reqwest::ClientBuilder, ApiError> {
     let mut builder = reqwest::Client::builder().no_proxy();
 
     if let Some(connect_timeout) = timeout.connect_timeout {
@@ -235,7 +242,7 @@ pub fn build_http_client_with_opts(
         .as_deref()
         .is_some_and(|list| list.split(',').any(|entry| entry.trim() == "*"))
     {
-        return Ok(builder.build()?);
+        return Ok(builder);
     }
 
     let no_proxy = config
@@ -264,26 +271,68 @@ pub fn build_http_client_with_opts(
         builder = builder.proxy(proxy);
     }
 
-    Ok(builder.build()?)
+    Ok(builder)
 }
 
 /// Infallible counterpart to [`build_http_client`] for constructors that
-/// historically returned `Self` rather than `Result<Self, _>`. When the proxy
-/// configuration is malformed we fall back to a default client so that
-/// callers retain the previous behaviour and the failure surfaces on the
-/// first outbound request instead of at construction time.
+/// historically returned `Self` rather than `Result<Self, _>`.
 #[must_use]
 pub fn build_http_client_or_default() -> reqwest::Client {
-    configured_http_client().0
+    configured_http_client(&ProxyConfig::from_env(), &TimeoutConfig::from_env())
 }
 
-/// Build once from a single timeout snapshot, retaining it for stream liveness.
-pub(crate) fn configured_http_client() -> (reqwest::Client, TimeoutConfig) {
-    let timeout = TimeoutConfig::from_env();
-    let client = build_http_client_with_opts(&ProxyConfig::from_env(), &timeout)
-        .or_else(|_| build_http_client_with_opts(&ProxyConfig::default(), &timeout))
-        .unwrap_or_else(|_| reqwest::Client::new());
-    (client, timeout)
+fn configured_http_client(proxy: &ProxyConfig, timeout: &TimeoutConfig) -> reqwest::Client {
+    build_http_client_with_opts(proxy, timeout)
+        .or_else(|_| build_http_client_with_opts(&ProxyConfig::default(), timeout))
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+/// Both pools share the same proxy and timeout snapshot. Only create a pool
+/// when a request needs its redirect policy.
+pub(crate) struct HttpClients {
+    proxy: ProxyConfig,
+    pub timeout: TimeoutConfig,
+    regular: std::sync::OnceLock<reqwest::Client>,
+    session: tokio::sync::OnceCell<reqwest::Client>,
+}
+
+impl HttpClients {
+    pub fn from_env() -> Self {
+        Self {
+            proxy: ProxyConfig::from_env(),
+            timeout: TimeoutConfig::from_env(),
+            regular: std::sync::OnceLock::new(),
+            session: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    pub fn regular(&self) -> &reqwest::Client {
+        self.regular
+            .get_or_init(|| configured_http_client(&self.proxy, &self.timeout))
+    }
+
+    pub async fn session(&self) -> Result<&reqwest::Client, ApiError> {
+        self.session
+            .get_or_try_init(|| async {
+                // reqwest forwards custom headers on redirects. Keep the session
+                // ID on the original origin and retain the normal redirect limit.
+                let policy = reqwest::redirect::Policy::custom(|attempt| {
+                    if attempt
+                        .previous()
+                        .first()
+                        .is_some_and(|first| first.origin() == attempt.url().origin())
+                    {
+                        reqwest::redirect::Policy::default().redirect(attempt)
+                    } else {
+                        attempt.stop()
+                    }
+                });
+                let builder = client_builder(&self.proxy, &self.timeout)
+                    .or_else(|_| client_builder(&ProxyConfig::default(), &self.timeout))?;
+                Ok(builder.redirect(policy).build()?)
+            })
+            .await
+    }
 }
 
 /// Build a `reqwest::Client` from an explicit [`ProxyConfig`]. Used by tests

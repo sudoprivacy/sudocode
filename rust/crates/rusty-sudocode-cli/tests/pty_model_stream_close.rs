@@ -126,12 +126,19 @@ impl ResponseKind {
     }
 }
 
+#[derive(Default)]
+struct RoutingHeaders {
+    session_ids: Vec<String>,
+    request_ids: Vec<String>,
+}
+
 struct StreamProvider {
     url: String,
     stopped: Arc<AtomicBool>,
     requests: Arc<AtomicUsize>,
     terminal_connection_state: Arc<AtomicUsize>,
     bodies: Arc<Mutex<Vec<Value>>>,
+    routing_headers: Arc<Mutex<Vec<RoutingHeaders>>>,
     capture_release: Arc<AtomicUsize>,
     disconnect: Option<Arc<BodyDisconnect>>,
     worker: Option<thread::JoinHandle<()>>,
@@ -190,6 +197,8 @@ impl StreamProvider {
         let count = requests.clone();
         let bodies = Arc::new(Mutex::new(Vec::new()));
         let captured = bodies.clone();
+        let routing_headers = Arc::new(Mutex::new(Vec::new()));
+        let captured_headers = routing_headers.clone();
         let capture_release = Arc::new(AtomicUsize::new(0));
         let release = Arc::clone(&capture_release);
         let wire_disconnect = disconnect.clone();
@@ -199,7 +208,7 @@ impl StreamProvider {
                     thread::sleep(Duration::from_millis(10));
                     continue;
                 };
-                let Some((first, body)) = read_stream_request(&mut socket) else {
+                let Some((first, body, headers)) = read_stream_request(&mut socket) else {
                     continue;
                 };
                 if !first.starts_with("POST ") {
@@ -207,6 +216,7 @@ impl StreamProvider {
                     continue;
                 }
                 let index = count.fetch_add(1, Ordering::SeqCst);
+                captured_headers.lock().unwrap().push(headers);
                 let request: Value = serde_json::from_slice(&body).unwrap();
                 if !matches!(
                     kind,
@@ -269,6 +279,7 @@ impl StreamProvider {
             requests,
             terminal_connection_state,
             bodies,
+            routing_headers,
             capture_release,
             disconnect,
             worker: Some(worker),
@@ -1240,6 +1251,55 @@ fn configure_peer(env: &TestEnv, provider: &StreamProvider, kind: ResponseKind) 
         }}});
     }
     std::fs::write(path, config.to_string()).unwrap();
+}
+
+#[test]
+fn openai_session_header_survives_resume() {
+    for kind in [
+        ResponseKind::ChatDoneKeepAlive,
+        ResponseKind::ResponsesDoneKeepAlive,
+    ] {
+        let env = TestEnv::new_mock("openai-gateway-session");
+        let provider = StreamProvider::new(kind);
+        configure_peer(&env, &provider, kind);
+        let store = runtime::SessionStore::from_cwd(env.workspace_root()).unwrap();
+        let turn = |resume: Option<&str>| {
+            let mut args = vec!["--print", "Report the stream result"];
+            if let Some(id) = resume {
+                args.extend(["--resume", id]);
+            }
+            let mut cli = env.spawn(&args);
+            assert_eq!(cli.expect_eof().unwrap(), 0);
+            common::expect_screen(
+                &cli,
+                |screen| screen.contains("STREAM_BODY_VERIFIED"),
+                env.timeout(),
+                "completed gateway request",
+            );
+        };
+        turn(None);
+        let first = store.latest_session().unwrap().id;
+        turn(None);
+        let second = store
+            .list_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|session| session.id != first)
+            .expect("a second conversation")
+            .id;
+        turn(Some(&first));
+
+        let ids = provider.routing_headers.lock().unwrap();
+        assert_eq!(ids.len(), 3);
+        let mut request_ids = std::collections::HashSet::new();
+        for (request, expected) in ids.iter().zip([&first, &second, &first]) {
+            assert_eq!(request.session_ids, std::slice::from_ref(expected));
+            assert_eq!(request.request_ids.len(), 1);
+            assert_ne!(request.request_ids[0], "");
+            assert_ne!(&request.request_ids[0], expected);
+            assert!(request_ids.insert(&request.request_ids[0]));
+        }
+    }
 }
 
 #[test]
@@ -2600,7 +2660,7 @@ impl ResponseCheck<'_> {
     }
 }
 
-fn read_stream_request(socket: &mut TcpStream) -> Option<(String, Vec<u8>)> {
+fn read_stream_request(socket: &mut TcpStream) -> Option<(String, Vec<u8>, RoutingHeaders)> {
     socket.set_nonblocking(false).unwrap();
     socket
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -2611,6 +2671,7 @@ fn read_stream_request(socket: &mut TcpStream) -> Option<(String, Vec<u8>)> {
         return None;
     }
     let mut length = 0;
+    let mut ids = RoutingHeaders::default();
     loop {
         let mut line = String::new();
         if input.read_line(&mut line).unwrap_or(0) == 0 {
@@ -2622,13 +2683,17 @@ fn read_stream_request(socket: &mut TcpStream) -> Option<(String, Vec<u8>)> {
         if let Some((key, value)) = line.split_once(':') {
             if key.eq_ignore_ascii_case("content-length") {
                 length = value.trim().parse().unwrap();
+            } else if key.eq_ignore_ascii_case("x-session-id") {
+                ids.session_ids.push(value.trim().to_owned());
+            } else if key.eq_ignore_ascii_case("x-request-id") {
+                ids.request_ids.push(value.trim().to_owned());
             }
         }
     }
     let mut body = vec![0; length];
     input.read_exact(&mut body).unwrap();
 
-    Some((first, body))
+    Some((first, body, ids))
 }
 
 fn stream_body_for(kind: ResponseKind, index: usize) -> String {

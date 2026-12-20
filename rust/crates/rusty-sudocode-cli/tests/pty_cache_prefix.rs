@@ -45,6 +45,17 @@ struct CapturedRequest {
     body: Value,
     beta: Vec<String>,
     session_affinity: Option<String>,
+    session_ids: Vec<String>,
+}
+
+impl CapturedRequest {
+    fn routed_session(&self) -> &str {
+        assert_eq!(self.session_ids.len(), 1, "expected one X-Session-Id");
+        let identity: Value =
+            serde_json::from_str(self.body["metadata"]["user_id"].as_str().unwrap()).unwrap();
+        assert_eq!(identity["session_id"], self.session_ids[0]);
+        &self.session_ids[0]
+    }
 }
 
 struct Capture {
@@ -138,6 +149,7 @@ struct RawRequest {
     body: Vec<u8>,
     beta: Vec<String>,
     session_affinity: Option<String>,
+    session_ids: Vec<String>,
 }
 
 fn read_request(socket: &TcpStream) -> Option<RawRequest> {
@@ -149,6 +161,7 @@ fn read_request(socket: &TcpStream) -> Option<RawRequest> {
     let mut length = 0;
     let mut beta = Vec::new();
     let mut session_affinity = None;
+    let mut session_ids = Vec::new();
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).unwrap() == 0 {
@@ -167,6 +180,9 @@ fn read_request(socket: &TcpStream) -> Option<RawRequest> {
             if key.eq_ignore_ascii_case("x-sudorouter-session-affinity") {
                 session_affinity = Some(value.trim().to_owned());
             }
+            if key.eq_ignore_ascii_case("x-session-id") {
+                session_ids.push(value.trim().to_owned());
+            }
         }
     }
     let mut body = vec![0; length];
@@ -176,6 +192,7 @@ fn read_request(socket: &TcpStream) -> Option<RawRequest> {
         body,
         beta,
         session_affinity,
+        session_ids,
     })
 }
 
@@ -190,6 +207,7 @@ impl CaptureState {
             body,
             beta,
             session_affinity,
+            session_ids,
         }) = read_request(&socket)
         else {
             return;
@@ -213,6 +231,7 @@ impl CaptureState {
                 body: request.clone(),
                 beta,
                 session_affinity,
+                session_ids,
             });
             all.len()
         };
@@ -1224,7 +1243,11 @@ fn response_content(request: &Value, number: usize) -> Value {
     let last = request["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
     let searching = !compact && !last.contains("tool_result") && last.contains("discover ");
     let saving = !compact && !last.contains("tool_result") && last.contains("SAVE_GLOBAL_MEMORY");
-    if !compact && !last.contains("tool_result") && last.contains("LIST_PEER_DESCRIPTIONS") {
+    if !compact && !last.contains("tool_result") && last.contains("DELEGATE_SESSION_PROBE") {
+        json!({"type":"tool_use", "id":"delegate", "name":"agent_spawn", "input":{
+            "description":"Check child routing", "run_in_background":false, "prompt":"Reply OK."
+        }})
+    } else if !compact && !last.contains("tool_result") && last.contains("LIST_PEER_DESCRIPTIONS") {
         json!({"type":"tool_use", "id":format!("peer-list-{number}"), "name":"agent_list", "input":{}})
     } else if saving {
         let system = prompt_text(request);
@@ -2694,6 +2717,7 @@ fn sudorouter_compaction_has_its_own_checkpoint_identity() {
     );
     for request in summaries {
         assert_eq!(request.session_affinity.as_deref(), Some(parent_identity));
+        assert_ne!(request.routed_session(), parent.routed_session());
     }
     let mut original_prefix = summary.body.clone();
     original_prefix["metadata"] = parent.body["metadata"].clone();
@@ -2706,6 +2730,7 @@ fn sudorouter_compaction_has_its_own_checkpoint_identity() {
     history_prefix(&original_prefix, &parent.body);
     for continuation in requests.iter().rev().take(2) {
         assert_eq!(continuation.body["metadata"]["user_id"], parent_identity);
+        assert_eq!(continuation.routed_session(), parent.routed_session());
         assert!(continuation.session_affinity.is_none());
     }
 }
@@ -2718,6 +2743,7 @@ fn retry_and_automatic_compaction_preserve_session_fields() {
     }
     let capture = Capture::new();
     let path = fixture(&env, &capture);
+    let id = Session::load_from_path(&path).unwrap().session_id;
     let mut cli = spawn(&env, &path);
     turn(&mut cli, "Begin the next step.");
     capture.retry_next.store(true, Ordering::Relaxed);
@@ -2751,6 +2777,40 @@ fn retry_and_automatic_compaction_preserve_session_fields() {
     for request in &requests[1..] {
         fixed_prefix(&requests[0], request);
     }
+    for request in capture.requests.lock().unwrap().iter() {
+        assert_eq!(request.routed_session(), id);
+    }
+}
+
+#[test]
+fn session_header_tracks_delegation_and_survives_custom_body_metadata() {
+    let env = TestEnv::new_mock("session-header-delegation");
+    let capture = Capture::new();
+    let path = fixture(&env, &capture);
+    let id = Session::load_from_path(&path).unwrap().session_id;
+    let mut cli = spawn(&env, &path);
+    turn(&mut cli, "DELEGATE_SESSION_PROBE");
+    exit(&mut cli);
+    {
+        let requests = capture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].routed_session(), id);
+        assert_ne!(requests[1].routed_session(), id);
+        assert_eq!(requests[2].routed_session(), id);
+    }
+
+    let config_path = env.config_home().join("sudocode.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    let metadata = json!({"user_id":"caller-supplied"});
+    config["models"]["claude-sonnet"]["extraBody"] = json!({"metadata":metadata});
+    std::fs::write(config_path, config.to_string()).unwrap();
+    let mut resumed = spawn(&env, &path);
+    turn(&mut resumed, "Continue after the delegation.");
+    exit(&mut resumed);
+    let requests = capture.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[3].body["metadata"], metadata);
+    assert_eq!(requests[3].session_ids, [id]);
 }
 
 #[test]
@@ -2830,6 +2890,11 @@ fn fork_preserves_context_and_explicit_override_replaces_it() {
     exit(&mut resumed);
     let resumed_requests = capture.bodies();
     fixed_prefix(last, resumed_requests.last().unwrap());
+    let requests = capture.requests.lock().unwrap();
+    let original = requests[0].routed_session();
+    assert_ne!(requests[1].routed_session(), original);
+    assert_eq!(requests[2].routed_session(), original);
+    assert_eq!(requests[3].routed_session(), original);
 }
 
 fn seed_memory(dir: &std::path::Path, filename: &str, fact: &str) {

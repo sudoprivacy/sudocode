@@ -1310,6 +1310,12 @@ async fn capture_request(socket: &mut tokio::net::TcpStream) -> CapturedRequest 
         if name.eq_ignore_ascii_case("content-length") {
             content_length = value.parse().expect("content length should parse");
         }
+        if name.eq_ignore_ascii_case("x-session-id") {
+            assert!(
+                !headers.contains_key("x-session-id"),
+                "duplicate session header"
+            );
+        }
         headers.insert(name.to_ascii_lowercase(), value);
     }
 
@@ -1359,6 +1365,142 @@ fn http_response_with_headers(
     )
 }
 
+#[tokio::test]
+async fn gateway_session_header_stays_on_the_inference_origin() {
+    let ok = http_response("200 OK", "application/json", &ok_message_body());
+    let redirected = Arc::new(Mutex::new(Vec::new()));
+    let destination = spawn_server(redirected.clone(), vec![ok.clone()]).await;
+    let redirect = http_response_with_headers(
+        "307 Temporary Redirect",
+        "text/plain",
+        "",
+        &[("Location", &destination.base_url())],
+    );
+    let state = Arc::new(Mutex::new(Vec::new()));
+    let gateway = spawn_server(
+        state.clone(),
+        vec![
+            http_response("200 OK", "application/json", r#"{"input_tokens":150000}"#),
+            http_response_with_headers(
+                "307 Temporary Redirect",
+                "text/plain",
+                "",
+                &[("Location", "/internal/messages")],
+            ),
+            redirect.clone(),
+            redirect,
+            ok.clone(),
+            ok,
+        ],
+    )
+    .await;
+
+    let client = AnthropicClient::new("test-key")
+        .with_base_url(gateway.base_url())
+        .with_extra_body_param("metadata", json!({"user_id": "configured"}));
+    let mut request = near_window_request();
+    request.metadata = Some(api::RequestMetadata::for_session("session-redirect"));
+    client
+        .send_message(&request, None)
+        .await
+        .expect_err("a request with a session header must not follow a cross-origin redirect");
+
+    for session in [None, Some("short"), Some("session/invalid")] {
+        let request = MessageRequest {
+            metadata: session.map(api::RequestMetadata::for_session),
+            ..small_known_model_request()
+        };
+        client.send_message(&request, None).await.unwrap();
+    }
+
+    let sent = state.lock().await;
+    let expected = [
+        ("/v1/messages/count_tokens", None),
+        ("/v1/messages", Some("session-redirect")),
+        ("/internal/messages", Some("session-redirect")),
+        ("/v1/messages", None),
+        ("/v1/messages", None),
+        ("/v1/messages", None),
+    ];
+    assert_eq!(sent.len(), expected.len());
+    for (request, (path, id)) in sent.iter().zip(expected) {
+        assert_eq!(request.path, path);
+        assert_eq!(request.headers.get("x-session-id").map(String::as_str), id);
+    }
+    let body: serde_json::Value = serde_json::from_str(&sent[1].body).unwrap();
+    assert_eq!(body["metadata"], json!({"user_id": "configured"}));
+    assert_eq!(sent[1].body, sent[2].body);
+    assert_eq!(
+        sent[1].headers["x-request-id"],
+        sent[2].headers["x-request-id"]
+    );
+
+    let received = redirected.lock().await;
+    assert_eq!(
+        received.len(),
+        1,
+        "only the untagged request follows the cross-origin 307"
+    );
+    assert!(!received[0].headers.contains_key("x-session-id"));
+    assert_eq!(
+        received[0].headers["x-request-id"],
+        sent[3].headers["x-request-id"]
+    );
+}
+
+#[tokio::test]
+async fn gateway_session_header_is_sent_by_both_openai_formats() {
+    let chat = json!({
+        "id": "chat",
+        "model": "gpt-5.5",
+        "choices": [{"message": {"role":"assistant", "content":"ok"}, "finish_reason":"stop"}],
+        "usage": {"prompt_tokens":1, "completion_tokens":1},
+    });
+    let responses = concat!(
+        "event: response.created\ndata: {\"id\":\"response\",\"model\":\"gpt-5.5\"}\n\n",
+        "event: response.content_part.added\ndata: {}\n\n",
+        "event: response.output_text.delta\ndata: {\"delta\":\"ok\"}\n\n",
+        "event: response.output_text.done\ndata: {}\n\n",
+        "event: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+    );
+    let state = Arc::new(Mutex::new(Vec::new()));
+    let gateway = spawn_server(
+        state.clone(),
+        vec![
+            http_response("200 OK", "application/json", &chat.to_string()),
+            http_response("200 OK", "text/event-stream", responses),
+        ],
+    )
+    .await;
+    let openai = api::OpenAiCompatClient::new("test-key", api::OpenAiCompatConfig::openai())
+        .with_base_url(format!("{}/v1", gateway.base_url()));
+    for (format, id) in [
+        (ApiFormat::OpenAiCompletions, "session-chat"),
+        (ApiFormat::OpenAiResponses, "session-responses"),
+    ] {
+        let request = MessageRequest {
+            model: "gpt-5.5".into(),
+            messages: vec![InputMessage::user_text("Hello")],
+            max_tokens: 16,
+            metadata: Some(api::RequestMetadata::for_session(id)),
+            ..Default::default()
+        };
+        openai
+            .clone()
+            .with_api_format(format)
+            .send_message(&request, None)
+            .await
+            .unwrap();
+    }
+
+    let sent = state.lock().await;
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].path, "/v1/chat/completions");
+    assert_eq!(sent[0].headers["x-session-id"], "session-chat");
+    assert_eq!(sent[1].path, "/v1/responses");
+    assert_eq!(sent[1].headers["x-session-id"], "session-responses");
+}
+
 /// The routing key must survive onto the wire on BOTH transports.
 ///
 /// `MessageRequest::metadata` is `#[serde(skip)]` — the Anthropic client
@@ -1406,6 +1548,10 @@ async fn request_metadata_user_id_reaches_the_wire_on_both_transports() {
 
         let captured = state.lock().await;
         let sent = captured.first().expect("server should capture request");
+        assert_eq!(
+            sent.headers["x-session-id"], "session-abc",
+            "stream={stream}"
+        );
         let body: serde_json::Value =
             serde_json::from_str(&sent.body).expect("request body should be json");
         let user_id = body["metadata"]["user_id"]

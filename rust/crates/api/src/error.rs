@@ -134,6 +134,7 @@ pub enum ApiError {
     PartialStream {
         source: Box<ApiError>,
         request_id: Option<String>,
+        retry_after: Option<Duration>,
     },
     RequestAttemptsExhausted {
         attempts: u32,
@@ -433,6 +434,7 @@ impl ApiError {
                 retry_after.map(|secs| Duration::from_secs(u64::from(secs.get())))
             }
             Self::RetriesExhausted { last_error, .. } => last_error.retry_after(),
+            Self::PartialStream { retry_after, .. } => *retry_after,
             _ => None,
         }
     }

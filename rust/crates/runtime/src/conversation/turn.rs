@@ -616,10 +616,9 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         // The partial reply and every tool result are saved above, so
         // continue from them as a user's "continue" would. Never resend
         // the failed request: its output, usage and tools already ran.
-        if error.is_stream_interrupted()
-            && state.recovery.stream_continuations < MAX_STREAM_CONTINUATIONS
-            && !cancelled
-        {
+        if let Some(delay) = error.stream_continuation_delay().filter(|_| {
+            state.recovery.stream_continuations < MAX_STREAM_CONTINUATIONS && !cancelled
+        }) {
             state.recovery.stream_continuations += 1;
             // The failed response latched the shared abort flag to stop
             // its unfinished tools. Those workers hold the old turn
@@ -636,11 +635,9 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                             "Model stream dropped mid-response; continuing ({stream_continuations}/{MAX_STREAM_CONTINUATIONS})."
                         ));
             }
-            for _ in 0..10 {
-                if self.hook_abort_signal.is_aborted() {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            tokio::select! {
+                () = tokio::time::sleep(delay) => {}
+                () = self.hook_abort_signal.cancelled() => return Ok(()),
             }
             if pending_tool_count == 0 {
                 self.session

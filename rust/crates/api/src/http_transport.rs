@@ -82,6 +82,10 @@ impl RetryPolicy {
             .map_or(self.max_backoff, |delay| delay.min(self.max_backoff)))
     }
 
+    pub(crate) fn cap_retry_after(&self, delay: Duration) -> Duration {
+        delay.min(self.max_backoff)
+    }
+
     /// Compute the next retry sleep for `attempt`, honoring a server-provided
     /// `Retry-After` delay when present. The base is the larger of the
     /// exponential backoff and the `Retry-After` value (capped at
@@ -93,7 +97,7 @@ impl RetryPolicy {
     ) -> Result<Duration, ApiError> {
         let backoff = self.backoff_for_attempt(attempt)?;
         let base = match retry_after {
-            Some(requested) => backoff.max(requested.min(self.max_backoff)),
+            Some(requested) => backoff.max(self.cap_retry_after(requested)),
             None => backoff,
         };
         Ok(base + jitter_for_base(base))

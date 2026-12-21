@@ -99,7 +99,7 @@ Markdown reply, foreground and background tasks, and a 30-turn session
 | Paste (P95) | 2–3 ms | 100 ms |
 
 Every release build must also start in under 100 ms on Linux, macOS and
-Windows. Downloads are 10–15 MB per platform.
+Windows. Downloads are 14–16 MB per platform.
 
 Prompt cache in real use: on one maintainer's machine, 49 Anthropic sessions
 (6,887 requests) read 88.5% of their cached prompt tokens back from the cache
@@ -118,29 +118,29 @@ shows your own prompt-cache numbers.
 One Intel Mac, one empty folder and one prompt for all three, each with no
 extensions loaded: no MCP servers, plugins, apps or hooks. Values are medians
 of five sessions per tool, three of them with one model reply
-([method and raw data](docs/research/agent-footprint-2026-12-17/README.md)).
+([method and raw data](docs/research/agent-footprint-2026-12-21/README.md)).
 
-| | Sudo Code 0.2.46 | Claude Code 2.1.348 | Codex CLI 0.177.4 |
+| | Sudo Code 0.2.48 | Claude Code 2.1.353 | Codex CLI 0.179.0 |
 | --- | ---: | ---: | ---: |
-| Memory idle at the prompt (RSS) | 21 MiB | 107 MiB | 107 MiB |
-| The same, as macOS memory footprint | 10 MB | 39 MB | 47 MB |
-| Peak memory during one reply (RSS) | 26 MiB | 125 MiB | 126 MiB |
-| CPU for one reply | 0.24 s | 0.41 s | 1.75 s |
-| CPU while idle at the prompt | 3.4 ms per second (0.6 in the nightly) | 1.2 ms per second | 1.5 ms per second |
-| Startup, `--version` | 18 ms | 31 ms | 32 ms |
-| Binary on disk | 41 MB | 307 MB | 306 MB |
+| Memory idle at the prompt (RSS) | 14 MiB | 108 MiB | 112 MiB |
+| The same, as macOS memory footprint | 6 MB | 39 MB | 49 MB |
+| Peak memory during one reply (RSS) | 27 MiB | 129 MiB | 143 MiB |
+| CPU while idle at the prompt | 0.6 ms per second | 1.2 ms per second | 1.9 ms per second |
+| CPU from launch to an idle prompt | 0.14 s | 0.72 s | 0.96 s |
+| CPU for the first reply | 0.38 s | 0.36 s | 1.50 s |
+| Startup, `--version` | 16 ms | 29 ms | 27 ms |
+| Binary on disk | 43 MB | 316 MB | 319 MB |
 
-Sudo Code holds a fifth to a quarter of the memory of either. Release 0.2.46
-uses the most CPU while idle, though all three stay under 0.5% of one core.
-That cost was a display timer. The nightly build no longer runs one at an idle
-prompt ([#1715](https://github.com/sudoprivacy/sudocode/pull/1715)), and the
-next release will carry the change. Measured together on 20 December, the
-nightly used 0.6 ms per second, release 0.2.46 used 3.6, Claude Code 1.5 and
-Codex CLI 0.179.0 used 2.2
-([details](docs/research/agent-footprint-2026-12-17/README.md#update-idle-cpu-after-the-idle-loop-change)).
-Each tool ran its own default model (Opus 5.5 for Sudo Code and Claude Code, GPT-6.2-Sol for
-Codex), so CPU per reply also depends on the model's stream. This is one
-machine and one short prompt: a snapshot, not a ranking.
+Sudo Code holds an eighth to a fifth of the memory of either, and uses the
+least CPU while idle. An idle prompt runs no timer
+([#1715](https://github.com/sudoprivacy/sudocode/pull/1715)); release 0.2.46
+ran one and used 3.4 ms per second
+([history](docs/research/agent-footprint-2026-12-21/README.md#how-idle-cpu-changed)).
+Launch and the first reply together cost Sudo Code 0.67 s of CPU, against
+1.06 s and 2.46 s. On the first reply alone it is level with Claude Code.
+Each tool ran its own default model (Opus 5.5 for Sudo Code and Claude Code,
+GPT-6.2-Sol for Codex), so CPU per reply also depends on the model's stream.
+This is one machine and one short prompt: a snapshot, not a ranking.
 
 <a id="quick-start"></a>
 

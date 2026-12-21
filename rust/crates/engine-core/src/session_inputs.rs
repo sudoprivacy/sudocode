@@ -16,6 +16,7 @@ struct Receipt {
     client_id: String,
     draft: Option<Value>,
     context: Option<PromptContext>,
+    after_cancel: bool,
 }
 
 impl Receipt {
@@ -134,6 +135,7 @@ impl State {
         &mut self,
         client_id: String,
         command: engine_events::QueuedCommand,
+        delivery: engine_events::InputDelivery,
     ) -> Result<u64, String> {
         if client_id.is_empty() || command.text.trim().is_empty() {
             return Err("command and clientId must not be empty".into());
@@ -147,24 +149,40 @@ impl State {
             client_id: client_id.clone(),
             draft: None,
             context: None,
+            after_cancel: delivery.is_steer() && self.queue.is_paused(),
         });
         let id = self.queue.enqueue(item).id;
         self.accepted.insert(client_id, id);
         Ok(id)
     }
 
-    fn take_command(&mut self, token: u64) -> Option<engine_events::QueuedCommand> {
-        let ready =
-            self.lifecycle_held.is_none()
-                && self.interaction_controls == 0
-                && self.queue.can_start()
-                && self.queue.entries().next().is_some_and(|(item, _)| {
-                    item.is_command && item.input.text.trim() != "/compact"
-                });
-        if !ready {
+    /// An Enter command sent after cancellation may run once the worker exits.
+    /// Older inputs and Tab submissions stay paused until an explicit resume.
+    fn native_command_index(&self) -> Option<usize> {
+        if self.queue.is_running() {
             return None;
         }
-        let input = self.queue.take_command().expect("checked command").input;
+        let mut entries = self.queue.entries();
+        let host_command =
+            |item: &QueuedInput<Receipt>| item.is_command && item.input.text.trim() != "/compact";
+        if self.queue.is_paused() {
+            entries.position(|(item, _)| {
+                host_command(item) && item.receipt.as_ref().is_some_and(|r| r.after_cancel)
+            })
+        } else {
+            host_command(entries.next()?.0).then_some(0)
+        }
+    }
+
+    fn take_command(&mut self, token: u64) -> Option<engine_events::QueuedCommand> {
+        if self.lifecycle_held.is_some() || self.interaction_controls != 0 {
+            return None;
+        }
+        let index = self.native_command_index()?;
+        let input = self.queue.take_command_at(index)?.input;
+        if !self.queue.has_pending_input() {
+            self.queue.resume();
+        }
         self.lifecycle_held = Some(Lifecycle::Host {
             token,
             allow_inputs: true,
@@ -199,6 +217,7 @@ impl State {
             active_turn_id: self.active_turn_id,
             running: self.queue.is_running(),
             paused: self.queue.is_paused(),
+            native_command_ready: self.native_command_index().is_some(),
             pending,
         }
     }
@@ -234,6 +253,7 @@ impl State {
                     client_id: client_id.clone(),
                     draft,
                     context,
+                    after_cancel: false,
                 }),
                 is_command: false,
             };
@@ -385,8 +405,12 @@ impl SessionInputs {
         let mut lifecycle_released = false;
         let mut receipt = json!({});
         match action {
-            InputAction::QueueCommand { client_id, command } => {
-                receipt["id"] = json!(state.queue_command(client_id, command)?);
+            InputAction::QueueCommand {
+                client_id,
+                command,
+                delivery,
+            } => {
+                receipt["id"] = json!(state.queue_command(client_id, command, delivery)?);
             }
             InputAction::TakeCommand { token } => {
                 let command = state.take_command(token);
@@ -491,7 +515,7 @@ impl SessionInputs {
 
     pub(crate) fn can_start_goal(&self) -> bool {
         let state = self.lock();
-        state.native
+        state.enabled
             && state.lifecycle_held.is_none()
             && state.interaction_controls == 0
             && state.queue.can_start_goal()
@@ -795,6 +819,57 @@ mod tests {
 
     fn delivery(state: &InputState) -> Vec<InputDelivery> {
         state.pending.iter().map(|item| item.delivery).collect()
+    }
+
+    #[test]
+    fn post_cancel_enter_claims_only_the_new_command_after_the_worker_exits() {
+        let inputs = native_session();
+        running(&inputs, &TurnInputInbox::default());
+        let queue = |text: &str, delivery| {
+            inputs
+                .action(
+                    InputAction::QueueCommand {
+                        client_id: text.into(),
+                        command: engine_events::QueuedCommand {
+                            text: text.into(),
+                            display: text.into(),
+                            pasted: Vec::new(),
+                        },
+                        delivery,
+                    },
+                    None,
+                )
+                .unwrap();
+        };
+        queue("/history", InputDelivery::Steer);
+        inputs.cancel();
+        queue("/status", InputDelivery::Queue);
+        queue("/goal", InputDelivery::Steer);
+        assert!(inputs.lock().take_command(1).is_none());
+        let state = inputs
+            .observe(&EngineEvent::TurnFailed {
+                message: "cancelled".into(),
+                context_window: false,
+            })
+            .unwrap();
+        assert!(state.paused && state.native_command_ready);
+        assert_eq!(inputs.lock().take_command(2).unwrap().text, "/goal");
+        let state = inputs
+            .action(InputAction::ReleaseLifecycle { token: 2 }, None)
+            .unwrap()
+            .state
+            .unwrap();
+        assert!(state.paused && !state.native_command_ready);
+        assert_eq!(
+            state
+                .pending
+                .iter()
+                .map(|p| p.display.as_str())
+                .collect::<Vec<_>>(),
+            ["/history", "/status"]
+        );
+        inputs.action(InputAction::Flush, None).unwrap();
+        assert_eq!(inputs.lock().take_command(3).unwrap().text, "/history");
     }
 
     /// While a turn runs, a finished background shell reaches it at the next

@@ -57,10 +57,12 @@ impl InputClient {
     pub fn queue_command(
         &self,
         command: engine_core::engine_events::QueuedCommand,
+        delivery: InputDelivery,
     ) -> Result<(), String> {
         self.action(InputAction::QueueCommand {
             client_id: format!("terminal:{}", self.requests.next_id()),
             command,
+            delivery,
         })
         .map(|_| ())
     }

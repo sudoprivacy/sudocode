@@ -151,17 +151,6 @@ pub struct NextTurn {
 }
 
 impl NextTurn {
-    /// Internal work is admitted only after the real queue is empty. Carry
-    /// origin metadata into history without enqueueing a visible message.
-    #[must_use]
-    pub fn goal(input: TurnInput) -> Self {
-        Self {
-            echoes: vec![input.view()],
-            inputs: vec![input],
-            consumed: 0,
-        }
-    }
-
     #[must_use]
     pub fn prompt(&self) -> String {
         self.inputs
@@ -547,8 +536,12 @@ impl<R> TurnInputCoordinator<R> {
     /// The slash command at the head of the queue, once every message queued
     /// before it has run. `None` while a message comes first.
     pub fn take_command(&mut self) -> Option<QueuedInput<R>> {
-        if self.queue.front()?.is_command {
-            self.queue.pop_front()
+        self.take_command_at(0)
+    }
+
+    pub(crate) fn take_command_at(&mut self, index: usize) -> Option<QueuedInput<R>> {
+        if self.queue.get(index)?.is_command {
+            self.queue.remove(index)
         } else {
             None
         }

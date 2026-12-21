@@ -3783,10 +3783,14 @@ fn run_repl_iocraft_dispatch(
                     // turn. Keep the input/control dispatcher nonblocking.
                     let trimmed = text.trim();
                     let parsed = SlashCommand::parse(trimmed);
-                    let is_running = input_state.running;
+                    let during_turn = match &parsed {
+                        Ok(Some(command)) if input_state.running => {
+                            Some((command, slash_command_turn_policy(command)))
+                        }
+                        _ => None,
+                    };
                     let is_queued_command = matches!(&parsed, Ok(Some(SlashCommand::Compact)))
-                        || is_running
-                            && matches!(&parsed, Ok(Some(command)) if matches!(slash_command_turn_policy(command), TurnPolicy::AfterTurn));
+                        || matches!(during_turn, Some((_, TurnPolicy::AfterTurn)));
                     // A command's report follows its own `❯` line in
                     // scrollback, as a prompt's turn does. Text that is not a
                     // command (`Ok(None)`) runs as a prompt and is echoed there.
@@ -3852,54 +3856,40 @@ fn run_repl_iocraft_dispatch(
                         }
                         _ => {}
                     }
-                    if let (true, Ok(Some(command))) = (is_running, &parsed) {
-                        match slash_command_turn_policy(command) {
-                            TurnPolicy::Now => {}
-                            TurnPolicy::NextTurn => {
-                                if next_turn_lease.is_none() {
-                                    match inputs.requests.reserve_lifecycle(&commands) {
-                                        Ok(lease) => next_turn_lease = Some(lease),
-                                        Err(error) => {
-                                            repl_output.println(&error);
-                                            continue;
-                                        }
-                                    }
-                                }
-                                mid_turn_selection = cli::turn_settings::handle_during_turn(
-                                    command,
-                                    &cli::turn_settings::SettingsView::from_display(
-                                        &session_display,
-                                        Arc::clone(&effort_resolver),
-                                    ),
-                                    &pending_settings,
-                                    &repl_ui_cmd,
-                                    &repl_output,
-                                );
-                                continue;
-                            }
-                            TurnPolicy::AfterTurn => {
-                                if let Err(error) =
-                                    inputs.queue_command(engine_events::QueuedCommand {
-                                        text,
-                                        display,
-                                        pasted,
-                                    })
-                                {
-                                    repl_output.println(&error);
-                                }
-                                continue;
-                            }
-                        }
-                    }
-                    if matches!(&parsed, Ok(Some(SlashCommand::Compact))) {
+                    if is_queued_command {
                         drop(command_lease);
-                        if let Err(error) = inputs.queue_command(engine_events::QueuedCommand {
-                            text,
-                            display,
-                            pasted,
-                        }) {
+                        if let Err(error) = inputs.queue_command(
+                            engine_events::QueuedCommand {
+                                text,
+                                display,
+                                pasted,
+                            },
+                            delivery,
+                        ) {
                             repl_output.println(&error);
                         }
+                        continue;
+                    }
+                    if let Some((command, TurnPolicy::NextTurn)) = during_turn {
+                        if next_turn_lease.is_none() {
+                            match inputs.requests.reserve_lifecycle(&commands) {
+                                Ok(lease) => next_turn_lease = Some(lease),
+                                Err(error) => {
+                                    repl_output.println(&error);
+                                    continue;
+                                }
+                            }
+                        }
+                        mid_turn_selection = cli::turn_settings::handle_during_turn(
+                            command,
+                            &cli::turn_settings::SettingsView::from_display(
+                                &session_display,
+                                Arc::clone(&effort_resolver),
+                            ),
+                            &pending_settings,
+                            &repl_ui_cmd,
+                            &repl_output,
+                        );
                         continue;
                     }
                     // The engine grants the idle lifecycle lease atomically.
@@ -4132,12 +4122,7 @@ fn run_repl_iocraft_dispatch(
                 picker_context(&cli_shared.lock().expect("LiveCli mutex poisoned"));
             next_turn_lease = None;
         }
-        if !input_state.running
-            && !input_state.paused
-            && input_state
-                .pending
-                .first()
-                .is_some_and(|input| input.command && input.display.trim() != "/compact")
+        if input_state.native_command_ready
             && selection_lease.is_none()
             && next_turn_lease.is_none()
         {

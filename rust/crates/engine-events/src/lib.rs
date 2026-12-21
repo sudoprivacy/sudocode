@@ -144,6 +144,7 @@ pub enum InputAction {
     QueueCommand {
         client_id: String,
         command: QueuedCommand,
+        delivery: InputDelivery,
     },
     /// Atomically claim the next native command and its idle lifecycle fence.
     TakeCommand {
@@ -204,6 +205,9 @@ pub struct InputState {
     pub active_turn_id: Option<u64>,
     pub running: bool,
     pub paused: bool,
+    /// Local hint only. TakeCommand atomically rechecks ownership.
+    #[serde(skip)]
+    pub native_command_ready: bool,
     pub pending: Vec<PendingInput>,
 }
 

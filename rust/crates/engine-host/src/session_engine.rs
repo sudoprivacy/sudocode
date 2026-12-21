@@ -1830,8 +1830,6 @@ pub type EffortResolver =
 /// clones cost nothing on the critical path.
 pub trait SessionLifecycle: Send + Sync + 'static {
     fn goal_command(&self, args: &str) -> Result<String, String>;
-    fn next_goal_input(&self) -> Result<Option<engine_core::engine_events::TurnInput>, String>;
-    fn return_goal_input(&self, input: &engine_core::engine_events::TurnInput);
     /// File-tool root without cloning the conversation history.
     fn workspace_root(&self) -> Result<String, String>;
     /// A clone of the current session (for export / status / read inspection).
@@ -1960,14 +1958,6 @@ impl SessionLifecycle for SessionEngine {
             .session()
             .task_store()?
             .slash(args)
-    }
-
-    fn next_goal_input(&self) -> Result<Option<engine_core::engine_events::TurnInput>, String> {
-        engine_core::EngineDelegate::goal_continuation(self)
-    }
-
-    fn return_goal_input(&self, input: &engine_core::engine_events::TurnInput) {
-        engine_core::EngineDelegate::retire_goal(self, input.source, false);
     }
 
     fn workspace_root(&self) -> Result<String, String> {

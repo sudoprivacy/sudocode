@@ -1419,19 +1419,19 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "get_goal",
-            description: "Read the current session goal, task definition, usage, proposed revision and progress.",
+            description: "Read the session goal, usage, proposals and progress.",
             input_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
             required_permission: PermissionMode::ReadOnly,
         },
         ToolSpec {
             name: "create_goal",
-            description: "Start a persistent goal only when the user explicitly asks for one. Never infer a goal from an ordinary task. A session has at most one unfinished goal.",
+            description: "Start the single session goal only on explicit user request.",
             input_schema: task_spec_schema(true),
             required_permission: PermissionMode::WorkspaceWrite,
         },
         ToolSpec {
             name: "update_goal",
-            description: "Mark complete only after verifying the objective. Pause only on user request. Report blocked with a reason after three consecutive turns on the same external blocker. To correct the task, supply proposed changes for user review and wait. Never resume or replace the goal yourself.",
+            description: "Verify before completing. Pause only on user request. Report blocked with a reason after three consecutive turns on the same blocker. For edits, propose changes and await user review.",
             input_schema: json!({"type":"object","properties":{
                 "status":{"type":"string","enum":["complete","paused","blocked"]},
                 "reason":{"type":"string"},
@@ -1442,10 +1442,9 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: "write_plan",
             description: concat!(
-                "Submit an implementation plan for approval only when the user requests a plan review or investigation reveals a consequential trade-off that needs the user's judgment on the overall approach. Task size, file count and routine technical choices alone do not warrant review.\n\n",
-                "Once submitted, wait for explicit approval before implementation. While review is pending, continue only relevant read-only investigation.\n\n",
-                "Provide the implementation in `content`. Inherit the current goal's task definition. Supply only missing or revised objective, context, constraints and how_to_verify. Without a goal, include enough context, constraints and verification steps to review the plan. Explore first so the plan is concrete enough to execute directly. The saved plan is the source of truth.\n\n",
-                "Revising a plan that is already partway done: if some steps have been completed, remove or tightly collapse the finished parts and keep or refine only what has not been started. The plan should describe the REMAINING work, not repeat what is done."
+                "Submit a plan only if the user requests a plan review or a consequential trade-off needs their judgment. ",
+                "Investigate first. Inherit the goal's task fields, supplying missing or revised context, constraints and verification. ",
+                "Describe remaining work only. After submission wait for explicit approval before implementation. Only relevant read-only investigation may continue."
             ),
             input_schema: with_task_template(json!({
                 "type": "object",
@@ -1453,7 +1452,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
                     "objective": objective_property(),
                     "content": {
                         "type": "string",
-                        "description": "The plan body in markdown: the chosen approach and the ordered steps, each naming the file(s) it touches."
+                        "description": "Markdown approach and ordered steps with file paths."
                     }
                 },
                 "required": ["content"],
@@ -3838,23 +3837,13 @@ fn run_config(input: ConfigInput) -> Result<String, String> {
     to_pretty_json(execute_config(input)?)
 }
 
-/// The three task-framing fields shared by every task-shaped tool
-/// (`write_plan`, `agent_spawn`, and optionally `send`). Defined once so the
-/// field names, descriptions, and section headings can't drift between tools.
-fn task_template_properties() -> serde_json::Value {
+/// Five tool schemas include these fields in every cached prefix. Keep
+/// descriptions on the tools so compaction can reuse that same prefix.
+fn task_template_properties() -> Value {
     json!({
-        "context": {
-            "type": "string",
-            "description": "Necessary background: what the doer needs to know to start (relevant code, prior decisions, the problem)."
-        },
-        "constraints": {
-            "type": "string",
-            "description": "Special restrictions or limits on this task (what NOT to touch, required patterns, dependencies to avoid, scope boundaries)."
-        },
-        "how_to_verify": {
-            "type": "string",
-            "description": "Checks to run and expected results, including observable behavior."
-        }
+        "context": {"type": "string"},
+        "constraints": {"type": "string"},
+        "how_to_verify": {"type": "string"}
     })
 }
 
@@ -3889,7 +3878,7 @@ fn compose_optional_task_framing(
 }
 
 fn objective_property() -> Value {
-    json!({"type":"string","description":"The outcome the user wants to achieve."})
+    json!({"type":"string"})
 }
 
 fn task_spec_schema(required: bool) -> Value {
@@ -14499,7 +14488,7 @@ printf 'pwsh:%s' "$1"
     #[test]
     fn task_template_fields_optional_on_agent_spawn_and_send() {
         // agent_spawn and send span lightweight tasks/chat too, so the fields are
-        // available (DRY, same descriptions) but NOT required — the model frames
+        // available with the same types but NOT required — the model frames
         // a substantial task and omits them for a quick spawn or plain message.
         for name in ["agent_spawn", "send"] {
             let spec = spec_named(name);

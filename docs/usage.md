@@ -160,6 +160,70 @@ hosts deliver at their turn boundaries. Delivery intent never grants a peer
 permission to cancel the human's task; the existing structured subagent
 shutdown request remains a separate control operation.
 
+## Goals, plans and progress
+
+Start a persistent goal in the interactive terminal with
+`/goal Reproduce the resize bug and verify the fix in a PTY`. An ordinary
+prompt does not opt the session into automatic continuation.
+
+| Command | Effect |
+| --- | --- |
+| `/goal` or `/goal get` | Show the objective, status, usage and any proposed changes. |
+| `/goal <objective>` or `/goal create <objective>` | Start a goal. Only one unfinished goal can exist in a session. |
+| `/goal edit <objective>` | Correct the objective and invalidate the old implementation approval. |
+| `/goal accept` or `/goal reject` | Decide whether to apply a proposed task correction. |
+| `/goal pause` or `/goal resume` | Stop or restart automatic turns. Use Ctrl+C to cancel work in progress. |
+| `/goal complete` or `/goal clear` | Retain the finished goal or remove the current task and its progress. |
+
+The task definition answers four different questions. **Objective** names
+the outcome. **Context** explains the starting point. **Constraints** limit
+implementation choices, for example keeping terminal input event-driven.
+**How to verify** names an observable check, for example measuring p95
+keystroke latency before and after the change on the same PTY workload.
+
+A goal tracks execution status and usage. A plan adds an implementation and
+a review revision. It inherits the goal's task definition, so the model can
+submit just the implementation. Reviewing a revised definition changes the
+goal only when the user approves that revision. The model can also suggest a
+correction independently through `update_goal` with `proposed`. Automatic turns
+wait for a decision. A plan alone never enables automatic continuation.
+Use `TodoWrite` for visible multi-step progress. A single step can skip it.
+
+### How automatic turns are admitted
+
+The engine drains controls and real inputs before considering internal goal
+work. Human guidance, peer messages, answered questions and background results
+keep their original delivery semantics. An internal continuation carries a
+ticket through the prompt path. It has no editable queue entry or user echo.
+Pending interactions and active background tasks delay continuation. An
+interrupted or failed goal turn pauses the goal. Three consecutive automatic
+turns with no tool results block it for review. Check the reason with `/goal`.
+
+The engine injects the current task at the turn boundary. Its variable text
+stays outside the cached system prefix. The model can read the same facts with
+`get_goal`, create a goal on explicit request with `create_goal`, or use
+`update_goal` to propose a correction or report status. Only the user can
+resume a paused goal. Hosts using the native ACP input queue can expose the
+same commands without starting a separate scheduler.
+
+### What two contexts share
+
+The session owns a bounded `*.tasks.json` snapshot beside its transcript.
+Task definitions have immutable revisions. Goal and Plan reference them.
+The latest successful whole-list Todo write wins for the same goal. A tool
+from a replaced goal cannot overwrite the next goal's progress. An explicit
+`SUDOCODE_TODO_STORE` remains a host override. Older workspace checklists can
+still be read. Compaction reassembles progress after the summary arrives and
+checks the resulting history against the current budget.
+
+With shared session history enabled, two processes resuming the same SID have
+separate model contexts. They share task facts and bounded reports of completed
+work. Reports are evidence to check, and never grant permission to run a tool.
+A fork receives a new SID and no automatic execution ticket. A continuation
+requires a successful short commit using the session's native writer lock or
+a conditional backend write. The lock is released before inference. If the
+previous owner's retirement cannot be established, the claim stays fenced.
+
 ## Global and project directories
 
 All native config paths resolve through `runtime::config`. The same roots own
@@ -735,16 +799,25 @@ edits are disabled. Ctrl+C can still cancel; Esc follows the pending-message
 controls described above. Resizing does not answer a question, alter the saved
 plan, or clear conversation history.
 
-`write_plan` saves the complete Markdown document, including Context,
-Constraints, and Acceptance Criteria, before presenting it for review. The
+For well-specified work, the agent can choose implementation details and
+use `TodoWrite` to show progress, even across many files. Ask to review the
+plan first if you want to approve the approach. The agent can also request
+review when an important trade-off needs your judgment. Once it submits a
+plan, implementation waits for your approval. Tool permissions still apply.
+On resume, built-in tool guidance follows the installed version. Your custom
+system prompt, appended instructions and saved project context stay intact.
+
+`write_plan` saves the resolved task definition and implementation as
+Markdown before review. New task definitions use `how_to_verify`. Older
+`acceptance` inputs retain their historical heading on replay. The
 saved document is the source for both the preview and the approved tool result.
 Both REPLs show it in a distinct `Plan · awaiting review` frame with the saved
 file path. Reasoning stays above the review, and the choices stay below it.
 Completed `WritePlan` cards show the review decision and file path rather than
 abbreviated plan arguments. Revision feedback and cancellation are normal
 review outcomes; failures to save or validate a plan remain errors.
-On resume, review documents are reconstructed from their recorded tool inputs
-with the same document composer. A later edit to the current plan file does
+On resume, the document composer uses the recorded implementation and the
+reviewed task snapshot, falling back to the original fields for older sessions. A later edit to the current plan file does
 not rewrite an earlier proposal in conversation history.
 If it changes while review is pending, it must be presented again for approval.
 “Clear context & execute” discards exploration messages after the current tool

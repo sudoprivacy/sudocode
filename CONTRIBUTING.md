@@ -2194,26 +2194,32 @@ background-task icon, an open task clock, the todo auto-hide or a timed footer
 hint. With none of those pending it runs no timer, and the `async-io` reactor
 thread stays asleep with it.
 
-The compiler enforces the first part. `ReplHandle` is everything of the UI that
-another thread holds. It is declared with `shared_with_loop!`
-(`render/wake.rs`), as are `UiCommandSender` and `ActivityState` inside it, and
-a field of theirs must be one of the types that wake the loop as part of the
-write:
+The compiler enforces the first part, from both sides. The types are in
+`render/wake.rs`:
 
 | Type | For | Wake-up |
 | --- | --- | --- |
 | `Watched<T>` | State the loop reads, such as the engine state | A changed value wakes the loop |
 | `WakingSender<T>` | Messages the loop drains, such as `UiCommand` | Each send wakes the loop |
 | `Sampled<T>` | State that only the animated status row shows, such as byte counts | None. A frame reads it with an `Animating` proof, which exists only while the animation deadline is set |
+| `ReadOnInput<T>` | State the screen never shows by itself, such as the Tab completions | None. Only the handler of a key or a paste reads it, with an `OnInput` proof |
+| `Local<T>` | State the loop makes for itself, such as the todo list | None. `Local::new` takes a value, so no other thread holds it |
 
-A plain `Arc<Mutex<T>>` or atomic in one of those structs fails to build, and
-the error names the three types. No writer calls `Wake::notify`.
+- **What other threads hold.** `ReplHandle` is everything of the UI that
+  another thread holds. It is declared with `shared_with_loop!`, as are
+  `UiCommandSender` and `ActivityState` inside it, and a field of theirs must
+  be `Watched`, `WakingSender` or `Sampled`.
+- **What the loop holds.** `ReplContext` is everything the loop reads. It is
+  declared with `held_by_loop!`, and each of its fields must be one of the five
+  types, the loop's end of a channel, or a value fixed before the loop starts.
+  A handle passed into `spawn_repl_ui` reaches the loop only through this
+  struct.
+
+A plain `Arc<Mutex<T>>` or atomic in any of those structs fails to build, and
+the error names the types to use. No writer calls `Wake::notify`.
 
 The compiler does not check the rest:
 
-- **A handle passed into `spawn_repl_ui` as an argument is not checked.** If
-  another thread writes it and an idle screen shows it, put it in
-  `ActivityState` or send a `UiCommand`.
 - **Something on screen that changes with time adds a deadline.** Add it to the
   loop's deadline list in `repl_ui.rs`; do not start another timer.
 - **A background thread that waits between jobs blocks on the stop flag.** Use

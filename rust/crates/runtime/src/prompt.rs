@@ -253,8 +253,8 @@ impl SystemPrompt {
     }
 }
 
-/// Persisted prompt for one session. Runtime rebuilds reuse it until an
-/// explicit reload or a change to caller-supplied instructions/memory mode.
+/// A session's frozen context. Built-in tool guidance follows the tool
+/// definitions supplied by the running binary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionPromptSnapshot {
     pub prompt: SystemPrompt,
@@ -264,6 +264,22 @@ pub struct SessionPromptSnapshot {
 }
 
 impl SessionPromptSnapshot {
+    /// Keep the frozen workspace, memory and caller instructions on resume.
+    /// The builder ends its built-ins with the tools section. A caller's
+    /// replacement has only one built-in slot, even if it starts with "# Tools".
+    #[must_use]
+    pub fn resumed_prompt(&self) -> SystemPrompt {
+        let mut prompt = self.prompt.clone();
+        let count = prompt.sections.builtin_static_sections;
+        let [_, .., tools] = &prompt.static_sections()[..count] else {
+            return prompt;
+        };
+        if tools.starts_with("# Tools\n") && tools != TOOL_GUIDANCE {
+            prompt.edit().static_sections[count - 1] = TOOL_GUIDANCE.to_owned();
+        }
+        prompt
+    }
+
     #[inline]
     #[must_use]
     pub fn compatible_with(
@@ -488,7 +504,7 @@ impl SystemPromptBuilder {
         static_sections.push(get_working_section());
         static_sections.push(include_str!("terminal_diagrams.md").trim().to_string());
         static_sections.push(get_actions_section());
-        static_sections.push(get_using_tools_section());
+        static_sections.push(TOOL_GUIDANCE.to_owned());
 
         let mut dynamic_sections = Vec::new();
         // `# Environment context` absorbed the two sections that used to follow
@@ -1026,17 +1042,16 @@ fn get_actions_section() -> String {
         .to_string()
 }
 
-fn get_using_tools_section() -> String {
-    "# Tools\n\
+// Keep review criteria in the write_plan tool definition, where they
+// apply only to agents that can actually request a review.
+const TOOL_GUIDANCE: &str = "# Tools\n\
      - Prefer dedicated tools over bash: read_file (not cat/head/sed), edit_file and write_file (not sed/heredoc), glob_search (not find/ls), grep_search (not grep/rg). Keep bash for real shell work.\n\
      - Make independent tool calls in parallel; dependent ones sequentially.\n\
-     - Use AskUserQuestion for structured choices from the user, and TodoWrite to track multi-step work.\n\
-     - Before a non-trivial implementation (a feature, a multi-file or architectural change, or anything with several reasonable approaches), call write_plan to design the approach and get the user's approval first; skip it for small, well-specified, or read-only tasks.\n\n\
+     - When the task is clear, make routine implementation decisions yourself within the user's instructions and permissions. Honor requests to plan only or wait for approval.\n\
+     - Use AskUserQuestion for a specific user choice. For multi-step work, use TodoWrite when available. Keep the list current as steps finish or the approach changes. Skip it for a single simple step.\n\n\
      # Git\n\
      - Commit only when asked, and never amend unless asked: after a failed pre-commit hook the commit did not happen — fix the issue and make a new commit. Stage specific files (not git add -A); skip files that likely hold secrets. Messages say why, not what, passed via a quoted heredoc. Never edit git config, skip hooks, or force-push to main.\n\
-     - Use gh for GitHub. For a PR, review every commit on the branch (not just the last), then gh pr create with a title under 70 chars and a body with ## Summary and ## Test plan."
-        .to_string()
-}
+     - Use gh for GitHub. For a PR, review every commit on the branch (not just the last), then gh pr create with a title under 70 chars and a body with ## Summary and ## Test plan.";
 
 #[cfg(test)]
 mod tests {

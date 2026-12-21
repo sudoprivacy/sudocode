@@ -862,6 +862,8 @@ pub const FORK_BOILERPLATE_TAG: &str = "fork-boilerplate";
 /// `execute` without reading `ctx`.
 #[derive(Debug, Clone, Default)]
 pub struct ToolDispatchContext {
+    /// Same SID binding for Goal, WritePlan and TodoWrite.
+    pub task_turn: Option<crate::session_tasks::TaskTurn>,
     /// Host-owned instance discovery; independent of transcript/model history.
     pub runtime_observation: Option<Arc<dyn crate::runtime_status::RuntimeObservationHost>>,
     /// The parent's assistant message that emitted the currently-
@@ -1433,6 +1435,7 @@ pub struct ConversationRuntime<C, T> {
     /// [`Self::todo_list_out_of_view`] scans only what came after it, so the
     /// store is not read again for another quiet stretch.
     todo_checked_at: Option<(u32, usize)>,
+    task_turn: Option<crate::session_tasks::TaskTurn>,
     max_iterations: usize,
     max_steps: Option<u32>,
     usage_tracker: UsageTracker,
@@ -1522,6 +1525,7 @@ where
             #[cfg(test)]
             todos_override: None,
             todo_checked_at: None,
+            task_turn: None,
             max_iterations: usize::MAX,
             max_steps: feature_config.max_steps(),
             usage_tracker,
@@ -1898,7 +1902,7 @@ where
                 return todos.clone();
             }
         }
-        crate::todo_store::TodoStore::open(&self.session.fs_handle()).list()
+        self.session.current_todos()
     }
 
     /// Fallback model label for clients that do not expose a wire model ID.
@@ -2254,6 +2258,7 @@ where
         let catalog = self.api_client.model_catalog();
         let (blocks, pending_notifications) = Self::prepend_pending_task_notifications(blocks)?;
         let turn_id = format!("turn-{}", uuid::Uuid::new_v4());
+        let started = std::time::Instant::now();
         let mut input_reconciled = false;
         let turn = self.run_turn_with_blocks_inner(
             blocks,
@@ -2285,6 +2290,7 @@ where
         // on success, which is the behaviour the CLI's call site had: a failed
         // turn leaves the session as the close-time save finds it, rather than
         // committing a half-turn as though it completed.
+        let task_turn = self.task_turn.take();
         if summary.is_ok() && !input_reconciled {
             self.ensure_session_persistence_allowed().map_err(|error| {
                 RuntimeError::new(format!(
@@ -2297,6 +2303,14 @@ where
             pending_notifications
                 .acknowledge()
                 .map_err(RuntimeError::new)?;
+        }
+        if let Some(turn) = task_turn {
+            turn.finish(
+                &turn_id,
+                summary.as_ref().ok().filter(|_| !input_reconciled),
+                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            )
+            .map_err(RuntimeError::new)?;
         }
         summary
     }
@@ -2492,7 +2506,7 @@ where
         let material = format!(
             "{:?}|{:?}|{:?}|{}|{}|{:?}|{}|{}|{}",
             content,
-            crate::compact::render_todo_continuity_block(&source.fs_handle()),
+            crate::compact::render_todo_continuity_block(source),
             custom,
             self.system_prompt.render(),
             self.api_client.compaction_route_fingerprint(&request),
@@ -2868,11 +2882,6 @@ where
                     report.actual_fixed_overhead = budget.overhead_tokens;
                     report.target_history = Some(current_target);
                     report.ideal_history = Some((before * 30 / 100).min(current_target));
-                    if !prepared.todo_unchanged() {
-                        return Err(CompactionError::InvalidSummary(
-                            "Todo changed during compaction; retry with fresh source".into(),
-                        ));
-                    }
                     if after < before && after <= current_target {
                         report.after_history = after;
                         report.method = Some("llm_summary".into());

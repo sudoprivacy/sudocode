@@ -31,6 +31,8 @@ pub enum InputSource {
     Subagent,
     Background,
     Scheduled,
+    /// Internal continuation ticket. Never a queue, flush or recall candidate.
+    Goal(uuid::Uuid),
     Interaction(InteractionReceipt),
 }
 
@@ -113,6 +115,12 @@ impl InputEcho {
                 JsonValue::String(self.display.clone()),
             ),
         ]);
+        if let InputSource::Goal(ticket) = self.source {
+            object.insert(
+                "goal_ticket".to_string(),
+                JsonValue::String(ticket.to_string()),
+            );
+        }
         if let InputSource::Interaction(receipt) = self.source {
             object.insert(
                 "interaction".to_string(),
@@ -146,11 +154,13 @@ impl InputEcho {
     /// than the `inputs` key drop the whole key.
     pub(crate) fn from_json(value: &crate::json::JsonValue) -> Option<Self> {
         let object = value.as_object()?;
-        let source = if object.get("source")?.as_str()? == "interaction" {
-            let receipt = object.get("interaction")?;
-            InputSource::Interaction(serde_json::from_str(&receipt.render()).ok()?)
-        } else {
-            InputSource::from_name(object.get("source")?.as_str()?)?
+        let source = match object.get("source")?.as_str()? {
+            "goal" => InputSource::Goal(object.get("goal_ticket")?.as_str()?.parse().ok()?),
+            "interaction" => {
+                let receipt = object.get("interaction")?;
+                InputSource::Interaction(serde_json::from_str(&receipt.render()).ok()?)
+            }
+            name => InputSource::from_name(name)?,
         };
         let display = object.get("display")?.as_str()?.to_string();
         let pasted = match object.get("pasted") {
@@ -188,6 +198,7 @@ impl InputSource {
             Self::Subagent => "subagent",
             Self::Background => "background",
             Self::Scheduled => "scheduled",
+            Self::Goal(_) => "goal",
             Self::Interaction(_) => "interaction",
         }
     }

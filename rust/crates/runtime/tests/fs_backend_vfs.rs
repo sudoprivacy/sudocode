@@ -975,6 +975,20 @@ fn glob_and_grep_walk_the_vfs_trie() {
     // contain the needle.
     let grepped = grep_search(&fs, &grep_input("needle", root)).expect("VFS grep should succeed");
     assert_eq!(grepped.num_files, 2, "grep should match a.rs and sub/c.rs");
+
+    // A pattern without a wildcard names one file, and the walk then starts
+    // at that file. The kernel refuses to list it; the search still finds it.
+    for (pattern, path) in [
+        ("notes.txt", Some(root)),
+        ("notes.txt", None),
+        ("sub/c.rs", None),
+        ("/ws/sub/c.rs", None),
+    ] {
+        let found = glob_search(&fs, pattern, path)
+            .unwrap_or_else(|error| panic!("{pattern} under {path:?}: {error}"));
+        assert_eq!(found.num_files, 1, "{pattern} under {path:?}: {found:?}");
+    }
+    assert_eq!(glob_search(&fs, "absent.rs", None).unwrap().num_files, 0);
 }
 /// Memory is READ through the backend, so a co-hosted agent recalls what is in
 /// its own subtree of the VFS.

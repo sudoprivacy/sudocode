@@ -2018,6 +2018,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "goal"
+version = "0.2.48"
+dependencies = [
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "grid"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4467,6 +4476,7 @@ dependencies = [
  "gethostname",
  "getrandom 0.2.17",
  "glob",
+ "goal",
  "image",
  "kernel",
  "keyring",

@@ -151,6 +151,17 @@ pub struct NextTurn {
 }
 
 impl NextTurn {
+    /// Internal work is admitted only after the real queue is empty. Carry
+    /// origin metadata into history without enqueueing a visible message.
+    #[must_use]
+    pub fn goal(input: TurnInput) -> Self {
+        Self {
+            echoes: vec![input.view()],
+            inputs: vec![input],
+            consumed: 0,
+        }
+    }
+
     #[must_use]
     pub fn prompt(&self) -> String {
         self.inputs
@@ -217,6 +228,10 @@ impl<R> TurnInputCoordinator<R> {
         }
     }
 
+    #[must_use]
+    pub fn can_start_goal(&self) -> bool {
+        self.can_start() && !self.has_pending_input()
+    }
     #[must_use]
     pub fn can_start(&self) -> bool {
         matches!(self.phase, Phase::Idle)

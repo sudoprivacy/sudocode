@@ -580,6 +580,8 @@ pub enum QuestionPresentation {
     Question,
     PlanReview {
         plan_file: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<goal::Revision>,
     },
 }
 

@@ -1607,11 +1607,47 @@ impl engine_core::EngineDelegate for SessionEngine {
         Ok(())
     }
 
+    fn goal_continuation(&self) -> Result<Option<engine_core::engine_events::TurnInput>, String> {
+        let tasks = self.background_tasks.summary();
+        if self.background_tasks.is_paused()
+            || tasks.terminals + tasks.agents + tasks.execution_unconfirmed > 0
+        {
+            return Ok(None);
+        }
+        let store = self
+            .lock_session()
+            .runtime
+            .session()
+            .task_store_if_present()?;
+        let Some(store) = store else { return Ok(None) };
+        store.continuation()
+    }
+
+    fn retire_goal(&self, source: engine_core::engine_events::InputSource, failed: bool) {
+        if let runtime::turn_input::InputSource::Goal(ticket) = source {
+            if let Err(error) = self
+                .lock_session()
+                .runtime
+                .session()
+                .task_store()
+                .and_then(|s| s.retire(ticket, failed))
+            {
+                tracing::warn!(%error, "failed to return unused goal continuation");
+            }
+        }
+    }
+
     fn handle_slash_command(&self, line: &str) -> Result<String, String> {
         // `/model <name>` switches the model; other slash commands are handled by
         // the renderer locally (the REPL intercepts them before they reach the
         // engine). Kept minimal here; the seam only needs the model verb.
         let trimmed = line.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("/goal")
+            .filter(|s| s.is_empty() || s.starts_with(char::is_whitespace))
+        {
+            return self.goal_command(rest);
+        }
         if let Some(rest) = trimmed.strip_prefix("/model") {
             let arg = rest.trim();
             if arg.is_empty() {
@@ -1793,6 +1829,9 @@ pub type EffortResolver =
 /// rare, non-hot-path management ops (export / status / slash / undo), so the
 /// clones cost nothing on the critical path.
 pub trait SessionLifecycle: Send + Sync + 'static {
+    fn goal_command(&self, args: &str) -> Result<String, String>;
+    fn next_goal_input(&self) -> Result<Option<engine_core::engine_events::TurnInput>, String>;
+    fn return_goal_input(&self, input: &engine_core::engine_events::TurnInput);
     /// File-tool root without cloning the conversation history.
     fn workspace_root(&self) -> Result<String, String>;
     /// A clone of the current session (for export / status / read inspection).
@@ -1915,6 +1954,22 @@ pub trait SessionLifecycle: Send + Sync + 'static {
 }
 
 impl SessionLifecycle for SessionEngine {
+    fn goal_command(&self, args: &str) -> Result<String, String> {
+        self.lock_session()
+            .runtime
+            .session()
+            .task_store()?
+            .slash(args)
+    }
+
+    fn next_goal_input(&self) -> Result<Option<engine_core::engine_events::TurnInput>, String> {
+        engine_core::EngineDelegate::goal_continuation(self)
+    }
+
+    fn return_goal_input(&self, input: &engine_core::engine_events::TurnInput) {
+        engine_core::EngineDelegate::retire_goal(self, input.source, false);
+    }
+
     fn workspace_root(&self) -> Result<String, String> {
         self.lock_session()
             .host

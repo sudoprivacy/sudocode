@@ -2257,6 +2257,43 @@ fn recompaction_rewrites_checkpoint_and_archives_original_history() {
 /// messages. Seed a todo store, compact, and assert the compacted history
 /// carries the structured list forward (CC todo-continuity parity).
 #[test]
+fn compaction_reassembles_progress_changed_during_the_summary() {
+    let provider = Provider::new("budget-revision-conflict");
+    let workspace = HarnessWorkspace::new("todo-mid-summary");
+    workspace.write_mock_config(&provider.url);
+    let path = fixture(&workspace);
+    let mut cli = resume(&workspace, &path);
+    common::expect_input_line_cleared(&cli, Duration::from_secs(30), "resume ready");
+    cli.send("/compact\r").unwrap();
+    let start = std::time::Instant::now();
+    while provider.requests.lock().unwrap().is_empty() {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "no summary request"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    std::fs::write(
+        workspace.root.join(".sudocode-todos.json"),
+        json!([{"content":"NEW_PROGRESS_AT_ASSEMBLY","status":"pending","activeForm":"Working"}])
+            .to_string(),
+    )
+    .unwrap();
+    provider.response_released.store(true, Ordering::Relaxed);
+    common::expect_screen(
+        &cli,
+        |s| s.contains("target_met"),
+        Duration::from_secs(30),
+        "reprice the assembled history",
+    );
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    let restored = Session::load_from_path(&path).unwrap();
+    assert!(restored.messages().iter().flat_map(|m| &m.blocks).any(|b| {
+        matches!(b, ContentBlock::Text { text } if text.contains("[pending] NEW_PROGRESS_AT_ASSEMBLY"))
+    }));
+}
+
+#[test]
 fn compaction_carries_the_todo_list_forward() {
     let provider = Provider::new("success");
     let workspace = HarnessWorkspace::new("todo-continuity");

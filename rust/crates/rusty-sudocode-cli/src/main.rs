@@ -1891,6 +1891,15 @@ fn run_resume_command(
     command: &SlashCommand,
 ) -> Result<ResumeCommandOutcome, Box<dyn std::error::Error>> {
     match command {
+        SlashCommand::Goal { args } => {
+            let store = session.task_store()?;
+            let message = store.slash(args.as_deref().unwrap_or_default())?;
+            Ok(ResumeCommandOutcome {
+                session: session.clone(),
+                message: Some(message),
+                json: Some(store.command(runtime::goal::Command::Get)?),
+            })
+        }
         SlashCommand::Help => Ok(ResumeCommandOutcome {
             session: session.clone(),
             message: Some(render_repl_help()),
@@ -2939,6 +2948,7 @@ impl Drop for ReplTurnCancelMonitor {
 /// sub-agent or background result is a one-line notice.
 fn echo_input(output: &repl_ui::OutputSender, input: &engine_events::InputView) {
     match input.source {
+        input_queue::QueuedKind::Goal(_) => {}
         input_queue::QueuedKind::Subagent
         | input_queue::QueuedKind::Background
         | input_queue::QueuedKind::Interaction(_) => {
@@ -3200,7 +3210,7 @@ fn run_repl_iocraft_dispatch(
     // ↑ recalls the session's earlier prompts, so a resumed session continues
     // its own input history.
     let session = cli.lifecycle.session_snapshot();
-    let seed_todos = tools::todo_list(&session.fs_handle());
+    let seed_todos = session.current_todos();
     let input_history = collect_session_prompt_history(&session)
         .into_iter()
         .map(|entry| entry.text)
@@ -5524,6 +5534,13 @@ impl LiveCli {
         command: SlashCommand,
     ) -> Result<bool, Box<dyn std::error::Error>> {
         Ok(match command {
+            SlashCommand::Goal { args } => {
+                self.out_println(
+                    self.lifecycle
+                        .goal_command(args.as_deref().unwrap_or_default())?,
+                );
+                false
+            }
             SlashCommand::Help => {
                 self.out_println(render_repl_help());
                 false

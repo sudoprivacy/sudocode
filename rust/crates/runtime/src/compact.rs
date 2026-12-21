@@ -420,7 +420,6 @@ const MIN_SUMMARY_HEADROOM: usize = 512;
 pub(crate) struct PreparedCompaction {
     source: Session,
     keep_from: usize,
-    todo: Option<String>,
     pub raw_summary_budget: usize,
     ideal_summary_budget: usize,
     description: Option<crate::agent_description::DescriptionSnapshot>,
@@ -444,7 +443,7 @@ impl PreparedCompaction {
                 .saturating_sub(config.preserve_recent_messages),
             0,
         );
-        let todo = render_todo_continuity_block(&source.fs_handle());
+        let todo = render_todo_continuity_block(source);
         let fixed_cost = |boundary| {
             let framing =
                 frozen_continuation("", todo.as_deref(), boundary < source.messages.len());
@@ -484,7 +483,6 @@ impl PreparedCompaction {
         Self {
             source: source.clone(),
             keep_from,
-            todo,
             raw_summary_budget: target.saturating_sub(fixed + 32),
             ideal_summary_budget: ideal.saturating_sub(fixed + 32),
             description: None,
@@ -501,10 +499,6 @@ impl PreparedCompaction {
 
     pub fn has_source(&self) -> bool {
         self.keep_from > 0
-    }
-
-    pub fn todo_unchanged(&self) -> bool {
-        self.todo == render_todo_continuity_block(&self.source.fs_handle())
     }
 
     /// One request only. Retry and provider fallback share the caller's run scope.
@@ -638,9 +632,11 @@ impl PreparedCompaction {
                 "summary exceeds visible output ceiling",
             ));
         }
+        // The summary covers frozen history. Rebuild the independent progress
+        // block at assembly time, before the caller prices the full candidate.
         let continuation = frozen_continuation(
             &summary,
-            self.todo.as_deref(),
+            render_todo_continuity_block(&self.source).as_deref(),
             self.keep_from < self.source.messages.len(),
         );
         let mut session = self.source.clone();
@@ -843,11 +839,20 @@ pub fn format_compact_summary(summary: &str) -> String {
 /// way an automatic compaction does.
 #[inline]
 #[must_use]
-pub fn render_todo_continuity_block(
-    fs: &std::sync::Arc<dyn crate::fs_backend::FsBackend>,
-) -> Option<String> {
-    let todos = crate::todo_store::TodoStore::open(fs).list();
-    format_todo_continuity_block(&todos)
+pub fn render_todo_continuity_block(session: &Session) -> Option<String> {
+    format_todo_continuity_block(&session.current_todos())
+}
+
+pub(crate) fn append_todo_items<'a>(
+    block: &mut String,
+    todos: impl Iterator<Item = &'a crate::todo_store::Todo>,
+) {
+    for todo in todos {
+        let _ = std::fmt::Write::write_fmt(
+            block,
+            format_args!("- [{}] {}\n", todo.status, todo.content),
+        );
+    }
 }
 
 /// Pure formatter for the todo-continuity block (testable without a store).
@@ -861,12 +866,7 @@ fn format_todo_continuity_block(todos: &[crate::todo_store::Todo]) -> Option<Str
          authoritative working plan — the next TodoWrite must send this full list \
          (with any updates), since TodoWrite replaces the list wholesale.\n",
     );
-    for todo in todos {
-        let _ = std::fmt::Write::write_fmt(
-            &mut block,
-            format_args!("- [{}] {}\n", todo.status, todo.content),
-        );
-    }
+    append_todo_items(&mut block, todos.iter());
     block.push_str("</system-reminder>");
     Some(block)
 }
@@ -910,12 +910,7 @@ pub(crate) fn format_todo_turn_reminder(
     );
     let is_open = |todo: &&crate::todo_store::Todo| todo.status != TodoStatus::Completed;
     let completed = todos.iter().filter(|todo| !is_open(todo));
-    for todo in todos.iter().filter(is_open).chain(completed) {
-        let _ = std::fmt::Write::write_fmt(
-            &mut block,
-            format_args!("- [{}] {}\n", todo.status, todo.content),
-        );
-    }
+    append_todo_items(&mut block, todos.iter().filter(is_open).chain(completed));
     block.push_str("</system-reminder>");
     Some(block)
 }
@@ -929,7 +924,7 @@ pub fn get_compact_continuation_message(
     // `None` means "do not read the todo list": the validator below builds a
     // candidate only to MEASURE it, and a measurement that depends on what is on
     // disk is a measurement that changes under it.
-    fs: Option<&std::sync::Arc<dyn crate::fs_backend::FsBackend>>,
+    session: Option<&Session>,
 ) -> String {
     let mut base = format!(
         "{COMPACT_CONTINUATION_PREAMBLE}{}",
@@ -939,7 +934,7 @@ pub fn get_compact_continuation_message(
     // Carry the structured todo list across the compaction boundary (CC parity):
     // TodoWrite has no read tool, so the model needs the exact list back in
     // context to re-send it faithfully.
-    if let Some(todo_block) = fs.and_then(render_todo_continuity_block) {
+    if let Some(todo_block) = session.and_then(render_todo_continuity_block) {
         base.push_str("\n\n");
         base.push_str(&todo_block);
     }
@@ -1223,12 +1218,8 @@ async fn compact_session_inner<C: ApiClient>(
     validate_summary(&llm_summary, removed)?;
     let summary = llm_summary;
     let formatted_summary = format_compact_summary(&summary);
-    let continuation = get_compact_continuation_message(
-        &summary,
-        true,
-        !preserved.is_empty(),
-        Some(&session.fs_handle()),
-    );
+    let continuation =
+        get_compact_continuation_message(&summary, true, !preserved.is_empty(), Some(session));
 
     let compacted_messages = compacted_messages(session, keep_from, continuation);
 
@@ -1383,12 +1374,8 @@ async fn compact_session_cache_safe_inner<C: ApiClient>(
     validate_summary(&llm_summary, removed)?;
     let summary = llm_summary;
     let formatted_summary = format_compact_summary(&summary);
-    let continuation = get_compact_continuation_message(
-        &summary,
-        true,
-        !preserved.is_empty(),
-        Some(&session.fs_handle()),
-    );
+    let continuation =
+        get_compact_continuation_message(&summary, true, !preserved.is_empty(), Some(session));
 
     let compacted_messages = compacted_messages(session, keep_from, continuation);
 
@@ -1471,12 +1458,8 @@ pub fn compact_session_sync(session: &Session, config: CompactionConfig) -> Comp
         &summarize_messages_local(removed),
     );
     let formatted_summary = format_compact_summary(&summary);
-    let continuation = get_compact_continuation_message(
-        &summary,
-        true,
-        !preserved.is_empty(),
-        Some(&session.fs_handle()),
-    );
+    let continuation =
+        get_compact_continuation_message(&summary, true, !preserved.is_empty(), Some(session));
 
     let compacted_messages = compacted_messages(session, keep_from, continuation);
 

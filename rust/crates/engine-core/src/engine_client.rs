@@ -916,7 +916,7 @@ fn process_provider_event(
             let label = if restored {
                 "Conversation history restored"
             } else {
-                "Migrating conversation history"
+                "Restoring conversation history"
             };
             buffer.push_back(AssistantEvent::StatusNotice(format!(
                 "{label} ({completed}/{total} turns)"

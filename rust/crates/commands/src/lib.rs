@@ -141,6 +141,14 @@ const ACP_SLASH_COMMANDS: &[AcpSlashCommandSpec] = &[
         holds_cwd_lease: true,
     },
     AcpSlashCommandSpec {
+        name: "goal",
+        description: "Show or manage the session goal",
+        input_hint: Some(
+            "[objective | edit <objective> | pause | resume | accept | reject | complete | clear]",
+        ),
+        holds_cwd_lease: false,
+    },
+    AcpSlashCommandSpec {
         name: "compact",
         description: "Summarise older messages to free context (validated LLM checkpoint)",
         input_hint: None,
@@ -233,6 +241,13 @@ const SLASH_COMMAND_SPECS: &[SlashCommandSpec] = &[
         aliases: &[],
         summary: "Show sandbox isolation status",
         argument_hint: None,
+        resume_supported: true,
+    },
+    SlashCommandSpec {
+        name: "goal",
+        aliases: &[],
+        summary: "Show or manage the session goal",
+        argument_hint: Some("[objective | edit <objective> | pause | resume | accept | reject | complete | clear]"),
         resume_supported: true,
     },
     SlashCommandSpec {
@@ -1325,6 +1340,9 @@ pub enum SlashCommand {
     SecurityReview,
     Keybindings,
     PrivacySettings,
+    Goal {
+        args: Option<String>,
+    },
     Plan {
         mode: Option<String>,
     },
@@ -1464,6 +1482,7 @@ impl SlashCommand {
             Self::SecurityReview => "/security-review",
             Self::Keybindings => "/keybindings",
             Self::PrivacySettings => "/privacy-settings",
+            Self::Goal { .. } => "/goal",
             Self::Plan { .. } => "/plan",
             Self::Review { .. } => "/review",
             Self::Tasks { .. } => "/tasks",
@@ -1734,6 +1753,7 @@ pub fn validate_slash_command_input(
             validate_no_args(command, &args)?;
             SlashCommand::PrivacySettings
         }
+        "goal" => SlashCommand::Goal { args: remainder },
         "plan" => SlashCommand::Plan { mode: remainder },
         "review" => SlashCommand::Review { scope: remainder },
         "tasks" | "ps" => SlashCommand::Tasks { args: remainder },
@@ -5149,6 +5169,7 @@ pub fn handle_slash_command(
         | SlashCommand::SecurityReview
         | SlashCommand::Keybindings
         | SlashCommand::PrivacySettings
+        | SlashCommand::Goal { .. }
         | SlashCommand::Plan { .. }
         | SlashCommand::Review { .. }
         | SlashCommand::Tasks { .. }

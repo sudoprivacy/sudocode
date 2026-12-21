@@ -81,6 +81,7 @@ fn handle_slash_command(
 
     let mut stop = false;
     let response = match &command {
+        SlashCommand::Goal { args } => engine.goal_command(args.as_deref().unwrap_or_default())?,
         SlashCommand::Model { model } => model_report(engine, cwd, model.as_deref())?,
         SlashCommand::Effort { level } => {
             if let Some(level) = level {

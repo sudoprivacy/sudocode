@@ -326,6 +326,59 @@ fn assert_reader_snapshot(fs: &dyn runtime::FsBackend, path: &str) -> std::fs::F
     opened
 }
 
+/// A search for one file by its exact name finds that file.
+///
+/// A pattern without a wildcard names one path, so the search starts at the
+/// file itself, which cannot be listed. The session's filesystem refuses that
+/// in its own words, and the search has to hear "this is a file" in the
+/// refusal, not a failed search. A model that looks a file up by name before
+/// it reads it was otherwise told that the path is invalid.
+#[test]
+fn a_search_for_one_file_by_its_exact_name_finds_it() {
+    let dir = sandbox("exact-name");
+    let workspace = dir.path().join("project");
+    write(&workspace.join("fixture.txt"), "top\n");
+    write(&workspace.join("nested/deeper.txt"), "nested\n");
+    std::fs::create_dir_all(workspace.join("empty")).expect("empty dir");
+    let host = HostContext::for_cli_session(&workspace).expect("boot the session host");
+    let fs = host.fs.as_ref();
+
+    // The first is the call a model made: the name, and "." for "here".
+    for (pattern, path, contents) in [
+        ("fixture.txt", Some("."), "top\n"),
+        ("fixture.txt", None, "top\n"),
+        ("nested/deeper.txt", None, "nested\n"),
+        ("deeper.txt", Some("nested"), "nested\n"),
+    ] {
+        let found = runtime::glob_search(fs, pattern, path)
+            .unwrap_or_else(|error| panic!("{pattern} under {path:?}: {error}"));
+        assert_eq!(
+            found.filenames.len(),
+            1,
+            "{pattern} under {path:?}: {found:?}"
+        );
+        // The path the search reports is one the session can open.
+        assert_eq!(
+            fs.read_to_string(&found.filenames[0])
+                .expect("read what was found"),
+            contents,
+            "{pattern} under {path:?}"
+        );
+    }
+    // The file's own absolute path is such a pattern too.
+    let absolute = fs.normalize("fixture.txt").expect("normalize");
+    let found = runtime::glob_search(fs, &absolute, None).expect("the absolute path");
+    assert_eq!(found.filenames.len(), 1, "{found:?}");
+
+    // A name that nothing has, and the exact name of a directory, with files
+    // in it or empty, match no file. None of them is an error.
+    for pattern in ["absent.txt", "nested", "empty"] {
+        let found = runtime::glob_search(fs, pattern, Some("."))
+            .unwrap_or_else(|error| panic!("{pattern}: {error}"));
+        assert!(found.filenames.is_empty(), "{pattern}: {found:?}");
+    }
+}
+
 /// Every stored concern follows the BACKEND, for both hosts.
 ///
 /// `agent_store_dir` derived a host path from the process directory, so every

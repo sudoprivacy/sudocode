@@ -489,6 +489,14 @@ impl SessionInputs {
         self.1.notified().await;
     }
 
+    pub(crate) fn can_start_goal(&self) -> bool {
+        let state = self.lock();
+        state.native
+            && state.lifecycle_held.is_none()
+            && state.interaction_controls == 0
+            && state.queue.can_start_goal()
+    }
+
     pub(crate) fn can_start_direct(&self) -> bool {
         let state = self.lock();
         state.lifecycle_held.is_none() && state.interaction_bindings == 0 && state.queue.can_start()

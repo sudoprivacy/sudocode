@@ -347,6 +347,23 @@ impl EngineDelegate for DeferredDelegate {
     fn handle_slash_command(&self, line: &str) -> Result<String, String> {
         self.get()?.handle_slash_command(line)
     }
+    fn goal_continuation(&self) -> Result<Option<engine_events::TurnInput>, String> {
+        // An unattached session has no runtime that can own an execution ticket.
+        let attached = self
+            .inner
+            .lock()
+            .map_err(|_| "engine attachment poisoned")?
+            .clone();
+        match attached {
+            Some(delegate) => delegate.goal_continuation(),
+            None => Ok(None),
+        }
+    }
+    fn retire_goal(&self, source: engine_events::InputSource, failed: bool) {
+        if let Ok(delegate) = self.get() {
+            delegate.retire_goal(source, failed);
+        }
+    }
     fn close(&self) {
         if let Ok(delegate) = self.get() {
             delegate.close();

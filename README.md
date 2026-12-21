@@ -209,6 +209,14 @@ The browser UI is at `http://localhost:8080/`; ACP WebSocket clients connect to
 `ws://localhost:8080/ws`. The [ACP guide](docs/acp.md) covers client integration,
 permissions, and session controls.
 
+### Pursue a goal
+
+Use `/goal Reproduce the resize bug and verify the fix in a PTY` to keep a
+task active across turns. Check progress with `/goal`, pause with `/goal pause`
+and continue with `/goal resume`. Ordinary messages keep their existing priority.
+See [goals, plans and progress](docs/usage.md#goals-plans-and-progress) for
+review, recovery and shared-session behavior.
+
 ### While the agent is working
 
 | Action | Default interactive control |

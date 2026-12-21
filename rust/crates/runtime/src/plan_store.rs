@@ -1,10 +1,9 @@
 //! Plan store — SSOT for the session's implementation plan.
 //!
 //! `write_plan` is the model's "I've designed an approach, here it is for your
-//! approval" step. The plan text is the single source of truth: it is written
-//! to a file (this module), shown to the user, and — on approval — fed back as
-//! the execution prompt. Nothing reads the plan out of chat messages; the file
-//! is authoritative.
+//! approval" step. The session task snapshot owns the definition and revision.
+//! This file is its review projection. Both the approved revision and the
+//! exact bytes shown to the user must match when review finishes.
 //!
 //! Path resolution (per session): `$SUDOCODE_PLAN_FILE` when the CLI set it to
 //! the session-scoped path, else `<the session's working root>/.sudocode/plan.md`
@@ -15,25 +14,16 @@ use std::sync::Arc;
 
 use crate::fs_backend::FsBackend;
 
-/// Shared framing for plans and delegated tasks, with stable source bytes.
+/// Delegated tasks share the same headings as session plans.
 #[must_use]
-pub fn compose_task_framing(context: &str, constraints: &str, acceptance: &str) -> String {
-    format!(
-        "## Context\n{}\n\n## Constraints\n{}\n\n## Acceptance Criteria\n{}\n",
-        context.trim(),
-        constraints.trim(),
-        acceptance.trim(),
-    )
-}
-
-/// Construct the exact document saved by dispatch and reconstructed on replay.
-#[must_use]
-pub fn compose_document(context: &str, constraints: &str, acceptance: &str, body: &str) -> String {
-    format!(
-        "{}\n{}\n",
-        compose_task_framing(context, constraints, acceptance),
-        body.trim()
-    )
+pub fn compose_task_framing(context: &str, constraints: &str, how_to_verify: &str) -> String {
+    let framing = goal::TaskSpec {
+        objective: String::new(),
+        context: context.trim().into(),
+        constraints: constraints.trim().into(),
+        how_to_verify: how_to_verify.trim().into(),
+    };
+    format!("{}\n", framing.markdown())
 }
 
 /// Successful review decisions are tool results, not execution failures.
@@ -56,6 +46,8 @@ pub struct PlanReviewResult {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feedback: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<uuid::Uuid>,
 }
 
 impl PlanReviewResult {
@@ -67,6 +59,7 @@ impl PlanReviewResult {
             plan_file,
             message,
             feedback: None,
+            revision: None,
         }
     }
 }

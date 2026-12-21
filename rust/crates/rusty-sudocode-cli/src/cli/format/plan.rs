@@ -70,11 +70,16 @@ pub(crate) fn replay(
     let result: Value = serde_json::from_str(payload).unwrap_or(Value::Null);
     let state = review_status(&result).map_or("recorded proposal", review_label);
     let input: Value = serde_json::from_str(input).ok()?;
-    let document = runtime::plan_store::compose_document(
-        input.get("context")?.as_str()?,
-        input.get("constraints")?.as_str()?,
-        input.get("acceptance")?.as_str()?,
+    let spec: runtime::goal::TaskSpec = if let Some(snapshot) = result.get("taskSpec") {
+        serde_json::from_value(snapshot.clone()).ok()?
+    } else {
+        let mut fields = input.clone();
+        fields.as_object_mut()?.remove("content");
+        serde_json::from_value(fields).ok()?
+    };
+    let document = spec.document(
         input.get("content")?.as_str()?,
+        input.get("acceptance").is_some(),
     );
     Some(
         renderer.render_plan_document(

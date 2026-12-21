@@ -1,5 +1,7 @@
 //! Capture the actual HTTP payload after provider conversion while driving the
 //! real CLI through a PTY. No assertion treats mock usage as a real cache hit.
+#[path = "support/acp_pty.rs"]
+mod acp_pty;
 mod common;
 #[path = "support/https_gateway.rs"]
 mod https_gateway;
@@ -66,6 +68,7 @@ struct Capture {
 }
 
 struct CaptureState {
+    held_response: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     requests: Arc<Mutex<Vec<CapturedRequest>>>,
     retry_next: Arc<AtomicBool>,
     pressure_next: Arc<AtomicBool>,
@@ -97,6 +100,7 @@ impl Capture {
         let external_append = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(CaptureState {
+            held_response: Mutex::new(None),
             requests,
             retry_next,
             pressure_next,
@@ -235,6 +239,9 @@ impl CaptureState {
             });
             all.len()
         };
+        if let Some(release) = self.held_response.lock().unwrap().take() {
+            let _ = release.recv_timeout(WAIT);
+        }
         if self.retry_next.swap(false, Ordering::Relaxed) {
             respond(
                 &mut socket,
@@ -1241,6 +1248,42 @@ fn model_picker_selects_effort_and_cancel_keeps_the_original_choice() {
 fn response_content(request: &Value, number: usize) -> Value {
     let compact = request.to_string().contains(COMPACT);
     let last = request["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+    if last.contains("EXPLICIT_GOAL_REQUEST") && number == 1 {
+        return json!({"type":"tool_use", "id":"goal-create", "name":"create_goal",
+            "input":{"objective":"GOAL_WIRE_CHECK", "constraints":"Keep it local",
+                     "how_to_verify":"Run the selected check"}});
+    }
+    if last.contains("Automatic goal continuation.") {
+        let tool = |name: &str, input: Value| json!({"type":"tool_use", "id":format!("goal-{number}"), "name":name, "input":input});
+        if last.contains("GOAL_BACKGROUND") && number == 1 {
+            return tool(
+                "Bash",
+                json!({
+                    "command":"while [ ! -f goal-release ]; do sleep 0.1; done; echo GOAL_RESULT_READY",
+                    "description":"Goal background fixture", "run_in_background":true
+                }),
+            );
+        }
+        if (last.contains("GOAL_PRIORITY") || last.contains("GOAL_BACKGROUND")) && number > 1 {
+            return tool("update_goal", json!({"status":"complete"}));
+        }
+        if last.contains("GOAL_WIRE_CHECK") {
+            return if number == 1 {
+                tool("get_goal", json!({}))
+            } else {
+                tool("update_goal", json!({"status":"complete"}))
+            };
+        }
+        if last.contains("GOAL_INITIAL_FACT") {
+            return tool(
+                "update_goal",
+                json!({"proposed":{"objective":"GOAL_CORRECTED_FACT","how_to_verify":"Run the selected check"}}),
+            );
+        }
+        if last.contains("GOAL_CORRECTED_FACT") {
+            return tool("update_goal", json!({"status":"complete"}));
+        }
+    }
     let searching = !compact && !last.contains("tool_result") && last.contains("discover ");
     let saving = !compact && !last.contains("tool_result") && last.contains("SAVE_GLOBAL_MEMORY");
     if !compact && !last.contains("tool_result") && last.contains("DELEGATE_SESSION_PROBE") {
@@ -1799,6 +1842,269 @@ fn cache_diagnostics_survive_resume_without_crossing_session_boundaries() {
 
 fn turn(cli: &mut PtySession, text: &str) {
     common::run_turn(cli, text, WAIT, text);
+}
+
+#[test]
+fn goal_continuation_reuses_the_prefix_and_stops_when_verified() {
+    let env = TestEnv::new_mock("goal-wire-prefix");
+    let capture = Capture::new();
+    let path = fixture(&env, &capture);
+    let mut cli = spawn_with_env(&env, &path, &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")]);
+    cli.send("/goal GOAL_WIRE_CHECK\r").unwrap();
+    cli.expect("PREFIX_REPLY_4").unwrap();
+    cli.send("/goal\r").unwrap();
+    cli.expect("Goal · complete · 2 turns").unwrap();
+    assert!(!cli
+        .render(common::screen_contents)
+        .contains("Automatic goal continuation."));
+    exit(&mut cli);
+    let requests = capture.bodies();
+    assert_eq!(requests.len(), 4);
+    for request in &requests {
+        assert!(!request["system"].to_string().contains("GOAL_WIRE_CHECK"));
+        assert!(request["messages"].to_string().contains("GOAL_WIRE_CHECK"));
+        fixed_prefix(&requests[0], request);
+    }
+    for name in ["get_goal", "create_goal", "update_goal"] {
+        assert!(requests[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == name));
+    }
+    let mut cli = spawn_with_env(&env, &path, &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")]);
+    cli.send("/goal\r").unwrap();
+    cli.expect("Goal · complete · 2 turns").unwrap();
+    assert!(!cli
+        .render(common::screen_contents)
+        .contains("Automatic goal continuation."));
+    exit(&mut cli);
+    assert_eq!(capture.bodies().len(), 4);
+}
+
+#[test]
+fn goal_created_by_tool_and_queried_by_human_has_one_task_definition() {
+    let env = TestEnv::new_mock("goal-from-tool");
+    let capture = Capture::new();
+    let path = fixture(&env, &capture);
+    let mut cli = spawn_with_env(&env, &path, &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")]);
+    cli.send("EXPLICIT_GOAL_REQUEST Create a persistent goal.\r")
+        .unwrap();
+    cli.expect("PREFIX_REPLY_4").unwrap();
+    cli.send("/goal get\r").unwrap();
+    cli.expect("Goal · complete · 2 turns").unwrap();
+    cli.expect("Run the selected check").unwrap();
+    exit(&mut cli);
+    let requests = capture.bodies();
+    assert_eq!(requests.len(), 4);
+    let input = requests[2]["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .to_string();
+    for marker in [
+        "Automatic goal continuation.",
+        "GOAL_WIRE_CHECK",
+        "Keep it local",
+        "Run the selected check",
+    ] {
+        assert!(input.contains(marker), "missing {marker}");
+    }
+    fixed_prefix(&requests[0], &requests[3]);
+}
+
+#[test]
+fn goal_native_acp_drains_automatic_turns_without_visible_queue_entries() {
+    let env = TestEnv::new_mock("goal-acp-native");
+    let capture = Capture::new();
+    let _ = fixture(&env, &capture);
+    let mut host = acp_pty::Host::new(&env);
+    assert_eq!(host.snapshot()["running"], false);
+    let response = host.request(
+        "session/prompt",
+        &json!({
+            "sessionId":host.session, "prompt":[{"type":"text","text":"/goal GOAL_WIRE_CHECK"}]
+        }),
+    );
+    assert_eq!(response["stopReason"], "end_turn", "{response}");
+    let start = std::time::Instant::now();
+    while capture.bodies().len() < 4 {
+        assert!(
+            start.elapsed() < WAIT,
+            "native goal stalled after {} requests",
+            capture.bodies().len()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(host.idle()["pending"], json!([]));
+    host.close();
+    let requests = capture.bodies();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[0]["messages"]
+        .to_string()
+        .contains("GOAL_WIRE_CHECK"));
+    assert!(requests[3]["messages"].to_string().contains("complete"));
+    fixed_prefix(&requests[0], &requests[3]);
+}
+
+#[test]
+fn goal_corrections_require_human_alignment_and_survive_resume() {
+    let env = TestEnv::new_mock("goal-correction");
+    let capture = Capture::new();
+    let path = fixture(&env, &capture);
+    let mut cli = spawn_with_env(&env, &path, &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")]);
+    cli.send("/goal GOAL_INITIAL_FACT\r").unwrap();
+    cli.expect("PREFIX_REPLY_2").unwrap();
+    cli.send("/goal\r").unwrap();
+    cli.expect("Proposed change").unwrap();
+    exit(&mut cli);
+    assert_eq!(capture.bodies().len(), 2);
+    let snapshot = || -> Value {
+        serde_json::from_slice(&std::fs::read(path.with_extension("tasks.json")).unwrap()).unwrap()
+    };
+    let state = snapshot();
+    let tasks = &state["tasks"];
+    assert_eq!(
+        tasks["specs"][tasks["goal"]["task_spec_ref"].as_str().unwrap()]["objective"],
+        "GOAL_INITIAL_FACT"
+    );
+    let mut cli = spawn_with_env(&env, &path, &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")]);
+    cli.send("/goal accept\r").unwrap();
+    cli.expect("PREFIX_REPLY_4").unwrap();
+    cli.send("/goal\r").unwrap();
+    cli.expect("Goal · complete").unwrap();
+    exit(&mut cli);
+    let requests = capture.bodies();
+    assert_eq!(requests.len(), 4);
+    let current = requests[2]["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .to_string();
+    assert!(current.contains("GOAL_CORRECTED_FACT") && current.contains("Run the selected check"));
+    assert!(!current.contains("GOAL_INITIAL_FACT"));
+    assert!(snapshot()["tasks"]["proposed"].is_null());
+}
+
+fn hold_first_goal_request(capture: &Capture, cli: &mut PtySession) -> std::sync::mpsc::Sender<()> {
+    let (release, gate) = std::sync::mpsc::channel();
+    *capture.held_response.lock().unwrap() = Some(gate);
+    cli.send("/goal GOAL_PRIORITY\r").unwrap();
+    let start = std::time::Instant::now();
+    while capture.bodies().is_empty() {
+        assert!(
+            start.elapsed() < WAIT,
+            "automatic goal request did not start"
+        );
+        thread::sleep(Duration::from_millis(15));
+    }
+    release
+}
+
+#[test]
+fn goal_yields_to_a_queued_human_before_the_next_automatic_turn() {
+    let env = TestEnv::new_mock("goal-human-priority");
+    let capture = Capture::new();
+    let path = fixture(&env, &capture);
+    let mut cli = spawn_with_env(&env, &path, &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")]);
+    let release = hold_first_goal_request(&capture, &mut cli);
+    cli.send("HUMAN_FIRST\t").unwrap();
+    common::expect_screen(
+        &cli,
+        |s| {
+            s.lines()
+                .any(|line| line.contains("↳ queued:") && line.contains("HUMAN_FIRST"))
+        },
+        WAIT,
+        "Tab queues while goal runs",
+    );
+    release.send(()).unwrap();
+    cli.expect("PREFIX_REPLY_4").unwrap();
+    exit(&mut cli);
+    let requests = capture.bodies();
+    assert_eq!(requests.len(), 4);
+    let prompt = |index: usize| {
+        requests[index]["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .to_string()
+    };
+    assert!(prompt(1).contains("HUMAN_FIRST"));
+    assert!(!prompt(1).contains("Automatic goal continuation."));
+    assert!(prompt(2).contains("Automatic goal continuation."));
+}
+
+#[test]
+fn goal_waits_for_background_output_and_consumes_it_before_continuing() {
+    let env = TestEnv::new_mock("goal-background");
+    let capture = Capture::new();
+    let path = fixture(&env, &capture);
+    let mut cli = spawn_with_env(&env, &path, &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")]);
+    let before = common::turn_status_marker(&cli);
+    cli.send("/goal GOAL_BACKGROUND\r").unwrap();
+    common::expect_turn_complete_after(&cli, &before, WAIT, "background work started");
+    std::fs::write(env.workspace_root().join("goal-release"), "ready").unwrap();
+    cli.expect("PREFIX_REPLY_5").unwrap();
+    cli.send("/goal\r").unwrap();
+    cli.expect("Goal · complete · 3 turns").unwrap();
+    exit(&mut cli);
+    let requests = capture.bodies();
+    assert_eq!(requests.len(), 5);
+    let prompt = |i: usize| {
+        requests[i]["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .to_string()
+    };
+    let notification = prompt(2);
+    assert!(
+        notification.contains("<task-notification>") && notification.contains("GOAL_RESULT_READY")
+    );
+    assert!(!notification.contains("Automatic goal continuation."));
+    assert!(prompt(3).contains("Automatic goal continuation."));
+}
+
+#[test]
+fn goal_interrupt_pauses_instead_of_immediately_starting_another_turn() {
+    let env = TestEnv::new_mock("goal-cancel");
+    let capture = Capture::new();
+    let path = fixture(&env, &capture);
+    let mut cli = spawn_with_env(&env, &path, &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")]);
+    let release = hold_first_goal_request(&capture, &mut cli);
+    cli.send("\x03").unwrap();
+    common::expect_screen(
+        &cli,
+        |s| s.contains("Cancelled") || s.contains("Interrupted"),
+        WAIT,
+        "cancel reaches goal",
+    );
+    let _ = release.send(());
+    cli.send("/goal\r").unwrap();
+    cli.expect("Goal · paused").unwrap();
+    exit(&mut cli);
+    assert_eq!(capture.bodies().len(), 1);
+}
+
+#[test]
+fn goal_without_progress_stops_after_three_automatic_turns() {
+    let env = TestEnv::new_mock("goal-stalled");
+    let capture = Capture::new();
+    let path = fixture(&env, &capture);
+    let mut cli = spawn_with_env(&env, &path, &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")]);
+    cli.send("/goal GOAL_STALLED\r").unwrap();
+    cli.expect("PREFIX_REPLY_3").unwrap();
+    cli.send("/goal\r").unwrap();
+    cli.expect("Goal · blocked · 3 turns").unwrap();
+    cli.send("/goal clear\r").unwrap();
+    cli.expect("No goal.").unwrap();
+    exit(&mut cli);
+    assert_eq!(capture.bodies().len(), 3);
 }
 
 #[test]
@@ -2596,6 +2902,42 @@ fn history_prefix(before: &Value, after: &Value) {
 }
 
 #[test]
+fn resume_updates_builtin_tool_guidance_without_reloading_the_project() {
+    let env = TestEnv::new_mock("cache-prefix-tool-guidance");
+    let capture = Capture::new();
+    let path = fixture(&env, &capture);
+    let mut cli = env.spawn(&[
+        "--resume",
+        path.to_str().unwrap(),
+        "--append-system-prompt",
+        "# Tools\nKeep CALLER_GUIDANCE.",
+    ]);
+    common::expect_input_line_cleared(&cli, WAIT, "session with appended guidance");
+    turn(&mut cli, "Continue before the upgrade.");
+    exit(&mut cli);
+    let original = capture.bodies();
+    assert!(original[0]["system"]
+        .to_string()
+        .contains("CALLER_GUIDANCE"));
+
+    // Simulate a saved prefix from a previous binary. Only its built-in
+    // guidance should change, even when a caller uses the same heading.
+    let stored = std::fs::read_to_string(&path).unwrap();
+    let old = stored.replace(
+        "make routine implementation decisions yourself",
+        "call write_plan before every multi-file change",
+    );
+    assert_ne!(old, stored);
+    std::fs::write(&path, old).unwrap();
+    std::fs::write(env.workspace_root().join("AGENTS.md"), "PREFIX_CHANGED").unwrap();
+    let mut resumed = spawn(&env, &path);
+    turn(&mut resumed, "Continue after the upgrade.");
+    exit(&mut resumed);
+    let requests = capture.bodies();
+    fixed_prefix(&original[0], requests.last().unwrap());
+}
+
+#[test]
 fn turns_compaction_and_resume_preserve_the_wire_prefix() {
     let env = TestEnv::new("cache-prefix-lifecycle");
     if env.is_live() {
@@ -2870,7 +3212,7 @@ fn fork_preserves_context_and_explicit_override_replaces_it() {
         "--resume",
         path.to_str().unwrap(),
         "--system-prompt",
-        "PREFIX_OVERRIDE",
+        "# Tools\nPREFIX_OVERRIDE",
     ]);
     common::expect_input_line_cleared(&changed, WAIT, "override ready");
     turn(&mut changed, "Continue with the explicit override.");

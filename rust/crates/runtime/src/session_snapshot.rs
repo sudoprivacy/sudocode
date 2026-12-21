@@ -7,26 +7,25 @@ use sha2::{Digest, Sha256};
 use crate::fs_backend::{FsBackend, VersionToken, WriteOutcome};
 use crate::session_writer::SessionWriteGuard;
 
+pub(crate) const MAX_BYTES: usize = 2 * 1024 * 1024;
+
 #[derive(PartialEq, Eq)]
-pub(super) enum Version {
+pub(crate) enum Version {
     Native(Option<[u8; 32]>),
     Conditional(Option<VersionToken>),
 }
 
 fn bounded(bytes: Option<Vec<u8>>) -> Result<Option<Vec<u8>>, String> {
-    if bytes
-        .as_ref()
-        .is_some_and(|bytes| bytes.len() > super::MAX_BYTES)
-    {
-        return Err("interaction journal exceeds its storage limit".into());
+    if bytes.as_ref().is_some_and(|bytes| bytes.len() > MAX_BYTES) {
+        return Err("session snapshot exceeds its storage limit".into());
     }
     Ok(bytes)
 }
 
 fn native_read(fs: &dyn FsBackend, path: &str) -> Result<Option<Vec<u8>>, String> {
     match fs.stat(path) {
-        Ok(metadata) if metadata.len > super::MAX_BYTES as u64 => {
-            return Err("interaction journal exceeds its storage limit".into());
+        Ok(metadata) if metadata.len > MAX_BYTES as u64 => {
+            return Err("session snapshot exceeds its storage limit".into());
         }
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -35,10 +34,19 @@ fn native_read(fs: &dyn FsBackend, path: &str) -> Result<Option<Vec<u8>>, String
     bounded(Some(fs.read(path).map_err(|error| error.to_string())?))
 }
 
-pub(super) fn read(
+pub(crate) fn read(
     fs: &dyn FsBackend,
     path: &str,
     _write: &SessionWriteGuard<'_>,
+) -> Result<(Option<Vec<u8>>, Version), String> {
+    inspect(fs, path)
+}
+
+/// A read-only snapshot cannot authorize a write. Writers re-read under the
+/// commit barrier and compare the exact native digest or backend version.
+pub(crate) fn inspect(
+    fs: &dyn FsBackend,
+    path: &str,
 ) -> Result<(Option<Vec<u8>>, Version), String> {
     if fs.fenced_locks() {
         let bytes = native_read(fs, path)?;
@@ -54,7 +62,7 @@ pub(super) fn read(
     Ok((bounded(bytes)?, Version::Conditional(version)))
 }
 
-pub(super) fn write(
+pub(crate) fn write(
     fs: &dyn FsBackend,
     path: &str,
     expected: &Version,
@@ -68,7 +76,7 @@ pub(super) fn write(
             let current =
                 native_read(fs, path)?.map(|bytes| <[u8; 32]>::from(Sha256::digest(bytes)));
             if &current != previous {
-                return Err("interaction storage changed; reopen the session".into());
+                return Err("session snapshot changed; reopen the session".into());
             }
             fs.write_atomic(path, bytes)
                 .map_err(|error| error.to_string())?;
@@ -81,10 +89,10 @@ pub(super) fn write(
             {
                 WriteOutcome::Committed(version) => Ok(Version::Conditional(Some(version))),
                 WriteOutcome::Conflict { .. } => {
-                    Err("interaction storage changed; reopen the session".into())
+                    Err("session snapshot changed; reopen the session".into())
                 }
                 WriteOutcome::Unknown => {
-                    Err("interaction commit outcome is unknown; reopen the session".into())
+                    Err("session snapshot commit outcome is unknown; reopen the session".into())
                 }
             }
         }

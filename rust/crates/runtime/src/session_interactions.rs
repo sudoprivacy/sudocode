@@ -16,12 +16,12 @@ use crate::fs_backend::FsBackend;
 use crate::session_writer::{ExecutionOwner, ExecutionOwnerState, SessionWriter};
 use crate::{PermissionRequest, QuestionPromptAnswer, QuestionPromptRequest, Session};
 
-mod storage;
+use crate::session_snapshot as storage;
 
 const VERSION: u32 = 1;
 const MAX_PENDING: usize = 64;
 const MAX_RECEIPTS: usize = 128;
-const MAX_BYTES: usize = 2 * 1024 * 1024;
+use storage::MAX_BYTES;
 
 pub(crate) fn storage_path(transcript: &Path) -> PathBuf {
     transcript.with_extension("interactions.json")
@@ -170,11 +170,23 @@ struct State {
 /// Shares the session's filesystem, identity, and commit barrier. Snapshot
 /// checks fence independently loaded contexts of the same session.
 pub struct InteractionJournal {
+    tasks: crate::session_tasks::TaskStore,
     fs: Arc<dyn FsBackend>,
     path: String,
     writer: Arc<SessionWriter>,
     result_root: PathBuf,
     state: Mutex<State>,
+}
+
+/// Admission consults the persisted journal, including replies from another
+/// context that have not yet reached the conversation.
+pub(crate) fn needs_attention(fs: &dyn FsBackend, path: &str, sid: &str) -> Result<bool, String> {
+    let Some(bytes) = storage::inspect(fs, path)?.0 else {
+        return Ok(false);
+    };
+    let journal: Journal = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    validate_journal(&journal, sid)?;
+    Ok(journal.records.iter().any(|r| !r.status.is_closed()))
 }
 
 impl InteractionJournal {
@@ -567,6 +579,7 @@ impl InteractionJournal {
             (journal, version)
         };
         let interaction = Arc::new(Self {
+            tasks: session.task_store()?,
             fs,
             path,
             writer,
@@ -748,7 +761,7 @@ impl InteractionJournal {
         expected_revision: u64,
         reply: InteractionReply,
     ) -> Result<Interaction, String> {
-        self.change(|journal| {
+        let decision = self.change(|journal| {
             let record = journal
                 .records
                 .iter_mut()
@@ -782,7 +795,32 @@ impl InteractionJournal {
                 .ok_or("interaction revision exhausted")?;
             record.updated_at_ms = now_ms();
             Ok(record.clone())
-        })
+        })?;
+        // The durable decision precedes its projection. An identical reply
+        // can safely finish the projection after an interrupted commit.
+        if let (
+            InteractionRequest::Question(request),
+            Some(InteractionReply::Answers { answers }),
+        ) = (&decision.request, &decision.reply)
+        {
+            if let crate::QuestionPresentation::PlanReview {
+                revision: Some(revision),
+                ..
+            } = &request.presentation
+            {
+                if answers
+                    .iter()
+                    .any(|a| matches!(a.value.as_str(), "1" | "2"))
+                {
+                    let doc = request
+                        .description
+                        .as_ref()
+                        .ok_or("Missing reviewed plan")?;
+                    self.tasks.approve(doc.as_str(), *revision)?;
+                }
+            }
+        }
+        Ok(decision)
     }
 
     /// The engine calls this after the corresponding reply input is durable.
@@ -830,7 +868,11 @@ impl InteractionJournal {
         else {
             return Ok(());
         };
-        let crate::QuestionPresentation::PlanReview { plan_file } = &request.presentation else {
+        let crate::QuestionPresentation::PlanReview {
+            plan_file,
+            revision,
+        } = &request.presentation
+        else {
             return Ok(());
         };
         if !answers
@@ -838,6 +880,13 @@ impl InteractionJournal {
             .any(|answer| matches!(answer.value.as_str(), "1" | "2"))
         {
             return Ok(());
+        }
+        if let Some(revision) = revision {
+            let doc = request
+                .description
+                .as_ref()
+                .ok_or("Missing reviewed plan")?;
+            self.tasks.plan_spec(doc.as_str(), *revision)?;
         }
         let current_path = crate::plan_store::plan_file_path(&self.fs)?;
         if current_path.to_string_lossy() != plan_file.as_str()

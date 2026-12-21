@@ -21,6 +21,9 @@ const WAIT: Duration = Duration::from_secs(30);
 const PREFIX_TURNS: usize = 36;
 type Requests = Arc<Mutex<Vec<Vec<ConversationMessage>>>>;
 
+#[path = "support/file_cas.rs"]
+mod file_cas;
+
 #[path = "common/live_nexus.rs"]
 mod live_nexus;
 
@@ -455,6 +458,176 @@ fn runtime_resume_inherits_completed_turn_while_native_tool_runs() {
 #[test]
 fn legacy_runtime_resume_inherits_completed_turn_while_native_tool_runs() {
     exercise_runtime_history(false, true);
+}
+
+#[test]
+fn goal_conditional_claim_never_runs_work_on_an_unknown_commit() {
+    std::env::set_var("SUDOCODE_EXPERIMENT_SHARED_SESSION_HISTORY", "1");
+    let root = std::env::temp_dir().join(format!("scode-goal-cas-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let _fixture = Fixture(root.clone());
+    let fs = Arc::new(file_cas::FileCasBackend::new());
+    let source = Session::new()
+        .with_workspace_root(&root)
+        .with_persistence_path(root.join("session.jsonl"))
+        .with_fs_backend(fs.clone());
+    source.initialize_persistence().unwrap();
+    let store = source.task_store().unwrap();
+    store.slash("Check remote storage").unwrap();
+
+    // No effect, then a lost acknowledgement after a real commit. Neither
+    // response may produce a prompt. The committed ticket still fences work.
+    for committed in [false, true] {
+        fs.inject_unknown(committed);
+        let error = store.continuation().unwrap_err();
+        assert!(error.contains("unknown"), "{error}");
+    }
+    assert!(store.continuation().unwrap().is_none());
+    assert_eq!(
+        store.command(runtime::goal::Command::Get).unwrap()["goal"]["usage"]["turns"],
+        0
+    );
+}
+
+#[test]
+fn shared_goal_claims_progress_reviews_and_forks_have_distinct_ownership() {
+    use runtime::goal::{Command as GoalCommand, TaskSpec};
+    use runtime::session_tasks::TaskTurn;
+    use runtime::{Todo, TodoStatus};
+
+    std::env::set_var("SUDOCODE_EXPERIMENT_SHARED_SESSION_HISTORY", "1");
+    let root = std::env::temp_dir().join(format!("scode-task-shared-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let _fixture = Fixture(root.clone());
+    let path = root.join("parent.jsonl");
+    let seed = Session::new()
+        .with_workspace_root(&root)
+        .with_persistence_path(&path);
+    seed.initialize_persistence().unwrap();
+    drop(seed);
+    let mut a = load(&path, false);
+    let mut b = load(&path, false);
+    a.activate_persistence().unwrap();
+    b.activate_persistence().unwrap();
+    let first = a.task_store().unwrap();
+    let second = b.task_store().unwrap();
+    first.slash("Verify the shared task").unwrap();
+    assert!(second.slash("Do something else").is_err());
+    assert_single_goal_claim(&first, &second);
+    let (writer, _) = TaskTurn::begin(first.clone(), None).unwrap();
+    let (sibling, _) = TaskTurn::begin(second.clone(), None).unwrap();
+    let items = |label: &str| {
+        vec![Todo {
+            content: label.into(),
+            active_form: label.into(),
+            status: TodoStatus::Pending,
+        }]
+    };
+    writer.todos(items("first")).unwrap();
+    sibling.todos(items("second")).unwrap();
+    assert_eq!(a.current_todos(), items("second"));
+    let verification = TaskSpec {
+        how_to_verify: "Run the focused suite".into(),
+        ..TaskSpec::default()
+    };
+    let (doc, revision) = writer
+        .draft(&verification, "Prepare the fixture", false)
+        .unwrap();
+    assert!(doc.contains("Verify the shared task"));
+    assert!(doc.contains("## How to verify"));
+    assert_eq!(
+        second.command(GoalCommand::Get).unwrap()["task"]["how_to_verify"],
+        ""
+    );
+    let (latest, current) = sibling
+        .draft(&verification, "Use an isolated fixture", false)
+        .unwrap();
+    assert!(first.approve(&doc, revision).is_err());
+    second.approve(&latest, current).unwrap();
+    let approved = first.command(GoalCommand::Get).unwrap();
+    assert_eq!(approved["task"]["how_to_verify"], "Run the focused suite");
+    assert_eq!(approved["approval_revision"], approved["plan_revision"]);
+    assert_shared_turn_reports(a.clone(), b.clone());
+    assert_eq!(
+        first.command(GoalCommand::Get).unwrap()["goal"]["usage"]["turns"],
+        2
+    );
+    assert!(writer.todos(items("obsolete definition")).is_err());
+    let child = a.fork(None).with_persistence_path(root.join("child.jsonl"));
+    child.initialize_persistence().unwrap();
+    assert!(child
+        .task_store()
+        .unwrap()
+        .command(GoalCommand::Get)
+        .unwrap()["goal"]
+        .is_null());
+    assert_eq!(child.current_todos(), Vec::<Todo>::new());
+    second.slash("complete").unwrap();
+    let (unrelated, _) = TaskTurn::begin(second.clone(), None).unwrap();
+    let (doc, next) = unrelated
+        .draft(&TaskSpec::default(), "Independent review", false)
+        .unwrap();
+    assert!(!doc.contains("Verify the shared task"));
+    unrelated.approve(&doc, next).unwrap();
+    assert_eq!(
+        first.command(GoalCommand::Get).unwrap()["task"],
+        approved["task"]
+    );
+    second.slash("clear").unwrap();
+    second.slash("A new task").unwrap();
+    assert!(writer.todos(items("late write")).is_err());
+    assert_eq!(b.current_todos(), Vec::<Todo>::new());
+}
+
+fn assert_single_goal_claim(
+    first: &runtime::session_tasks::TaskStore,
+    second: &runtime::session_tasks::TaskStore,
+) {
+    use runtime::session_tasks::TaskTurn;
+    use runtime::turn_input::InputSource;
+    let (left, right) = std::thread::scope(|scope| {
+        let left = scope.spawn(|| first.continuation().unwrap());
+        let right = scope.spawn(|| second.continuation().unwrap());
+        (left.join().unwrap(), right.join().unwrap())
+    });
+    assert_ne!(left.is_some(), right.is_some());
+    let (owner, other, input) = if let Some(input) = left {
+        (first, second, input)
+    } else {
+        (second, first, right.unwrap())
+    };
+    let InputSource::Goal(ticket) = input.source else {
+        panic!("unexpected input source")
+    };
+    assert!(TaskTurn::begin(other.clone(), Some(ticket)).is_err());
+    assert!(other.continuation().unwrap().is_none());
+    owner.release(ticket).unwrap();
+}
+
+fn assert_shared_turn_reports(a: Session, b: Session) {
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (mut source, _) = runtime(
+        a,
+        vec![answer("VERIFIED_STEP_A")],
+        StaticToolExecutor::new(),
+    );
+    let (mut target, requests) = runtime(
+        b,
+        vec![answer("VERIFIED_STEP_B")],
+        StaticToolExecutor::new(),
+    );
+    executor
+        .block_on(source.run_turn("PRIVATE_PROMPT_A", None, None))
+        .unwrap();
+    executor
+        .block_on(target.run_turn("PRIVATE_PROMPT_B", None, None))
+        .unwrap();
+    let received = transcript(requests.lock().unwrap().last().unwrap());
+    assert!(received.contains("VERIFIED_STEP_A"), "{received}");
+    assert!(!received.contains("PRIVATE_PROMPT_A"), "{received}");
 }
 
 #[test]

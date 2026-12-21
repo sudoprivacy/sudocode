@@ -193,6 +193,7 @@ pub(crate) fn echo(
 ) -> String {
     use runtime::turn_input::InputSource;
     match input.source {
+        InputSource::Goal(_) => String::new(),
         InputSource::Human => {
             super::format::format_input_echo(&input.display, &input.pasted, width).0
         }

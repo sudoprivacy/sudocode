@@ -237,6 +237,13 @@ pub trait EngineDelegate: Send + Sync + 'static {
     /// [`EngineEvent::Notice`]).
     fn handle_slash_command(&self, line: &str) -> Result<String, String>;
 
+    /// Both host-driven and engine-driven input pumps use this admission.
+    fn goal_continuation(&self) -> Result<Option<engine_events::TurnInput>, String> {
+        Ok(None)
+    }
+
+    fn retire_goal(&self, _source: engine_events::InputSource, _failed: bool) {}
+
     /// Tear the session down (persist, drop). Called on [`EngineCommand::Close`].
     fn close(&self);
 }
@@ -476,6 +483,29 @@ async fn next_session_command(
         if !delegate.tool_control().1 && evt_tx.inputs.can_start_direct() {
             if let Some(receipt) = controls.take_direct() {
                 return Some(EngineCommand::ResumeDirectInteraction { receipt });
+            }
+        }
+        if !controls.is_active() && evt_tx.inputs.can_start_goal() {
+            match delegate.goal_continuation() {
+                Ok(Some(input)) => {
+                    if let Ok(command) = tcmd_rx.try_recv() {
+                        delegate.retire_goal(input.source, false);
+                        return Some(command);
+                    }
+                    if evt_tx.inputs.can_start_goal() {
+                        return Some(EngineCommand::Prompt {
+                            shown: vec![input.view().echo()],
+                            blocks: vec![ContentBlock::Text { text: input.text }],
+                            context: None,
+                        });
+                    }
+                    delegate.retire_goal(input.source, false);
+                    continue;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    let _ = evt_tx.reject_prompt(format!("Goal admission failed: {error}"));
+                }
             }
         }
         tokio::select! {
@@ -872,7 +902,17 @@ fn execute_turn_worker(
             }
         }
         let label = input.management.as_ref().map_or_else(
-            || turn_label(&input.blocks),
+            || {
+                if input
+                    .shown
+                    .iter()
+                    .any(|echo| matches!(echo.source, engine_events::InputSource::Goal(_)))
+                {
+                    "Pursuing goal".into()
+                } else {
+                    turn_label(&input.blocks)
+                }
+            },
             |(line, _)| line.chars().take(80).collect(),
         );
         let _ = turn_tx.send(EngineEvent::TurnStarted { label });
@@ -923,6 +963,11 @@ fn spawn_turn_worker(
     // The same blocking worker owns admission, execution and durable completion.
     // The command pump remains available through all three stages.
     tokio::task::spawn_blocking(move || {
+        let goal = input
+            .shown
+            .iter()
+            .map(|echo| echo.source)
+            .find(|source| matches!(source, engine_events::InputSource::Goal(_)));
         let mut admitted = false;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             execute_turn_worker(
@@ -948,6 +993,11 @@ fn spawn_turn_worker(
                 TurnOutcome::Rejected(format!("engine admission panicked: {message}"))
             }
         });
+        if let Some(source) = goal {
+            if !matches!(&result, TurnOutcome::Finished(Ok(turn)) if !turn.cancelled) {
+                delegate.retire_goal(source, true);
+            }
+        }
         table.close_turn(&sink);
         if let Some(inbox) = inbox {
             let unapplied = inbox.finish();

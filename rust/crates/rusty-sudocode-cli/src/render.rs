@@ -681,7 +681,7 @@ impl TerminalRenderer {
                 rendered.write_ansi_lines(&mut text);
                 text
             }
-            runtime::QuestionPresentation::PlanReview { plan_file } => {
+            runtime::QuestionPresentation::PlanReview { plan_file, .. } => {
                 self.render_plan_document(content, plan_file, "awaiting review", width)
             }
         }

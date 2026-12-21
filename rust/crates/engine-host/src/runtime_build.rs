@@ -710,7 +710,7 @@ fn runtime_prompt_snapshot(
             .map(String::as_str)
             == (!deferred_section.is_empty()).then_some(deferred_section.as_str())
     }) {
-        snapshot.prompt.clone()
+        snapshot.resumed_prompt()
     } else {
         let mut system_prompt = desired.prompt.clone();
         // The cwd-derived sections — the skills listing (so the model can name and

@@ -628,7 +628,37 @@ impl CliToolExecutor {
         // QuestionAdapter turns this into a QuestionRequest the renderer answers
         // (the REPL / iocraft / ACP each draw the dialog + read the choice their
         // own way), so it works on Windows too (no raw stdin read_line here).
-        let request = plan_review_request(&plan, &plan_file);
+        let draft: runtime::plan_store::PlanReviewResult =
+            serde_json::from_str(&saved).map_err(|error| ToolError::new(error.to_string()))?;
+        let task = match (&ctx.task_turn, draft.revision) {
+            (Some(turn), Some(id)) => {
+                Some(turn.store.plan_spec(&plan, id).map_err(ToolError::new)?)
+            }
+            _ => None,
+        };
+        let mut output = self
+            .review_saved_plan(ctx, saved, plan, plan_file, draft.revision)
+            .await?;
+        if let Some(spec) = task {
+            // Preserve inherited fields for replay after a later revision or clear.
+            let mut result: serde_json::Value = serde_json::from_str(&output.text)
+                .map_err(|error| ToolError::new(error.to_string()))?;
+            result["taskSpec"] = serde_json::json!(spec);
+            result["planRevision"] = serde_json::json!(draft.revision);
+            output.text = result.to_string();
+        }
+        Ok(output)
+    }
+
+    async fn review_saved_plan(
+        &self,
+        ctx: &runtime::ToolDispatchContext,
+        saved: String,
+        plan: String,
+        plan_file: String,
+        revision: Option<runtime::goal::Revision>,
+    ) -> Result<ToolOutput, ToolError> {
+        let request = plan_review_request(&plan, &plan_file, revision);
         if let Some(interaction) = self.submit_question(&request, ctx)? {
             return Ok(ToolOutput::text(
                 serde_json::json!({
@@ -660,6 +690,9 @@ impl CliToolExecutor {
                     return Err(ToolError::new(
                         "The saved plan changed while approval was pending. Present the current plan with write_plan for review before executing.",
                     ));
+                }
+                if let (Some(turn), Some(revision)) = (&ctx.task_turn, revision) {
+                    turn.approve(&plan, revision).map_err(ToolError::new)?;
                 }
                 // No echo of the plan: this result stays paired with its write_plan
                 // call under both options (clearing context keeps the current
@@ -706,10 +739,15 @@ impl CliToolExecutor {
     }
 }
 
-fn plan_review_request(plan: &str, plan_file: &str) -> QuestionPromptRequest {
+fn plan_review_request(
+    plan: &str,
+    plan_file: &str,
+    revision: Option<runtime::goal::Revision>,
+) -> QuestionPromptRequest {
     QuestionPromptRequest {
         presentation: runtime::QuestionPresentation::PlanReview {
             plan_file: plan_file.to_owned(),
+            revision,
         },
         title: Some("Choose an action".to_string()),
         description: Some(runtime::PromptText::Markdown(plan.into())),

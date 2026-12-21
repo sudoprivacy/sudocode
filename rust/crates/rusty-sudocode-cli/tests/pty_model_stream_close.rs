@@ -57,6 +57,7 @@ enum ResponseKind {
     ChatPartial,
     ResponsesPartial,
     NativeDropThenContinue,
+    NativeGatewayInterruptedThenContinue,
     ChatDropThenContinue,
     ResponsesDropThenContinue,
     ToolThenDrop,
@@ -112,6 +113,7 @@ impl ResponseKind {
         matches!(
             self,
             Self::NativeDropThenContinue
+                | Self::NativeGatewayInterruptedThenContinue
                 | Self::ChatDropThenContinue
                 | Self::ResponsesDropThenContinue
                 | Self::ToolThenDrop
@@ -1791,8 +1793,7 @@ fn liveness_response(
     stop: &AtomicBool,
     disconnect: Option<&BodyDisconnect>,
 ) -> bool {
-    let is_live = kind.is_liveness_fixture();
-    if !is_live {
+    if !kind.is_liveness_fixture() {
         return false;
     }
     if matches!(kind, ResponseKind::ToolThenEmptyThenComplete) && index > 0 {
@@ -1800,18 +1801,7 @@ fn liveness_response(
         // then a final answer, after the first request's real tool execution.
         return false;
     }
-    if matches!(
-        kind,
-        ResponseKind::HeartbeatAfterOverload | ResponseKind::NativeHeartbeatEofAfterOverload
-    ) && index == 0
-    {
-        let body = r#"{"error":{"type":"overloaded_error","message":"temporarily overloaded"}}"#;
-        let _ = write!(socket, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-        return true;
-    }
-    if matches!(kind, ResponseKind::NativeHeartbeatEofAfterOverload) && index == 1 {
-        let body = ": heartbeat\n\n";
-        let _ = write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+    if write_overload_fixture(socket, kind, index) {
         return true;
     }
     let tool_turn = matches!(
@@ -1824,10 +1814,12 @@ fn liveness_response(
     // the continuation and complete with different text.
     let drops_once = kind.drops_once();
     let tool_then_drop = matches!(kind, ResponseKind::ToolThenDrop) && index == 0;
+    let gateway_interrupted =
+        matches!(kind, ResponseKind::NativeGatewayInterruptedThenContinue) && index == 0;
     let partial = matches!(
         kind,
         ResponseKind::NativePartial | ResponseKind::ChatPartial | ResponseKind::ResponsesPartial
-    ) || (drops_once && index == 0);
+    ) || (drops_once && index == 0 && !gateway_interrupted);
     let texts = if drops_once && index > 0 {
         ["CONTINUED_", "AFTER_", "DROP"]
     } else if disconnect.is_some() && index == 0 {
@@ -1857,7 +1849,16 @@ fn liveness_response(
                 | ResponseKind::ChatAnnotations
                 | ResponseKind::ResponsesHeartbeat
         ) && index == 0);
-    let (prefix, mut deltas, tail) = liveness_frames(kind, texts, tool_turn, tool_then_drop);
+    let (prefix, mut deltas, mut tail) = liveness_frames(kind, texts, tool_turn, tool_then_drop);
+    if gateway_interrupted {
+        tail = format!(
+            "event: error\ndata: {}\n\n",
+            json!({"type":"error","error":{
+                "type":"upstream_stream_interrupted","code":502,
+                "message":"The upstream Claude stream ended before message_stop."
+            }})
+        );
+    }
     if matches!(kind, ResponseKind::NativeDeferredOutput) {
         let notices = (1..=4).map(|sequence| {
             format!(
@@ -1894,6 +1895,29 @@ fn liveness_response(
     if heartbeat || partial {
         hold_stream_open(socket, kind, &body, stop, disconnect);
     }
+    true
+}
+
+fn write_overload_fixture(socket: &mut TcpStream, kind: ResponseKind, index: usize) -> bool {
+    let (headers, body) = match (kind, index) {
+        (
+            ResponseKind::HeartbeatAfterOverload | ResponseKind::NativeHeartbeatEofAfterOverload,
+            0,
+        ) => (
+            "503 Service Unavailable",
+            r#"{"error":{"type":"overloaded_error","message":"temporarily overloaded"}}"#,
+        ),
+        (ResponseKind::NativeHeartbeatEofAfterOverload, 1) => (
+            "200 OK\r\nContent-Type: text/event-stream",
+            ": heartbeat\n\n",
+        ),
+        _ => return false,
+    };
+    let _ = write!(
+        socket,
+        "HTTP/1.1 {headers}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
     true
 }
 
@@ -1989,7 +2013,7 @@ fn check_liveness_with_provider(
         ResponseKind::NativePartial | ResponseKind::ChatPartial | ResponseKind::ResponsesPartial
     );
     let continues = always_drops || kind.drops_once();
-    let interactive = always_drops
+    let interactive = (continues && !is_tool)
         || matches!(
             kind,
             ResponseKind::NativeHeartbeat
@@ -1998,9 +2022,6 @@ fn check_liveness_with_provider(
                 | ResponseKind::ResponsesHeartbeat
                 | ResponseKind::HeartbeatAfterOverload
                 | ResponseKind::NativeHeartbeatEofAfterOverload
-                | ResponseKind::NativeDropThenContinue
-                | ResponseKind::ChatDropThenContinue
-                | ResponseKind::ResponsesDropThenContinue
         );
     let mut args = vec![
         "--permission-mode",
@@ -2168,6 +2189,7 @@ fn heartbeat_only_streams_replay_before_the_first_provider_event() {
 fn dropped_stream_continues_from_the_partial_reply() {
     for kind in [
         ResponseKind::NativeDropThenContinue,
+        ResponseKind::NativeGatewayInterruptedThenContinue,
         ResponseKind::ChatDropThenContinue,
         ResponseKind::ResponsesDropThenContinue,
     ] {
@@ -2953,6 +2975,7 @@ impl ResponseKind {
                 | ResponseKind::ChatPartial
                 | ResponseKind::ResponsesPartial
                 | ResponseKind::NativeDropThenContinue
+                | ResponseKind::NativeGatewayInterruptedThenContinue
                 | ResponseKind::ChatDropThenContinue
                 | ResponseKind::ResponsesDropThenContinue
                 | ResponseKind::ToolThenDrop

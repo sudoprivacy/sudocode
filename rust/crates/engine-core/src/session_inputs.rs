@@ -131,6 +131,43 @@ impl State {
         Ok(())
     }
 
+    fn acquire_lifecycle(
+        &mut self,
+        token: u64,
+        allow_inputs: bool,
+        after_turn: bool,
+    ) -> Result<(), String> {
+        // Ordinary host prompts share the same admission rule as the
+        // native input queue: receipt work may overlap, binding changes
+        // may not. Destructive management retains the full fence.
+        let controls = if allow_inputs {
+            self.interaction_bindings
+        } else {
+            self.interaction_controls
+        };
+        if self.lifecycle_held.is_some()
+            || (!after_turn && self.queue.is_running())
+            || controls != 0
+        {
+            return Err("Session is busy; wait for the current turn or cancel it first".into());
+        }
+        self.lifecycle_held = Some(Lifecycle::Host {
+            token,
+            allow_inputs,
+        });
+        Ok(())
+    }
+
+    fn release_lifecycle(&mut self, token: u64) -> bool {
+        if matches!(self.lifecycle_held, Some(Lifecycle::Host { token: held, .. }) if held == token)
+        {
+            self.lifecycle_held = None;
+            true
+        } else {
+            false
+        }
+    }
+
     fn queue_command(
         &mut self,
         client_id: String,
@@ -465,36 +502,11 @@ impl SessionInputs {
                 allow_inputs,
                 after_turn,
             } => {
-                // Ordinary host prompts share the same admission rule as the
-                // native input queue: receipt work may overlap, binding changes
-                // may not. Destructive management retains the full fence.
-                let controls = if allow_inputs {
-                    state.interaction_bindings
-                } else {
-                    state.interaction_controls
-                };
-                if state.lifecycle_held.is_some()
-                    || (!after_turn && state.queue.is_running())
-                    || controls != 0
-                {
-                    return Err(
-                        "Session is busy; wait for the current turn or cancel it first".into(),
-                    );
-                }
-                state.lifecycle_held = Some(Lifecycle::Host {
-                    token,
-                    allow_inputs,
-                });
+                state.acquire_lifecycle(token, allow_inputs, after_turn)?;
             }
             InputAction::ReleaseLifecycle { token } => {
-                if state.lifecycle_held.is_some_and(
-                    |owner| matches!(owner, Lifecycle::Host { token: held, .. } if held == token),
-                ) {
-                    state.lifecycle_held = None;
-                    lifecycle_released = true;
-                } else {
-                    changed = false;
-                }
+                lifecycle_released = state.release_lifecycle(token);
+                changed = lifecycle_released;
             }
         }
         state.revision += u64::from(changed);

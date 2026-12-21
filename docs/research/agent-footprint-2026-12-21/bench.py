@@ -139,6 +139,8 @@ def run(name, binary, round_no, reply):
     time.sleep(15)
 
     idle, first = [], sample(pid)
+    # CPU time since the process started: launch, drawing the prompt and the 15 seconds after it.
+    row["start_cpu_s"] = round(first["cpu"], 2)
     t0 = time.time()
     for _ in range(30):
         time.sleep(1)
@@ -172,6 +174,9 @@ def run(name, binary, round_no, reply):
                         break
                 last = text
         else:
+            # Optional: a program to examine the session before it is closed.
+            if os.environ.get("BENCH_ON_REPLY_TIMEOUT"):
+                subprocess.run([os.environ["BENCH_ON_REPLY_TIMEOUT"], name, str(pid)] + TMUX, env=SERVER_ENV)
             raise RuntimeError(f"{name}: reply timeout; screen was:\n{screen(name)[-1500:]}")
         after = sample(pid)
         text = screen(name)

@@ -14,6 +14,31 @@ mod common;
 use common::TestEnv;
 use runtime::{ContentBlock, Session, SessionStore};
 
+// The scripted model cannot test discretion. Inspect the instructions the
+// real CLI sends before the model has chosen whether to request a review.
+fn assert_review_guidance(env: &TestEnv) {
+    let request: serde_json::Value =
+        serde_json::from_str(&env.captured_message_bodies()[0]).unwrap();
+    let system = request["system"].to_string();
+    assert!(system.contains("make routine implementation decisions yourself"));
+    assert!(system.contains("Honor requests to plan only or wait for approval"));
+    assert!(system.contains("For multi-step work, use TodoWrite when available"));
+    assert!(!system.contains("Before a non-trivial implementation"));
+
+    let review = request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "write_plan")
+        .expect("review criteria must be available on the first request");
+    assert_ne!(review["defer_loading"], true);
+    let description = review["description"].as_str().unwrap();
+    assert!(description.contains("user requests a plan review"));
+    assert!(description.contains("consequential trade-off"));
+    assert!(description.contains("wait for explicit approval"));
+    assert!(!description.contains("2-3 files"));
+}
+
 #[test]
 fn resumed_plan_uses_the_persisted_session_identity() {
     // An scode session exports its own plan path to the commands it runs, and
@@ -109,6 +134,7 @@ fn write_plan_persists_the_plan_file() {
     assert_eq!(exit, 0, "write_plan turn should exit 0; got {exit}");
 
     if env.is_mock() {
+        assert_review_guidance(&env);
         let saved =
             common::read_file_with_retry(&plan_file, 10, std::time::Duration::from_millis(100))
                 .expect("plan file should exist after write_plan");

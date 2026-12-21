@@ -46,6 +46,7 @@ const UNKNOWN_WITHOUT_COMMIT: u8 = 2;
 
 pub struct FileCasBackend {
     inner: StdFsBackend,
+    record_logs: std::sync::Mutex<std::collections::BTreeSet<String>>,
     conditional_writes: bool,
     gate: Option<PathBuf>,
     unknown: AtomicU8,
@@ -57,6 +58,7 @@ impl FileCasBackend {
     pub fn new() -> Self {
         Self {
             inner: StdFsBackend,
+            record_logs: std::sync::Mutex::default(),
             conditional_writes: true,
             gate: None,
             unknown: AtomicU8::new(UNKNOWN_OFF),
@@ -290,6 +292,18 @@ fn token(generation: u64) -> VersionToken {
 }
 
 impl FsBackend for FileCasBackend {
+    // Keep real append-record semantics for session history while exercising
+    // conditional (non-fenced) sidecar commits and lost acknowledgements.
+    fn record_log(
+        &self,
+        path: &str,
+        mode: runtime::fs_backend::RecordLogMode,
+    ) -> io::Result<Arc<dyn runtime::fs_backend::RecordLog>> {
+        let log = self.inner.record_log(path, mode)?;
+        self.record_logs.lock().unwrap().insert(path.to_owned());
+        Ok(log)
+    }
+
     fn fenced_locks(&self) -> bool {
         false
     }
@@ -389,6 +403,9 @@ impl FsBackend for FileCasBackend {
         self.inner.create_append_log(path, retention)
     }
     fn is_append_stream(&self, path: &str) -> io::Result<bool> {
+        if self.record_logs.lock().unwrap().contains(path) {
+            return self.inner.exists(path);
+        }
         self.inner.is_append_stream(path)
     }
     fn link(&self, alias: &str, target: &str) -> io::Result<()> {

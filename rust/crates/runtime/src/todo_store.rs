@@ -1,10 +1,8 @@
-//! Todo store — SSOT for the session's todo checklist.
+//! Todo types and the legacy whole-list store.
 //!
-//! Mirrors Claude Code's `TodoWrite`: the whole list is sent on every call and
-//! replaces the previous one. There is no per-item id and no partial update —
-//! the model always re-sends the full list, so the store is a single
-//! whole-list `set`, persisted to `.sudocode-todos.json` (or `$SUDOCODE_TODO_STORE`)
-//! on every write so the UI can render live progress.
+//! Persistent sessions own progress in [`crate::session_tasks`]. This store
+//! serves ephemeral executors, old workspace lists and explicit host overrides.
+//! `TodoWrite` always replaces the entire list.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

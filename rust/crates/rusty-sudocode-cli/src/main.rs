@@ -1869,6 +1869,15 @@ fn run_resume_command(
     command: &SlashCommand,
 ) -> Result<ResumeCommandOutcome, Box<dyn std::error::Error>> {
     match command {
+        SlashCommand::Goal { args } => {
+            let store = session.task_store()?;
+            let message = store.slash(args.as_deref().unwrap_or_default())?;
+            Ok(ResumeCommandOutcome {
+                session: session.clone(),
+                message: Some(message),
+                json: Some(store.command(runtime::goal::Command::Get)?),
+            })
+        }
         SlashCommand::Help => Ok(ResumeCommandOutcome {
             session: session.clone(),
             message: Some(render_repl_help()),
@@ -2924,6 +2933,7 @@ impl Drop for ReplTurnCancelMonitor {
 /// sub-agent or background result is a one-line notice.
 fn echo_input(output: &repl_ui::OutputSender, input: &engine_events::InputView) {
     match input.source {
+        input_queue::QueuedKind::Goal(_) => {}
         input_queue::QueuedKind::Subagent
         | input_queue::QueuedKind::Background
         | input_queue::QueuedKind::Interaction(_) => {
@@ -3179,7 +3189,7 @@ fn run_repl_iocraft_dispatch(
     // ↑ recalls the session's earlier prompts, so a resumed session continues
     // its own input history.
     let session = cli.lifecycle.session_snapshot();
-    let seed_todos = tools::todo_list(&session.fs_handle());
+    let seed_todos = session.current_todos();
     let input_history = collect_session_prompt_history(&session)
         .into_iter()
         .map(|entry| entry.text)
@@ -3474,10 +3484,18 @@ fn run_repl_iocraft_dispatch(
     let mut replay = std::collections::VecDeque::new();
     // Typed lines that exit leaves unstarted, reported once the terminal is back.
     let mut unstarted_inputs = 0_usize;
+    let _ = coord_tx.send(CoordinatorEvent::PumpQueue);
 
     loop {
         // A closed channel ends the session as an exit request does.
-        let event = replay.pop_front().unwrap_or_else(|| {
+        // An Enter command received after cancellation waits for the runner
+        // to release the session. Keep draining control events in the meantime.
+        let deferred = if runner_handle.is_none() {
+            replay.pop_front()
+        } else {
+            None
+        };
+        let event = deferred.unwrap_or_else(|| {
             coord_rx
                 .recv()
                 .unwrap_or(CoordinatorEvent::Human(repl_ui::InputEvent::Exit))
@@ -3603,7 +3621,34 @@ fn run_repl_iocraft_dispatch(
                     replay.push_back(CoordinatorEvent::PumpQueue);
                     continue;
                 }
-                let next = coord.lock().unwrap().drain_next();
+                let mut next = coord.lock().unwrap().drain_next();
+                if next.is_none()
+                    && replay.is_empty()
+                    && coord.lock().unwrap().can_start_goal()
+                    && !exit_requested.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    let lifecycle =
+                        Arc::clone(&cli_shared.lock().expect("LiveCli mutex poisoned").lifecycle);
+                    match lifecycle.next_goal_input() {
+                        Ok(Some(input)) => {
+                            // Inputs delivered during the commit take priority.
+                            while let Ok(event) = coord_rx.try_recv() {
+                                if !matches!(event, CoordinatorEvent::PumpQueue) {
+                                    replay.push_back(event);
+                                    break;
+                                }
+                            }
+                            if !replay.is_empty() {
+                                lifecycle.return_goal_input(&input);
+                                replay.push_back(CoordinatorEvent::PumpQueue);
+                                continue;
+                            }
+                            next = Some(input_queue::NextTurn::goal(input));
+                        }
+                        Ok(None) => {}
+                        Err(error) => repl_output.println(&format!("Goal: {error}")),
+                    }
+                }
                 if let Some(next) = next {
                     // Echo the queued items to scrollback now, as they actually
                     // run — the coordinator deferred these from submit time so a
@@ -3858,6 +3903,19 @@ fn run_repl_iocraft_dispatch(
                     let is_queued_command = is_running
                         && matches!(&parsed, Ok(Some(command))
                             if slash_command_turn_policy(command) == TurnPolicy::AfterTurn);
+                    if is_queued_command
+                        && delivery == engine_events::InputDelivery::Steer
+                        && coord.lock().unwrap().is_paused()
+                    {
+                        // The user submitted this command after cancelling. The
+                        // paused queue contains only work held by that cancel.
+                        replay.push_back(CoordinatorEvent::Human(repl_ui::InputEvent::Submit {
+                            text,
+                            display,
+                            pasted,
+                        }));
+                        continue;
+                    }
                     // A command's report follows its own `❯` line in
                     // scrollback, as a prompt's turn does. Text that is not a
                     // command (`Ok(None)`) runs as a prompt and is echoed there.
@@ -4039,6 +4097,11 @@ fn run_repl_iocraft_dispatch(
                                     &repl_output,
                                 )
                             };
+                            true
+                        }
+                        Ok(Some(command @ SlashCommand::Goal { .. })) => {
+                            run_session_command(&cli_shared, command, &repl_ui_cmd, &repl_output);
+                            let _ = coord_tx.send(CoordinatorEvent::PumpQueue);
                             true
                         }
                         Ok(Some(SlashCommand::Help)) => {
@@ -5051,11 +5114,17 @@ impl LiveCli {
                 };
                 EngineCommand::Prompt {
                     blocks,
-                    context: (!shown.is_empty()).then(|| engine_events::PromptContext {
+                    context: (!shown.is_empty()
+                        && !matches!(shown[0].source, input_queue::QueuedKind::Goal(_)))
+                    .then(|| engine_events::PromptContext {
                         input_views: shown.to_vec(),
                         ..engine_events::PromptContext::default()
                     }),
-                    shown: Vec::new(),
+                    shown: shown
+                        .iter()
+                        .filter(|view| matches!(view.source, input_queue::QueuedKind::Goal(_)))
+                        .map(engine_events::InputView::echo)
+                        .collect(),
                 }
             }
             TurnRequest::Compact => EngineCommand::Management {
@@ -5698,6 +5767,13 @@ impl LiveCli {
         command: SlashCommand,
     ) -> Result<bool, Box<dyn std::error::Error>> {
         Ok(match command {
+            SlashCommand::Goal { args } => {
+                self.out_println(
+                    self.lifecycle
+                        .goal_command(args.as_deref().unwrap_or_default())?,
+                );
+                false
+            }
             SlashCommand::Help => {
                 self.out_println(render_repl_help());
                 false

@@ -184,7 +184,25 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             .unwrap_or_default();
         let blocks = self.inject_date_context(blocks);
         let blocks = self.inject_model_context(blocks);
-        let blocks = self.inject_todo_context(blocks);
+        let ticket = echoes.iter().find_map(|echo| match echo.source {
+            crate::turn_input::InputSource::Goal(ticket) => Some(ticket),
+            _ => None,
+        });
+        let mut blocks = blocks;
+        let reminder = if self.session.persistence_path().is_some() {
+            let store = self.session.task_store().map_err(RuntimeError::new)?;
+            let (turn, reminder) =
+                crate::session_tasks::TaskTurn::begin(store, ticket).map_err(RuntimeError::new)?;
+            self.task_turn = Some(turn);
+            reminder
+        } else {
+            None
+        };
+        if let Some(text) = reminder {
+            blocks.insert(0, ContentBlock::Text { text });
+        } else {
+            blocks = self.inject_todo_context(blocks);
+        }
 
         if self.session.compaction.is_some() {
             if let Err(error) = self.run_session_health_probe().await {

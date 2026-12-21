@@ -259,7 +259,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             "Exploration context was cleared after the user approved the implementation plan \
              recorded below.",
         );
-        if let Some(todos) = crate::render_todo_continuity_block(&self.session.fs_handle()) {
+        if let Some(todos) = crate::render_todo_continuity_block(&self.session) {
             continuation.push_str("\n\n");
             continuation.push_str(&todos);
         }

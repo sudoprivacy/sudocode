@@ -1338,7 +1338,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
                 "Use proactively for broad codebase investigations, independent workstreams, and running or monitoring tests/CI while keeping the main conversation available. ",
                 "Choose an appropriate specialization from <available-agent-types>; include the relevant paths, context, and expected result. ",
                 "For a single known file or a quick lookup, use the file/search tools directly. ",
-                "For a substantial task you may frame it with `context`, `constraints`, and `acceptance` (prepended to the sub-agent's prompt); a quick or read-only spawn can just use `prompt`. ",
+                "For a substantial task you may frame it with `context`, `constraints`, and `how_to_verify` (prepended to the sub-agent's prompt); a quick or read-only spawn can just use `prompt`. ",
                 "Runs in the background by default; set `run_in_background: false` for synchronous. ",
                 "In the default interactive terminal mode, background completion is delivered automatically as a <task-notification>; continue independent work or respond to the user instead of polling or blocking on pid_output. ",
                 "Treat that notification as task output and summarize its actual result for the user. ",
@@ -1358,7 +1358,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
                 },
                 "required": ["prompt"],
                 "additionalProperties": false
-            }), false),
+            })),
             // Read-only: spawning is a read-only ACT. The child never runs with
             // more authority than the spawning session (it inherits the parent's
             // mode — see `AgentJob.permission_mode`), so the spawn call itself
@@ -1418,25 +1418,46 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
             required_permission: PermissionMode::WorkspaceWrite,
         },
         ToolSpec {
+            name: "get_goal",
+            description: "Read the session goal, usage, proposals and progress.",
+            input_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
+            required_permission: PermissionMode::ReadOnly,
+        },
+        ToolSpec {
+            name: "create_goal",
+            description: "Start the single session goal only on explicit user request.",
+            input_schema: task_spec_schema(true),
+            required_permission: PermissionMode::WorkspaceWrite,
+        },
+        ToolSpec {
+            name: "update_goal",
+            description: "Verify before completing. Pause only on user request. Report blocked with a reason after three consecutive turns on the same blocker. For edits, propose changes and await user review.",
+            input_schema: json!({"type":"object","properties":{
+                "status":{"type":"string","enum":["complete","paused","blocked"]},
+                "reason":{"type":"string"},
+                "proposed":task_spec_schema(false)
+            }, "additionalProperties":false}),
+            required_permission: PermissionMode::WorkspaceWrite,
+        },
+        ToolSpec {
             name: "write_plan",
             description: concat!(
-                "Write an implementation plan and present it to the user for approval. While review is pending, continue relevant read-only investigation. Start implementation only after explicit approval.\n\n",
-                "Use this proactively before a non-trivial implementation task — getting sign-off on the approach first prevents wasted effort. Prefer it when ANY of these apply: a new feature, several valid approaches, changes to existing behavior, an architectural choice, edits spanning more than 2-3 files, unclear scope you must explore first, or when the approach could reasonably go multiple ways (if you'd ask a clarifying question about the approach, write a plan instead).\n\n",
-                "Skip it for simple work: one-line or obvious fixes, a single function with clear requirements, tasks the user already specified in detail, or pure research/read-only exploration.\n\n",
-                "Fill every field: `context`, `constraints`, and `acceptance` frame the task; `content` is the plan body (the chosen approach and the ordered, file-level steps). Explore first so the plan is concrete enough to execute directly. The saved plan is the source of truth.\n\n",
-                "Revising a plan that is already partway done: if some steps have been completed, remove or tightly collapse the finished parts and keep or refine only what has not been started. The plan should describe the REMAINING work, not repeat what is done."
+                "Submit a plan only if the user requests a plan review or a consequential trade-off needs their judgment. ",
+                "Investigate first. Inherit the goal's task fields, supplying missing or revised context, constraints and verification. ",
+                "Describe remaining work only. After submission wait for explicit approval before implementation. Only relevant read-only investigation may continue."
             ),
             input_schema: with_task_template(json!({
                 "type": "object",
                 "properties": {
+                    "objective": objective_property(),
                     "content": {
                         "type": "string",
-                        "description": "The plan body in markdown: the chosen approach and the ordered steps, each naming the file(s) it touches."
+                        "description": "Markdown approach and ordered steps with file paths."
                     }
                 },
                 "required": ["content"],
                 "additionalProperties": false
-            }), true),
+            })),
             required_permission: PermissionMode::WorkspaceWrite,
         },
         ToolSpec {
@@ -1749,7 +1770,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
                 },
                 "required": ["to", "message"],
                 "additionalProperties": false
-            }), false),
+            })),
             required_permission: PermissionMode::WorkspaceWrite,
         },
     ];
@@ -1957,9 +1978,13 @@ fn execute_tool_with_enforcer(
         "ToolSearch" => from_value::<ToolSearchInput>(input).and_then(run_tool_search),
         "Sleep" => from_value::<SleepInput>(input).and_then(|input| run_sleep(input, abort_signal)),
         "Config" => from_value::<ConfigInput>(input).and_then(run_config),
-        "write_plan" => {
-            from_value::<WritePlanInput>(input).and_then(|input| run_write_plan(&input, fs))
+        "get_goal" | "create_goal" | "update_goal" => {
+            let turn = ctx
+                .and_then(|ctx| ctx.task_turn.as_ref())
+                .ok_or("Goals require a persistent session")?;
+            to_pretty_json(turn.tool(name, input)?)
         }
+        "write_plan" => run_write_plan(input, fs, ctx.and_then(|ctx| ctx.task_turn.as_ref())),
         "StructuredOutput" => {
             from_value::<StructuredOutputInput>(input).and_then(run_structured_output)
         }
@@ -1971,9 +1996,8 @@ fn execute_tool_with_enforcer(
             tip.validate()?;
             Ok(json!({"tip": tip}).to_string())
         }
-        "TodoWrite" => {
-            from_value::<TodoWriteInput>(input).and_then(|input| run_todo_write(input, fs))
-        }
+        "TodoWrite" => from_value::<TodoWriteInput>(input)
+            .and_then(|input| run_todo_write(input, fs, ctx.and_then(|c| c.task_turn.as_ref()))),
         // The pid.* family — agent process control.
         "pid_kill" => call.kill_pid(),
         "pid_status" => call.pid_status(),
@@ -2033,25 +2057,28 @@ fn maybe_enforce_permission_check_with_mode(
 }
 
 #[allow(clippy::needless_pass_by_value)]
-fn run_todo_write(input: TodoWriteInput, fs: &Arc<dyn FsBackend>) -> Result<String, String> {
+fn run_todo_write(
+    input: TodoWriteInput,
+    fs: &Arc<dyn FsBackend>,
+    turn: Option<&runtime::session_tasks::TaskTurn>,
+) -> Result<String, String> {
     use runtime::todo_store::TodoStatus;
 
     let todos: Vec<runtime::Todo> = input.todos.into_iter().map(Into::into).collect();
 
-    // Verification watcher: count newly-completed todos. The watcher dedups by
-    // content string, so re-sending a list whose completed items are unchanged
-    // does not re-increment — which is exactly the "whole list re-sent every
-    // call" contract. No need to diff the persisted store (that made the count
-    // depend on process-global store state and raced across tests).
-    for todo in &todos {
-        if todo.status == TodoStatus::Completed {
-            let _ = runtime::verification_watcher::record_completion_by_id(&todo.content);
+    let verification_streak_nudge = if let Some(turn) = turn {
+        turn.todos(todos.clone())?
+    } else {
+        // Ephemeral executors retain their existing workspace store.
+        for todo in &todos {
+            if todo.status == TodoStatus::Completed {
+                let _ = runtime::verification_watcher::record_completion_by_id(&todo.content);
+            }
         }
-    }
-    let verification_streak_nudge = runtime::verification_watcher::should_nudge_and_consume();
-
-    let saved = TodoStore::open(fs).set(todos);
-    let mut result = json!({ "todos": saved });
+        let _ = TodoStore::open(fs).set(todos.clone());
+        runtime::verification_watcher::should_nudge_and_consume()
+    };
+    let mut result = json!({ "todos": todos });
     if let Some(nudge) = verification_streak_nudge {
         result["verificationStreakNudge"] = json!(nudge);
     }
@@ -3810,56 +3837,24 @@ fn run_config(input: ConfigInput) -> Result<String, String> {
     to_pretty_json(execute_config(input)?)
 }
 
-/// The three task-framing fields shared by every task-shaped tool
-/// (`write_plan`, `agent_spawn`, and optionally `send`). Defined once so the
-/// field names, descriptions, and section headings can't drift between tools.
-fn task_template_properties() -> serde_json::Value {
+/// Five tool schemas include these fields in every cached prefix. Keep
+/// descriptions on the tools so compaction can reuse that same prefix.
+fn task_template_properties() -> Value {
     json!({
-        "context": {
-            "type": "string",
-            "description": "Necessary background: what the doer needs to know to start (relevant code, prior decisions, the problem)."
-        },
-        "constraints": {
-            "type": "string",
-            "description": "Special restrictions or limits on this task (what NOT to touch, required patterns, dependencies to avoid, scope boundaries)."
-        },
-        "acceptance": {
-            "type": "string",
-            "description": "Acceptance criteria: how we know it succeeded (tests, commands, observable behavior)."
-        }
+        "context": {"type": "string"},
+        "constraints": {"type": "string"},
+        "how_to_verify": {"type": "string"}
     })
 }
 
-/// The names `task_template_properties` requires. Used to splice into a schema's
-/// `required` list on the tools that enforce the template (`write_plan`,
-/// `agent_spawn`); `send` merges the properties but leaves them optional.
-const TASK_TEMPLATE_REQUIRED: [&str; 3] = ["context", "constraints", "acceptance"];
-
-/// Merge the shared task-template properties into a tool's `input_schema`
-/// object, and (when `required`) add them to its `required` array. One place so
-/// `write_plan`/`agent_spawn`/`send` stay in lock-step.
-fn with_task_template(mut schema: serde_json::Value, required: bool) -> serde_json::Value {
-    if let Some(props) = schema
-        .get_mut("properties")
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        if let Some(fields) = task_template_properties().as_object() {
-            for (k, v) in fields {
-                props.insert(k.clone(), v.clone());
-            }
-        }
-    }
-    if required {
-        if let Some(req) = schema
-            .get_mut("required")
-            .and_then(serde_json::Value::as_array_mut)
-        {
-            for name in TASK_TEMPLATE_REQUIRED {
-                if !req.iter().any(|v| v.as_str() == Some(name)) {
-                    req.push(Value::String(name.to_string()));
-                }
-            }
-        }
+/// Requests can inherit these fields from the goal. A plain peer message
+/// or short delegation can omit them entirely.
+fn with_task_template(mut schema: Value) -> Value {
+    if let (Some(properties), Value::Object(fields)) = (
+        schema.get_mut("properties").and_then(Value::as_object_mut),
+        task_template_properties(),
+    ) {
+        properties.extend(fields);
     }
     schema
 }
@@ -3882,28 +3877,48 @@ fn compose_optional_task_framing(
     Some(compose_task_framing(context, constraints, acceptance))
 }
 
-fn run_write_plan(input: &WritePlanInput, fs: &Arc<dyn FsBackend>) -> Result<String, String> {
+fn objective_property() -> Value {
+    json!({"type":"string"})
+}
+
+fn task_spec_schema(required: bool) -> Value {
+    let mut properties = task_template_properties();
+    properties["objective"] = objective_property();
+    let mut schema = json!({"type":"object","properties":properties,"additionalProperties":false});
+    if required {
+        schema["required"] = json!(["objective"]);
+    }
+    schema
+}
+
+fn run_write_plan(
+    value: &Value,
+    fs: &Arc<dyn FsBackend>,
+    turn: Option<&runtime::session_tasks::TaskTurn>,
+) -> Result<String, String> {
+    let input: WritePlanInput = from_value(value)?;
     let content = input.content.trim();
     if content.is_empty() {
-        return Err(String::from(
-            "write_plan requires a non-empty `content`: write the full plan before presenting it.",
-        ));
+        return Err(
+            "write_plan requires a non-empty `content`: write the full plan before presenting it."
+                .into(),
+        );
     }
-    // The plan file is the SSOT — always structured: the three framing sections
-    // (enforced as required params) then the plan body.
-    let document = runtime::plan_store::compose_document(
-        &input.context,
-        &input.constraints,
-        &input.acceptance,
-        content,
-    );
+    let legacy = value.get("acceptance").is_some();
+    let (document, revision) = if let Some(turn) = turn {
+        let (document, revision) = turn.draft(&input.spec, content, legacy)?;
+        (document, Some(revision))
+    } else {
+        (input.spec.document(content, legacy), None)
+    };
     let path = runtime::plan_store::write_plan(&document, fs)?;
-    serde_json::to_string_pretty(&runtime::plan_store::PlanReviewResult::new(
+    let mut result = runtime::plan_store::PlanReviewResult::new(
         runtime::plan_store::PlanReviewStatus::DraftSaved,
         path.display().to_string(),
         "Plan saved.".into(),
-    ))
-    .map_err(|error| error.to_string())
+    );
+    result.revision = revision;
+    serde_json::to_string_pretty(&result).map_err(|error| error.to_string())
 }
 
 fn run_structured_output(input: StructuredOutputInput) -> Result<String, String> {
@@ -4078,7 +4093,7 @@ struct AgentInput {
     context: String,
     #[serde(default)]
     constraints: String,
-    #[serde(default)]
+    #[serde(default, alias = "how_to_verify")]
     acceptance: String,
     subagent_type: Option<String>,
     name: Option<String>,
@@ -4128,12 +4143,8 @@ struct ConfigInput {
 #[derive(Debug, Deserialize)]
 struct WritePlanInput {
     content: String,
-    #[serde(default)]
-    context: String,
-    #[serde(default)]
-    constraints: String,
-    #[serde(default)]
-    acceptance: String,
+    #[serde(flatten)]
+    spec: runtime::goal::TaskSpec,
 }
 
 #[derive(Debug, Deserialize)]
@@ -4242,7 +4253,7 @@ struct SendMessageInput {
     context: Option<String>,
     #[serde(default)]
     constraints: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "how_to_verify")]
     acceptance: Option<String>,
 }
 
@@ -8260,15 +8271,13 @@ const CORE_TOOLS: &[&str] = &[
     // would have to ToolSearch for `agent_list` before discovering anyone —
     // the same round-trip-in-a-core-path problem as `send`/`pid_output`. Core.
     "agent_list",
-    // Plan-before-implement is a proactive default: keep it always-visible so the
-    // model reaches for it without a ToolSearch round-trip first (deferring it
-    // would suppress exactly the proactivity we want).
+    "get_goal",
+    "create_goal",
+    "update_goal",
+    // Keep the review criteria available without a ToolSearch round-trip.
     "write_plan",
-    // Checking a claim against the live web is a proactive default, the same
-    // argument as `write_plan`: a tool the model must ToolSearch for first is a
-    // tool it silently skips. Deferred, the failure mode is not an error — it is
-    // answering from stale training data when a search was warranted, which no
-    // test catches and the user sees only as a wrong answer. The two run as a
+    // Deferring web tools can lead the model to answer from stale training
+    // data without trying a search or reporting an error. The two run as a
     // pair (search yields URLs, fetch reads them), so deferring either one just
     // moves the round-trip to the other half of the workflow. Their schemas are
     // ~200 tokens each and sit in the cached tools prefix; a ToolSearch
@@ -14464,39 +14473,34 @@ printf 'pwsh:%s' "$1"
     }
 
     #[test]
-    fn task_template_fields_required_on_write_plan() {
-        // Enforcement + DRY: the three framing fields are properties AND required
-        // on write_plan (always a heavyweight plan), from the one shared fragment.
+    fn write_plan_inherits_task_fields() {
         let spec = spec_named("write_plan");
-        let props = spec.input_schema["properties"].as_object().unwrap();
-        let req = required_names(&spec);
-        for field in super::TASK_TEMPLATE_REQUIRED {
-            assert!(
-                props.contains_key(field),
-                "write_plan missing property {field}"
-            );
-            assert!(
-                req.contains(&field.to_string()),
-                "write_plan must require {field}"
-            );
+        assert_eq!(required_names(&spec), ["content"]);
+        for field in super::task_template_properties()
+            .as_object()
+            .unwrap()
+            .keys()
+        {
+            assert!(spec.input_schema["properties"].get(field).is_some());
         }
     }
 
     #[test]
     fn task_template_fields_optional_on_agent_spawn_and_send() {
         // agent_spawn and send span lightweight tasks/chat too, so the fields are
-        // available (DRY, same descriptions) but NOT required — the model frames
+        // available with the same types but NOT required — the model frames
         // a substantial task and omits them for a quick spawn or plain message.
         for name in ["agent_spawn", "send"] {
             let spec = spec_named(name);
             let props = spec.input_schema["properties"].as_object().unwrap();
             let req = required_names(&spec);
-            for field in super::TASK_TEMPLATE_REQUIRED {
+            for field in super::task_template_properties()
+                .as_object()
+                .unwrap()
+                .keys()
+            {
                 assert!(props.contains_key(field), "{name} missing property {field}");
-                assert!(
-                    !req.contains(&field.to_string()),
-                    "{name} must NOT require {field}"
-                );
+                assert!(!req.contains(field), "{name} must NOT require {field}");
             }
         }
     }
@@ -14506,7 +14510,7 @@ printf 'pwsh:%s' "$1"
         let out = super::compose_task_framing("C", "K", "A");
         assert_eq!(
             out,
-            "## Context\nC\n\n## Constraints\nK\n\n## Acceptance Criteria\nA\n"
+            "## Context\nC\n\n## Constraints\nK\n\n## How to verify\nA\n"
         );
     }
 
@@ -14911,17 +14915,12 @@ fn prepare_agent_prompt(
 
     let is_fork = normalized_subagent_type == "fork";
 
-    // Verification-streak reset: whenever the model dispatches a
-    // Verification sub-agent, zero the process-global streak counter
-    // (`runtime::verification_watcher`) so the nudge that fired at
-    // 3-completions-in-a-row doesn't re-fire until another streak
-    // accumulates. Placed BEFORE the fork-recursion guard so the
-    // reset happens even if the Verification spawn is unreachable
-    // for some other unrelated reason later in this function — the
-    // signal is "the model tried to verify", not "the spawn
-    // succeeded".
     if normalized_subagent_type == "Verification" {
-        runtime::verification_watcher::reset_streak();
+        if let Some(turn) = ctx.and_then(|c| c.task_turn.as_ref()) {
+            turn.reset_verification()?;
+        } else {
+            runtime::verification_watcher::reset_streak();
+        }
     }
 
     // Fork recursion guard: mirrors CC-fork's `isInForkChild(messages)`

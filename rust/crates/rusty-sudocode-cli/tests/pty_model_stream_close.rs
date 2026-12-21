@@ -1380,12 +1380,12 @@ fn check_response(kind: ResponseKind) {
     }
     if matches!(kind, ResponseKind::HistoryMigration) {
         for status in [
-            r"Migrating conversation history \(0/800 turns\)",
-            r"Migrating conversation history \(400/800 turns\)",
+            r"Restoring conversation history \(0/800 turns\)",
+            r"Restoring conversation history \(400/800 turns\)",
             r"Conversation history restored \(800/800 turns\)",
         ] {
             cli.expect(status)
-                .expect("migration visible in original conversation");
+                .expect("history restore progress is visible in the original conversation");
         }
     }
     if matches!(kind, ResponseKind::OverloadedThenComplete) {
@@ -2595,7 +2595,8 @@ impl ResponseCheck<'_> {
             let (path, _) = capture_session_paths(self.env);
             let saved = std::fs::read_to_string(path).unwrap();
             assert!(saved.contains("STREAM_BODY_VERIFIED"));
-            assert!(!saved.contains("Migrating conversation history"));
+            assert!(!saved.contains("Restoring conversation history"));
+            assert!(!saved.contains("Conversation history restored"));
         }
         let kind = self.kind;
         let provider = self.provider;

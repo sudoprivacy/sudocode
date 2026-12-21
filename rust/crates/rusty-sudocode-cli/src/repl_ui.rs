@@ -2842,14 +2842,18 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     // Match the editor's reserved cursor column and trailing empty lines.
     // This memo invalidates only on draft/width, never spinner or task ticks.
     let desired_text_rows = hooks.use_memo(
-        {
-            let content = format!("{val}\u{2588}");
-            move || {
-                element! { Text(content) }
-                    .render(Some(w.saturating_sub(3).max(1)))
-                    .height()
-                    .max(1)
+        || {
+            let width = w.saturating_sub(3).max(1);
+            // Printable ASCII and the cursor each occupy one column. Keep
+            // iocraft authoritative for every other draft and for wrapping.
+            if val.len() < width && val.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+                return 1;
             }
+            let content = format!("{val}\u{2588}");
+            element! { Text(content) }
+                .render(Some(width))
+                .height()
+                .max(1)
         },
         (&val, w),
     );

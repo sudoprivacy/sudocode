@@ -890,7 +890,14 @@ before a cancel could matter.
 kind `other`, status `in_progress`, and a unique `toolCallId`. This is an
 engine-owned operation, not a tool registered with the model. `rawInput` carries
 `trigger` (`manual`, `preflight`, `in_turn_budget`, `provider_rejection`, or
-`post_turn_usage`) and `before_tokens`. Completion emits `tool_call_update` with
+`post_turn_usage`) and `before_tokens`. Live updates use the same ID with
+`tool_call_update`, status and `rawOutput.status` both `in_progress`.
+`rawOutput.detail` contains the phase (`waiting`, `thinking`, `summarizing`,
+`validating`, or `saving`), request `attempt`, visible `summary_bytes`, and
+nullable `section` with `section_count`. A section is an observed heading
+position, never a completion fraction. Attempts restart the counters.
+A completed report may include `elapsed_ms` through candidate validation.
+Completion emits `tool_call_update` with
 the same ID, status `completed` or `failed`, and `rawOutput` containing `id`,
 `trigger`, `status` (`completed`, `failed`, or `cancelled`), `before_tokens`,
 optional `after_tokens`, and an optional structured `report`. Counts are

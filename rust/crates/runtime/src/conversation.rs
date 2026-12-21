@@ -596,6 +596,11 @@ pub trait RuntimeObserver {
     /// Context maintenance lifecycle, including failures before a model request.
     fn on_compaction(&mut self, _event: &CompactionProgress) {}
 
+    /// An owned sink for live updates inside the async summary request.
+    fn compaction_sink(&self) -> Option<crate::compaction_scope::CompactionSink> {
+        None
+    }
+
     /// A provider block opened, before its content is available.
     fn on_response_block_start(&mut self, _thinking: bool) {}
 
@@ -1316,6 +1321,7 @@ impl CompactionTrigger {
 #[serde(rename_all = "snake_case")]
 pub enum CompactionStatus {
     Started,
+    InProgress,
     Completed,
     Failed,
     Cancelled,
@@ -1326,6 +1332,8 @@ pub struct CompactionProgress {
     pub id: String,
     pub trigger: &'static str,
     pub status: CompactionStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<crate::compaction_scope::CompactionDetail>,
     pub before_tokens: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub after_tokens: Option<usize>,
@@ -1347,6 +1355,7 @@ impl CompactionProgress {
             ),
             trigger,
             status: CompactionStatus::Started,
+            detail: None,
             before_tokens,
             after_tokens: None,
             report: None,
@@ -2334,9 +2343,23 @@ where
     /// Reuse the engine's Started event ID for the report and usage receipts.
     pub async fn compact_with_method_for_run(
         &mut self,
-        mut config: CompactionConfig,
+        config: CompactionConfig,
         custom_instructions: Option<&str>,
         run_id: String,
+    ) -> Result<(CompactionResult, CompactionMethod), CompactionError> {
+        self.compact_with_method_for_scope(
+            config,
+            custom_instructions,
+            crate::compaction_scope::CompactionRequestScope::new(run_id),
+        )
+        .await
+    }
+
+    pub async fn compact_with_method_for_scope(
+        &mut self,
+        mut config: CompactionConfig,
+        custom_instructions: Option<&str>,
+        scope: crate::compaction_scope::CompactionRequestScope,
     ) -> Result<(CompactionResult, CompactionMethod), CompactionError> {
         config.max_estimated_tokens = 0;
         let source = self.session.clone();
@@ -2349,7 +2372,7 @@ where
                     allow_pruning: false,
                     allow_repeat_skip: true,
                 },
-                run_id,
+                scope,
             )
             .await?;
         Ok((result, CompactionMethod::LlmSummary))
@@ -2496,7 +2519,7 @@ where
         config: CompactionConfig,
         custom: Option<&str>,
         options: CompactionRunOptions,
-        run_id: String,
+        scope: crate::compaction_scope::CompactionRequestScope,
     ) -> Result<CompactionResult, CompactionError> {
         self.last_compaction_report = None;
         self.compaction_source_revision = None;
@@ -2535,7 +2558,8 @@ where
             let before = estimate_session_tokens(&source);
             let (budget, safe) = self.safe_history_budget(&source);
             self.set_compaction_report(CompactionReport {
-                run_id,
+                run_id: scope.run_id(),
+                elapsed_ms: None,
                 before_history: before,
                 after_history: if source_changed {
                     estimate_session_tokens(&self.session)
@@ -2574,7 +2598,7 @@ where
         let catalog = self.api_client.model_catalog();
         // Bound compaction state here so every caller keeps a small future.
         let operation =
-            Box::pin(self.run_compaction_inner(&source, config, custom, options, run_id));
+            Box::pin(self.run_compaction_inner(&source, config, custom, options, &scope));
         if let Some(catalog) = catalog {
             catalog.scope(operation).await
         } else {
@@ -2590,15 +2614,15 @@ where
         config: CompactionConfig,
         custom: Option<&str>,
         options: CompactionRunOptions,
-        run_id: String,
+        scope: &crate::compaction_scope::CompactionRequestScope,
     ) -> Result<CompactionResult, CompactionError> {
-        use crate::compaction_scope::CompactionRequestScope;
         let before = estimate_session_tokens(source);
         let (budget, safe) = self.safe_history_budget(source);
         let target = (before / 2).min(safe);
         let ideal = (before * 30 / 100).min(target);
         let mut report = CompactionReport {
-            run_id: run_id.clone(),
+            run_id: scope.run_id(),
+            elapsed_ms: None,
             before_history: before,
             after_history: before,
             target_history: Some(target),
@@ -2613,10 +2637,9 @@ where
             completed_responses: 0,
             estimate_source: "local_history_estimate_v1".into(),
         };
-        let scope = CompactionRequestScope::new(run_id);
         let abort = self.hook_abort_signal.clone();
         let operation =
-            self.run_compaction_attempts(source, config, custom, options, &scope, &mut report);
+            self.run_compaction_attempts(source, config, custom, options, scope, &mut report);
         let mut result = scope
             .scope(async {
                 tokio::select! {
@@ -2626,6 +2649,7 @@ where
                 }
             })
             .await;
+        report.elapsed_ms = Some(scope.elapsed_ms());
         let snapshot = scope.snapshot();
         report.attempts = snapshot.attempts as usize;
         report.completed_responses = snapshot.completed_responses as usize;
@@ -3151,9 +3175,13 @@ where
         if let Some(observer) = observer.as_deref_mut() {
             observer.on_compaction(&progress);
         }
-        let result = self
-            .compact_in_place_inner(config, trigger, progress.id.clone())
-            .await;
+        let scope = crate::compaction_scope::CompactionRequestScope::observed(
+            &progress,
+            observer
+                .as_deref()
+                .and_then(RuntimeObserver::compaction_sink),
+        );
+        let result = self.compact_in_place_inner(config, trigger, scope).await;
         // A durable commit wins over a cancellation arriving afterwards.
         progress.status = match self
             .last_compaction_report
@@ -3180,7 +3208,7 @@ where
         &mut self,
         config: CompactionConfig,
         trigger: CompactionTrigger,
-        run_id: String,
+        scope: crate::compaction_scope::CompactionRequestScope,
     ) -> Result<Option<AutoCompactionEvent>, CompactionError> {
         let source = self.session.clone();
         let before = estimate_session_tokens(&source);
@@ -3193,7 +3221,7 @@ where
                     allow_pruning: true,
                     allow_repeat_skip: trigger != CompactionTrigger::ProviderRejection,
                 },
-                run_id,
+                scope.clone(),
             )
             .await?;
         if result.compacted_session.messages == self.session.messages {
@@ -3224,6 +3252,7 @@ where
             return Err(CompactionError::ApiError("cancelled".into()));
         }
         if let Some(path) = self.session.persistence_path() {
+            scope.saving();
             if let Err(error) = result.compacted_session.save_compacted_to_path_checked(
                 &self.session,
                 path,

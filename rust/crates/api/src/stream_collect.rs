@@ -90,6 +90,24 @@ impl ResponseAccumulator {
         self.saw_any_event
     }
 
+    /// Observe normalized blocks, after index replacement and delta validation.
+    /// Raw provider parsers can visit a frame again for usage accounting.
+    pub(crate) fn report_summary_progress(&self, start: bool) {
+        let blocks = self.blocks.values();
+        let thinking = matches!(
+            blocks.clone().next_back(),
+            Some(OutputContentBlock::Thinking { .. })
+        );
+        runtime::compaction_scope::record_summary(
+            blocks.filter_map(|block| match block {
+                OutputContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            }),
+            thinking,
+            start,
+        );
+    }
+
     pub fn push(&mut self, event: StreamEvent) {
         self.saw_any_event = true;
         match event {

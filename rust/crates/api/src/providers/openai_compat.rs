@@ -363,13 +363,14 @@ impl OpenAiCompatClient {
             &body,
         );
 
-        let headers = vec![
+        let mut headers = vec![
             ("content-type".to_string(), "application/json".to_string()),
             (
                 "authorization".to_string(),
                 format!("Bearer {}", self.api_key),
             ),
         ];
+        self.http.add_session_header(&mut headers, request);
 
         self.http
             .send_json(

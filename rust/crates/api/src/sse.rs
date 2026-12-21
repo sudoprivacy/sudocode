@@ -683,8 +683,20 @@ fn decode_error(raw: &serde_json::Value, body: &str, anthropic_stream: bool) -> 
         });
     // The gateway can publish guidance in a terminal frame after HTTP headers
     // are committed. Keep the wire hint distinct from the shared replay guard.
-    let retryable = capacity_error
-        && status == reqwest::StatusCode::TOO_MANY_REQUESTS
+    let interrupted_transport = anthropic_stream
+        && matches!(
+            (error_type, status),
+            (
+                Some("upstream_stream_interrupted"),
+                reqwest::StatusCode::BAD_GATEWAY
+            ) | (
+                Some("upstream_stream_timeout" | "sdk_idle_timeout"),
+                reqwest::StatusCode::GATEWAY_TIMEOUT
+            )
+        );
+    let recoverable = interrupted_transport
+        || (capacity_error && status == reqwest::StatusCode::TOO_MANY_REQUESTS);
+    let retryable = recoverable
         && err_obj
             .get("should_retry")
             .and_then(serde_json::Value::as_bool)

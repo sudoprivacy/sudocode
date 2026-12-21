@@ -105,10 +105,10 @@ impl Component for WidthText {
             self.width = width;
         }
         let unchanged = match &props.source {
-            TextSource::Styled(source) => self
-                .source
-                .as_ref()
-                .is_some_and(|previous| Arc::ptr_eq(previous, source)),
+            // Status rows can be rebuilt between spinner ticks while the
+            // user types. Arc equality also handles identical styled runs
+            // in a fresh allocation, including their colors and links.
+            TextSource::Styled(source) => self.source.as_ref() == Some(source),
             TextSource::Mixed(_) => false,
         };
         if unchanged && self.wrap == props.wrap {

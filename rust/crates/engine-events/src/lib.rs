@@ -38,6 +38,7 @@ pub use runtime::attention::{AttentionRequest, AttentionState, RequestPhase};
 pub use runtime::background_tasks::{
     BackgroundTask, BackgroundTaskEvent, BackgroundTaskKind, BackgroundTaskStatus,
 };
+pub use runtime::compaction_scope::{CompactionDetail, CompactionPhase};
 pub use runtime::session_interactions::{
     Interaction, InteractionReply, InteractionRequest, InteractionSnapshot, InteractionStatus,
 };

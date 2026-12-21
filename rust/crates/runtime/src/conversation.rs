@@ -862,7 +862,7 @@ pub const FORK_BOILERPLATE_TAG: &str = "fork-boilerplate";
 /// `execute` without reading `ctx`.
 #[derive(Debug, Clone, Default)]
 pub struct ToolDispatchContext {
-    /// Same SID binding for Goal, WritePlan and TodoWrite.
+    /// Same SID binding for Goal, `WritePlan` and `TodoWrite`.
     pub task_turn: Option<crate::session_tasks::TaskTurn>,
     /// Host-owned instance discovery; independent of transcript/model history.
     pub runtime_observation: Option<Arc<dyn crate::runtime_status::RuntimeObservationHost>>,

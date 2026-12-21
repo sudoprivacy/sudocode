@@ -275,7 +275,7 @@ impl SessionPromptSnapshot {
             return prompt;
         };
         if tools.starts_with("# Tools\n") && tools != TOOL_GUIDANCE {
-            prompt.edit().static_sections[count - 1] = TOOL_GUIDANCE.to_owned();
+            TOOL_GUIDANCE.clone_into(&mut prompt.edit().static_sections[count - 1]);
         }
         prompt
     }

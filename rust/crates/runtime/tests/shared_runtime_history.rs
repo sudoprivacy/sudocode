@@ -493,7 +493,6 @@ fn goal_conditional_claim_never_runs_work_on_an_unknown_commit() {
 fn shared_goal_claims_progress_reviews_and_forks_have_distinct_ownership() {
     use runtime::goal::{Command as GoalCommand, TaskSpec};
     use runtime::session_tasks::TaskTurn;
-    use runtime::turn_input::InputSource;
     use runtime::{Todo, TodoStatus};
 
     std::env::set_var("SUDOCODE_EXPERIMENT_SHARED_SESSION_HISTORY", "1");
@@ -514,23 +513,7 @@ fn shared_goal_claims_progress_reviews_and_forks_have_distinct_ownership() {
     let second = b.task_store().unwrap();
     first.slash("Verify the shared task").unwrap();
     assert!(second.slash("Do something else").is_err());
-    let (left, right) = std::thread::scope(|scope| {
-        let left = scope.spawn(|| first.continuation().unwrap());
-        let right = scope.spawn(|| second.continuation().unwrap());
-        (left.join().unwrap(), right.join().unwrap())
-    });
-    assert_ne!(left.is_some(), right.is_some());
-    let (owner, other, input) = if let Some(input) = left {
-        (&first, &second, input)
-    } else {
-        (&second, &first, right.unwrap())
-    };
-    let InputSource::Goal(ticket) = input.source else {
-        panic!("unexpected input source")
-    };
-    assert!(TaskTurn::begin(other.clone(), Some(ticket)).is_err());
-    assert!(other.continuation().unwrap().is_none());
-    owner.release(ticket).unwrap();
+    assert_single_goal_claim(&first, &second);
     let (writer, _) = TaskTurn::begin(first.clone(), None).unwrap();
     let (sibling, _) = TaskTurn::begin(second.clone(), None).unwrap();
     let items = |label: &str| {
@@ -543,11 +526,13 @@ fn shared_goal_claims_progress_reviews_and_forks_have_distinct_ownership() {
     writer.todos(items("first")).unwrap();
     sibling.todos(items("second")).unwrap();
     assert_eq!(a.current_todos(), items("second"));
-    let patch = TaskSpec {
+    let verification = TaskSpec {
         how_to_verify: "Run the focused suite".into(),
         ..TaskSpec::default()
     };
-    let (doc, revision) = writer.draft(&patch, "Prepare the fixture", false).unwrap();
+    let (doc, revision) = writer
+        .draft(&verification, "Prepare the fixture", false)
+        .unwrap();
     assert!(doc.contains("Verify the shared task"));
     assert!(doc.contains("## How to verify"));
     assert_eq!(
@@ -555,36 +540,14 @@ fn shared_goal_claims_progress_reviews_and_forks_have_distinct_ownership() {
         ""
     );
     let (latest, current) = sibling
-        .draft(&patch, "Use an isolated fixture", false)
+        .draft(&verification, "Use an isolated fixture", false)
         .unwrap();
     assert!(first.approve(&doc, revision).is_err());
     second.approve(&latest, current).unwrap();
     let approved = first.command(GoalCommand::Get).unwrap();
     assert_eq!(approved["task"]["how_to_verify"], "Run the focused suite");
     assert_eq!(approved["approval_revision"], approved["plan_revision"]);
-    let executor = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let (mut source, _) = runtime(
-        a.clone(),
-        vec![answer("VERIFIED_STEP_A")],
-        StaticToolExecutor::new(),
-    );
-    let (mut target, requests) = runtime(
-        b.clone(),
-        vec![answer("VERIFIED_STEP_B")],
-        StaticToolExecutor::new(),
-    );
-    executor
-        .block_on(source.run_turn("PRIVATE_PROMPT_A", None, None))
-        .unwrap();
-    executor
-        .block_on(target.run_turn("PRIVATE_PROMPT_B", None, None))
-        .unwrap();
-    let received = transcript(requests.lock().unwrap().last().unwrap());
-    assert!(received.contains("VERIFIED_STEP_A"), "{received}");
-    assert!(!received.contains("PRIVATE_PROMPT_A"), "{received}");
+    assert_shared_turn_reports(a.clone(), b.clone());
     assert_eq!(
         first.command(GoalCommand::Get).unwrap()["goal"]["usage"]["turns"],
         2
@@ -598,7 +561,7 @@ fn shared_goal_claims_progress_reviews_and_forks_have_distinct_ownership() {
         .command(GoalCommand::Get)
         .unwrap()["goal"]
         .is_null());
-    assert!(child.current_todos().is_empty());
+    assert_eq!(child.current_todos(), Vec::<Todo>::new());
     second.slash("complete").unwrap();
     let (unrelated, _) = TaskTurn::begin(second.clone(), None).unwrap();
     let (doc, next) = unrelated
@@ -613,7 +576,58 @@ fn shared_goal_claims_progress_reviews_and_forks_have_distinct_ownership() {
     second.slash("clear").unwrap();
     second.slash("A new task").unwrap();
     assert!(writer.todos(items("late write")).is_err());
-    assert!(b.current_todos().is_empty());
+    assert_eq!(b.current_todos(), Vec::<Todo>::new());
+}
+
+fn assert_single_goal_claim(
+    first: &runtime::session_tasks::TaskStore,
+    second: &runtime::session_tasks::TaskStore,
+) {
+    use runtime::session_tasks::TaskTurn;
+    use runtime::turn_input::InputSource;
+    let (left, right) = std::thread::scope(|scope| {
+        let left = scope.spawn(|| first.continuation().unwrap());
+        let right = scope.spawn(|| second.continuation().unwrap());
+        (left.join().unwrap(), right.join().unwrap())
+    });
+    assert_ne!(left.is_some(), right.is_some());
+    let (owner, other, input) = if let Some(input) = left {
+        (first, second, input)
+    } else {
+        (second, first, right.unwrap())
+    };
+    let InputSource::Goal(ticket) = input.source else {
+        panic!("unexpected input source")
+    };
+    assert!(TaskTurn::begin(other.clone(), Some(ticket)).is_err());
+    assert!(other.continuation().unwrap().is_none());
+    owner.release(ticket).unwrap();
+}
+
+fn assert_shared_turn_reports(a: Session, b: Session) {
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (mut source, _) = runtime(
+        a,
+        vec![answer("VERIFIED_STEP_A")],
+        StaticToolExecutor::new(),
+    );
+    let (mut target, requests) = runtime(
+        b,
+        vec![answer("VERIFIED_STEP_B")],
+        StaticToolExecutor::new(),
+    );
+    executor
+        .block_on(source.run_turn("PRIVATE_PROMPT_A", None, None))
+        .unwrap();
+    executor
+        .block_on(target.run_turn("PRIVATE_PROMPT_B", None, None))
+        .unwrap();
+    let received = transcript(requests.lock().unwrap().last().unwrap());
+    assert!(received.contains("VERIFIED_STEP_A"), "{received}");
+    assert!(!received.contains("PRIVATE_PROMPT_A"), "{received}");
 }
 
 #[test]

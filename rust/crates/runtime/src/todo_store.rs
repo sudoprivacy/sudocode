@@ -2,7 +2,7 @@
 //!
 //! Persistent sessions own progress in [`crate::session_tasks`]. This store
 //! serves ephemeral executors, old workspace lists and explicit host overrides.
-//! TodoWrite always replaces the entire list.
+//! `TodoWrite` always replaces the entire list.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

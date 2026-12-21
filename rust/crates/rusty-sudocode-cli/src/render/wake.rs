@@ -9,9 +9,16 @@
 //! * [`WakingSender`] queues messages the loop drains. Sending wakes it.
 //! * [`Sampled`] holds state that only the animated status row shows. It
 //!   needs no wake-up, and a frame can read it only while that row animates.
+//! * [`ReadOnInput`] holds state the screen never shows by itself. It needs
+//!   no wake-up, and only the handler of a key or a paste can read it.
 //!
-//! [`shared_with_loop!`] declares a struct that other threads hold. A field
-//! of any other kind does not compile.
+//! Two structs carry everything between the loop and the other threads, and
+//! a field of any other kind does not compile in either:
+//!
+//! * [`shared_with_loop!`] declares what the other threads hold.
+//! * [`held_by_loop!`] declares what the loop holds. Besides the types above
+//!   it takes [`Local`] state, which the loop makes for itself, the loop's
+//!   ends of its channels, and values that are fixed before it starts.
 
 use std::sync::{
     mpsc::{self, Receiver, SyncSender},
@@ -19,6 +26,7 @@ use std::sync::{
 };
 
 use engine_events::EngineState;
+use iocraft::prelude::{KeyCode, TerminalEvent};
 
 /// Notifies the loop. Notifications coalesce: any number sent before the loop
 /// runs cause one pass, and one sent during a pass causes the next.
@@ -180,6 +188,65 @@ impl<T> Sampled<Mutex<T>> {
     }
 }
 
+/// Proof that the terminal has just delivered a key or a paste.
+pub(crate) struct OnInput(());
+
+impl OnInput {
+    #[inline]
+    pub(crate) fn event(_: &TerminalEvent) -> Self {
+        Self(())
+    }
+
+    /// For a handler that has taken the event apart.
+    #[inline]
+    pub(crate) fn key(_: KeyCode) -> Self {
+        Self(())
+    }
+}
+
+/// State that another thread writes and the screen never shows by itself:
+/// the loop consults it while it handles a key or a paste.
+///
+/// A write wakes nothing. The handler reads the value it needs at that moment.
+pub(crate) struct ReadOnInput<T: ?Sized>(Arc<T>);
+
+impl<T: ?Sized> Clone for ReadOnInput<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T: ?Sized> ReadOnInput<T> {
+    pub(crate) fn new(value: Arc<T>) -> Self {
+        Self(value)
+    }
+
+    /// For the handler of the input.
+    #[inline]
+    pub(crate) fn read(&self, _: &OnInput) -> &T {
+        &self.0
+    }
+}
+
+/// State that the loop makes for itself. It starts from a value that nothing
+/// else holds, so no other thread can write it.
+pub(crate) struct Local<T>(Arc<Mutex<T>>);
+
+impl<T> Local<T> {
+    pub(crate) fn new(value: T) -> Self {
+        Self(Arc::new(Mutex::new(value)))
+    }
+}
+
+impl<T> std::ops::Deref for Local<T> {
+    type Target = Arc<Mutex<T>>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 /// A type that another thread can hold without leaving the sleeping loop a
 /// write it cannot see.
 #[diagnostic::on_unimplemented(
@@ -197,10 +264,33 @@ impl<T> SharedWithLoop for Receiver<T> {}
 impl<T> SharedWithLoop for std::thread::JoinHandle<T> {}
 impl<T: SharedWithLoop> SharedWithLoop for Option<T> {}
 
-/// Declares a struct that threads other than the loop's hold, and checks that
-/// every field is [`SharedWithLoop`].
-macro_rules! shared_with_loop {
+/// A type that the loop can hold without reading a write it was not woken
+/// for.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` can change what the REPL shows without waking its loop",
+    label = "the loop reads this, and sleeps while idle",
+    note = "state that another thread writes is `Watched<T>`, `Sampled<T>` or `ReadOnInput<T>`, or it arrives as a message through a `WakingSender<T>`; state that only the loop uses is `Local<T>` (render/wake.rs)"
+)]
+pub(crate) trait HeldByLoop {}
+
+impl<T> HeldByLoop for Watched<T> {}
+impl<T> HeldByLoop for Sampled<T> {}
+impl<T: ?Sized> HeldByLoop for ReadOnInput<T> {}
+impl<T> HeldByLoop for Local<T> {}
+impl<T: HeldByLoop> HeldByLoop for Option<T> {}
+// The loop's own ends of its channels. It awaits the first two, and a send
+// from it changes nothing it shows.
+impl HeldByLoop for WakeListener {}
+impl<T> HeldByLoop for smol::channel::Receiver<T> {}
+impl<T> HeldByLoop for SyncSender<T> {}
+// A frame notifies with this for the deadlines it moves.
+impl HeldByLoop for Wake {}
+
+/// Declares a struct and checks that every field implements a trait of this
+/// module.
+macro_rules! struct_with_fields {
     (
+        $bound:ident;
         $(#[$attr:meta])*
         $vis:vis struct $name:ident {
             $($(#[$field_attr:meta])* $field_vis:vis $field:ident: $ty:ty),* $(,)?
@@ -211,12 +301,41 @@ macro_rules! shared_with_loop {
             $($(#[$field_attr])* $field_vis $field: $ty),*
         }
 
-        impl $crate::render::wake::SharedWithLoop for $name {}
-
         const _: () = {
-            const fn shared<T: $crate::render::wake::SharedWithLoop>(_: ::core::marker::PhantomData<T>) {}
-            $(shared::<$ty>(::core::marker::PhantomData);)*
+            const fn checked<T: $crate::render::wake::$bound>(_: ::core::marker::PhantomData<T>) {}
+            $(checked::<$ty>(::core::marker::PhantomData);)*
         };
     };
 }
+pub(crate) use struct_with_fields;
+
+/// Declares a struct that threads other than the loop's hold, and checks that
+/// every field is [`SharedWithLoop`].
+macro_rules! shared_with_loop {
+    ($(#[$attr:meta])* $vis:vis struct $name:ident $fields:tt) => {
+        $crate::render::wake::struct_with_fields! {
+            SharedWithLoop;
+            $(#[$attr])*
+            $vis struct $name $fields
+        }
+
+        impl $crate::render::wake::SharedWithLoop for $name {}
+        // Every write to it wakes the loop or needs no wake-up, so the loop
+        // can hold it too.
+        impl $crate::render::wake::HeldByLoop for $name {}
+    };
+}
 pub(crate) use shared_with_loop;
+
+/// Declares the struct that the loop reads its state from, and checks that
+/// every field is [`HeldByLoop`].
+macro_rules! held_by_loop {
+    ($(#[$attr:meta])* $vis:vis struct $name:ident $fields:tt) => {
+        $crate::render::wake::struct_with_fields! {
+            HeldByLoop;
+            $(#[$attr])*
+            $vis struct $name $fields
+        }
+    };
+}
+pub(crate) use held_by_loop;

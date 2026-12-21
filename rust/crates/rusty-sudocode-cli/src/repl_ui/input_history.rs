@@ -2,7 +2,8 @@
 //! value/cursor before the next queued key. It must not depend on a render
 //! snapshot or a deferred imperative cursor request from the parent component.
 
-use super::{PendingItem, UpArrowDequeueHook};
+use super::{DequeueFn, PendingItem};
+use crate::render::wake::{OnInput, ReadOnInput};
 use iocraft::prelude::{KeyCode, KeyEvent, KeyModifiers, State, TerminalEvent, TextInputEdit};
 use std::sync::{Arc, Mutex};
 
@@ -17,7 +18,7 @@ pub(super) struct InputHistory {
     pub history: State<Vec<String>>,
     pub selected: State<Option<usize>>,
     pub saved_input: State<String>,
-    pub dequeue: Option<UpArrowDequeueHook>,
+    pub dequeue: Option<ReadOnInput<DequeueFn>>,
     pub pending: Arc<Mutex<Vec<PendingItem>>>,
 }
 
@@ -67,7 +68,12 @@ impl InputHistory {
                         })
                     });
                     if queued {
-                        if let Some(value) = self.dequeue.as_ref().and_then(|hook| hook()) {
+                        let on_input = OnInput::event(event);
+                        if let Some(value) = self
+                            .dequeue
+                            .as_ref()
+                            .and_then(|hook| hook.read(&on_input)())
+                        {
                             // InputState removes exactly the recalled IDs. An
                             // ACP image that cannot enter a text draft stays queued.
                             return Some(at_end(value));

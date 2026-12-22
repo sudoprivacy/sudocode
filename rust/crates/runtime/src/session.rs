@@ -261,8 +261,10 @@ impl HostedSessionIdentity {
     }
 }
 
-/// One real model HTTP attempt during context maintenance. Missing usage means
-/// the provider did not report a bill, rather than a zero-cost request.
+/// Usage from an HTTP attempt without a corresponding assistant message.
+/// The session retains these receipts independently of model history. Context
+/// maintenance may record an attempt before its usage becomes known. Missing
+/// usage means the provider did not report a bill.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MaintenanceUsageReceipt {
     pub run_id: String,

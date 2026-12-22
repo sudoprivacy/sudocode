@@ -1602,6 +1602,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     // to maintain consistent hook ordering.
     let (term_width, term_height) = hooks.use_terminal_size();
     let input_frame = hooks.use_input_frame();
+    let editor_frame = hooks.use_input_frame();
     let input_trace = hooks.use_memo(
         || input_trace::InputTrace::open().map(|trace| Arc::new(Mutex::new(trace))),
         (),
@@ -1678,6 +1679,29 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let mut input_reviewable = hooks.use_state(|| true);
     let mut measurements = hooks.use_ref_default::<Measurements>();
 
+    // TextInput drains its keys before the parent hook. Send Ctrl+C from
+    // the same consumer as Enter so a single read cannot invert their order.
+    // The parent still owns cancellation when the editor cannot take input.
+    let mut interrupt = move |tx: &SyncSender<InputEvent>| {
+        let now = Instant::now();
+        if last_ctrlc
+            .get()
+            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(800))
+        {
+            let _ = tx.send(InputEvent::Exit);
+            should_exit.set(true);
+        } else {
+            last_ctrlc.set(Some(now));
+            let _ = tx.send(InputEvent::Cancel);
+            let hint = format!(
+                "{}Press Ctrl-C again to exit{}",
+                crate::render::DIM,
+                crate::render::RESET
+            );
+            footer_hint.set(Some((hint, now + ctrlc_hint_ttl())));
+        }
+    };
+
     // Drain keys against their current UI owner before applying asynchronous
     // panel changes. Otherwise the editor's /ps submission Enter can also enter
     // task details when OpenTasks is applied between the two event consumers.
@@ -1688,6 +1712,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     hooks.use_terminal_events({
         let _pending_for_keys = Arc::clone(&pending);
         let input_frame = input_frame.clone();
+        let editor_frame = editor_frame.clone();
         let record_input = move |input, frame_current| {
             if let Some(trace) = &input_trace {
                 trace.lock().unwrap_or_else(std::sync::PoisonError::into_inner).record(
@@ -2126,25 +2151,12 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         }
                     }
                     KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => {
-                        let now = Instant::now();
-                        if last_ctrlc
-                            .read()
-                            .is_some_and(|t| now.duration_since(t).as_millis() < 800)
-                        {
-                            let _ = input_tx_for_events.send(InputEvent::Exit);
-                            should_exit.set(true);
-                        } else {
-                            last_ctrlc.set(Some(now));
-                            let _ = input_tx_for_events.send(InputEvent::Cancel);
-                            let hint_msg = format!("{}Press Ctrl-C again to exit{}", crate::render::DIM, crate::render::RESET);
-                            footer_hint.set(Some((hint_msg, Instant::now() + ctrlc_hint_ttl())));
-                            // The mounted editor clears its own buffer in this
-                            // key event, before subsequent typing. Panel input
-                            // has a different owner and is cleared here.
-                            if !matches!(current_slot, InputSlot::TextInput) {
-                                input_value.set(String::new());
-                                dialpad_input.set(String::new());
-                            }
+                        if !editor_frame.is_current() {
+                            interrupt(&input_tx_for_events);
+                        }
+                        if !matches!(current_slot, InputSlot::TextInput) {
+                            input_value.set(String::new());
+                            dialpad_input.set(String::new());
                         }
                     }
                     KeyCode::Esc => {
@@ -3027,6 +3039,13 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     });
     let reviewable = input_warning.is_none();
     input_frame.set_enabled(reviewable);
+    let editor_focused = reviewable
+        && matches!(current_input_slot, InputSlot::TextInput)
+        && matches!(
+            task_focus,
+            TaskFocus::Input | TaskFocus::Footer | TaskFocus::Tip
+        );
+    editor_frame.set_enabled(editor_focused);
     if input_reviewable.get() != reviewable {
         input_reviewable.set(reviewable);
     }
@@ -3120,6 +3139,11 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 };
                 let input_tx_for_edit = input_tx.clone();
                 let on_edit: TextInputEditHandler = Box::new(move |event, current, cursor| {
+                    if matches!(event, TerminalEvent::Key(KeyEvent { code: KeyCode::Char('c'), modifiers, .. })
+                        if modifiers.contains(KeyModifiers::CONTROL)) {
+                        interrupt(&input_tx_for_edit);
+                        return Some(TextInputEdit { value: String::new(), cursor_offset: 0 });
+                    }
                     // Read focus at event time: several keys can arrive before
                     // the next render. TextInput remains the only draft editor.
                     let mut browser = tasks_for_edit.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3173,9 +3197,6 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                 Some(TextInputEdit { value: String::new(), cursor_offset: 0 })
                             } else { Some(TextInputEdit { value: current.to_string(), cursor_offset: cursor }) }
                         }
-                        TerminalEvent::Key(KeyEvent { code, modifiers, .. })
-                            if *code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL) =>
-                            Some(TextInputEdit { value: String::new(), cursor_offset: 0 }),
                         // Image paste: an empty bracketed paste (Cmd+V on macOS
                         // with only an image on the clipboard), or Ctrl+V/Alt+V.
                         TerminalEvent::BracketedPaste(pasted) if pasted.is_empty() => {
@@ -3241,7 +3262,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         TextInput(
                             color: input_foreground,
                             value: val,
-                            has_focus: reviewable && matches!(current_input_slot, InputSlot::TextInput) && matches!(task_focus, TaskFocus::Input | TaskFocus::Footer | TaskFocus::Tip),
+                            has_focus: editor_focused,
                             multiline: true,
                             auto_grow: false,
                             on_edit: Some(on_edit),

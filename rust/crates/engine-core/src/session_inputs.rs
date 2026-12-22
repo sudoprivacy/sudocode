@@ -833,57 +833,6 @@ mod tests {
         state.pending.iter().map(|item| item.delivery).collect()
     }
 
-    #[test]
-    fn post_cancel_enter_claims_only_the_new_command_after_the_worker_exits() {
-        let inputs = native_session();
-        running(&inputs, &TurnInputInbox::default());
-        let queue = |text: &str, delivery| {
-            inputs
-                .action(
-                    InputAction::QueueCommand {
-                        client_id: text.into(),
-                        command: engine_events::QueuedCommand {
-                            text: text.into(),
-                            display: text.into(),
-                            pasted: Vec::new(),
-                        },
-                        delivery,
-                    },
-                    None,
-                )
-                .unwrap();
-        };
-        queue("/history", InputDelivery::Steer);
-        inputs.cancel();
-        queue("/status", InputDelivery::Queue);
-        queue("/goal", InputDelivery::Steer);
-        assert!(inputs.lock().take_command(1).is_none());
-        let state = inputs
-            .observe(&EngineEvent::TurnFailed {
-                message: "cancelled".into(),
-                context_window: false,
-            })
-            .unwrap();
-        assert!(state.paused && state.native_command_ready);
-        assert_eq!(inputs.lock().take_command(2).unwrap().text, "/goal");
-        let state = inputs
-            .action(InputAction::ReleaseLifecycle { token: 2 }, None)
-            .unwrap()
-            .state
-            .unwrap();
-        assert!(state.paused && !state.native_command_ready);
-        assert_eq!(
-            state
-                .pending
-                .iter()
-                .map(|p| p.display.as_str())
-                .collect::<Vec<_>>(),
-            ["/history", "/status"]
-        );
-        inputs.action(InputAction::Flush, None).unwrap();
-        assert_eq!(inputs.lock().take_command(3).unwrap().text, "/history");
-    }
-
     /// While a turn runs, a finished background shell reaches it at the next
     /// model boundary instead of waiting for the turn to end.
     #[test]

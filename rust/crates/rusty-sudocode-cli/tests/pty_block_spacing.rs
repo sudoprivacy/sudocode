@@ -545,7 +545,7 @@ fn live_area_sits_one_blank_row_below_history() {
     );
 
     let marker = common::turn_status_marker(&sess);
-    let prompt = "Spin for a while";
+    let prompt = "Spin for a while +中文 +🚀";
     sess.send(&format!("{}\r", env.prompt(prompt, "spinner_activity")))
         .unwrap();
     // Running can paint the spinner before InputCommitted appends the echo.

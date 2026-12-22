@@ -1501,7 +1501,7 @@ def native_guard_files():
         "e2e/shared-services/existing_box.py": "41bfa20050a20b211ccee6ffab26efb7b1ad5d6985ac21d6c02f670ad91fc6b6",
         "e2e/shared-services/grpcurl_process_acceptance.py": "cf981be3f4fe49dd81aa79fea387b3f01f78a91aa66ff9fe40e5f4af2e1e72a2",
         "e2e/shared-services/run.py": "861aedd1b69edfd764929f6631289e79d14debe2aaadae6a63936dded224fb66",
-        "e2e/local-acceptance/compiler_storage_acceptance.py": "98e5f5b223ae900da913ed6d1a3f6306ed509def067f26d226dab6d9e7038a1f",
+        "e2e/local-acceptance/compiler_storage_acceptance.py": "4a4352eb8e3451faf633f9defb3e76b32a7d74472a5d8de2c98defba2f57360e",
         "e2e/local-acceptance/nextest_failure_stop.py": "f93bab9b27af2513fb7a3d0e02e52c321494c047b67d525432d61f0bcbf20c3d",
         "e2e/local-acceptance/compiler-objects.Cargo.toml": "03837bb466ab1efb3445df6c8f320676e5e88230d3b00bbdc62b3e150269da02",
         "e2e/local-acceptance/compiler-objects.Cargo.lock": "c88ac7c8fa05c6a2779bc8a9d3399b903807914ef87bc3172ec3d1e9a39c0755",

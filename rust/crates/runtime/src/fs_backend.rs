@@ -715,14 +715,23 @@ fn read_byte_tail<B: FsBackend + ?Sized>(
     cursor: u64,
     block_ms: u64,
 ) -> io::Result<(Vec<u8>, u64, bool)> {
-    read_tail_with(cursor, block_ms, |_| match backend.read(path) {
-        Ok(bytes) => Ok(TailPayload::Bytes(bytes)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(TailPayload::Bytes(Vec::new())),
-        Err(error) => Err(error),
+    read_tail_with(cursor, block_ms, |_| {
+        // Only this fallback reads a whole file. Both Nexus read paths
+        // already apply the requested byte offset, including through links.
+        let mut bytes = backend.read(path)?;
+        let start = usize::try_from(cursor).unwrap_or(usize::MAX);
+        Ok(TailPayload::Bytes(if start == 0 {
+            bytes
+        } else if start < bytes.len() {
+            bytes.split_off(start)
+        } else {
+            Vec::new()
+        }))
     })
 }
 
 enum TailPayload {
+    /// Regular-file bytes beginning at the requested cursor.
     Bytes(Vec<u8>),
     Frame(Vec<u8>, u64),
 }
@@ -756,9 +765,17 @@ fn read_tail_with(
                 .unwrap_or(u64::MAX)
                 .max(1)
         };
-        let bytes = match read(wait_ms)? {
-            TailPayload::Bytes(bytes) => bytes,
-            TailPayload::Frame(bytes, next) => {
+        match read(wait_ms) {
+            Ok(TailPayload::Bytes(bytes)) if !bytes.is_empty() => {
+                let next = cursor.checked_add(bytes.len() as u64).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "file cursor overflow")
+                })?;
+                return Ok((bytes, next, false));
+            }
+            Ok(TailPayload::Bytes(_)) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+            Ok(TailPayload::Frame(bytes, next)) => {
                 if next < cursor || (!bytes.is_empty() && next == cursor) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -768,12 +785,6 @@ fn read_tail_with(
                 let eof = bytes.is_empty() && next == cursor;
                 return Ok((bytes, next, eof));
             }
-        };
-        let next = bytes.len() as u64;
-        if next > cursor {
-            let start = usize::try_from(cursor)
-                .map_err(|_| io::Error::other("cursor exceeds addressable file size"))?;
-            return Ok((bytes[start..].to_vec(), next, false));
         }
         if block_ms == 0 || std::time::Instant::now() >= deadline {
             return Ok((Vec::new(), cursor, true));
@@ -1876,17 +1887,10 @@ impl<K: KernelConvenience + KernelFsAccess + Send + Sync + 'static> FsBackend
         self.authorize_target(path, ResourceAccessKind::Read)?;
         let path = &self.to_kernel(path)?;
         read_tail_with(cursor, block_ms, |wait_ms| {
-            let result = match self
+            let result = self
                 .kernel
                 .sys_read(path, &self.ctx, wait_ms, cursor)
-                .map_err(kernel_err)
-            {
-                Ok(result) => result,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    return Ok(TailPayload::Bytes(Vec::new()))
-                }
-                Err(error) => return Err(error),
-            };
+                .map_err(kernel_err)?;
             TailPayload::from_entry(
                 i32::from(result.entry_type),
                 result.data.unwrap_or_default(),
@@ -2851,16 +2855,9 @@ impl FsBackend for NexusVfsFsBackend {
     ) -> io::Result<(Vec<u8>, u64, bool)> {
         let path = &self.authorize_target(path, ResourceAccessKind::Read)?;
         read_tail_with(cursor, block_ms, |wait_ms| {
-            let result = match self
+            let result = self
                 .client
-                .read_entry_wait(path, cursor, wait_ms, &self.auth_token)
-            {
-                Ok(result) => result,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    return Ok(TailPayload::Bytes(Vec::new()));
-                }
-                Err(error) => return Err(error),
-            };
+                .read_entry_wait(path, cursor, wait_ms, &self.auth_token)?;
             TailPayload::from_entry(
                 result.entry_type,
                 result.data,

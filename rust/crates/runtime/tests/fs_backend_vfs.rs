@@ -755,6 +755,18 @@ fn assert_regular_alias_tails(fs: &dyn FsBackend) {
             "{path}"
         );
     }
+    // The update is shorter than the existing cursor. Offsets count bytes,
+    // even when the suffix starts in the middle of a UTF-8 code point.
+    let suffix = "界".as_bytes();
+    fs.append(target, suffix).unwrap();
+    for path in paths {
+        assert_eq!(
+            fs.tail_read(path, 14, 0).unwrap(),
+            (suffix[1..].to_vec(), 16, false),
+            "{path}"
+        );
+        assert_eq!(fs.tail_read(path, 17, 0).unwrap(), (Vec::new(), 17, true));
+    }
 }
 
 #[test]

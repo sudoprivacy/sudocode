@@ -43,12 +43,24 @@ def watched(directory, program):
 def contender(directory, seconds, program="yes"):
     """Start a watched process that is not a child of this one. Its own alarm
     ends it after `seconds`, which survives the exec."""
+    import psutil
+
     binary = watched(directory, program)
     arguments = f" {seconds}" if program == "sleep" else ""
     started = subprocess.run(["/bin/sh", "-c", f"perl -e 'alarm shift; exec {{$ARGV[0]}} @ARGV' {seconds} "
                               f'"{binary}"{arguments} >/dev/null 2>&1 & echo $!'],
                              capture_output=True, text=True, check=True)
-    return int(started.stdout.strip())
+    pid = int(started.stdout.strip())
+    # The shell reports a PID before Perl execs the watched program. CPU
+    # counters survive exec, so sampling across it can charge startup to sleep.
+    process = psutil.Process(pid)
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if process.cmdline()[:1] == [str(binary)]:
+            return pid
+        time.sleep(.02)
+    stop(pid)
+    raise RuntimeError(f"Contender {pid} did not enter {program} before sampling")
 
 
 def stop(pid):
@@ -228,7 +240,9 @@ def main():
         command = [sys.executable, str(Path(__file__).resolve()), "--output", str(directory), "--scenario", name]
         with (directory / "driver.log").open("w") as stream:
             completed = subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, timeout=120)
-        assert completed.returncode == 0, f"Contention fixture failed without retry: {directory / 'driver.log'}"
+        if completed.returncode:
+            log = directory / "driver.log"
+            raise AssertionError(f"Contention fixture failed without retry: {log}\n{log.read_text(errors='replace')[-3000:]}")
         results.append({"scenario": name, "exit_code": completed.returncode})
     (output / "result.json").write_text(json.dumps({
         "kind": "native-infrastructure-fixtures", "scenarios": results,

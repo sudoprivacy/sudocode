@@ -1560,7 +1560,7 @@ def native_guard_files():
         "e2e/local-acceptance/parallel_acceptance.py": "bac9a257cb0daac0bfe91920dd8f23552bfc98567ded9aa2fd6e340de704fd9a",
         "e2e/local-acceptance/policy_guard_acceptance.py": "242045ab62ef54ce11c1d5424e824ddfe94460569133e7c651795aa2e5427b29",
         "e2e/local-acceptance/power_acceptance.py": "47344bcd5a9d4910d091355629f19f3f8263ec40aa806740fba26354b7d1b945",
-        "e2e/local-acceptance/contention_acceptance.py": "6ee4d9510ce683ac7fc3299c1a68b0a8d5f931ff9f46b2ea26473f5d4945bdd1",
+        "e2e/local-acceptance/contention_acceptance.py": "f8e37fa7b8f505b2c62c693e59973df15a5e97a0ccc53a5c4a5313d0eedf4c72",
         "e2e/local-acceptance/profile_compat_acceptance.py": "97bbd63bcd0739daa689def0b48f41fb1aba466d40df109b45636df90b839408",
         "e2e/local-acceptance/publication_acceptance.py": "90fc1d40c278561b73d02dde102fa661ff093e355b44e7f6afb29b796d8fbb3c",
         "e2e/local-acceptance/release_acceptance.py": "be2826c6e67261e77ccaf7465f9f0e0930de19c84bd069d7ee001f9e7c798d38",

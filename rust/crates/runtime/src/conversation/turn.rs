@@ -109,41 +109,10 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                     &mut prompter,
                 )
                 .await;
-            let events = std::mem::take(&mut response.events);
-            let usage_on_failure = response.error.as_ref().and_then(|_| {
-                events.iter().rev().find_map(|event| match event {
-                    AssistantEvent::Usage(usage) => Some(*usage),
-                    _ => None,
-                })
-            });
-            let assistant = build_assistant_message(events);
-            if assistant.is_err() && !response.cancelled {
-                if let Some(error) = response.error.take() {
-                    // An accepted request can report input usage without a reply.
-                    if let Some(usage) = usage_on_failure {
-                        let turn_id = self.current_turn_id().expect("active model turn");
-                        let attempt_id = u32::try_from(state.iterations)
-                            .map_err(|_| RuntimeError::new("model attempt index exceeds u32"))?;
-                        let receipt = MaintenanceUsageReceipt {
-                            run_id: format!("turn:{turn_id}"),
-                            attempt_id,
-                            usage: Some(usage),
-                        };
-                        for usage in self.session.merge_maintenance_usage(&[receipt]) {
-                            self.usage_tracker.record(usage);
-                        }
-                    }
-                    self.recover_turn_stream(error, false, None, &mut state, &mut observer)
-                        .await?;
-                    continue;
-                }
-            }
-            let assistant = match self.resolve_turn_assistant(
-                assistant,
-                response.yielded,
-                final_answer,
-                &mut state,
-            )? {
+            let assistant = match self
+                .resolve_turn_assistant(&mut response, final_answer, &mut state, &mut observer)
+                .await?
+            {
                 std::ops::ControlFlow::Continue(assistant) => assistant,
                 std::ops::ControlFlow::Break(TurnDisposition::Retry) => continue,
                 std::ops::ControlFlow::Break(TurnDisposition::EmptyPostTool) => {
@@ -523,16 +492,47 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         }
     }
 
-    fn resolve_turn_assistant(
+    async fn resolve_turn_assistant(
         &mut self,
-        assistant: Result<BuiltAssistantMessage, RuntimeError>,
-        yielded: bool,
+        response: &mut response::ExecutedResponse,
         final_answer: bool,
         state: &mut TurnProgress,
+        observer: &mut Option<&mut dyn RuntimeObserver>,
     ) -> Result<std::ops::ControlFlow<TurnDisposition, BuiltAssistantMessage>, RuntimeError> {
+        let events = std::mem::take(&mut response.events);
+        let usage_on_failure = response.error.as_ref().and_then(|_| {
+            events.iter().rev().find_map(|event| match event {
+                AssistantEvent::Usage(usage) => Some(*usage),
+                _ => None,
+            })
+        });
+        let assistant = build_assistant_message(events);
+        if assistant.is_err() && !response.cancelled {
+            if let Some(error) = response.error.take() {
+                // An accepted request can report input usage without a reply.
+                if let Some(usage) = usage_on_failure {
+                    let turn_id = self.current_turn_id().expect("active model turn");
+                    let attempt_id = u32::try_from(state.iterations)
+                        .map_err(|_| RuntimeError::new("model attempt index exceeds u32"))?;
+                    let receipt = MaintenanceUsageReceipt {
+                        run_id: format!("turn:{turn_id}"),
+                        attempt_id,
+                        usage: Some(usage),
+                    };
+                    for usage in self.session.merge_maintenance_usage(&[receipt]) {
+                        self.usage_tracker.record(usage);
+                    }
+                }
+                self.recover_turn_stream(error, false, None, state, observer)
+                    .await?;
+                return Ok(std::ops::ControlFlow::Break(TurnDisposition::Retry));
+            }
+        }
         match assistant {
             Ok(result) => Ok(std::ops::ControlFlow::Continue(result)),
-            Err(error) if yielded && error.message == "assistant stream produced no content" => {
+            Err(error)
+                if response.yielded && error.message == "assistant stream produced no content" =>
+            {
                 Ok(std::ops::ControlFlow::Break(TurnDisposition::Retry))
             }
             Err(error) if final_answer => {

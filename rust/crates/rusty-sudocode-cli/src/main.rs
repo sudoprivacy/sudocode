@@ -5300,9 +5300,7 @@ impl LiveCli {
         let turn_start = Instant::now();
         let token_budget = crate::render::parse_token_budget(input);
 
-        // Prepare display metadata before submission. Engine events own the
-        // lifecycle; SpinnerRef updates only response progress and phase.
-        spinner_state.prepare_turn(model, token_budget);
+        spinner_state.prepare_renderer(model, token_budget);
         let spinner_ref = render::SpinnerRef::from_activity_state(spinner_state);
 
         let mut question_prompter = NoopQuestionPrompter;

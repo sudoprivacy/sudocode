@@ -43,7 +43,8 @@ use std::time::{Duration, Instant};
 
 use crate::render::activity::{ActivityState, ToolActivity};
 use crate::render::wake::{
-    self, shared_with_loop, Animating, SharedWithLoop, Wake, WakeListener, WakingSender,
+    self, held_by_loop, shared_with_loop, Animating, HeldByLoop, Local, OnInput, ReadOnInput,
+    SharedWithLoop, Wake, WakeListener, WakingSender,
 };
 use engine_events::EngineState;
 use iocraft::prelude::*;
@@ -1482,54 +1483,67 @@ fn render_pending_overlay(
     lines.join("\n")
 }
 
-/// Context passed to `ReplApp` via `ContextProvider`.
-struct ReplContext {
-    tasks: Arc<Mutex<TaskBrowser>>,
-    prose_preview: Arc<Mutex<ProsePreview>>,
-    initial_history: LayoutPolicy,
-    output_rx: smol::channel::Receiver<OutputMsg>,
-    terminal_handoff: Arc<Mutex<Option<TerminalHandoff>>>,
-    ui_rx: Arc<Mutex<Receiver<UiCommand>>>,
-    /// Each frame notifies the loop with this, for the deadlines the frame
-    /// can move. No other thread holds it: what `ReplHandle` gives them wakes
-    /// the loop as part of each write.
-    wake: Wake,
-    wake_listener: WakeListener,
-    input_tx: SyncSender<InputEvent>,
-    spinner: ActivityState,
-    permission_mode: String,
-    stderr_redir: Arc<Mutex<Option<stderr_redirect::StderrRedirect>>>,
-    /// Todo items for the `TodoSlot`. Updated by `UiCommand::UpdateTodos`
-    /// in the UI loop, read during the render phase. Uses `Arc<Mutex>`
-    /// instead of a `use_state` hook to avoid shifting hook indices.
-    todo_items: Arc<Mutex<Vec<runtime::Todo>>>,
-    /// Running tool cards for the StagingSlot overlay, in insertion order.
-    /// Pending items for the overlay above the StatusSlot: in-flight tool cards
-    /// and queued messages (human + inbound A2A) in one ordered list, so the
-    /// overlay shows arrival order across both. `ToolStarted`/`InputUpsert`
-    /// append; `ToolFinished` removes a tool by id; `InputsClear` drops
-    /// the queued messages. Same `Arc<Mutex>` rationale as `todo_items` —
-    /// avoids shifting hook indices.
-    pending: Arc<Mutex<Vec<PendingItem>>>,
-    /// Earlier prompts `↑` walks before anything typed in this process.
-    input_history: Arc<Vec<String>>,
-    /// Runtime values Tab offers for slash-command arguments (models, session
-    /// ids, the working directory). The coordinator refreshes it between turns,
-    /// so a key press only filters what is already here.
-    completions: Arc<Mutex<commands::CompletionContext>>,
-    /// The status line a resumed session opens with. Part of the first frame,
-    /// not a later command, so the editor never accepts input without it.
-    initial_turn_result: Option<(u32, Arc<StyledText>)>,
-    /// Empty-buffer `↑` hook: pops the newest **human** queued item out of the
-    /// coordinator's staging area and returns its text for the input slot,
-    /// skipping inbound A2A/peer items. `None` when no queue is wired (the
-    /// handler then walks prompt history as before). Backed by the shared
-    /// `Arc<Mutex<TurnInputCoordinator>>` the coordinator loop also holds.
-    dequeue_hook: Option<UpArrowDequeueHook>,
+held_by_loop! {
+    /// Context passed to `ReplApp` via `ContextProvider`: everything the loop
+    /// reads. The loop sleeps while idle, so a field that another thread
+    /// could write unseen does not compile. `render/wake.rs` lists the kinds
+    /// a field can be.
+    struct ReplContext {
+        tasks: Local<TaskBrowser>,
+        prose_preview: Local<ProsePreview>,
+        initial_history: LayoutPolicy,
+        output_rx: smol::channel::Receiver<OutputMsg>,
+        terminal_handoff: Local<Option<TerminalHandoff>>,
+        ui_rx: Local<Receiver<UiCommand>>,
+        /// Each frame notifies the loop with this, for the deadlines the frame
+        /// can move. No other thread holds it: what `ReplHandle` gives them wakes
+        /// the loop as part of each write.
+        wake: Wake,
+        wake_listener: WakeListener,
+        input_tx: SyncSender<InputEvent>,
+        spinner: ActivityState,
+        permission_mode: String,
+        stderr_redir: Local<Option<stderr_redirect::StderrRedirect>>,
+        /// Todo items for the `TodoSlot`. Updated by `UiCommand::UpdateTodos`
+        /// in the UI loop, read during the render phase. Uses `Arc<Mutex>`
+        /// instead of a `use_state` hook to avoid shifting hook indices.
+        todo_items: Local<Vec<runtime::Todo>>,
+        /// Running tool cards for the StagingSlot overlay, in insertion order.
+        /// Pending items for the overlay above the StatusSlot: in-flight tool cards
+        /// and queued messages (human + inbound A2A) in one ordered list, so the
+        /// overlay shows arrival order across both. `ToolStarted`/`InputUpsert`
+        /// append; `ToolFinished` removes a tool by id; `InputsClear` drops
+        /// the queued messages. Same `Arc<Mutex>` rationale as `todo_items` —
+        /// avoids shifting hook indices.
+        pending: Local<Vec<PendingItem>>,
+        /// Earlier prompts `↑` walks before anything typed in this process.
+        input_history: Arc<Vec<String>>,
+        /// Runtime values Tab offers for slash-command arguments (models, session
+        /// ids, the working directory). The coordinator refreshes it between turns,
+        /// so a key press only filters what is already here.
+        completions: ReadOnInput<Mutex<commands::CompletionContext>>,
+        /// The status line a resumed session opens with. Part of the first frame,
+        /// not a later command, so the editor never accepts input without it.
+        initial_turn_result: Option<(u32, Arc<StyledText>)>,
+        /// Empty-buffer `↑` hook: pops the newest **human** queued item out of the
+        /// coordinator's staging area and returns its text for the input slot,
+        /// skipping inbound A2A/peer items. `None` when no queue is wired (the
+        /// handler then walks prompt history as before). Backed by the shared
+        /// `Arc<Mutex<TurnInputCoordinator>>` the coordinator loop also holds.
+        dequeue_hook: Option<ReadOnInput<DequeueFn>>,
+    }
 }
 
+// Values the context is given before the loop starts. Nothing writes them
+// afterwards.
+impl HeldByLoop for LayoutPolicy {}
+impl HeldByLoop for String {}
+impl HeldByLoop for Arc<Vec<String>> {}
+impl HeldByLoop for (u32, Arc<StyledText>) {}
+
 /// Empty-buffer `↑` dequeue hook — see [`ReplContext::dequeue_hook`].
-pub type UpArrowDequeueHook = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+pub type UpArrowDequeueHook = Arc<DequeueFn>;
+type DequeueFn = dyn Fn() -> Option<String> + Send + Sync;
 
 #[component]
 fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
@@ -1554,7 +1568,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let pending_for_future = Arc::clone(&ctx.pending);
     let dequeue_hook = ctx.dequeue_hook.clone();
     let input_history = Arc::clone(&ctx.input_history);
-    let completions = Arc::clone(&ctx.completions);
+    let completions = ctx.completions.clone();
     let tasks = Arc::clone(&ctx.tasks);
     let tasks_for_future = Arc::clone(&ctx.tasks);
     let tasks_for_events = Arc::clone(&ctx.tasks);
@@ -2128,6 +2142,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                 let suggestions = commands::complete_slash_input(
                                     &val,
                                     &completions
+                                        .read(&OnInput::key(code))
                                         .lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner),
                                 );
@@ -3274,35 +3289,35 @@ pub fn spawn_repl_ui(
     let (ui_tx, ui_rx) = wake::queue::<UiCommand>(&wake, 16);
     let spinner = ActivityState::new(&wake);
 
-    let stderr_redir: Arc<Mutex<Option<stderr_redirect::StderrRedirect>>> =
-        Arc::new(Mutex::new(None));
+    let stderr_redir = Local::new(None);
+    let stderr_redir_for_thread = Arc::clone(&stderr_redir);
 
     let mut initial_history = LayoutPolicy::default();
     initial_history.observe_external(startup_banner);
     initial_history.observe_external("\n");
     let ctx = ReplContext {
-        tasks: Arc::new(Mutex::new({
+        tasks: Local::new({
             let mut browser = TaskBrowser::default();
             browser.refresh_scheduled();
             browser
-        })),
-        prose_preview: Arc::new(Mutex::new(ProsePreview::default())),
+        }),
+        prose_preview: Local::new(ProsePreview::default()),
         initial_history,
         output_rx,
-        terminal_handoff: Arc::new(Mutex::new(None)),
-        ui_rx: Arc::new(Mutex::new(ui_rx)),
+        terminal_handoff: Local::new(None),
+        ui_rx: Local::new(ui_rx),
         wake,
         wake_listener,
         input_tx: input_tx.clone(),
         spinner: spinner.clone(),
         permission_mode: permission_mode.to_string(),
-        stderr_redir: Arc::clone(&stderr_redir),
-        todo_items: Arc::new(Mutex::new(todo_items)),
-        pending: Arc::new(Mutex::new(Vec::new())),
+        stderr_redir,
+        todo_items: Local::new(todo_items),
+        pending: Local::new(Vec::new()),
         input_history: Arc::new(input_history),
-        completions,
+        completions: ReadOnInput::new(completions),
         initial_turn_result: turn_result.map(|(text, turn)| (turn, Arc::new(text.structured()))),
-        dequeue_hook,
+        dequeue_hook: dequeue_hook.map(ReadOnInput::new),
     };
 
     let banner = startup_banner.to_string();
@@ -3319,7 +3334,7 @@ pub fn spawn_repl_ui(
             // Activate stderr redirect before entering raw mode so that
             // any library writing to fd 2 is captured and routed through
             // the iocraft stdout handle by the UI loop when they arrive.
-            if let Ok(mut guard) = stderr_redir.lock() {
+            if let Ok(mut guard) = stderr_redir_for_thread.lock() {
                 *guard = stderr_redirect::StderrRedirect::activate();
             }
 

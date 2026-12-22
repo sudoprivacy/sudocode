@@ -624,6 +624,17 @@ fn assert_final_file_answer(text: &str, nonce: &str) {
 
 fn assert_azure_session_answer(session: &Session, case: &str, nonce: &str) {
     assert!(session.messages().iter().flat_map(|m| &m.blocks).any(|b| matches!(b,ContentBlock::ToolResult {output,is_error:false,..} if output.contains(nonce))));
+    if case == "anthropic-error" {
+        assert_eq!(
+            session.messages().iter().filter(|message| message.role == MessageRole::Assistant).count(),
+            1,
+            "{case}: only the assistant message that requested the completed tool belongs in history"
+        );
+        assert!(session.messages().last().is_some_and(|message| message.blocks.iter().any(|block| {
+            matches!(block, ContentBlock::ToolResult { output, is_error: false, .. } if output.contains(nonce))
+        })));
+        return;
+    }
     let final_message = session
         .messages()
         .iter()
@@ -651,15 +662,10 @@ fn assert_azure_session_answer(session: &Session, case: &str, nonce: &str) {
         "structured" | "structured-reasoning" => {
             assert_eq!(thinking, "structured fixture check");
         }
-        "truncated" | "anthropic-error" => {} // The runtime discards the failed response.
+        "truncated" => {}
         _ => assert!(thinking.is_empty(), "{case}: unexpected reasoning"),
     }
-    if case == "anthropic-error" {
-        assert!(
-            text.is_empty(),
-            "an upstream error must not produce an answer"
-        );
-    } else if case == "truncated" {
+    if case == "truncated" {
         assert_eq!(
             text.trim(),
             "[Provider stream failed; unfinished tool calls were cancelled.]"

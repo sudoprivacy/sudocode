@@ -2,7 +2,8 @@
 //! value/cursor before the next queued key. It must not depend on a render
 //! snapshot or a deferred imperative cursor request from the parent component.
 
-use super::{PendingItem, UpArrowDequeueHook};
+use super::{DequeueFn, PendingItem};
+use crate::render::wake::{OnInput, ReadOnInput};
 use iocraft::prelude::{KeyCode, KeyEvent, KeyModifiers, State, TerminalEvent, TextInputEdit};
 use std::sync::{Arc, Mutex};
 
@@ -10,7 +11,7 @@ pub(super) struct InputHistory {
     pub history: State<Vec<String>>,
     pub selected: State<Option<usize>>,
     pub saved_input: State<String>,
-    pub dequeue: Option<UpArrowDequeueHook>,
+    pub dequeue: Option<ReadOnInput<DequeueFn>>,
     pub pending: Arc<Mutex<Vec<PendingItem>>>,
 }
 
@@ -46,7 +47,12 @@ impl InputHistory {
                 if current.is_empty() {
                     // One Up recalls all human chips; inbound peer chips stay
                     // queued. The coordinator remains the dequeue authority.
-                    if let Some(value) = self.dequeue.as_ref().and_then(|hook| hook()) {
+                    let on_input = OnInput::event(event);
+                    if let Some(value) = self
+                        .dequeue
+                        .as_ref()
+                        .and_then(|hook| hook.read(&on_input)())
+                    {
                         if let Ok(mut pending) = self.pending.lock() {
                             pending.retain(|item| {
                                 !matches!(

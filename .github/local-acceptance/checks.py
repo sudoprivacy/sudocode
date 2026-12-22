@@ -163,6 +163,9 @@ def nextest_options(output):
             '--test-threads', str(workers), '--retries', '0', '--max-fail', '1:' + termination, '--no-tests', 'fail']
 
 
+DOCKER_READINESS_SECONDS = 30
+
+
 def docker_engine_probe_command(timeout):
     """Bound the Engine version request without discovering optional CLI plugins."""
     script = """import subprocess,sys
@@ -818,7 +821,7 @@ def validate_before_host_lease(names, root, output):
         validate_guard_before_host_lease(root, output)
     if set(names) & {"guard-contract", "rendering", "browser"}:
         try:
-            subprocess.run(docker_engine_probe_command(30), check=True, capture_output=True,
+            subprocess.run(docker_engine_probe_command(DOCKER_READINESS_SECONDS), check=True, capture_output=True,
                            text=True, encoding="utf-8", errors="replace")
         except (subprocess.CalledProcessError, OSError) as error:
             detail = error.stderr.strip() if isinstance(error, subprocess.CalledProcessError) and error.stderr else str(error)
@@ -1273,10 +1276,10 @@ def run(name, root, output, base, execute):
             raise RuntimeError("Contract validation requires local Docker. Install/start Docker Desktop, "
                                "then retry this push or the printed acceptance command.")
         try:
-            print("DOCKER_ENGINE_PROBE: require a server version within 30 seconds before starting "
+            print(f"DOCKER_ENGINE_PROBE: require a server version within {DOCKER_READINESS_SECONDS} seconds before starting "
                   "container/native validation. Optional CLI plugin discovery is outside this probe.",
                   flush=True)
-            command(*docker_engine_probe_command(30))
+            command(*docker_engine_probe_command(DOCKER_READINESS_SECONDS))
         except (RuntimeError, OSError) as error:
             raise RuntimeError("Contract validation cannot reach local Docker. Start Docker Desktop or correct "
                                "this shell's DOCKER_HOST/context, then retry; the daemon error is in the "
@@ -1542,7 +1545,7 @@ def native_guard_files():
         "e2e/local-acceptance/contract_reads_acceptance.py": "0334d86aff40b82a03fc7dd1c668b2f15ab5606e252096819a05d72059c8ebf1",
         "e2e/local-acceptance/deferred_push_acceptance.py": "336686a3ebec10e1dce88c10090dc0192e1d31326e60a072ab7a84dd97975f06",
         "e2e/local-acceptance/dependency_scope_acceptance.py": "6a0a89918b704116c507facb1f03b7a77b476b01df379e7927f7d77e033cb7eb",
-        "e2e/local-acceptance/docker_health_acceptance.py": "2d03be855f74aeeabe04db9fd2aceccaf2b68936eb6e7d5c2e212e100397e99a",
+        "e2e/local-acceptance/docker_health_acceptance.py": "64f530ce7e5c398865401dcaed8e4daa1eacb48bc5c92b99002262e1e38e6597",
         "e2e/local-acceptance/examples_acceptance.py": "0c681b8cde0f60c773cfb0eee82f6b0262dd3f7f79d437591cca0daaaae7f581",
         "e2e/local-acceptance/fixture_environment.py": "8b6985281d33187318caa091aea0947f8f6b45ac1c66de65f85f7893a8a444a1",
         "e2e/local-acceptance/grouped_targets_acceptance.py": "d28aee206a7538b334ff1143916cf44a1c512f8d7118cfcd9f0c40e55425a385",

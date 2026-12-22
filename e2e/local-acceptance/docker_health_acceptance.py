@@ -22,13 +22,24 @@ def run(output):
     docker = shutil.which("docker")
     if docker is None:
         raise RuntimeError("Docker health guard requires the actual Docker CLI")
-    client = subprocess.run([docker, "--version"], capture_output=True, timeout=5, check=True)
     spec = importlib.util.spec_from_file_location("health_profiles", SOURCE / ".github/local-acceptance/checks.py")
     profiles = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(profiles)
     command = profiles.docker_engine_probe_command(timeout=2)
     assert command[-4:] == [docker, "version", "--format", "{{.Server.Version}}"]
-    assert profiles.docker_engine_probe_command(30)[3] == "30"
+    assert profiles.docker_engine_probe_command(profiles.DOCKER_READINESS_SECONDS)[3] == "30"
+    config = output / "docker-config"
+    config.mkdir()
+    env = dict(os.environ)
+    for name in ["DOCKER_CONTEXT", "DOCKER_HOST", "DOCKER_TLS", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH"]:
+        env.pop(name, None)
+    env["DOCKER_CONFIG"] = str(config)
+    # The nested guard can cold-start the CLI. Account for setup separately
+    # from the short, deliberately stalled connection below.
+    setup = time.monotonic()
+    client = subprocess.run([docker, "--version"], env=env, capture_output=True,
+                            timeout=profiles.DOCKER_READINESS_SECONDS, check=True)
+    client_seconds = time.monotonic() - setup
     release = threading.Event()
     accepted = threading.Event()
 
@@ -43,12 +54,7 @@ def run(output):
     server = Server(("127.0.0.1", 0), Stall)
     thread = threading.Thread(target=lambda: server.serve_forever(poll_interval=0.05), daemon=True)
     thread.start()
-    config = output / "docker-config"
-    config.mkdir()
-    env = dict(os.environ)
-    for name in ["DOCKER_CONTEXT", "DOCKER_HOST", "DOCKER_TLS", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH"]:
-        env.pop(name, None)
-    env.update(DOCKER_CONFIG=str(config), DOCKER_HOST=f"tcp://127.0.0.1:{server.server_address[1]}")
+    env["DOCKER_HOST"] = f"tcp://127.0.0.1:{server.server_address[1]}"
     start = time.monotonic()
     process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     timed_out = False
@@ -74,6 +80,7 @@ def run(output):
         thread.join(timeout=2)
     (output / "probe.log").write_bytes(raw)
     record = {"command": command, "exit_code": process.returncode, "elapsed_seconds": elapsed,
+              "client_setup_seconds": client_seconds,
               "external_watchdog_fired": timed_out, "actual_http_connection_accepted": accepted.is_set(),
               "log_sha256": hashlib.sha256(raw).hexdigest(), "docker_client": client.stdout.decode().strip(),
               "scope": "Real Docker CLI, controlled stalled TCP endpoint and production probe command. "

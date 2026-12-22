@@ -109,8 +109,26 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                 )
                 .await;
             let events = std::mem::take(&mut response.events);
+            let usage_on_failure = response.error.as_ref().and_then(|_| {
+                events.iter().rev().find_map(|event| match event {
+                    AssistantEvent::Usage(usage) => Some(*usage),
+                    _ => None,
+                })
+            });
+            let assistant = build_assistant_message(events);
+            if assistant.is_err() && !response.cancelled {
+                if let Some(error) = response.error.take() {
+                    // An accepted request can report input usage without a reply.
+                    if let Some(usage) = usage_on_failure {
+                        self.usage_tracker.record(usage);
+                    }
+                    self.recover_turn_stream(error, false, None, &mut state, &mut observer)
+                        .await?;
+                    continue;
+                }
+            }
             let assistant = match self.resolve_turn_assistant(
-                events,
+                assistant,
                 response.yielded,
                 final_answer,
                 &mut state,
@@ -130,7 +148,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                 self.recover_turn_stream(
                     error,
                     response.cancelled,
-                    pending_tool_count,
+                    Some(pending_tool_count),
                     &mut state,
                     &mut observer,
                 )
@@ -496,12 +514,12 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
 
     fn resolve_turn_assistant(
         &mut self,
-        events: Vec<AssistantEvent>,
+        assistant: Result<BuiltAssistantMessage, RuntimeError>,
         yielded: bool,
         final_answer: bool,
         state: &mut TurnProgress,
     ) -> Result<std::ops::ControlFlow<TurnDisposition, BuiltAssistantMessage>, RuntimeError> {
-        match build_assistant_message(events) {
+        match assistant {
             Ok(result) => Ok(std::ops::ControlFlow::Continue(result)),
             Err(error) if yielded && error.message == "assistant stream produced no content" => {
                 Ok(std::ops::ControlFlow::Break(TurnDisposition::Retry))
@@ -564,6 +582,15 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             prompt_cache_events: turn_prompt_cache_events,
             response_model: iter_response_model,
         } = assistant;
+        if response.error.is_some() && !response.cancelled {
+            let marker = "\n\n[Provider stream failed; unfinished tool calls were cancelled.]";
+            match assistant_message.blocks.last_mut() {
+                Some(ContentBlock::Text { text }) => text.push_str(marker),
+                _ => assistant_message.blocks.push(ContentBlock::Text {
+                    text: marker.into(),
+                }),
+            }
+        }
         state.response_model = iter_response_model;
         assistant_message.model = {
             let running = self.running_model();
@@ -620,7 +647,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         &mut self,
         error: RuntimeError,
         cancelled: bool,
-        pending_tool_count: usize,
+        checkpointed_tool_count: Option<usize>,
         state: &mut TurnProgress,
         observer: &mut Option<&mut dyn RuntimeObserver>,
     ) -> Result<(), RuntimeError> {
@@ -631,9 +658,8 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                 ))
             })?;
         }
-        // The partial reply and every tool result are saved above, so
-        // continue from them as a user's "continue" would. Never resend
-        // the failed request: its output, usage and tools already ran.
+        // If the failed response produced a partial reply, continue from that
+        // saved reply and its tool results. Otherwise retry the unanswered input.
         if let Some(delay) = error.stream_continuation_delay().filter(|_| {
             state.recovery.stream_continuations < MAX_STREAM_CONTINUATIONS && !cancelled
         }) {
@@ -645,9 +671,8 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             self.hook_abort_signal.reset();
             let stream_continuations = state.recovery.stream_continuations;
             if let Some(observer) = observer.as_deref_mut() {
-                // The interrupted reply never received its stop event.
-                // Close it for observers as it is saved, so the
-                // continuation is a separate message.
+                // Close the interrupted response for observers, including an
+                // attempt that started without producing assistant content.
                 observer.on_message_stop();
                 observer.on_notice(&format!(
                             "Model stream dropped mid-response; continuing ({stream_continuations}/{MAX_STREAM_CONTINUATIONS})."
@@ -657,7 +682,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                 () = tokio::time::sleep(delay) => {}
                 () = self.hook_abort_signal.cancelled() => return Ok(()),
             }
-            if pending_tool_count == 0 {
+            if checkpointed_tool_count == Some(0) {
                 self.session
                     .push_user_text(STREAM_INTERRUPTED_REMINDER)
                     .map_err(|error| RuntimeError::new(error.to_string()))?;

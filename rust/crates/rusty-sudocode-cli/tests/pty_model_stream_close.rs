@@ -2677,6 +2677,29 @@ impl ResponseCheck<'_> {
                 "a refusal must never be retried"
             );
             assert_refusal_trace(log_path);
+            let (path, _) = capture_session_paths(self.env);
+            let session = runtime::Session::load_from_path(&path).unwrap();
+            assert!(session
+                .messages()
+                .iter()
+                .any(|message| message.role == runtime::MessageRole::User));
+            let assistant: Vec<_> = session
+                .messages()
+                .iter()
+                .filter(|message| message.role == runtime::MessageRole::Assistant)
+                .collect();
+            if matches!(kind, ResponseKind::RefusedAfterText) {
+                assert_eq!(assistant.len(), 1);
+                assert!(assistant[0].blocks.iter().any(|block| matches!(
+                    block,
+                    runtime::ContentBlock::Text { text } if text.contains("STREAM_BODY_VERIFIED")
+                )));
+            } else {
+                assert!(
+                    assistant.is_empty(),
+                    "a refusal before output must leave the input unanswered"
+                );
+            }
         } else if matches!(
             kind,
             ResponseKind::AlwaysEmpty | ResponseKind::AlwaysEmptyThinking

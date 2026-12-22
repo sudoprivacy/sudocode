@@ -82,6 +82,7 @@ enum ResponseKind {
 #[derive(Clone, Copy, Debug)]
 enum StreamRateLimit {
     AfterHeartbeats,
+    AfterMessageStart,
     WithRetryAfter,
     WithoutRetry,
     WithFrameDelay,
@@ -369,9 +370,12 @@ fn stream_rate_limit_response(case: StreamRateLimit, index: usize) -> Option<Str
         }
         return None;
     }
-    let mut body = if matches!(case, StreamRateLimit::AfterOutput) {
+    let mut body = if matches!(
+        case,
+        StreamRateLimit::AfterMessageStart | StreamRateLimit::AfterOutput
+    ) {
         // The initial content and failure are deliberately sent in one write.
-        response_body(false, false)
+        response_body(false, matches!(case, StreamRateLimit::AfterMessageStart))
     } else {
         "event: ping\ndata: {\"type\":\"ping\"}\n\nevent: ping\ndata: {\"type\":\"ping\"}\n\n"
             .to_owned()
@@ -1700,6 +1704,11 @@ fn anthropic_terminal_rate_limit_replays_same_request_after_heartbeats() {
 }
 
 #[test]
+fn anthropic_terminal_rate_limit_preserves_usage_before_output() {
+    check_terminal_rate_limit(StreamRateLimit::AfterMessageStart, 2, true);
+}
+
+#[test]
 fn anthropic_terminal_rate_limit_honors_retry_after() {
     check_terminal_rate_limit(StreamRateLimit::WithRetryAfter, 2, true);
 }
@@ -1739,15 +1748,16 @@ fn check_terminal_rate_limit(case: StreamRateLimit, attempts: usize, completes: 
     let provider = StreamProvider::new(kind);
     configure_peer(&env, &provider, kind);
     let log_path = env.workspace_root().join("rate-limit-events.jsonl");
-    let mut cli = env.spawn_with_env(
-        &[
-            "--print",
-            "--permission-mode",
-            "read-only",
-            "Finish the original turn",
-        ],
-        &[("SCODE_LOG_PATH", log_path.to_str().unwrap())],
-    );
+    let mut args = vec![
+        "--print",
+        "--permission-mode",
+        "read-only",
+        "Finish the original turn",
+    ];
+    if matches!(case, StreamRateLimit::AfterMessageStart) {
+        args.extend(["--output-format", "json"]);
+    }
+    let mut cli = env.spawn_with_env(&args, &[("SCODE_LOG_PATH", log_path.to_str().unwrap())]);
     let exit = cli.expect_eof().unwrap();
     let continues = matches!(case, StreamRateLimit::AfterOutput);
     let expected = if continues {
@@ -1779,6 +1789,26 @@ fn check_terminal_rate_limit(case: StreamRateLimit, attempts: usize, completes: 
         );
     } else if attempts == 2 {
         assert_eq!(requests[0], requests[1], "replay the same turn and session");
+    }
+    if matches!(case, StreamRateLimit::AfterMessageStart) {
+        common::expect_screen(
+            &cli,
+            |screen| common::screen_contains(screen, "\"input_tokens\":24"),
+            env.timeout(),
+            "the CLI counts both reported input usages",
+        );
+        let store = runtime::SessionStore::from_cwd(env.workspace_root()).unwrap();
+        let info = store
+            .list_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|session| session.message_count > 0)
+            .expect("the CLI saved the turn");
+        let session = runtime::Session::load_from_path(&info.path).unwrap();
+        assert_eq!(session.messages().len(), 2, "one prompt and one real reply");
+        let usage = runtime::UsageTracker::from_session(&session).cumulative_usage();
+        assert_eq!(usage.input_tokens, 24, "reloading preserves both receipts");
+        assert_eq!(usage.output_tokens, 8);
     }
     if matches!(
         case,

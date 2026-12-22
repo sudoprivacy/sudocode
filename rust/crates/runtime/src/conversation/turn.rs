@@ -1,13 +1,14 @@
 //! Turn admission, budget checks, streaming recovery and terminal accounting.
 use super::{
     build_assistant_message, estimate_session_tokens, forced_compaction_config,
-    has_pending_tool_uses, merge_auto_compaction, response, runtime_observer_mut,
-    sum_assistant_message_usage, ApiClient, ApiRequest, AssistantEvent, AssistantEventStream,
-    AutoCompactionEvent, BuiltAssistantMessage, CompactionOutcome, CompactionTrigger, ContentBlock,
-    ConversationMessage, ConversationRuntime, MessageRole, PermissionPrompter, PromptCacheEvent,
-    RuntimeError, RuntimeObserver, ToolExecutor, TurnSummary, EMPTY_POST_TOOL_DELIVERABLE_REMINDER,
-    MAX_STREAM_CONTINUATIONS, MAX_TURN_COMPACTIONS, STREAM_INTERRUPTED_REMINDER,
+    has_pending_tool_uses, merge_auto_compaction, response, runtime_observer_mut, ApiClient,
+    ApiRequest, AssistantEvent, AssistantEventStream, AutoCompactionEvent, BuiltAssistantMessage,
+    CompactionOutcome, CompactionTrigger, ContentBlock, ConversationMessage, ConversationRuntime,
+    MessageRole, PermissionPrompter, PromptCacheEvent, RuntimeError, RuntimeObserver, ToolExecutor,
+    TurnSummary, EMPTY_POST_TOOL_DELIVERABLE_REMINDER, MAX_STREAM_CONTINUATIONS,
+    MAX_TURN_COMPACTIONS, STREAM_INTERRUPTED_REMINDER,
 };
+use crate::session::MaintenanceUsageReceipt;
 
 #[derive(Default)]
 struct StepProgress {
@@ -120,7 +121,17 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                 if let Some(error) = response.error.take() {
                     // An accepted request can report input usage without a reply.
                     if let Some(usage) = usage_on_failure {
-                        self.usage_tracker.record(usage);
+                        let turn_id = self.current_turn_id().expect("active model turn");
+                        let attempt_id = u32::try_from(state.iterations)
+                            .map_err(|_| RuntimeError::new("model attempt index exceeds u32"))?;
+                        let receipt = MaintenanceUsageReceipt {
+                            run_id: format!("turn:{turn_id}"),
+                            attempt_id,
+                            usage: Some(usage),
+                        };
+                        for usage in self.session.merge_maintenance_usage(&[receipt]) {
+                            self.usage_tracker.record(usage);
+                        }
                     }
                     self.recover_turn_stream(error, false, None, &mut state, &mut observer)
                         .await?;
@@ -744,7 +755,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                 })?;
         }
 
-        let turn_usage = sum_assistant_message_usage(&state.assistant_messages);
+        let turn_usage = self.usage_tracker.current_turn_total_usage();
         let session_usage = self.usage_tracker.cumulative_usage();
         let summary = TurnSummary {
             assistant_messages: std::mem::take(&mut state.assistant_messages),

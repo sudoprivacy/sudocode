@@ -675,7 +675,8 @@ response starts remain eligible for the normal transport retry policy.
 If the provider fails before producing assistant content, the prompt remains
 unanswered in session history. The error is reported separately. If the
 provider already produced a partial reply, its content and any finished tool
-results are preserved for resume.
+results are preserved for resume. Usage already reported by the provider stays
+in the session totals even when the failed attempt produced no reply.
 
 Incoming peer messages appear in a separate `Message from <peer>` frame with
 muted framing and a blue peer name. Sender-supplied `Summary:` text appears above

@@ -30,7 +30,7 @@ use runtime::zone_context::{
 };
 use runtime::{
     edit_file, glob_search, grep_search, read_file, write_file, FsBackend, GrepSearchInput,
-    KernelFsBackend, NexusVfsFsBackend, Session, SessionStore, StdFsBackend,
+    KernelFsBackend, NexusVfsFsBackend, Session, SessionStore,
 };
 use sudo_contracts::ResourceRef;
 
@@ -1006,7 +1006,11 @@ fn a_search_under_a_directory_that_cannot_be_listed_fails() {
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o300)).unwrap();
     // A privileged user lists it anyway, and then there is nothing to see.
     let listable = std::fs::read_dir(&locked).is_ok();
-    let result = glob_search(&StdFsBackend, "locked/*.txt", Some(dir.to_str().unwrap()));
+    let result = glob_search(
+        &runtime::StdFsBackend,
+        "locked/*.txt",
+        Some(dir.to_str().unwrap()),
+    );
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     if !listable {

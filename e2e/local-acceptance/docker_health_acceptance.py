@@ -27,7 +27,8 @@ def run(output):
     spec.loader.exec_module(profiles)
     command = profiles.docker_engine_probe_command(timeout=2)
     assert command[-4:] == [docker, "version", "--format", "{{.Server.Version}}"]
-    assert profiles.docker_engine_probe_command(profiles.DOCKER_READINESS_SECONDS)[3] == "30"
+    readiness = profiles.docker_readiness_seconds()
+    assert profiles.docker_engine_probe_command(readiness)[3] == "30"
     config = output / "docker-config"
     config.mkdir()
     env = dict(os.environ)
@@ -37,8 +38,7 @@ def run(output):
     # The nested guard can cold-start the CLI. Account for setup separately
     # from the short, deliberately stalled connection below.
     setup = time.monotonic()
-    client = subprocess.run([docker, "--version"], env=env, capture_output=True,
-                            timeout=profiles.DOCKER_READINESS_SECONDS, check=True)
+    client = subprocess.run([docker, "--version"], env=env, capture_output=True, timeout=readiness, check=True)
     client_seconds = time.monotonic() - setup
     release = threading.Event()
     accepted = threading.Event()

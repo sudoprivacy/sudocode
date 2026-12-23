@@ -3641,6 +3641,69 @@ fn compaction_chrome_keeps_queued_input_and_esc_flush_does_not_cancel() {
     }
 }
 
+/// Input that was flushed waits for the checkpoint. A second Esc cancels the
+/// checkpoint, and the input starts a turn.
+#[test]
+fn compaction_chrome_second_esc_cancels_for_flushed_input() {
+    let provider = Provider::new("chrome-success");
+    let (_env, _path, mut cli) = chrome_compaction_session(&provider, false);
+    chrome_submit(&mut cli, "CHROME_HELD_TASK", "\t");
+    common::expect_screen(
+        &cli,
+        |view| {
+            chrome_is_compacting(view)
+                && view.contains("queued:")
+                && chrome_footer(view).contains("Esc flush")
+        },
+        Duration::from_secs(30),
+        "queued input advertises flush",
+    );
+    cli.send("\x1b").unwrap();
+    common::expect_screen(
+        &cli,
+        |view| {
+            chrome_is_compacting(view)
+                && view.contains("steering:")
+                && chrome_footer(view).contains("Esc interrupt and send")
+                && chrome_footer(view).contains("Ctrl+C cancel")
+        },
+        Duration::from_secs(30),
+        "flushed input advertises interruption",
+    );
+    cli.send("\x1b").unwrap();
+    common::expect_screen(
+        &cli,
+        |view| !chrome_is_compacting(view) && view.contains("history preserved"),
+        Duration::from_secs(30),
+        "the second Esc cancels the checkpoint",
+    );
+    // The provider serves one request at a time and still holds the cancelled
+    // checkpoint.
+    provider.response_released.store(true, Ordering::Relaxed);
+    common::expect_screen(
+        &cli,
+        |view| {
+            provider
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| {
+                    !is_compaction_request(r)
+                        && r["messages"].to_string().contains("CHROME_HELD_TASK")
+                })
+                .count()
+                == 1
+                && view.contains("/help")
+                && !view.contains("steering:")
+                && !view.contains("queued:")
+        },
+        Duration::from_secs(30),
+        "the held input ran as the next turn",
+    );
+    chrome_exit(&mut cli);
+}
+
 #[test]
 fn compaction_chrome_cancel_clears_phase_and_preserves_history_and_queue() {
     for (automatic, queued) in [(false, false), (false, true), (true, true)] {

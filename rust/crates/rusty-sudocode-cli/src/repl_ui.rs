@@ -588,6 +588,8 @@ pub enum UiCommand {
     },
     InputRemove(u64),
     PendingInputsClear,
+    /// Whether Esc now stops the turn for a message that is held behind it.
+    EscInterrupts(bool),
 }
 
 shared_with_loop! {
@@ -736,6 +738,10 @@ impl UiCommandSender {
 
     pub fn pending_inputs_clear(&self) {
         self.send(UiCommand::PendingInputsClear);
+    }
+
+    pub(crate) fn esc_interrupts(&self, interrupts: bool) {
+        self.send(UiCommand::EscInterrupts(interrupts));
     }
 }
 
@@ -1274,7 +1280,8 @@ pub enum InputEvent {
         choice: engine_core::cache_ttl::TtlChoice,
         force_now: bool,
     },
-    /// Esc flushes pending input, or cancels when none is pending.
+    /// Esc: the coordinator flushes pending input, interrupts for a held
+    /// message, or cancels when none is pending.
     Abort,
     /// Ctrl+C always cancels, even with pending input.
     Cancel,
@@ -1291,8 +1298,13 @@ fn review_shortcut(code: KeyCode, modifiers: KeyModifiers, slot: AttentionSlot) 
 /// The footer's keys while a turn runs.
 #[must_use]
 #[inline]
-pub(crate) const fn running_input_controls(has_pending_input: bool) -> &'static str {
-    if has_pending_input {
+pub(crate) const fn running_input_controls(
+    has_pending_input: bool,
+    esc_interrupts: bool,
+) -> &'static str {
+    if esc_interrupts {
+        "Esc interrupt and send · Ctrl+C cancel · Enter steer · Tab queue"
+    } else if has_pending_input {
         "Esc flush · Ctrl+C cancel · Enter steer · Tab queue"
     } else {
         "Esc/Ctrl+C cancel · Enter steer · Tab queue"
@@ -1637,6 +1649,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let mut tab_index = hooks.use_state(|| 0usize);
     let mut footer_hint = hooks.use_state(|| None::<(String, Instant)>);
     let mut footer_tips = hooks.use_state(FooterTips::default);
+    let mut esc_interrupts = hooks.use_state(|| false);
     let mut dialpad_cursor = hooks.use_state(|| 0usize);
     // Free-text buffer for a DialPad's built-in custom-input row. Every DialPad
     // has this row (empty until the question opts in via `allow_custom_input`);
@@ -2517,6 +2530,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             }
                             frame.set(frame.get().wrapping_add(1));
                         }
+                        Ok(UiCommand::EscInterrupts(interrupts)) => esc_interrupts.set(interrupts),
                         Ok(UiCommand::PendingInputsClear) => {
                             if let Ok(mut pending) = pending_for_future.lock() { pending.retain(|item| matches!(item, PendingItem::Tool(_))); }
                             frame.set(frame.get().wrapping_add(1));
@@ -2725,9 +2739,10 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         .any(|item| matches!(item, PendingItem::Input { .. }));
     // Only turn and queue state choose the keys — never typing — so the footer changes when
     // a turn starts or ends, as the rest of the screen does, and keystrokes
-    // never redraw it. While queued input exists, Esc flushes it.
+    // never redraw it. While queued input exists, Esc flushes it; once only a
+    // sent message is held behind the turn, Esc interrupts for it.
     let keys = if turn_active {
-        running_input_controls(pending_input)
+        running_input_controls(pending_input, esc_interrupts.get())
     } else if pending_input {
         "Esc flush · Enter send · ↑ edit queued"
     } else if submitted {

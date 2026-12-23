@@ -3202,13 +3202,24 @@ fn run_repl_iocraft_dispatch(
     let coord = Arc::new(Mutex::new(input_queue::TurnInputCoordinator::<
         mpsc::Sender<()>,
     >::new()));
+    // UI input, peer messages, sub-agent results and turn completion converge
+    // on this channel so idle delivery needs no polling.
+    let (coord_tx, coord_rx) = mpsc::channel::<CoordinatorEvent>();
     let dequeue_hook: repl_ui::UpArrowDequeueHook = {
         let coord = Arc::clone(&coord);
+        let coord_tx = coord_tx.clone();
         Arc::new(move || {
-            coord
+            let mut queue = coord
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .dequeue_all_human()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let recalled = queue.dequeue_all_human();
+            // Recall can leave only a held message behind, which changes what
+            // Esc does. The loop publishes that; during a turn a pump does
+            // nothing else.
+            if recalled.is_some() && queue.is_running() {
+                let _ = coord_tx.send(CoordinatorEvent::PumpQueue);
+            }
+            recalled
         })
     };
     let completions = Arc::new(Mutex::new(commands::CompletionContext::default()));
@@ -3260,9 +3271,6 @@ fn run_repl_iocraft_dispatch(
     // through split_for_iocraft and renders correctly in raw mode.
     cli.iocraft_output = Some(repl_output.clone());
     spawn_a2a_health_tip(session_agent_name.clone(), repl_ui_cmd.clone());
-    // UI input, peer messages, sub-agent results and turn completion converge
-    // on this channel so idle delivery needs no polling.
-    let (coord_tx, coord_rx) = mpsc::channel::<CoordinatorEvent>();
     // Consume the engine's one event stream even while the parent is idle.
     // Completion notifications re-enter through the ordinary input queue;
     // turn events still go to the existing renderer in their original order.
@@ -3484,9 +3492,18 @@ fn run_repl_iocraft_dispatch(
     let mut replay = std::collections::VecDeque::new();
     // Typed lines that exit leaves unstarted, reported once the terminal is back.
     let mut unstarted_inputs = 0_usize;
+    // Whether the footer was last told that Esc stops the turn.
+    let mut esc_interrupts = false;
     let _ = coord_tx.send(CoordinatorEvent::PumpQueue);
 
     loop {
+        // Only the coordinator knows when Esc stops the turn for a held
+        // message. The footer announces it.
+        let interrupts = coord.lock().unwrap().escape_interrupts();
+        if interrupts != esc_interrupts {
+            esc_interrupts = interrupts;
+            repl_ui_cmd.esc_interrupts(interrupts);
+        }
         // A closed channel ends the session as an exit request does.
         // An Enter command received after cancellation waits for the runner
         // to release the session. Keep draining control events in the meantime.
@@ -3811,27 +3828,39 @@ fn run_repl_iocraft_dispatch(
                         }
                     }
                 }
-                repl_ui::InputEvent::Abort if coord.lock().unwrap().has_pending_input() => {
-                    coord.lock().unwrap().resume();
-                    if coord.lock().unwrap().is_running() {
-                        let inputs = coord.lock().unwrap().flush();
-                        deliver_steering_inputs(&coord, inputs, &commands, &repl_ui_cmd);
+                // Ctrl+C always cancels. What Esc does is the coordinator's
+                // decision: flush, interrupt for a held message, or cancel.
+                event @ (repl_ui::InputEvent::Abort | repl_ui::InputEvent::Cancel) => {
+                    let escape = if matches!(event, repl_ui::InputEvent::Abort) {
+                        coord.lock().unwrap().escape()
                     } else {
-                        let _ = coord_tx.send(CoordinatorEvent::PumpQueue);
-                    }
-                }
-                repl_ui::InputEvent::Abort | repl_ui::InputEvent::Cancel => {
-                    questions.dismiss(&repl_ui_cmd);
-                    let closed_picker = pending_slash_selection.take().is_some()
-                        | mid_turn_selection.take().is_some();
-                    cancel_pending_question_answer(&pending_question_answer);
-                    repl_ui_cmd.clear_question();
-                    if runner_handle.is_some() {
-                        coord.lock().unwrap().cancel_turn();
-                        let _ = commands.send(EngineCommand::Cancel);
-                    } else if closed_picker {
-                        // A queue held for the picker goes on.
-                        let _ = coord_tx.send(CoordinatorEvent::PumpQueue);
+                        input_queue::Escape::Cancel
+                    };
+                    match escape {
+                        input_queue::Escape::Flush(inputs) => {
+                            deliver_steering_inputs(&coord, inputs, &commands, &repl_ui_cmd);
+                        }
+                        input_queue::Escape::Resume => {
+                            let _ = coord_tx.send(CoordinatorEvent::PumpQueue);
+                        }
+                        stop @ (input_queue::Escape::Interrupt | input_queue::Escape::Cancel) => {
+                            questions.dismiss(&repl_ui_cmd);
+                            let closed_picker = pending_slash_selection.take().is_some()
+                                | mid_turn_selection.take().is_some();
+                            cancel_pending_question_answer(&pending_question_answer);
+                            repl_ui_cmd.clear_question();
+                            if runner_handle.is_some() {
+                                // An interrupted turn is already cancelling,
+                                // with its queue set to go on when it ends.
+                                if matches!(stop, input_queue::Escape::Cancel) {
+                                    coord.lock().unwrap().cancel_turn();
+                                }
+                                let _ = commands.send(EngineCommand::Cancel);
+                            } else if closed_picker {
+                                // A queue held for the picker goes on.
+                                let _ = coord_tx.send(CoordinatorEvent::PumpQueue);
+                            }
+                        }
                     }
                 }
                 repl_ui::InputEvent::RefreshAgents => {

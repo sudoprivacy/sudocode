@@ -697,7 +697,7 @@ impl AnthropicClient {
         let mut body = self.request_profile.render_json_body(request)?;
         strip_unsupported_beta_body_fields(&mut body, request);
         apply_cache_hints(&mut body, request, self.cache_ttl.one_hour());
-        let uses_session_metadata = apply_request_metadata(&mut body, request);
+        let metadata_scope = self.apply_request_metadata(&mut body, request);
         self.prepend_oauth_system_prefix(&mut body);
         let diagnose_cache = cache_diagnostics_enabled();
         if diagnose_cache {
@@ -721,7 +721,7 @@ impl AnthropicClient {
             headers.push(("authorization".to_string(), format!("Bearer {token}")));
         }
         headers.extend(self.request_profile.header_pairs());
-        add_sudorouter_headers(&mut headers, &url, request, uses_session_metadata);
+        add_sudorouter_headers(&mut headers, &url, request, metadata_scope);
         self.http.add_session_header(&mut headers, request);
         if diagnose_cache {
             // Merge into the existing opt-in list rather than adding a second
@@ -874,7 +874,7 @@ impl AnthropicClient {
         let mut request_body = self.request_profile.render_json_body(request)?;
         strip_unsupported_beta_body_fields(&mut request_body, request);
         apply_cache_hints(&mut request_body, request, self.cache_ttl.one_hour());
-        apply_request_metadata(&mut request_body, request);
+        let _ = self.apply_request_metadata(&mut request_body, request);
         self.prepend_oauth_system_prefix(&mut request_body);
         dump_request_body("count_tokens", &request_body);
         let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
@@ -1904,7 +1904,7 @@ fn add_sudorouter_headers(
     headers: &mut Vec<(String, String)>,
     url: &str,
     request: &MessageRequest,
-    uses_session_metadata: bool,
+    metadata_scope: Option<MetadataScope>,
 ) {
     let Ok(url) = reqwest::Url::parse(url) else {
         return;
@@ -1915,13 +1915,18 @@ fn add_sudorouter_headers(
     if request.stream && request.messages.len() > 1 {
         headers.push(("x-sudoapi-history-progress".into(), "stream".into()));
     }
-    if let Some(affinity) = request
-        .metadata
-        .as_ref()
-        .filter(|_| uses_session_metadata && url.scheme() == "https")
-        .and_then(RequestMetadata::affinity_user_id)
+    let (Some(scope), Some(metadata)) = (metadata_scope, &request.metadata) else {
+        return;
+    };
+    if let Some(parent) = metadata
+        .affinity_session_id
+        .as_deref()
+        .filter(|_| url.scheme() == "https")
     {
-        headers.push(("x-sudorouter-session-affinity".into(), affinity));
+        headers.push((
+            "x-sudorouter-session-affinity".into(),
+            scope.key(metadata, parent),
+        ));
     }
 }
 
@@ -1930,27 +1935,51 @@ fn is_sudorouter(url: &reqwest::Url) -> bool {
         .is_some_and(|host| host == "sudorouter.ai" || host.ends_with(".sudorouter.ai"))
 }
 
-/// Attach the model conversation ID if the caller did not provide metadata.
-fn apply_request_metadata(body: &mut Value, request: &MessageRequest) -> bool {
-    let Some(metadata) = &request.metadata else {
-        return false;
-    };
-    if metadata.session_id.is_empty() {
-        return false;
+/// Encode both the current conversation and its optional parent in the same
+/// format. Only the first-party router can route on the explicit session
+/// header without the compatibility device envelope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MetadataScope {
+    Provider,
+    RouterSession,
+}
+
+impl MetadataScope {
+    fn key(self, metadata: &RequestMetadata, session: &str) -> String {
+        match self {
+            Self::Provider => metadata.user_id_for_session(session),
+            Self::RouterSession => serde_json::json!({ "session_id": session }).to_string(),
+        }
     }
-    let Some(object) = body.as_object_mut() else {
-        return false;
-    };
-    // Never clobber a metadata object the caller built deliberately — a
-    // per-model `extraBody.metadata` in sudocode.json lands here first.
-    if object.contains_key("metadata") {
-        return false;
+}
+
+impl AnthropicClient {
+    /// Preserve caller-provided metadata and its ownership of affinity. The
+    /// router uses `X-Session-Id` for checkpoint identity and the serialized
+    /// session key for routing. Neither requires a hash of the local OS user.
+    fn apply_request_metadata(
+        &self,
+        body: &mut Value,
+        request: &MessageRequest,
+    ) -> Option<MetadataScope> {
+        let metadata = request.metadata.as_ref()?;
+        let object = body.as_object_mut()?;
+        if metadata.session_id.is_empty() || object.contains_key("metadata") {
+            return None;
+        }
+        let scope = if matches!(self.auth, AuthSource::ApiKey(_))
+            && metadata.account_uuid.as_deref().is_none_or(str::is_empty)
+            && self.http.session_header_value(request).is_some()
+            && self.supports_sudorouter_affinity()
+        {
+            MetadataScope::RouterSession
+        } else {
+            MetadataScope::Provider
+        };
+        let key = scope.key(metadata, &metadata.session_id);
+        object.insert("metadata".into(), serde_json::json!({ "user_id": key }));
+        Some(scope)
     }
-    object.insert(
-        "metadata".to_string(),
-        serde_json::json!({ "user_id": metadata.user_id() }),
-    );
-    true
 }
 
 /// Translate provider-agnostic [`CacheHints`] into Anthropic-specific
@@ -3150,8 +3179,11 @@ mod tests {
             .expect("render body");
         assert!(body.get("metadata").is_none(), "serde must skip the field");
 
-        let injected = super::apply_request_metadata(&mut body, &request);
-        assert!(injected);
+        let client = AnthropicClient::new("fixture")
+            .with_auth_source(AuthSource::BearerToken("fixture".into()))
+            .with_base_url("https://api.sudorouter.ai");
+        let injected = client.apply_request_metadata(&mut body, &request);
+        assert_eq!(injected, Some(super::MetadataScope::Provider));
 
         let user_id = body["metadata"]["user_id"]
             .as_str()
@@ -3186,6 +3218,92 @@ mod tests {
         }
     }
 
+    #[test]
+    fn router_session_metadata_has_no_device_or_account_and_preserves_parent_affinity() {
+        use crate::types::RequestMetadata;
+        let url = "https://api.sudorouter.ai/v1/messages";
+        let client = AnthropicClient::new("fixture").with_base_url("https://api.sudorouter.ai");
+        let request = MessageRequest {
+            metadata: Some(
+                RequestMetadata::for_session("session-child")
+                    .with_affinity_session(Some("session-parent")),
+            ),
+            ..Default::default()
+        };
+        let mut body = serde_json::json!({});
+        let scope = client.apply_request_metadata(&mut body, &request);
+        assert_eq!(scope, Some(super::MetadataScope::RouterSession));
+        assert_eq!(
+            body["metadata"],
+            serde_json::json!({"user_id":r#"{"session_id":"session-child"}"#})
+        );
+        let mut headers = Vec::new();
+        super::add_sudorouter_headers(&mut headers, url, &request, scope);
+        client.http.add_session_header(&mut headers, &request);
+        let mut parent_body = serde_json::json!({});
+        let parent = MessageRequest {
+            metadata: Some(RequestMetadata::for_session("session-parent")),
+            ..Default::default()
+        };
+        assert_eq!(
+            client.apply_request_metadata(&mut parent_body, &parent),
+            scope
+        );
+        assert_eq!(
+            parent_body["metadata"]["user_id"],
+            r#"{"session_id":"session-parent"}"#
+        );
+        assert_eq!(
+            headers,
+            vec![
+                (
+                    "x-sudorouter-session-affinity".to_owned(),
+                    parent_body["metadata"]["user_id"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                ),
+                ("X-Session-Id".to_owned(), "session-child".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn router_minimization_is_specific_to_direct_https_key_requests_with_a_valid_session() {
+        use crate::types::RequestMetadata;
+        let router = "https://api.sudorouter.ai";
+        for (url, id, account, bearer) in [
+            ("https://api.anthropic.com", "session-fixture", None, false),
+            (
+                "https://sudorouter.ai.example.org",
+                "session-fixture",
+                None,
+                false,
+            ),
+            ("http://api.sudorouter.ai", "session-fixture", None, false),
+            (router, "short", None, false),
+            (router, "session-fixture", Some("explicit-account"), false),
+            (router, "session-fixture", None, true),
+        ] {
+            let client = AnthropicClient::new("fixture")
+                .with_base_url(url)
+                .with_auth_token(bearer.then(|| "fixture".into()));
+            let mut metadata = RequestMetadata::for_session(id);
+            metadata.account_uuid = account.map(str::to_owned);
+            let expected = metadata.user_id();
+            let request = MessageRequest {
+                metadata: Some(metadata),
+                ..Default::default()
+            };
+            let mut body = serde_json::json!({});
+            assert_eq!(
+                client.apply_request_metadata(&mut body, &request),
+                Some(super::MetadataScope::Provider)
+            );
+            assert_eq!(body["metadata"]["user_id"], expected);
+        }
+    }
+
     /// Three ways this must stay quiet. An empty or absent session id would
     /// route on a constant key — worse than none, since every conversation
     /// would pile onto one upstream account.
@@ -3207,9 +3325,10 @@ mod tests {
                 .expect("render body")
         };
 
+        let client = AnthropicClient::new("fixture").with_base_url("https://api.sudorouter.ai");
         // No identity at all.
         let mut body = render(&base);
-        super::apply_request_metadata(&mut body, &base);
+        assert_eq!(client.apply_request_metadata(&mut body, &base), None);
         assert!(body.get("metadata").is_none());
 
         // Identity present but empty — not a usable routing key.
@@ -3218,7 +3337,7 @@ mod tests {
             ..base.clone()
         };
         let mut body = render(&blank);
-        super::apply_request_metadata(&mut body, &blank);
+        assert_eq!(client.apply_request_metadata(&mut body, &blank), None);
         assert!(body.get("metadata").is_none());
 
         // A metadata object the caller built deliberately is never clobbered.
@@ -3230,8 +3349,8 @@ mod tests {
         };
         let mut body = render(&explicit);
         body["metadata"] = serde_json::json!({ "user_id": "caller-supplied" });
-        let injected = super::apply_request_metadata(&mut body, &explicit);
-        assert!(!injected);
+        let injected = client.apply_request_metadata(&mut body, &explicit);
+        assert!(injected.is_none());
         assert_eq!(body["metadata"]["user_id"], "caller-supplied");
         let mut headers = Vec::new();
         super::add_sudorouter_headers(

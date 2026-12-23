@@ -3,6 +3,7 @@
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::{routing::get, Json, Router};
+use runtime::model_capabilities::AnthropicThinkingMode;
 use runtime::model_discovery::{DiscoverySource, ModelCatalog};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -46,6 +47,7 @@ async fn discovery_refreshes_live_limits_and_isolates_endpoint_and_key() {
     let state = Fixture {
         body: Arc::new(Mutex::new(json!({"data":[{
             "id":"claude-unseen-2040","max_input_tokens":1_234_567,"max_tokens":98765,
+            "anthropic_thinking_mode":"adaptive_always",
             "capabilities":{"image_input":{"supported":false}}
         }],"has_more":true,"last_id":"claude-unseen-2040"}))),
         calls: Arc::new(Mutex::new(Vec::new())),
@@ -110,7 +112,8 @@ async fn discovery_refreshes_live_limits_and_isolates_endpoint_and_key() {
     // `supported_endpoint_types`.
     *state.body.lock().unwrap() = json!({"data":[
         {"id":"claude-opus-5-5","supported_endpoint_types":["anthropic"]},
-        {"id":"gateway-only-model","supported_endpoint_types":["openai"]}
+        {"id":"gateway-only-model","supported_endpoint_types":["openai"],
+         "anthropic_thinking_mode":"unknown"}
     ]});
     first.refresh(true).await.unwrap();
     assert_gateway_fallback_limits(&same).await;
@@ -146,6 +149,14 @@ async fn assert_catalog_scopes(first: &ModelCatalog, second: &ModelCatalog) {
             assert_eq!(cap.context_window, Some(1_234_567));
             assert_eq!(cap.max_output_tokens, Some(98765));
             assert_eq!(cap.vision_supported, Some(false));
+            assert_eq!(
+                cap.anthropic_thinking_mode,
+                Some(AnthropicThinkingMode::AdaptiveAlways)
+            );
+            assert_eq!(
+                runtime::model_capabilities::anthropic_thinking_mode("claude-unseen-2040"),
+                AnthropicThinkingMode::AdaptiveAlways
+            );
         })
         .await;
     // Yield two different routes on the same worker. Neither may leave its
@@ -180,6 +191,10 @@ async fn assert_gateway_fallback_limits(catalog: &ModelCatalog) {
                 "an undocumented but curated model takes the binary's number"
             );
             assert_eq!(curated.max_output_tokens, Some(128_000));
+            assert_eq!(
+                curated.anthropic_thinking_mode,
+                Some(AnthropicThinkingMode::AdaptiveAlways)
+            );
             let unknown = runtime::model_capabilities::lookup("gateway-only-model")
                 .expect("a listed model must resolve");
             assert!(
@@ -191,6 +206,7 @@ async fn assert_gateway_fallback_limits(catalog: &ModelCatalog) {
                 Some(vec!["openai".to_string()]),
                 "what the gateway did say must survive -- it picks the wire format"
             );
+            assert_eq!(unknown.anthropic_thinking_mode, None);
         })
         .await;
 }

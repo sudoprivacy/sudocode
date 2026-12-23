@@ -611,6 +611,8 @@ pub struct ApiModelEntry {
     pub supported_endpoint_types: Option<Vec<String>>,
     #[serde(default)]
     pub tool_calling_supported: Option<bool>,
+    #[serde(default)]
+    pub anthropic_thinking_mode: Option<AnthropicThinkingMode>,
 }
 
 /// Parse the `/v1/models` API response JSON into a vec of model entries.
@@ -672,6 +674,9 @@ pub fn parse_api_response(json: &serde_json::Value) -> Vec<ApiModelEntry> {
                 tool_calling_supported: entry
                     .get("tool_calling_supported")
                     .and_then(serde_json::Value::as_bool),
+                anthropic_thinking_mode: entry
+                    .get("anthropic_thinking_mode")
+                    .and_then(|mode| serde_json::from_value(mode.clone()).ok()),
             })
         })
         .collect()

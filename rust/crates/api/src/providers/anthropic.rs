@@ -1690,8 +1690,7 @@ fn strip_unsupported_beta_body_fields(body: &mut Value, request: &MessageRequest
         // models retain their validated route behavior: do not switch those
         // without live acceptance of readable output and tool continuations.
         let thinking_mode = runtime::model_capabilities::anthropic_thinking_mode(&request.model);
-        let base_model = request.model.rsplit('/').next().unwrap_or(&request.model);
-        if matches!(base_model, "claude-opus-5-6" | "claude-sonnet-5-6") {
+        if runtime::claude_defaults(&request.model).is_some_and(|spec| !spec.sampling_supported) {
             // These models reject even default sampling values.
             object.remove("temperature");
             object.remove("top_p");
@@ -2552,7 +2551,12 @@ mod tests {
 
     #[test]
     fn claude_56_uses_adaptive_thinking_without_sampling_parameters() {
-        for model in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+        for model in [
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
+            "vendor/CLAUDE-OPUS-5-6",
+            "vendor/claude-sonnet-5-6",
+        ] {
             assert_eq!(
                 runtime::model_capabilities::request_max_output_tokens(model),
                 128_000

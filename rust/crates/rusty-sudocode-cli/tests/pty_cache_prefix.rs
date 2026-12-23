@@ -895,6 +895,8 @@ fn adaptive_thinking_and_effort_stay_fixed_across_compaction_and_resume() {
         "vendor/claude-opus-4-8",
         "claude-opus-5-5",
         "vendor/claude-opus-5-5",
+        "claude-opus-5-6",
+        "vendor/claude-sonnet-5-6",
     ] {
         let env = TestEnv::new_mock("adaptive-cache-prefix");
         let capture = Capture::new();

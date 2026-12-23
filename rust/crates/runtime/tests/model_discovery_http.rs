@@ -112,11 +112,15 @@ async fn discovery_refreshes_live_limits_and_isolates_endpoint_and_key() {
     // `supported_endpoint_types`.
     *state.body.lock().unwrap() = json!({"data":[
         {"id":"claude-opus-5-5","supported_endpoint_types":["anthropic"]},
+        {"id":"claude-opus-5-6","max_output_tokens":100000},
+        {"id":"vendor/claude-opus-5-6","max_output_tokens":8192},
+        {"id":"vendor/claude-sonnet-5-6","anthropic_thinking_mode":"future_mode"},
         {"id":"gateway-only-model","supported_endpoint_types":["openai"],
          "anthropic_thinking_mode":"unknown"}
     ]});
     first.refresh(true).await.unwrap();
     assert_gateway_fallback_limits(&same).await;
+    assert_prefixed_route_limits(&same).await;
 
     *state.body.lock().unwrap() = json!({"data":[{"id":"claude-unseen-2040","context_window":2_000_000,"max_output_tokens":100_000}]});
     first.refresh(true).await.unwrap();
@@ -178,6 +182,26 @@ async fn assert_catalog_scopes(first: &ModelCatalog, second: &ModelCatalog) {
             );
         })
     );
+}
+
+async fn assert_prefixed_route_limits(catalog: &ModelCatalog) {
+    use runtime::model_capabilities::{context_window_or_default, request_max_output_tokens};
+    catalog
+        .scope(async {
+            assert_eq!(request_max_output_tokens("claude-opus-5-6"), 100_000);
+            assert_eq!(request_max_output_tokens("vendor/CLAUDE-OPUS-5-6"), 8192);
+            assert_eq!(
+                context_window_or_default("vendor/claude-opus-5-6"),
+                1_000_000
+            );
+            let sonnet = runtime::model_capabilities::lookup("vendor/claude-sonnet-5-6").unwrap();
+            assert_eq!(
+                sonnet.anthropic_thinking_mode,
+                Some(AnthropicThinkingMode::AdaptiveAlways)
+            );
+            assert_eq!(sonnet.max_output_tokens, Some(128_000));
+        })
+        .await;
 }
 
 async fn assert_gateway_fallback_limits(catalog: &ModelCatalog) {

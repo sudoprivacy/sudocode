@@ -162,6 +162,22 @@ pub struct ModelCapabilitiesFile {
     pub models: BTreeMap<String, ModelCapability>,
 }
 
+impl ModelCapabilitiesFile {
+    /// A route may publish multiple provider paths for the same basename.
+    /// Prefer its exact wire ID before consulting an unprefixed fallback.
+    pub(crate) fn for_wire_id(&self, wire_id: &str) -> Option<&ModelCapability> {
+        let find = |name: &str| {
+            self.models.get(name).or_else(|| {
+                self.models
+                    .iter()
+                    .find(|(id, _)| id.eq_ignore_ascii_case(name))
+                    .map(|(_, capability)| capability)
+            })
+        };
+        find(wire_id).or_else(|| wire_id.rsplit_once('/').and_then(|(_, base)| find(base)))
+    }
+}
+
 impl Default for ModelCapabilitiesFile {
     fn default() -> Self {
         // The bundled JSON is compiled into the binary, so a parse failure is a
@@ -248,8 +264,8 @@ pub fn config_max_output_tokens(model_id: &str) -> Option<u32> {
 ///
 /// An explicit `models.<alias>.maxOutputTokens` is the user's own number and
 /// is taken as written. Opus 4.8 and 5.5 follow the measured CC request caps
-/// (64K and 128K), and the 5.6 models support 128K. Older models retain the existing heuristic. Every default
-/// is capped by the routed model's registered output limit.
+/// (64K and 128K). Models with explicit request defaults use their own cap.
+/// Every default is capped by the routed model's registered output limit.
 ///
 /// This is the number the provider — and the API client's local preflight —
 /// adds to the input when deciding whether a request fits the context
@@ -263,10 +279,9 @@ pub fn request_max_output_tokens(model_id: &str) -> u32 {
     if let Some(configured) = config_max_output_tokens(model_id) {
         return configured;
     }
-    let heuristic = if model_id.contains("opus-5-5")
-        || model_id.contains("opus-5-6")
-        || model_id.contains("sonnet-5-6")
-    {
+    let heuristic = if let Some(defaults) = crate::claude_defaults(model_id) {
+        defaults.max_request_tokens
+    } else if model_id.contains("opus-5-5") {
         128_000
     } else if model_id.contains("opus-4-8") {
         64_000
@@ -317,12 +332,9 @@ pub fn anthropic_thinking_mode(model_id: &str) -> AnthropicThinkingMode {
     lookup(model_id)
         .and_then(|cap| cap.anthropic_thinking_mode)
         .or_else(|| {
-            let base = model_id.rsplit('/').next().unwrap_or(model_id);
             ModelCapabilitiesFile::default()
-                .models
-                .into_iter()
-                .find(|(id, _)| id.eq_ignore_ascii_case(base))
-                .and_then(|(_, cap)| cap.anthropic_thinking_mode)
+                .for_wire_id(model_id)
+                .and_then(|cap| cap.anthropic_thinking_mode)
         })
         .unwrap_or_default()
 }
@@ -350,7 +362,6 @@ fn config_limit_for(model_id: &str) -> Option<ModelLimitOverride> {
 /// defaults.
 #[must_use]
 pub fn lookup(model_id: &str) -> Option<ModelCapability> {
-    let base = model_id.rsplit('/').next().unwrap_or(model_id);
     let active = crate::model_discovery::active_snapshot();
     let scoped = active.is_some();
     let caps = active.unwrap_or_else(|| {
@@ -358,24 +369,12 @@ pub fn lookup(model_id: &str) -> Option<ModelCapability> {
             .get_or_init(ModelCapabilitiesFile::default)
             .clone()
     });
-    let table_entry = caps
-        .models
-        .iter()
-        .find(|(id, _)| id.eq_ignore_ascii_case(base))
-        .map(|(_, cap)| cap.clone())
-        .or_else(|| {
-            // Published limits remain useful before the first response. This
-            // fallback does not add IDs to the account's available-model list.
-            scoped
-                .then(ModelCapabilitiesFile::default)
-                .and_then(|bundle| {
-                    bundle
-                        .models
-                        .into_iter()
-                        .find(|(id, _)| id.eq_ignore_ascii_case(base))
-                        .map(|(_, cap)| cap)
-                })
-        });
+    // A bundled fallback must not add IDs to the account's available-model list.
+    let table_entry = caps.for_wire_id(model_id).cloned().or_else(|| {
+        scoped
+            .then(ModelCapabilitiesFile::default)
+            .and_then(|bundle| bundle.for_wire_id(model_id).cloned())
+    });
     let Some(over) = config_limit_for(model_id) else {
         return table_entry;
     };
@@ -676,7 +675,7 @@ pub fn parse_api_response(json: &serde_json::Value) -> Vec<ApiModelEntry> {
                     .and_then(serde_json::Value::as_bool),
                 anthropic_thinking_mode: entry
                     .get("anthropic_thinking_mode")
-                    .and_then(|mode| serde_json::from_value(mode.clone()).ok()),
+                    .and_then(|mode| AnthropicThinkingMode::deserialize(mode).ok()),
             })
         })
         .collect()

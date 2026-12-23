@@ -6,7 +6,11 @@ pub const CLAUDE_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 /// effort vocabulary; these rules apply only to the Anthropic wire contract.
 #[must_use]
 pub fn claude_levels(model: &str) -> &'static [&'static str] {
-    let model = model.to_ascii_lowercase();
+    let model = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
     if model.contains("opus-4-5") {
         &["low", "medium", "high"]
     } else if model.contains("opus-4-6") || model.contains("sonnet-4-6") {
@@ -42,13 +46,46 @@ pub fn claude_effort<'a>(model: &str, preference: Option<&'a str>) -> Option<&'a
     match preference {
         Some("xhigh") if !levels.contains(&"xhigh") => Some("high"),
         Some(level) if levels.contains(&level) => Some(level),
-        _ if model.to_ascii_lowercase().contains("opus-5-5")
-            || model.to_ascii_lowercase().contains("opus-5-6")
-            || model.to_ascii_lowercase().contains("sonnet-5-6")
-            || model.to_ascii_lowercase().contains("haiku-5-5") =>
-        {
-            Some("medium")
+        _ => {
+            if let Some(defaults) = crate::claude_defaults(model) {
+                return Some(defaults.effort);
+            }
+            let model = model.to_ascii_lowercase();
+            Some(
+                if model.contains("opus-5-5") || model.contains("haiku-5-5") {
+                    "medium"
+                } else {
+                    "high"
+                },
+            )
         }
-        _ => Some("high"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{claude_effort, claude_levels, CLAUDE_LEVELS};
+
+    #[test]
+    fn defaults_do_not_override_an_explicit_choice_or_match_provider_names() {
+        for id in [
+            "claude-opus-5-6",
+            "vendor/CLAUDE-SONNET-5-6",
+            "opus-4-5/claude-opus-5-6",
+        ] {
+            assert_eq!(claude_effort(id, None), Some("medium"));
+            assert_eq!(claude_effort(id, Some("auto")), Some("medium"));
+            assert_eq!(claude_levels(id), CLAUDE_LEVELS);
+            for level in CLAUDE_LEVELS {
+                assert_eq!(claude_effort(id, Some(*level)), Some(*level));
+            }
+        }
+        assert_eq!(claude_effort("claude-opus-5-6/other", None), None);
+        assert_eq!(
+            claude_effort("claude-opus-4-6", Some("xhigh")),
+            Some("high")
+        );
+        assert_eq!(claude_effort("claude-opus-5-5", None), Some("medium"));
+        assert_eq!(claude_effort("claude-sonnet-5-5", None), Some("high"));
     }
 }

@@ -412,8 +412,8 @@ impl SessionInputs {
         self.lock().enabled
     }
 
-    /// Called only outside an engine worker. An external lifecycle holder may
-    /// still own execution, so defer storage until that holder releases it.
+    /// Finalization may overlap an external lifecycle lease. Leave that
+    /// history for the next finalizer or shutdown while the host owns it.
     pub(crate) fn take_prompt_history(&self) -> Vec<String> {
         let mut state = self.lock();
         if state.lifecycle_held.is_some() {

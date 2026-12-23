@@ -133,7 +133,7 @@ pub trait EngineDelegate: Send + Sync + 'static {
     ) -> Result<TurnComplete, RuntimeError>;
 
     /// Persist accepted human input for editor recall, without starting a turn.
-    /// The pump calls this only outside execution and external lifecycle leases.
+    /// Only a blocking finalizer or shutdown may wait for the session writer.
     fn record_prompt_history(&self, _prompts: Vec<String>) -> Result<(), String> {
         Ok(())
     }
@@ -630,7 +630,6 @@ async fn drive(
 
     let mut shutdown = ShutdownReason::Disconnected;
     while let Some(cmd) = tcmd_rx.next_idle(&delegate, &evt_tx, &mut controls).await {
-        flush_prompt_history(delegate.as_ref(), &evt_tx);
         let tasks = delegate.background_tasks().unwrap_or_default();
         match cmd {
             EngineCommand::Interactions { id, action } => {
@@ -765,6 +764,8 @@ fn cancel_input_queue(sink: &EventSink) {
     }
 }
 
+// Never take the session writer from the command pump. Even while durable
+// admission is blocked, the host must be able to check status and cancel.
 fn flush_prompt_history(delegate: &dyn EngineDelegate, sink: &EventSink) {
     let prompts = sink.inputs.take_prompt_history();
     if !prompts.is_empty() {
@@ -1568,7 +1569,6 @@ async fn run_direct_tool(
             () = tasks.control_changed(), if shutdown.is_none() => controls.retry(),
             () = controls.finished(evt_tx), if controls.is_active() => {}
             result = &mut handle => {
-                flush_prompt_history(delegate.as_ref(), evt_tx);
                 table.close_turn(evt_tx);
                 let result = direct_result(result, request_id.is_some());
                 // A permission prompt moves the reported state; the session is

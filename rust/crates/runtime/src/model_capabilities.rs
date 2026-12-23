@@ -248,7 +248,7 @@ pub fn config_max_output_tokens(model_id: &str) -> Option<u32> {
 ///
 /// An explicit `models.<alias>.maxOutputTokens` is the user's own number and
 /// is taken as written. Opus 4.8 and 5.5 follow the measured CC request caps
-/// (64K and 128K); older models retain the existing heuristic. Every default
+/// (64K and 128K), and the 5.6 models support 128K. Older models retain the existing heuristic. Every default
 /// is capped by the routed model's registered output limit.
 ///
 /// This is the number the provider — and the API client's local preflight —
@@ -263,7 +263,10 @@ pub fn request_max_output_tokens(model_id: &str) -> u32 {
     if let Some(configured) = config_max_output_tokens(model_id) {
         return configured;
     }
-    let heuristic = if model_id.contains("opus-5-5") {
+    let heuristic = if model_id.contains("opus-5-5")
+        || model_id.contains("opus-5-6")
+        || model_id.contains("sonnet-5-6")
+    {
         128_000
     } else if model_id.contains("opus-4-8") {
         64_000

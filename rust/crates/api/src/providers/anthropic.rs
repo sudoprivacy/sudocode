@@ -1686,10 +1686,17 @@ fn strip_unsupported_beta_body_fields(body: &mut Value, request: &MessageRequest
         // to no thinking (a model whose max output is <= 1024 cannot think).
         //
         // Select the wire contract per model. Opus 4.8 rejects manual budgets;
-        // Opus 5.5 additionally rejects disabled thinking. Legacy budgeted
+        // Opus 5.5 and the 5.6 models additionally reject disabled thinking. Legacy budgeted
         // models retain their validated route behavior: do not switch those
         // without live acceptance of readable output and tool continuations.
         let thinking_mode = runtime::model_capabilities::anthropic_thinking_mode(&request.model);
+        let base_model = request.model.rsplit('/').next().unwrap_or(&request.model);
+        if matches!(base_model, "claude-opus-5-6" | "claude-sonnet-5-6") {
+            // These models reject even default sampling values.
+            object.remove("temperature");
+            object.remove("top_p");
+            object.remove("top_k");
+        }
         if thinking_mode == runtime::model_capabilities::AnthropicThinkingMode::AdaptiveAlways
             || (thinking_mode == runtime::model_capabilities::AnthropicThinkingMode::Adaptive
                 && request.thinking_enabled)
@@ -2541,6 +2548,47 @@ mod tests {
         super::strip_unsupported_beta_body_fields(&mut body, &MessageRequest::default());
 
         assert_eq!(body, original);
+    }
+
+    #[test]
+    fn claude_56_uses_adaptive_thinking_without_sampling_parameters() {
+        for model in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+            assert_eq!(
+                runtime::model_capabilities::request_max_output_tokens(model),
+                128_000
+            );
+            for thinking_enabled in [true, false] {
+                let request = MessageRequest {
+                    model: model.to_string(),
+                    max_tokens: 128_000,
+                    thinking_enabled,
+                    ..MessageRequest::default()
+                };
+                let mut body = serde_json::json!({
+                    "model": model,
+                    "max_tokens": request.max_tokens,
+                    "temperature": 1,
+                    "top_p": 1,
+                    "top_k": 10,
+                    "thinking": {"type": "enabled", "budget_tokens": 16000}
+                });
+                super::strip_unsupported_beta_body_fields(&mut body, &request);
+                assert_eq!(body["thinking"]["type"], "adaptive");
+                assert_eq!(
+                    body["thinking"]["display"],
+                    if thinking_enabled {
+                        "summarized"
+                    } else {
+                        "omitted"
+                    }
+                );
+                assert!(body["thinking"].get("budget_tokens").is_none());
+                assert_eq!(body["output_config"]["effort"], "medium");
+                for field in ["temperature", "top_p", "top_k"] {
+                    assert!(body.get(field).is_none(), "{model} {field}");
+                }
+            }
+        }
     }
 
     #[test]

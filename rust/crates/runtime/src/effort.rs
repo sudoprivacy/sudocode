@@ -43,6 +43,8 @@ pub fn claude_effort<'a>(model: &str, preference: Option<&'a str>) -> Option<&'a
         Some("xhigh") if !levels.contains(&"xhigh") => Some("high"),
         Some(level) if levels.contains(&level) => Some(level),
         _ if model.to_ascii_lowercase().contains("opus-5-5")
+            || model.to_ascii_lowercase().contains("opus-5-6")
+            || model.to_ascii_lowercase().contains("sonnet-5-6")
             || model.to_ascii_lowercase().contains("haiku-5-5") =>
         {
             Some("medium")

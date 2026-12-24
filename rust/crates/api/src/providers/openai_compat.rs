@@ -355,6 +355,7 @@ impl OpenAiCompatClient {
         };
         merge_extra_body(&mut body, &self.extra_body);
         super::anthropic::dump_request_body(
+            self.session_tracer(),
             if self.api_format == ApiFormat::OpenAiResponses {
                 "responses"
             } else {

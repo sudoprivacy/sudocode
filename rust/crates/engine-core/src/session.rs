@@ -937,9 +937,14 @@ fn execute_turn_worker(
                 .map_err(RuntimeError::new)?;
             worker.apply_host_context(context)?;
         }
-        if let Some(binding) = input.context.as_mut().and_then(|c| c.managed_mcp.take()) {
+        if let Some(context) = input
+            .context
+            .as_mut()
+            .filter(|c| c.managed_mcp.is_some() || c.knowledge.is_some())
+        {
             let turn = runtime::managed_tools::Turn::start(
-                binding,
+                context.managed_mcp.take(),
+                context.knowledge.take(),
                 Arc::new(PrompterAdapter {
                     tx: turn_tx.clone(),
                     table: turn_table.clone(),
@@ -1585,7 +1590,25 @@ impl RuntimeObserver for ObserverAdapter {
         let _ = self.tx.send(EngineEvent::Notice { text: text.into() });
     }
 
+    fn redact_assistant_history(&self, blocks: &mut [ContentBlock]) {
+        if let Some(turn) = &self.managed_mcp {
+            turn.redact_history(blocks);
+        }
+    }
+
+    fn on_response_committed(&mut self) {
+        if let Some(turn) = &self.managed_mcp {
+            let segments = turn.commit_segments();
+            if !segments.is_empty() {
+                let _ = self.tx.send(EngineEvent::KnowledgeSegments(segments));
+            }
+        }
+    }
+
     fn on_response_block_start(&mut self, thinking: bool) {
+        if let Some(turn) = &self.managed_mcp {
+            turn.begin_segment();
+        }
         let _ = self.tx.send(EngineEvent::ResponseBlockStarted { thinking });
     }
 
@@ -1596,7 +1619,14 @@ impl RuntimeObserver for ObserverAdapter {
     }
 
     fn on_text_delta(&mut self, delta: &str) {
-        let _ = self.tx.send(EngineEvent::TextDelta { text: delta.into() });
+        let origin = self
+            .managed_mcp
+            .as_ref()
+            .and_then(|turn| turn.record_delta(delta));
+        let _ = self.tx.send(EngineEvent::TextDelta {
+            text: delta.into(),
+            origin,
+        });
     }
 
     fn on_tool_use(&mut self, id: &str, name: &str, input: &str) {

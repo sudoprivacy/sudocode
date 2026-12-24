@@ -425,7 +425,7 @@ impl Connection {
         })
     }
 
-    pub async fn call(&mut self, tool: &str, args: Value) -> Result<String, &'static str> {
+    pub async fn call(&mut self, tool: &str, args: Value) -> Result<Value, &'static str> {
         if !args.is_object() || !self.tools.iter().any(|t| t["name"] == tool) {
             return Err(DENIED);
         }
@@ -484,14 +484,8 @@ impl Connection {
         if let Some(pattern) = &self.secrets {
             redact(&mut value, pattern).map_err(|_| UNKNOWN)?;
         }
-        let mut text = match value {
-            Value::String(text) => text,
-            _ => value.to_string(),
-        };
-        if text.len() > 65536 {
-            text.truncate(text.floor_char_boundary(65520));
-            text.push_str("\n[truncated]");
-        }
-        Ok(text)
+        // Keep the distinction between structuredContent and textual JSON until
+        // the authenticated caller has selected its output projection.
+        Ok(value)
     }
 }

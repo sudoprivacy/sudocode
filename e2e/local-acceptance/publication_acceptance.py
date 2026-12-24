@@ -16,7 +16,76 @@ import urllib.parse
 SOURCE = Path(__file__).resolve().parents[2]
 
 
+def verify_hosted_windows():
+    """Exercise the protected matrix and the exact job/step checks used by both verifiers."""
+    spec = importlib.util.spec_from_file_location("hosted_gate", SOURCE / ".github/local-acceptance/gate.py")
+    gate = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gate)
+    policy = json.loads((SOURCE / "spec/local_acceptance.json").read_bytes())
+    head, base, contract = "a" * 40, "b" * 40, "c" * 64
+    names = ["native-workspace", "native-context", "native-sdk", "preflight"]
+    matrix = gate.hosted_matrix(policy, names, head, base, contract)
+    jobs = {(job["os"], job["family"]): job for job in matrix["ci"]}
+    assert len(jobs) == len(matrix["ci"]), "An OS/family pair would overwrite its artifact"
+    windows = jobs["windows-latest", "native"]
+    assert windows["checks"] == jobs["ubuntu-latest", "native"]["checks"] == names[:2]
+    assert windows["targets"] == ["windows"]
+    assert jobs["macos-latest", "native"]["checks"] == ["native-context"]
+    assert jobs["ubuntu-latest", "offline"]["checks"] == ["preflight"]
+    for os_name in ["windows-latest", "macos-latest", "ubuntu-latest", "ubuntu-24.04-arm"]:
+        assert jobs[os_name, "sdk"]["checks"] == ["native-sdk"]
+    workspace = gate.hosted_matrix(policy, names[:1], head, base, contract)
+    assert {job["os"] for job in workspace["ci"]} == {"ubuntu-latest", "windows-latest"}
+    linux_only = {"checks": {"native-workspace": {"targets": ["linux"], "complementary": "periodic"}}}
+    scoped = gate.hosted_matrix(linux_only, names[:1], head, base, contract)
+    assert [job["os"] for job in scoped["ci"]] == ["ubuntu-latest"]
+    full = gate.hosted_matrix({"checks": {"native-workspace": {}}}, names[:1], head, base, contract)
+    assert len(full["ci"]) == 3 and all(job["checks"] == names[:1] for job in full["ci"])
+    docs = gate.hosted_matrix(policy, ["preflight"], head, base, contract)
+    assert [job["os"] for job in docs["ci"]] == ["ubuntu-latest"]
+    for altered in [("d" * 40, base, contract), (head, "d" * 40, contract), (head, base, "d" * 64)]:
+        assert windows["name"] not in gate.required_jobs(gate.hosted_matrix(policy, names, *altered))
+    for system in ("linux", "macos", "windows"):
+        signed = gate.acceptance.acceptance_plan(policy, names, {"system": system, "architecture": "x64"})
+        assert signed["local_checks"] == names
+        assert all("native-workspace" not in job["checks"] for job in signed["ci"])
+
+    repo = "acceptance/fixture"
+    pull = {"head": {"sha": head, "repo": {"full_name": repo}}}
+    run = {"id": 42, "run_attempt": 2, "path": ".github/workflows/local-acceptance.yml",
+           "event": "pull_request", "head_sha": head, "head_repository": pull["head"]["repo"],
+           "status": "completed", "conclusion": "success"}
+    completed = [{"name": "Verify local acceptance", "conclusion": "success"}]
+    for job in matrix["ci"]:
+        step = ("Run the author's selected offline profiles on a hosted worker" if job["family"] == "offline"
+                else "Run the same native commands on the missing platform")
+        completed.append({"name": job["name"], "conclusion": "success",
+                          "steps": [{"name": step, "conclusion": "success"}]})
+    current = completed
+
+    def jobs_api(path, field):
+        assert path == f"repos/{repo}/actions/runs/42/attempts/2/jobs" and field == "jobs"
+        return current
+
+    gate.pages = jobs_api
+    gate.verify_hosted_run(repo, pull, run, matrix)
+    [record] = [row for row in completed if row["name"] == windows["name"]]
+    for replacement in [[], [record, record], [{**record, "conclusion": "failure"}],
+                        [{**record, "name": "Complement local host (windows-latest)"}],
+                        [{**record, "steps": []}],
+                        [{**record, "steps": [{**record["steps"][0], "conclusion": "skipped"}]}]]:
+        current = [row for row in completed if row is not record] + replacement
+        try:
+            gate.verify_hosted_run(repo, pull, run, matrix)
+        except RuntimeError as error:
+            assert windows["name"] in str(error)
+        else:
+            raise AssertionError("Accepted incomplete or stale hosted Windows evidence")
+    print("Hosted Windows coverage, signed responsibility and publication controls passed.", flush=True)
+
+
 def verify_publication(directory, work, clean_environment):
+    verify_hosted_windows()
     output = directory / "publication"
     output.mkdir()
     workflow = (SOURCE / ".github/workflows/local-acceptance.yml").read_text(encoding="utf-8")
@@ -248,6 +317,10 @@ def verify_publication(directory, work, clean_environment):
             invoke(label + "-queue-other-source", 300, [bound, {**run(210), "head_sha": trusted}],
                    merge_group=True, success=False, statuses=[hosted_status], publisher_jobs=completed)
             git("update-ref", "refs/notes/local-acceptance", original_note_ref, cwd=origin)
+            if repository == "acceptance/fixture":
+                invoke(label + "-queue-after-signing", 300, [bound, run(210)], merge_group=True, success=False,
+                       statuses=[hosted_status], publisher_jobs=completed,
+                       refusal="Source now has signed evidence")
 
         pull["head"]["repo"]["full_name"] = "acceptance/fixture"
         worker = verifier / ".github/local-acceptance/hosted_profiles.py"

@@ -204,8 +204,12 @@ depend on Unix-only mechanisms (SIGINT/ESC signal delivery, `sh -c` /
 Contributors can open a PR from a branch or fork on any supported development machine.
 Mark it ready for review to run offline acceptance. With no local signature or pending
 signed execution plan, GitHub-hosted Linux x64 executes the selected author checks.
-Actions runs the complementary macOS, Windows and Linux ARM64 jobs selected by the
-same source and platform policy. GitHub may require maintainer approval to start
+When the source selects `native-workspace` for Windows too, the Windows runner
+executes that same profile alongside its other native checks. The publisher and
+merge queue require the Windows execution step to pass for this head and policy.
+The same source and platform policy still selects the other complementary jobs.
+A signed execution plan keeps its original author responsibilities, even if an
+earlier hosted run succeeded. GitHub may require maintainer approval to start
 Actions for a first-time fork contributor. The required status links to the publisher,
 and its description identifies the hosted source run. The merge queue verifies its
 exact source and checks before carrying that result.

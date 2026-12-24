@@ -990,6 +990,37 @@ fn glob_and_grep_walk_the_vfs_trie() {
     }
     assert_eq!(glob_search(&fs, "absent.rs", None).unwrap().num_files, 0);
 }
+/// A directory that cannot be listed fails a search under it. It does not
+/// read as a directory without matches. Shown with the host backend, where a
+/// directory's permissions make the listing fail while its metadata stays
+/// readable.
+#[cfg(unix)]
+#[test]
+fn a_search_under_a_directory_that_cannot_be_listed_fails() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tmp_dir("glob-unlistable");
+    let locked = dir.join("locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::write(locked.join("a.txt"), "x").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o300)).unwrap();
+    // A privileged user lists it anyway, and then there is nothing to see.
+    let listable = std::fs::read_dir(&locked).is_ok();
+    let result = glob_search(
+        &runtime::StdFsBackend,
+        "locked/*.txt",
+        Some(dir.to_str().unwrap()),
+    );
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    if !listable {
+        assert_eq!(
+            result.expect_err("an unlistable directory").kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+}
+
 /// Memory is READ through the backend, so a co-hosted agent recalls what is in
 /// its own subtree of the VFS.
 ///

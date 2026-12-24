@@ -193,6 +193,76 @@ async fn authenticated_evidence_and_read_cursor() {
     for sequential in [false, true] {
         check_live_evidence(sequential).await;
     }
+    check_projection_budget().await;
+}
+
+// Reuse the real MCP transport and exercise byte-exact limits at the public
+// projection boundary, independent of model discovery and tokenizer estimates.
+async fn check_projection_budget() {
+    use runtime::managed_tools::{Binding, Host, KnowledgeContext, Operation, Reply, Turn};
+    struct LocalHost(Value);
+    #[async_trait::async_trait]
+    impl Host for LocalHost {
+        async fn request(&self, op: Operation, params: Value) -> Option<Reply> {
+            Some(Reply(match op {
+                Operation::Resolve => self.0.clone(),
+                Operation::Authorize => json!({"allowed":true}),
+                Operation::Evidence if params["phase"] == "prepare" => {
+                    golden()["prepareAck"].clone()
+                }
+                Operation::Evidence => golden()["exposeAck"].clone(),
+            }))
+        }
+    }
+    let (config, task) = mcp_listener().await;
+    let binding = Binding::parse(
+        json!({"runId":"r","promptSeq":1,"traceId":"t",
+        "servers":[{"id":"site:knowledge","alias":"kb","revision":6}]}),
+        Some("t"),
+    )
+    .unwrap();
+    let context = KnowledgeContext::parse(
+        json!({"runId":"r","promptSeq":1,"traceId":"t",
+        "mode":"knowledge_v1","state":"mounted","alias":"kb","rules":"SITE_RULE"}),
+        Some("t"),
+        Some(&binding),
+        true,
+    )
+    .unwrap();
+    let turn = Turn::start(
+        Some(binding),
+        Some(context),
+        std::sync::Arc::new(LocalHost(config)),
+    );
+    let tools = turn.definitions(65536, 8, true, |_| true);
+    if tools.iter().any(|t| t["name"] == "WaitForMcpServers") {
+        turn.execute("WaitForMcpServers", "wait", json!({}), None)
+            .await
+            .unwrap();
+        turn.definitions(65536, 8, true, |_| true);
+    }
+    let marker = turn
+        .execute("mcp__kb__search_knowledge", "call", json!({}), None)
+        .await
+        .unwrap();
+    let mut full = marker.clone();
+    let note = turn
+        .project_knowledge(&[], &mut [("call", &mut full)], 4096)
+        .await;
+    assert!(full.contains("普通采购达到"));
+    let mut tight = marker.clone();
+    let budget = note.len() + 10;
+    let hint = turn
+        .project_knowledge(&[], &mut [("call", &mut tight)], budget)
+        .await;
+    assert!(hint.len() + tight.len() <= budget + marker.len(), "{tight}");
+    assert!(!turn.request_bound() && tight.contains("incomplete"));
+    let mut exact = marker.clone();
+    let budget = note.len() + full.len() - marker.len();
+    turn.project_knowledge(&[], &mut [("call", &mut exact)], budget)
+        .await;
+    assert_eq!(exact, full);
+    task.abort();
 }
 
 async fn check_live_evidence(sequential: bool) {

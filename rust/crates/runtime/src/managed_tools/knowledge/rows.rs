@@ -393,16 +393,21 @@ impl Page {
     fn sequential(&self) -> bool {
         self.coverage["readMode"] == "sequential"
     }
-    pub(super) fn bytes(&self) -> usize {
-        self.render(self.len()).len().min(MAX_BODY)
+    pub(super) fn additional_bytes(&self) -> usize {
+        self.render(self.len())
+            .len()
+            .min(MAX_BODY)
+            .saturating_sub(self.marker.len())
     }
 
-    pub(super) fn fitting(&self, budget: usize) -> usize {
-        let mut n = self.len();
-        while n > 0 && self.render(n).len() > budget.min(MAX_BODY) {
-            n -= 1;
-        }
-        n
+    // History already paid for the marker. A zero-row page still has a
+    // coverage envelope and possibly a cursor notice; it too must fit.
+    pub(super) fn fitting(&self, budget: usize) -> Option<(usize, usize)> {
+        let limit = budget.saturating_add(self.marker.len()).min(MAX_BODY);
+        (0..=self.len()).rev().find_map(|count| {
+            let bytes = self.render(count).len();
+            (bytes <= limit).then_some((count, bytes.saturating_sub(self.marker.len())))
+        })
     }
 
     pub(super) fn approved(&self, count: usize, keys: &BTreeSet<&str>) -> usize {

@@ -16,7 +16,8 @@ use uuid::Uuid;
 
 const SITE: &str = "site:knowledge";
 const BLOCKED: &str = "Knowledge lookup unavailable. State the verification gap if relevant. Do not claim to have checked a source.";
-const OMITTED: &str = "Knowledge content not confirmed or outside the current request budget. Coverage incomplete. Do not cite.";
+// This fallback replaces a receipt marker even when no extra bytes remain.
+const OMITTED: &str = "Knowledge unconfirmed or incomplete. Do not cite.";
 const MAX_RECEIPT: usize = 32 * 1024;
 
 #[derive(Clone, PartialEq, Eq, Deserialize)]
@@ -446,7 +447,7 @@ impl Turn {
                         .pages
                         .get(tool_use_id)
                         .filter(|page| page.marker == *output)
-                        .map(|page| page.bytes())
+                        .map(|page| page.additional_bytes())
                 } else {
                     None
                 }
@@ -517,21 +518,22 @@ impl Turn {
         };
         let mut carried: Vec<_> = context.carried.iter().collect();
         let header = context.note(tools, &carried, budget, false);
-        if header == BLOCKED {
-            return header;
-        }
         let mut remaining = budget.saturating_sub(header.len());
         let mut visible = Vec::new();
         let mut seen = BTreeSet::new();
         for (id, text) in outputs.iter_mut().rev() {
             if let Some(page) = pages.get(*id).filter(|page| page.marker == **text) {
                 **text = OMITTED.into();
-                if seen.insert(*id) {
-                    let count = page.fitting(remaining);
-                    remaining = remaining.saturating_sub(page.render(count).len());
-                    visible.push((text, page, count));
+                if header != BLOCKED && seen.insert(*id) {
+                    if let Some((count, extra)) = page.fitting(remaining) {
+                        remaining -= extra;
+                        visible.push((text, page, count));
+                    }
                 }
             }
+        }
+        if header == BLOCKED {
+            return header;
         }
         if visible.is_empty() && carried.is_empty() {
             return context.note(tools, &[], budget, true);

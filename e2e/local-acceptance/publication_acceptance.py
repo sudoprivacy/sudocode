@@ -36,6 +36,11 @@ def verify_hosted_windows():
         assert jobs[os_name, "sdk"]["checks"] == ["native-sdk"]
     workspace = gate.hosted_matrix(policy, names[:1], head, base, contract)
     assert {job["os"] for job in workspace["ci"]} == {"ubuntu-latest", "windows-latest"}
+    linux_only = {"checks": {"native-workspace": {"targets": ["linux"], "complementary": "periodic"}}}
+    scoped = gate.hosted_matrix(linux_only, names[:1], head, base, contract)
+    assert [job["os"] for job in scoped["ci"]] == ["ubuntu-latest"]
+    full = gate.hosted_matrix({"checks": {"native-workspace": {}}}, names[:1], head, base, contract)
+    assert len(full["ci"]) == 3 and all(job["checks"] == names[:1] for job in full["ci"])
     docs = gate.hosted_matrix(policy, ["preflight"], head, base, contract)
     assert [job["os"] for job in docs["ci"]] == ["ubuntu-latest"]
     for altered in [("d" * 40, base, contract), (head, "d" * 40, contract), (head, base, "d" * 64)]:

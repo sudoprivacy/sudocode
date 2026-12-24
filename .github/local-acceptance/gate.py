@@ -168,8 +168,18 @@ def hosted_acceptance(head, base_ref, policy_ref):
 def hosted_matrix(policy, names, head, base, contract):
     """Keep Linux author duties and fold Windows workspace into its native job."""
     runner = acceptance.NATIVE_TARGETS["linux-x64"]["runner"]
-    plan = acceptance.acceptance_plan(policy, names, {"system": "linux", "architecture": "x86_64"},
-                                      hosted_workspace_targets=("windows",))
+    plan = acceptance.acceptance_plan(policy, names, {"system": "linux", "architecture": "x86_64"})
+    # Only the hosted matrix needs this extra responsibility. Keep the signed
+    # author planner and its periodic scheduling contract unchanged.
+    workspace = policy["checks"].get("native-workspace", {})
+    if ("native-workspace" in names and workspace.get("complementary") == "periodic"
+            and "windows" in workspace.get("targets", acceptance.DEFAULT_NATIVE_TARGETS)):
+        windows = acceptance.NATIVE_TARGETS["windows"]["runner"]
+        native = next((job for job in plan["ci"] if job["os"] == windows and job["family"] == "native"), None)
+        if native is None:
+            native = {"os": windows, "family": "native", "checks": [], "targets": ["windows"], "node": "22"}
+            plan["ci"].append(native)
+        native["checks"].insert(0, "native-workspace")
     identity = acceptance.sha(acceptance.canonical([head, base, contract, plan]))
     groups = {}
     for name in plan["local_checks"]:

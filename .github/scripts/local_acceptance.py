@@ -1220,7 +1220,7 @@ NATIVE_TARGETS = {
 DEFAULT_NATIVE_TARGETS = ["linux", "macos", "windows"]
 
 
-def acceptance_plan(policy, names, author, *, hosted_workspace_targets=()):
+def acceptance_plan(policy, names, author):
     """One plan drives local receipts, missing-host CI and agent-visible reports."""
     architecture = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64"}.get(
         author["architecture"].lower(), author["architecture"].lower())
@@ -1247,9 +1247,7 @@ def acceptance_plan(policy, names, author, *, hosted_workspace_targets=()):
             if target["system"] == author["system"] and target.get("architecture", architecture) == architecture:
                 covered.append(identifier)
                 continue
-            # A hosted run can require additional native workspace coverage.
-            # Receipt and signed-plan verification always use the original split.
-            if complementary == "periodic" and identifier not in hosted_workspace_targets:
+            if complementary == "periodic":
                 continue
             family = "sdk" if name == "native-sdk" else "native"
             key = family, target["runner"]

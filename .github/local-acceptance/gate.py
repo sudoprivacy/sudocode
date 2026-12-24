@@ -156,27 +156,39 @@ def signed_acceptance(head, policy_ref, execution_ref):
 
 
 def hosted_acceptance(head, base_ref, policy_ref):
-    """Assign the original author responsibilities to a disposable Linux x64 worker."""
+    """Select hosted checks using only the protected policy and committed source."""
     base = acceptance.value("merge-base", base_ref, head)
     policy = acceptance.load_policy(policy_ref)
     names = acceptance.selected(policy, acceptance.changed_paths(base, head), base=base, head=head)
     if not names:
         raise RuntimeError("Hosted acceptance selected no checks")
+    return hosted_matrix(policy, names, head, base, acceptance.contract_hash(policy_ref)), base
+
+
+def hosted_matrix(policy, names, head, base, contract):
+    """Keep Linux author duties and fold Windows workspace into its native job."""
     runner = acceptance.NATIVE_TARGETS["linux-x64"]["runner"]
-    plan = acceptance.acceptance_plan(policy, names, {"system": "linux", "architecture": "x86_64"})
-    identity = acceptance.sha(acceptance.canonical([head, base, acceptance.contract_hash(policy_ref), plan]))
+    plan = acceptance.acceptance_plan(policy, names, {"system": "linux", "architecture": "x86_64"},
+                                      hosted_workspace_targets=("windows",))
+    identity = acceptance.sha(acceptance.canonical([head, base, contract, plan]))
     groups = {}
     for name in plan["local_checks"]:
         family = "sdk" if name == "native-sdk" else "native" if name.startswith("native-") else "offline"
         groups.setdefault(family, []).append(name)
-    jobs = list(plan["ci"])
+    jobs = []
+    for job in plan["ci"]:
+        if "native-workspace" in job["checks"]:
+            # The publisher must distinguish this job from a previous, lighter
+            # complement on the same runner. Keep one artifact per OS/family.
+            job = {**job, "name": f"Hosted acceptance (native, {job['os']}, {identity})", "timeout": 180}
+        jobs.append(job)
     for family, checks in groups.items():
         targets = list(dict.fromkeys(target for entry in plan["local_targets"] if entry["check"] in checks
                                      for target in entry["targets"]))
         jobs.append({"os": runner, "family": family, "checks": checks, "targets": targets,
                      "name": f"Hosted acceptance ({family}, {identity})",
                      "node": "20" if family == "sdk" else "22", "timeout": 180})
-    return {"ci": jobs}, base
+    return {"ci": jobs}
 
 
 def required_jobs(plan):
@@ -258,6 +270,8 @@ def main():
                 raise RuntimeError("Invalid acceptance publisher run URL")
             hosted_run = re.match(r"^Hosted offline run ([1-9][0-9]*) passed\.", status.get("description") or "")
             if hosted_run and authorized == policy_ref:
+                if not unsigned_source(head):
+                    raise RuntimeError("Source now has signed evidence. Revalidate the signed author plan.")
                 verify_publisher(repository, identifier, status, head=head, require_bound=True)
                 hosted_plan, _ = hosted_acceptance(head, group["base_sha"], policy_ref)
                 source = api(f"repos/{repository}/actions/runs/{hosted_run[1]}")

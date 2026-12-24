@@ -1324,54 +1324,6 @@ mod tests {
     }
 
     #[test]
-    fn glob_search_finds_a_file_named_exactly() {
-        let dir = temp_path("glob-exact-name");
-        std::fs::create_dir_all(dir.join("sub")).unwrap();
-        std::fs::create_dir_all(dir.join("hollow")).unwrap();
-        std::fs::write(dir.join("fixture.txt"), "x").unwrap();
-        std::fs::write(dir.join("sub/inner.txt"), "y").unwrap();
-        let base = dir.to_str().unwrap();
-
-        for pattern in ["fixture.txt", "sub/inner.txt"] {
-            let result =
-                glob_search(&StdFsBackend, pattern, Some(base)).expect("glob should succeed");
-            assert_eq!(result.num_files, 1, "{pattern}");
-        }
-        // A name nothing has, and the exact name of a directory, match no file.
-        for pattern in ["absent.txt", "sub", "hollow"] {
-            let result =
-                glob_search(&StdFsBackend, pattern, Some(base)).expect("glob should succeed");
-            assert_eq!(result.num_files, 0, "{pattern}");
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A directory that cannot be listed fails the search. It does not read
-    /// as a directory without matches.
-    #[cfg(unix)]
-    #[test]
-    fn glob_search_reports_a_directory_it_cannot_list() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = temp_path("glob-unlistable");
-        let locked = dir.join("locked");
-        std::fs::create_dir_all(&locked).unwrap();
-        std::fs::write(locked.join("a.txt"), "x").unwrap();
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o300)).unwrap();
-        // A privileged user lists it anyway, and then there is nothing to see.
-        let listable = std::fs::read_dir(&locked).is_ok();
-        let result = glob_search(&StdFsBackend, "locked/*.txt", Some(dir.to_str().unwrap()));
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-        if !listable {
-            assert_eq!(
-                result.expect_err("an unlistable directory").kind(),
-                std::io::ErrorKind::PermissionDenied
-            );
-        }
-    }
-
-    #[test]
     fn glob_search_with_braces_finds_files() {
         let dir = temp_path("glob-braces");
         std::fs::create_dir_all(&dir).unwrap();

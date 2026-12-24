@@ -295,3 +295,92 @@ fn glob_then_grep_discovery() {
     });
     assert_eq!(exit, 0, "glob-grep should exit 0; got {exit}");
 }
+
+// ──────────────────────────────────────────────────────────────────────
+// 4. glob_search for one file by its exact name
+// ──────────────────────────────────────────────────────────────────────
+
+/// Look a file up by its exact name, as a model does before it reads one.
+/// The search answers with that file, not with an error about the path.
+/// Agent trigger: model must select `glob_search`.
+#[test]
+fn glob_finds_a_file_by_its_exact_name() {
+    let env = TestEnv::new("glob-exact-name");
+
+    let root = env.workspace_root();
+    std::fs::write(root.join("fixture.txt"), "exact name\n").expect("fixture.txt");
+    std::fs::write(root.join("other.txt"), "another file\n").expect("other.txt");
+
+    let prompt = env.prompt(
+        "Use glob_search with the pattern 'fixture.txt' and the path '.' to check that the file exists. Then tell me the path the search returned.",
+        "glob_search_exact_name",
+    );
+
+    let mut sess = env.spawn(&[
+        "--permission-mode",
+        "read-only",
+        "--allowedTools",
+        "glob_search",
+        &prompt,
+    ]);
+
+    sess.set_default_timeout(common::LIVE_TURN_BUDGET);
+    let exit = sess.expect_eof().unwrap_or_else(|e| {
+        let screen = sess.render(common::screen_contents);
+        panic!("glob-exact-name scode should exit: {e}\nPTY screen:\n{screen}");
+    });
+    assert_eq!(exit, 0, "glob-exact-name should exit 0; got {exit}");
+
+    assert_search_found_only(root, "fixture.txt");
+}
+
+/// The saved conversation holds a file search whose result is the one named
+/// file, and no file search in it failed.
+fn assert_search_found_only(root: &std::path::Path, name: &str) {
+    use runtime::{ContentBlock, SessionStore};
+
+    let saved = SessionStore::from_cwd(root)
+        .unwrap()
+        .load_session("latest")
+        .unwrap()
+        .session;
+    let blocks: Vec<_> = saved.messages().iter().flat_map(|m| &m.blocks).collect();
+    let searches: Vec<_> = blocks
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolUse { id, name: tool, .. }
+                if matches!(tool.as_str(), "glob_search" | "Glob") =>
+            {
+                Some(id)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(!searches.is_empty(), "the model did not search for files");
+
+    let mut found = false;
+    for block in &blocks {
+        let ContentBlock::ToolResult {
+            tool_use_id,
+            output,
+            is_error,
+            ..
+        } = block
+        else {
+            continue;
+        };
+        if !searches.contains(&tool_use_id) {
+            continue;
+        }
+        assert!(!is_error, "a file search failed: {output}");
+        let result: serde_json::Value = serde_json::from_str(output).unwrap();
+        let files: Vec<_> = result["filenames"]
+            .as_array()
+            .expect("a file search lists its files")
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        found |= files.len() == 1 && files[0].replace('\\', "/").ends_with(&format!("/{name}"));
+    }
+    assert!(found, "no file search returned exactly {name}");
+}

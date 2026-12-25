@@ -7,6 +7,7 @@ import path from 'node:path';
 import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { WebSocketServer } from 'ws';
+import { readBindings } from '../src/codexBindings';
 
 const root = path.resolve(__dirname, '../..');
 const server = path.join(root, 'dist/server.cjs');
@@ -503,9 +504,20 @@ async function main(): Promise<void> {
     // moves and name the way to a current one, and the bridge starts nothing from it.
     const stale = await home('stale-profile');
     assert.equal((await setup(stale, ['--issuer', 'https://founder.example:2126'])).state, 'installed');
-    const keptIdentity = path.join(stale.configRoot, 'codex', 'codex-agents', 'thread.json');
-    fs.mkdirSync(path.dirname(keptIdentity), { recursive: true });
-    fs.writeFileSync(keptIdentity, '{"actor":"codex-kept"}');
+    // One conversation with a ready binding, prepared by the bridge's own command and read back through the SDK.
+    const keptThread = '6f1d2c3b-4a59-4e68-8f70-123456789abc';
+    const keptWorkspace = path.join(stale.home, 'kept project');
+    fs.mkdirSync(keptWorkspace);
+    const keptProfile = path.join(stale.home, 'kept-acp-profile.json');
+    fs.writeFileSync(keptProfile, JSON.stringify({ scodeArgv: [process.execPath], workspace: keptWorkspace, acpSessionId: 'kept-session' }), { mode: 0o600 });
+    const keptMapping = path.join(stale.home, 'kept-mapping.json');
+    fs.writeFileSync(keptMapping, JSON.stringify({ threadId: keptThread, workspace: keptWorkspace, actor: 'codex-kept',
+      configFile: keptProfile, acpSessionId: 'kept-session' }), { mode: 0o600 });
+    assert.deepEqual(JSON.parse(execFileSync(process.execPath, [server, '--bind-codex', '--config', stale.config, '--binding', keptMapping],
+      { env: stale.env, encoding: 'utf8', windowsHide: true, timeout: 30000 })),
+    { prepared: true, startedAgent: false, threadId: keptThread, actor: 'codex-kept', acpSessionId: 'kept-session' });
+    const keptBinding = readBindings(path.join(stale.configRoot, 'codex', 'codex-agents')).get(keptThread);
+    assert(keptBinding?.state === 'ready' && keptBinding.actor === 'codex-kept', JSON.stringify(keptBinding));
     const mailboxProfile = JSON.parse(fs.readFileSync(stale.config, 'utf8')) as Record<string, unknown>;
     assert.equal(mailboxProfile.peerInputVersion, 3);
     for (const [found, marker] of [['absent', undefined], ['2', 2]] as const) {
@@ -557,8 +569,10 @@ async function main(): Promise<void> {
     assert(!fs.existsSync(stale.config), 'no bridge config is created while the port is held');
     const rewritten = await setup(stale);
     assert.equal(rewritten.state, 'installed', JSON.stringify(rewritten));
-    assert.equal((JSON.parse(fs.readFileSync(stale.config, 'utf8')) as { peerInputVersion?: unknown }).peerInputVersion, 3);
-    assert.equal(fs.readFileSync(keptIdentity, 'utf8'), '{"actor":"codex-kept"}');
+    const written = JSON.parse(fs.readFileSync(stale.config, 'utf8')) as { peerInputVersion?: unknown; stateDirectory: string };
+    assert.equal(written.peerInputVersion, 3);
+    // The written profile names the state directory, and the binding the SDK reads from it is the one prepared above.
+    assert.deepEqual(readBindings(written.stateDirectory).get(keptThread), keptBinding);
     assertRegistered(stale, server);
     assert.equal((await setup(stale)).state, 'already_installed');
 

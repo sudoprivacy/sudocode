@@ -565,7 +565,10 @@ async function main(): Promise<void> {
     assert.equal(waiting.error, `Port ${stale.port} on this machine is in use and the bridge config is absent`);
     assert.equal(waiting.changedAnything, false);
     assert.match(waiting.instructions.join(' '), /Close every Codex session and wait about two minutes: the bridge stops by itself\. Then run this command again\./);
-    assert(waiting.next.length === 1 && !waiting.next[0].argv.includes('--port'), JSON.stringify(waiting.next));
+    // What it offers is the same command again, on the same port.
+    assert.equal(waiting.next.length, 1, JSON.stringify(waiting.next));
+    assert.equal(waiting.next[0].why, 'Run again once the port is free');
+    assert.deepEqual(waiting.next[0].argv.slice(-2), ['--port', String(stale.port)]);
     assert(!fs.existsSync(stale.config), 'no bridge config is created while the port is held');
     const rewritten = await setup(stale);
     assert.equal(rewritten.state, 'installed', JSON.stringify(rewritten));

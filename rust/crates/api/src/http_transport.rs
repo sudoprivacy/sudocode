@@ -174,16 +174,21 @@ impl HttpTransport {
         headers: &mut Vec<(String, String)>,
         request: &crate::MessageRequest,
     ) {
-        if self.nexus.is_some() {
-            return;
-        }
-        if let Some(id) = request
-            .metadata
-            .as_ref()
-            .and_then(crate::RequestMetadata::gateway_session_id)
-        {
+        if let Some(id) = self.session_header_value(request) {
             headers.push((SESSION_ID_HEADER.into(), id.to_owned()));
         }
+    }
+
+    /// Keep metadata selection in sync with whether this transport actually
+    /// carries the explicit conversation header.
+    pub(crate) fn session_header_value<'a>(
+        &self,
+        request: &'a crate::MessageRequest,
+    ) -> Option<&'a str> {
+        if self.nexus.is_some() {
+            return None;
+        }
+        request.metadata.as_ref()?.gateway_session_id()
     }
 
     pub(crate) fn set_nexus_transport(

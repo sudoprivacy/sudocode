@@ -96,8 +96,8 @@ pub struct MessageRequest {
 /// versus 67-73% everywhere else, with the same client and workload. The
 /// vendor routes on `metadata.user_id`; we sent no `metadata` at all.
 ///
-/// Shape matches Claude Code (`services/api/claude.ts`), which packs a JSON
-/// object into the `user_id` string.
+/// The wire encoder packs JSON into the `user_id` string. Direct API-key
+/// requests to `SudoRouter` with a valid session only need the session ID.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RequestMetadata {
     /// Stable for one model conversation.
@@ -139,7 +139,7 @@ impl RequestMetadata {
         self
     }
 
-    /// The single place the `user_id` string is built.
+    /// The compatibility `user_id` for providers that require device metadata.
     ///
     /// One function rather than a literal at each call site: the two clients
     /// that send requests have already drifted apart once (a subagent's
@@ -152,13 +152,7 @@ impl RequestMetadata {
         self.user_id_for_session(&self.session_id)
     }
 
-    pub(crate) fn affinity_user_id(&self) -> Option<String> {
-        self.affinity_session_id
-            .as_deref()
-            .map(|session| self.user_id_for_session(session))
-    }
-
-    fn user_id_for_session(&self, session: &str) -> String {
+    pub(crate) fn user_id_for_session(&self, session: &str) -> String {
         // Serialised through serde so field order and escaping are fixed; a
         // hand-built string would be a second source of truth for the shape.
         serde_json::json!({
@@ -188,24 +182,25 @@ pub struct SessionRequestFields {
     pub reasoning_effort: Option<String>,
 }
 
-/// Stable, opaque identifier for this machine and user.
+/// Stable, opaque identifier for this machine and user on compatibility routes.
+/// Direct API-key calls to `SudoRouter` over HTTPS can use an explicit
+/// session header and a session-only affinity key.
 ///
-/// It is not optional padding. A pooling upstream that takes the JSON branch
+/// A legacy pooling upstream that takes the JSON branch
 /// on the leading `{` requires **both** `device_id` and `session_id` to be
 /// non-empty before it will use the object at all — sub2api rejects it with
 /// `if j.DeviceID == "" || j.SessionID == "" { return nil }` — and then falls
 /// back to hashing the request's *cacheable content*. That content includes
 /// the breakpoint on the last message, so it changes every turn: the session
 /// re-picks an upstream account on every request, which is precisely what
-/// this metadata exists to prevent. Sending `session_id` without a
-/// `device_id` therefore buys nothing at all.
+/// this metadata exists to prevent on routes without an explicit header.
 ///
 /// Verified against a live pool on 2026-09-27: every turn logged
 /// `sticky.hash_metadata_parse_failed` with `parsed_nil: true`, and
 /// `sticky.hash_source` was `cacheable_content` rather than the session id.
 ///
-/// Derived rather than persisted, so this adds no on-disk state; hashed
-/// through `UUIDv5` so the hostname and username never leave the machine.
+/// `UUIDv5` keeps the raw hostname and username out of this field. The
+/// resulting value can still link multiple conversations.
 fn device_id() -> &'static str {
     static DEVICE_ID: OnceLock<String> = OnceLock::new();
     DEVICE_ID.get_or_init(|| {

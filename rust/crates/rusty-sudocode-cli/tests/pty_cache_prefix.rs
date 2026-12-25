@@ -895,6 +895,8 @@ fn adaptive_thinking_and_effort_stay_fixed_across_compaction_and_resume() {
         "vendor/claude-opus-4-8",
         "claude-opus-5-5",
         "vendor/claude-opus-5-5",
+        "claude-opus-5-6",
+        "vendor/claude-sonnet-5-6",
     ] {
         let env = TestEnv::new_mock("adaptive-cache-prefix");
         let capture = Capture::new();
@@ -977,6 +979,53 @@ fn adaptive_thinking_and_effort_stay_fixed_across_compaction_and_resume() {
             assert_eq!(std::fs::read(path).unwrap(), bytes);
         }
         assert_thinking_replayed(requests.last().unwrap(), requests.len() - 1);
+    }
+}
+
+/// Exercise the CLI's default effort and output budget on the actual wire.
+/// Older user configs may still supply a manual budget and sampling knobs.
+#[test]
+fn claude_56_defaults_replace_legacy_options_on_the_wire() {
+    for (model, visible, display) in [
+        ("vendor/claude-opus-5-6", true, "summarized"),
+        ("claude-sonnet-5-6", false, "omitted"),
+    ] {
+        let env = TestEnv::new_mock("claude-56-wire-defaults");
+        let capture = Capture::new();
+        let path = fixture(&env, &capture);
+        let config_path = env.config_home().join("sudocode.json");
+        let mut config: Value =
+            serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+        let alias = &mut config["models"]["claude-sonnet"];
+        alias["providers"]["api-key"]["model"] = json!(model);
+        alias["extraBody"] = json!({
+            "thinking": {"type": "enabled", "budget_tokens": 16000},
+            "temperature": 1, "top_p": 0.9, "top_k": 10
+        });
+        std::fs::write(config_path, config.to_string()).unwrap();
+        std::fs::write(
+            env.config_home().join("settings.json"),
+            json!({"thinking": visible}).to_string(),
+        )
+        .unwrap();
+
+        let mut cli = spawn(&env, &path);
+        turn(&mut cli, "Use the default effort for this model.");
+        exit(&mut cli);
+        let requests = capture.bodies();
+        assert_eq!(requests.len(), 1, "{model}");
+        let body = &requests[0];
+        assert_eq!(body["model"], model);
+        assert_eq!(body["max_tokens"], 128_000, "{model}");
+        assert_eq!(body["output_config"]["effort"], "medium", "{model}");
+        assert_eq!(
+            body["thinking"],
+            json!({"type": "adaptive", "display": display}),
+            "{model}"
+        );
+        for key in ["temperature", "top_p", "top_k", "reasoning_effort"] {
+            assert!(body.get(key).is_none(), "{model} sent {key}");
+        }
     }
 }
 

@@ -223,8 +223,8 @@ profile: peer messages reach the Codex thread through `scode_inbox` and one
 queued wake. `--codex`, `--codex-owner`, `--install-codex`,
 `--check-codex-native`, `--prepare-codex-owner`, `--observe-codex-owner`,
 `--bind-codex` and `--recover-codex-binding` require a mailbox profile. Given a
-file without the field, or with another value, each of them starts nothing,
-exits 1 and prints:
+file of valid shape without the field, or with another value in it, each of
+them starts nothing, exits 1 and prints:
 
 ```text
 Error: Codex bridge config FILE is not a mailbox profile: "peerInputVersion" must be 3 and is absent. Nothing is started from this file. To replace it, close every Codex session and wait until the bridge started from this file has stopped, move the file aside, and write it again with the command that wrote it: --init-codex with the same arguments, or "scode a2a setup codex" for a file in its config root. The codex-agents folder beside the file is kept, so every conversation keeps its agent name.

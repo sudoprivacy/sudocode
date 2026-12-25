@@ -317,6 +317,11 @@ impl EngineDelegate for DeferredDelegate {
             .map_err(DirectToolError::Refused)?
             .continue_direct_interaction(receipt, journal, prompter)
     }
+    fn set_host_services(&self, services: Option<Arc<dyn crate::HostServices>>) {
+        if let Ok(delegate) = self.get() {
+            delegate.set_host_services(services);
+        }
+    }
     fn set_question_prompter(&self, prompter: Box<dyn QuestionPrompter>) {
         if let Ok(delegate) = self.get() {
             delegate.set_question_prompter(prompter);

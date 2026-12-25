@@ -576,8 +576,11 @@ pub fn build_runtime_plugin_state_with_loader(
         .clone()
         .with_hooks(runtime_config.hooks().merged(&plugin_hook_config));
     let tool_registry = GlobalToolRegistry::with_plugin_tools(plugin_registry.aggregated_tools()?)?;
-    let (mcp_state, runtime_tools) =
+    let (mcp_state, mut runtime_tools) =
         build_runtime_mcp_state(runtime_config, &plugin_load_outcome, session_mcp)?;
+    if crate::vault_available() {
+        runtime_tools.extend(crate::vault::definitions());
+    }
     let tool_registry = match tool_registry.with_runtime_tools(runtime_tools) {
         Ok(tool_registry) => tool_registry,
         Err(error) => {
@@ -934,6 +937,10 @@ pub(crate) fn build_runtime_with_plugin_state(
         tool_registry.clone(),
         mcp_state.clone(),
     );
+    #[cfg(unix)]
+    {
+        tool_executor.vault = crate::vault::socket().map(|path| (path, session_id.to_owned()));
+    }
     tool_executor.managed_mcp = client.managed_mcp.clone();
     tool_executor.set_runtime_observation(host.runtime_observation.clone());
     // Hand the dispatcher this session's peer mailbox, so a recipient name means

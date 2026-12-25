@@ -49,6 +49,9 @@ pub(crate) struct GetMcpPromptRequest {
 }
 
 pub struct CliToolExecutor {
+    #[cfg(unix)]
+    pub(crate) vault: Option<(std::path::PathBuf, String)>,
+    pub(crate) host_services: Option<Arc<dyn engine_core::HostServices>>,
     pub(crate) managed_mcp: runtime::managed_tools::Slot,
     runtime_observation: Option<Arc<dyn runtime::runtime_status::RuntimeObservationHost>>,
     allowed_tools: Option<AllowedToolSet>,
@@ -115,6 +118,9 @@ impl CliToolExecutor {
             allowed_tools,
             tool_registry,
             mcp_state,
+            host_services: None,
+            #[cfg(unix)]
+            vault: None,
             question_prompter: Mutex::new(None),
             abort_signal: None,
             mailbox: None,
@@ -409,6 +415,44 @@ impl CliToolExecutor {
 
         self.check_external_tool_dispatch(&tool_name, &value, ctx)?;
 
+        #[cfg(unix)]
+        if let Some((path, session)) = self
+            .vault
+            .as_ref()
+            .filter(|_| matches!(tool_name.as_str(), "vault_list" | "vault_use"))
+        {
+            let host = self
+                .host_services
+                .as_ref()
+                .filter(|_| ctx.external_a2a.is_none() && ctx.parent_assistant_message.is_some())
+                .ok_or_else(|| ToolError::new("Vault requires an interactive owner"))?;
+            return crate::vault::invoke(path, session, &tool_name, &value, host.as_ref())
+                .await
+                .map(ToolOutput::text)
+                .ok_or_else(|| {
+                    ToolError::new(
+                        "Vault operation unavailable or denied. Check the target before retrying.",
+                    )
+                });
+        }
+        if tool_name == "Skill" {
+            if let Some(name) = tools::host_skill_name(&value) {
+                let resolver = self
+                    .host_services
+                    .as_ref()
+                    .filter(|_| {
+                        ctx.external_a2a.is_none() && ctx.parent_assistant_message.is_some()
+                    })
+                    .ok_or_else(|| ToolError::new("Host skill unavailable"))?;
+                let body = resolver
+                    .load_skill(name.to_owned())
+                    .await
+                    .map_err(ToolError::new)?;
+                return tools::render_host_skill(&value, body)
+                    .map(ToolOutput::text)
+                    .map_err(ToolError::new);
+            }
+        }
         if tool_name == "AskUserQuestion"
             && self
                 .question_prompter
@@ -840,6 +884,11 @@ pub fn permission_policy(
     memory: runtime::memory::MemoryMode,
 ) -> Result<PermissionPolicy, String> {
     let base = PermissionPolicy::new(mode).with_permission_rules(feature_config.permission_rules());
+    let base = if crate::vault_available() && tool_registry.has_runtime_tool("vault_use") {
+        base.with_executor_review("vault_use")
+    } else {
+        base
+    };
     let base = if memory.is_enabled() {
         let context = runtime::memory::MemoryContext::resolve(
             None,

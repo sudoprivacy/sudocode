@@ -1393,6 +1393,12 @@ impl engine_core::EngineDelegate for SessionEngine {
         })
     }
 
+    fn set_host_services(&self, services: Option<Arc<dyn engine_core::HostServices>>) {
+        if let Some(rt) = self.lock_session().runtime.runtime_mut() {
+            rt.tool_executor_mut().host_services = services;
+        }
+    }
+
     fn set_question_prompter(&self, prompter: Box<dyn runtime::QuestionPrompter>) {
         let mut session = self.lock_session();
         if let Some(rt) = session.runtime.runtime_mut() {

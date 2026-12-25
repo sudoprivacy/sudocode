@@ -164,8 +164,9 @@ pub trait EngineDelegate: Send + Sync + 'static {
     /// Bind a host's trace identity after turn admission succeeds.
     fn set_trace_id(&self, _trace_id: &str) {}
 
-    /// Install the question prompter the `AskUserQuestion` tool uses for the
-    /// *next* turn. The driver calls this immediately before each `run_turn`.
+    fn set_host_services(&self, _services: Option<Arc<dyn HostServices>>) {}
+
+    /// Install the question prompter immediately before each turn.
     fn set_question_prompter(&self, prompter: Box<dyn QuestionPrompter>);
 
     /// A clone of the in-flight turn's abort signal. The pump fires it on
@@ -246,6 +247,12 @@ pub trait EngineDelegate: Send + Sync + 'static {
 
     /// Tear the session down (persist, drop). Called on [`EngineCommand::Close`].
     fn close(&self);
+}
+
+/// Host interactions available only to the current turn's native dispatcher.
+pub trait HostServices: Send + Sync {
+    fn load_skill(&self, name: String) -> runtime::PromptReply<Result<String, String>>;
+    fn approve_vault(&self, challenge: String) -> runtime::PromptReply<Result<String, String>>;
 }
 
 /// The renderer-side handle to a running engine session.
@@ -926,15 +933,9 @@ fn execute_turn_worker(
             table: turn_table.clone(),
         };
         if input.management.is_none() && worker.requires_host_context() {
-            let (answer_tx, answer_rx) = oneshot::channel();
-            let _lease = prompter.table.begin_request(
-                &prompter.tx,
-                PendingAnswer::HostContext(answer_tx),
-                |id| EngineEvent::HostContextRequest { id },
-            );
-            let context = futures::executor::block_on(answer_rx)
-                .map_err(|_| RuntimeError::new("host context resolution was cancelled"))?
-                .map_err(RuntimeError::new)?;
+            let context =
+                futures::executor::block_on(prompter.host_call(engine_events::HostCall::Context))
+                    .map_err(RuntimeError::new)?;
             worker.apply_host_context(context)?;
         }
         if let Some(context) = input
@@ -1415,6 +1416,12 @@ fn execute_input(
     if let Some(turn) = &observer.managed_mcp {
         delegate.bind_managed_mcp(turn);
     }
+    delegate.set_host_services(delegate.requires_host_context().then(|| {
+        Arc::new(PrompterAdapter {
+            tx: prompter.tx.clone(),
+            table: prompter.table.clone(),
+        }) as Arc<dyn HostServices>
+    }));
     delegate.set_question_prompter(Box::new(QuestionAdapter {
         tx: prompter.tx.clone(),
         table: prompter.table.clone(),
@@ -1790,6 +1797,35 @@ impl RuntimeObserver for ObserverAdapter {
 struct PrompterAdapter {
     tx: EventSink,
     table: RequestTable,
+}
+
+impl PrompterAdapter {
+    fn host_call(
+        &self,
+        call: engine_events::HostCall,
+    ) -> runtime::PromptReply<Result<String, String>> {
+        let (answer_tx, answer_rx) = oneshot::channel();
+        let lease =
+            self.table
+                .begin_request(&self.tx, PendingAnswer::HostContext(answer_tx), |id| {
+                    EngineEvent::HostContextRequest { id, call }
+                });
+        Box::pin(async move {
+            let _lease = lease;
+            answer_rx
+                .await
+                .unwrap_or_else(|_| Err("Host context resolution cancelled".into()))
+        })
+    }
+}
+
+impl HostServices for PrompterAdapter {
+    fn load_skill(&self, name: String) -> runtime::PromptReply<Result<String, String>> {
+        self.host_call(engine_events::HostCall::Skill(name))
+    }
+    fn approve_vault(&self, challenge: String) -> runtime::PromptReply<Result<String, String>> {
+        self.host_call(engine_events::HostCall::VaultApproval(challenge))
+    }
 }
 
 impl PermissionPrompter for PrompterAdapter {

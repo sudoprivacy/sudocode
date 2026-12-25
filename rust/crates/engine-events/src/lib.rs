@@ -266,6 +266,14 @@ pub struct TurnComplete {
     pub auto_compaction: Option<AutoCompactionEvent>,
 }
 
+/// Ephemeral host interactions. The response goes only to its pending caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostCall {
+    Context,
+    Skill(String),
+    VaultApproval(String),
+}
+
 /// Engine → renderer. The sole outward type crossing the seam.
 ///
 /// Every variant documents the pre-seam callback / field it subsumes so the
@@ -288,6 +296,7 @@ pub enum EngineEvent {
     /// Resolve caller-owned context at execution time, including queued turns.
     HostContextRequest {
         id: RequestId,
+        call: HostCall,
     },
     ManagedMcpRequest {
         id: RequestId,

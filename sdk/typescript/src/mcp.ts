@@ -19,18 +19,24 @@ export interface ScodeMcpConfig extends ScodeAcpConfig {
   receiverOwner?: ReceiverOwnerIdentity;
 }
 
+/** Every top-level key a fixed-session config file may carry: the three this
+ * entry reads itself and the scode launch options a JSON file can express. */
+const CONFIG_FILE_KEYS: readonly (keyof ScodeMcpConfig)[] = ['version', 'auditLog', 'receiverOwner',
+  'scodeArgv', 'workspace', 'env', 'acpSessionId', 'startupTimeoutMs', 'closeTimeoutMs', 'protocolLog', 'stderrLog'];
+
 function readConfig(file: string): ScodeMcpConfig {
-  const config = JSON.parse(readFileSync(path.resolve(file), 'utf8')) as ScodeMcpConfig;
+  const resolved = path.resolve(file);
+  const config = JSON.parse(readFileSync(resolved, 'utf8')) as ScodeMcpConfig;
   if (!config || config.version !== 1 || typeof config.acpSessionId !== 'string' || !config.acpSessionId.trim()
       || typeof config.auditLog !== 'string' || !path.isAbsolute(config.auditLog)) {
     throw new Error('MCP config requires version:1, an existing acpSessionId and an absolute auditLog');
   }
-  // This entry leaves peer input to the scode session. A config that asks for
-  // delivery into a Codex thread is refused, never served without it.
-  if ('codexCallback' in config) {
-    throw new Error(`MCP config ${path.resolve(file)} has a "codexCallback" block, and this fixed-session entry delivers nothing `
-      + 'into a Codex thread: started as written, the scode session would answer its peers itself. '
-      + 'Codex receives peer messages through its mailbox attachment. Write that profile with: scode a2a setup codex');
+  // A file with a key this entry does not read is refused by that key:
+  // started as written, the entry would not do what the file asks for.
+  const unsupported = Object.keys(config).find(key => !(CONFIG_FILE_KEYS as readonly string[]).includes(key));
+  if (unsupported !== undefined) {
+    throw new Error(`MCP config ${resolved} has the key ${JSON.stringify(unsupported)}, which this entry does not support. `
+      + 'Nothing is started from this file.');
   }
   if (config.receiverOwner !== undefined) validateReceiverOwner(config.receiverOwner);
   return config;

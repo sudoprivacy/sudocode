@@ -550,6 +550,12 @@ A minimal configuration is:
 }
 ```
 
+The file's top-level keys are `version`, `acpSessionId`, `auditLog`,
+`receiverOwner`, `scodeArgv`, `workspace`, `env`, `startupTimeoutMs`,
+`closeTimeoutMs`, `protocolLog` and `stderrLog`; a file with any other top-level
+key is refused with an error that names the file and the key, and nothing is
+started from it.
+
 Launch the MCP server with `node .../dist/server.cjs --config /absolute/private/runtime.json`.
 Configure that command/args in the frontend's supported stdio MCP configuration.
 Configuration and audit logs are private machine state, outside the package.
@@ -640,14 +646,6 @@ the same-session supervisor continues independently. Refused commands are not
 buffered for later execution.
 
 ## Native Codex proxy connection
-
-The fixed-session `--config` bridge binds one explicitly configured ACP session
-and leaves peer input to that session. It refuses a config that has a
-`codexCallback` block, because it delivers nothing into a Codex thread; the
-`--codex` entry above is the attachment for Codex conversations. The
-[Codex autojoin investigation](../../docs/design/codex-network-autojoin.md)
-records the native startup/context boundaries and acceptance required for that
-mode, including idle-start behavior and authorized Agent enrollment.
 
 `connectCodex({codexArgv, socket?, env?, closeTimeoutMs?, onNotificationError?}, onNotification?)`
 exposes the existing native proxy transport for context inspection. It returns

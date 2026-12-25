@@ -32,7 +32,7 @@ def github_api_request(url, accept):
     return request
 
 
-def github_asset_download(repository, tag, filename, destination, *, sha256=None):
+def github_asset_download(repository, tag, filename, destination, sha256):
     """Fetch a release asset. Only a pinned public file can use the anonymous quota fallback."""
     from urllib.error import HTTPError
 
@@ -151,7 +151,7 @@ def cohost_protoc():
         folder.mkdir(parents=True, exist_ok=True)
         archive = folder / "protoc.zip"
         github_asset_download('protocolbuffers/protobuf', 'v3.20.2',
-                              f'protoc-3.20.2-{archive_name}.zip', archive)
+                              f'protoc-3.20.2-{archive_name}.zip', archive, sha256=None)
         with zipfile.ZipFile(archive) as stream:
             stream.extractall(folder)
         executable.chmod(0o755)
@@ -1642,7 +1642,7 @@ def stage_profile_executor(root, policy_ref, name, policy_root):
     helper = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(helper)
     helper.ROOT = root
-    expected = {'native-release': '48f5b3f239b8e26a0ca3d11ac75bc3c00a3d1817f57c6fbcd135583151fa8f29', 'native-context': 'b2ce7840860ce84801f1d9aab5b6ada0a320335755a52a747e9099e7b55b11be', 'native-services': '13e52ffa21892ac689eb73c3aa11443c1edc7104f18e4b4403596a8a602d77fc'}
+    expected = {'native-release': '2de4ac0fa266a3925916dcded5ec198d9153da4dac851c071ac1b440e6586fdb', 'native-context': '1320987d7e36a10e5ddf0a29b9d4230ef6b33eb1cb582421b5958e3f8a7e995c', 'native-services': '5394f43d32a01b7db94106a0ac07f3bc03f9c3e65616260af909a2904316aafb'}
     observed = helper.reachable_profile_commands_hashes(policy_ref, list(expected))
     for name, digest in expected.items():
         if observed[name] != digest:

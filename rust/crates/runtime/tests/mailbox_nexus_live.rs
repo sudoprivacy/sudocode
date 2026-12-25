@@ -36,6 +36,9 @@
 //! * **Never read a just-sent frame without blocking.** See
 //!   [`DELIVERY_WAIT_MS`].
 
+// Import just the test deadlines. The full PTY support crate depends on runtime.
+#[path = "../../scode-test-support/src/budgets.rs"]
+mod budgets;
 #[path = "common/lease_fault.rs"]
 #[expect(
     dead_code,

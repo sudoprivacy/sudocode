@@ -1,6 +1,7 @@
 //! Test controller for live daemon workflows. Approvals are explicit fixture
 //! decisions; production has no automatic approval policy in its transport.
 
+use super::budgets::{LIVE_TIMEOUT, LIVE_TURN_BUDGET};
 use a2a::session::{
     SessionCodec, SessionEndpoint, SessionPayload, SessionSide, LIVE_SESSION_PROTOCOL,
 };
@@ -526,8 +527,56 @@ impl Controller {
 
     pub fn request(&self, method: &str, params: Value) -> Value {
         self.request_async(method, params)
-            .recv_timeout(Duration::from_secs(30))
+            .recv_timeout(LIVE_TIMEOUT)
             .unwrap_or_else(|error| panic!("controller RPC {method}: {error}"))
+    }
+
+    /// A model reply can span several HTTP requests. During a live turn,
+    /// require an independent status reply on the same controller every time
+    /// a normal RPC interval expires. Scripted turns keep the single interval.
+    pub fn wait_for_model<T>(&self, stage: &str, mut wait: impl FnMut(Duration) -> Option<T>) -> T {
+        let live = std::env::var("NEXUS_A2A_MODEL_LIVE").as_deref() == Ok("1");
+        let budget = if live { LIVE_TURN_BUDGET } else { LIVE_TIMEOUT };
+        let start = Instant::now();
+        let interval = || LIVE_TIMEOUT.min(budget.saturating_sub(start.elapsed()));
+        loop {
+            if let Some(value) = wait(interval()) {
+                return value;
+            }
+            assert!(
+                live && start.elapsed() < budget,
+                "{stage} timed out after {budget:?}"
+            );
+            let probe = Instant::now();
+            let status = self
+                .request_async(
+                    "_sudocode/session/status",
+                    json!({"sessionId":self.session_id()}),
+                )
+                .recv_timeout(interval())
+                .unwrap_or_else(|error| panic!("controller status during {stage}: {error}"));
+            let foreground = &status["result"]["foreground"]["state"];
+            assert!(
+                foreground.is_string(),
+                "invalid status during {stage}: {status}"
+            );
+            eprintln!(
+                "{stage} pending for {:?}, controller status {foreground} in {:?}",
+                start.elapsed(),
+                probe.elapsed()
+            );
+        }
+    }
+
+    pub fn model_prompt(&self, params: Value) -> Value {
+        let response = self.request_async("session/prompt", params);
+        self.wait_for_model("session/prompt", |interval| {
+            match response.recv_timeout(interval) {
+                Ok(reply) => Some(reply),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(error) => panic!("controller RPC session/prompt: {error}"),
+            }
+        })
     }
 
     pub fn request_async(&self, method: &str, params: Value) -> mpsc::Receiver<Value> {

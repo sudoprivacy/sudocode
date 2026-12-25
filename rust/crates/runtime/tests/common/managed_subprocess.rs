@@ -247,8 +247,7 @@ fn prompt(controller: &Controller, natural: &str, scenario: &str) -> String {
     } else {
         format!("{natural} PARITY_SCENARIO:{scenario}")
     };
-    let result = controller.request(
-        "session/prompt",
+    let result = controller.model_prompt(
         json!({"sessionId":controller.session_id(),"prompt":[{"type":"text","text":text}]}),
     );
     assert!(result.get("error").is_none(), "{result}");
@@ -304,14 +303,21 @@ fn managed_scode_reads_cancels_exits_and_resumes_in_a_new_process() {
         "session/prompt",
         json!({"sessionId":sid,"prompt":[{"type":"text","text":task}]}),
     );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !cwd.join("cancel-ready").exists() {
-        assert!(
-            Instant::now() < deadline,
-            "managed child's actual shell did not start"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let ready = cwd.join("cancel-ready");
+    controller.wait_for_model("managed shell start", |interval| {
+        let deadline = Instant::now() + interval;
+        while !ready.exists() {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            assert!(
+                matches!(turn.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+                "managed turn ended before starting the shell"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Some(())
+    });
     let status = controller.request("_sudocode/session/status", json!({"sessionId":sid}));
     assert_eq!(
         status["result"]["foreground"]["state"], "running",

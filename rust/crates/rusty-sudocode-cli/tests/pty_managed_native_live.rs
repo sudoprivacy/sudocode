@@ -583,11 +583,8 @@ fn assert_dual_file_reads(
     std::fs::write(env.workspace_root().join("fixture.txt"), &updated).unwrap();
     // The external controller prompts this very same engine and real terminal.
     let marker = common::turn_status_marker(terminal);
-    let prompted = controller.request(
-        "session/prompt",
-        json!({"sessionId":controller.session_id(),
-        "prompt":[{"type":"text","text":prompt}]}),
-    );
+    let prompted = controller.model_prompt(json!({"sessionId":controller.session_id(),
+        "prompt":[{"type":"text","text":prompt}]}));
     assert!(prompted.get("result").is_some(), "{prompted}");
     common::expect_turn_complete_after(
         terminal,

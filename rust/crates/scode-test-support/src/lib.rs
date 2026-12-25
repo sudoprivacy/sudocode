@@ -135,8 +135,8 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
 #[cfg(not(any(windows, target_os = "macos")))]
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Live-mode timeout — real API calls can take a few seconds.
-pub const LIVE_TIMEOUT: Duration = Duration::from_secs(30);
+mod budgets;
+pub use budgets::{LIVE_TIMEOUT, LIVE_TURN_BUDGET};
 
 /// A wait, never shorter than this platform's floor.
 ///
@@ -663,13 +663,6 @@ pub fn screen_contains(screen: &str, text: &str) -> bool {
 fn compact_screen_text(value: &str) -> String {
     value.split_whitespace().collect()
 }
-
-/// How long a live turn may take before a gate calls it a failure.
-///
-/// Generous on purpose: a live turn that writes a file is a model call plus
-/// tool use. Slowness is answered with a bigger budget, never with a looser
-/// condition — a permissive gate turns a real miss into a green run.
-pub const LIVE_TURN_BUDGET: Duration = Duration::from_mins(3);
 
 /// The per-turn result line as `screen` currently reads it, or `""` when no
 /// turn has completed yet.

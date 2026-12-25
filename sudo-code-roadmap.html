@@ -3348,21 +3348,22 @@ IDs bound to the actual executor mailbox, and the session operation registry
 covering hooks, approval and blocking Node work. Native result metadata remains
 separate from the transcript; timeout/disconnect remains Unknown. Real stdio
 hook/allowlist cases and isolated TLS-daemon pause/withheld-reply cases are wired
-to CI; source preparation is not deployment or cross-host callback acceptance.
+to CI; source preparation is not deployment or cross-host wake acceptance.
 See <a href="docs/acp.md#direct-a2a-requests">the wire contract and test limits</a>.</p>
 
-<p><strong>Durable Codex peer handoff (source in progress).</strong>
-Negotiated ACP peer-input v2 retains the mailbox cursor until the original
-client confirms durable custody. The SDK stores a bounded private inbox,
-recovers pending deliveries and reconnects its native proxy with the same
-delivery ID. Native <code>thread/queue/addOnce</code> requires a matching Codex
-build with persistent acceptance receipts; older servers refuse without an
-unsafe enqueue fallback. Runtime compaction health checks respect the session's
+<p><strong>Codex peer mailbox (source in progress).</strong>
+Negotiated ACP peer-input v3 keeps each peer frame unread in the mailbox until
+the model returns that frame's acknowledgement token. The SDK's Codex owner
+presents scode's offer through <code>scode_inbox</code>, wakes an idle root
+with one ordinary <code>thread/queue/add</code> under a three-submission
+journal, and reconnects its native proxy without replaying a request. A server
+that does not answer the thread's mailbox methods is not admitted. Runtime
+compaction health checks respect the session's
 tool allowlist. Real ACP stdio and CLI compaction cases cover receipt loss and
-restricted-session continuation; SDK proxy-process cases cover restart,
-backpressure and transport recovery. These are source/test changes, not a
+restricted-session continuation; SDK proxy-process cases cover owner restart,
+wake budgets and transport recovery. These are source/test changes, not a
 production deployment or a Box lifecycle acceptance. See the
-<a href="docs/design/codex-native-queue-callback.md">queue contract</a>.</p>
+<a href="docs/design/peer-mailbox-delivery.md">mailbox delivery contract</a>.</p>
 
 <h4>2. Tool usage — file operations</h4>
 <table>

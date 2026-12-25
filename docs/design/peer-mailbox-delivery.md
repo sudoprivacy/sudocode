@@ -35,7 +35,7 @@ describes.
 |---|---|
 | Retirement | A frame leaves unread only when the model acknowledges it with that frame's token. An acknowledged frame is retired even if the model missed part of it, misread it or did not finish handling it. A frame never acknowledged stays unread, including after `delivery_exhausted`; staying unread does not by itself bring unattended progress |
 | Acknowledgement | The model's statement that it has read and handled the frame. The token authenticates the identity of the frame offered to this thread, not the model's input or comprehension. The size header, the token's place after the content and the read-alone instruction are mitigations |
-| Presentation | A frame is offered again until it is acknowledged. A repeated offer carries `redelivery: true`. A version 2 entry whose earlier native submission is unresolved carries `possiblyDelivered: true`. Records keep their `deliveryId` |
+| Presentation | A frame is offered again until it is acknowledged. A repeated offer carries `redelivery: true`. Records keep their `deliveryId` |
 | Actions | The model decides what to do with each record. Its sends keep their own outcome semantics; these contracts make no claim about the model's side effects |
 | Cost | At most three owner submissions per budget key, under the single-writer log rules (see Delivering). A submission can produce zero native turns (a lost request, or a logged slot never sent), one, or more (native start/delete recovery). New unread heads and new epochs make new keys. The design sets no cap on native turns, model calls, tokens or spend |
 
@@ -266,8 +266,7 @@ The client can include a `peers` array alongside `version` to restrict this
 connection to those sender names. It must verify the echoed set before it
 opens or loads a session. Omitting the list selects every conversation. An
 empty list selects none. Unread notifications, offers, reads and ACKs all use
-the negotiated set. Legacy receipts outside that set stay pending for an
-owner that admits their sender.
+the negotiated set.
 
 scode renders the exact text the model reads, tokens included, and enforces
 `maxBytes` on its JSON-encoded size: the bytes `text` takes inside a JSON
@@ -289,21 +288,21 @@ Request:
   "ack": ["<token>", "…"],
   "read": { "frameId": "<frameId>", "window": 0, "after": "<next token>" },
   "legacy": [
-    { "eventId": "<uuid>", "message": { "…": "ScodePeerMessage" }, "possiblyDelivered": false }
+    { "eventId": "<uuid>", "message": { "…": "a version 2 peer_message payload" }, "possiblyDelivered": false }
   ]
 }
 ```
 
 - `ack` (optional) lists tokens to commit. `read` (optional) reads one frame.
   `window` defaults to 0, and `after` is required when `window` > 0.
-- `legacy` (optional) carries the cutover's open version 2 entries, oldest
-  first, on every call until the ledger closes them. scode renders them ahead
+- `legacy` (optional) carries version 2 entries a client holds, oldest
+  first. scode renders them ahead
   of mailbox frames and keeps no state for them. Their tokens use kind
   `legacy-ack` over the event ID and the SHA-256 of the message.
   A legacy entry's body is its message's `text` (the message JSON when it has
   none); its header carries ` · possiblyDelivered` when set. Legacy entries
   appear in `text` and `commits`, not in `frames`, and are read alone, or in
-  windows, as `frameId` `legacy:<eventId>`.
+  windows, as `frameId` `legacy:<eventId>`. The SDK's bridges send none.
 
 Response:
 
@@ -361,8 +360,7 @@ transport may have no phase.
 
 If the mailbox already returned conversation outcomes, `data.commits` contains
 those reports in successful-response format. Each report applies to its named
-conversation and range. A missing report leaves that range unconfirmed. Legacy
-entries remain pending in the client until it receives a successful offer.
+conversation and range. A missing report leaves that range unconfirmed.
 
 Two mailbox operations back it:
 
@@ -373,35 +371,6 @@ Two mailbox operations back it:
   advance described above.
 
 Version 1 (one notification per record) is unchanged.
-
-## Cutover from version 2
-
-Version 2 commits the mailbox once the SDK's private inbox has persisted an
-entry. Its `done` state means a native queue receipt. Its `pending` state can
-also hide a native acceptance whose reply was lost. The first version 3 owner
-for a thread proceeds as follows:
-
-1. It stops and joins the version 2 owner. Nothing writes the private inbox
-   afterwards, and the directory stays unchanged as evidence.
-2. It reconciles each pending entry's event ID against native, across every
-   queue page by `clientUserMessageId` and the thread history by input
-   `clientId`, and records each outcome in a new migration ledger in its
-   private state directory:
-   - found: native holds custody under the version 2 contract, so the entry
-     is closed without an offer;
-   - not found with zero attempts: never submitted, so it is offered first,
-     under its event ID;
-   - not found after an attempt: offered first, marked
-     `possiblyDelivered: true`.
-3. The owner passes the open entries to scode as `legacy` on each
-   `peer_offer`. scode renders them first, with `legacy-ack` tokens over their
-   event ID and content. A `committed` legacy commit closes the entry in the
-   ledger.
-4. The ledger and the untouched directory are kept until every entry is
-   closed.
-
-Reader registers stay as they are. The reconciliation is idempotent, so an
-owner restarted mid-cutover repeats it from the ledger with the same result.
 
 ## Native admission
 
@@ -453,7 +422,6 @@ loopback model endpoint:
 | parallel calls | The second call's frames carry `redelivery: true`; one commit |
 | oversized frame | The offer holds the header and window 0 without an `ack` token; windows read in order; the last window's token acknowledges the frame |
 | multi-record frame | Reading one record's `deliveryId` returns its whole frame; the frame is acknowledged once |
-| cutover | Found entries close without an offer; unsubmitted ones are offered first; unresolved ones carry `possiblyDelivered: true` |
 | burst | Five frames within 1 s: all committed before the thread is idle with nothing unread, within the budget |
 | delivery ignored | Three submissions, then `delivery_exhausted`; a completed non-delivery turn opens one new key |
 | restart with unread | A fresh owner reads the log and native state and continues within the budget |

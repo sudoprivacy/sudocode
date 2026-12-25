@@ -637,10 +637,7 @@ alone proves neither end-to-end delivery nor that the frontend woke. Match the
 original delivery/queue/turn receipts before claiming recovery.
 
 For upgrades, compare the **running** executable and installed SDK with their
-qualified artifacts, rather than only checking a prepared package. A legacy
-owner without per-receiver recovery cannot be repaired by killing its child:
-the remaining owner may retain a disconnected binding. Preserve its pending
-inputs and original actor/SID, then use the qualified owner transition. Do not
+qualified artifacts, rather than only checking a prepared package. Do not
 expand a messaging-only tool allowlist to make a filesystem health probe pass.
 
 The MCP handshake is available while the original ACP session is connecting.

@@ -128,7 +128,7 @@ impl MemoryIndex {
         memory_dir: &Path,
         variant: MemoryPromptVariant,
     ) -> String {
-        self.render_scoped_for_prompt_with(memory_dir, variant, &[], None)
+        self.render_scoped_for_prompt_with(memory_dir, variant, &[], None, None)
     }
 
     /// Render all scopes under one budget. Earlier scopes own duplicate filenames.
@@ -138,18 +138,21 @@ impl MemoryIndex {
         variant: MemoryPromptVariant,
         fallbacks: &[Self],
         global_dir: Option<&Path>,
+        workspace: Option<&Path>,
     ) -> String {
         use std::fmt::Write as _;
 
+        let label = |path: &Path| crate::prompt_privacy::memory_label(path, workspace);
+        let memory_dir = label(memory_dir);
         let mut out = match variant {
-            MemoryPromptVariant::Compact => build_compact_memory_instructions(memory_dir),
-            MemoryPromptVariant::Full => build_full_memory_instructions(memory_dir),
+            MemoryPromptVariant::Compact => build_compact_memory_instructions(&memory_dir),
+            MemoryPromptVariant::Full => build_full_memory_instructions(&memory_dir),
         };
         out.push_str("\n\n");
         if let Some(global_dir) = global_dir {
             let _ = writeln!(out,
                 "Project memory: `{}`. Global memory: `{}` (create it when needed). Save project-specific facts to project memory; save cross-project preferences to global memory. Same-filename precedence: project, legacy project, global. Update or forget a fact at its source path, including any shadowed copy when forgetting it. Legacy directories are compatibility sources; save new project facts in project memory.\n",
-                memory_dir.display(), global_dir.display());
+                memory_dir.display(), label(global_dir).display());
         }
         out = truncate_bytes(&out, RENDERED_CHAR_CAP - 160);
         let stores = || std::iter::once(self).chain(fallbacks.iter());
@@ -159,7 +162,7 @@ impl MemoryIndex {
                 .as_ref()
                 .filter(|index| !index.raw.trim().is_empty())
             {
-                let heading = format!("### Memory index: {}\n", store.directory.display());
+                let heading = format!("### Memory index: {}\n", label(&store.directory).display());
                 let remaining = RENDERED_CHAR_CAP.saturating_sub(out.len() + heading.len() + 160);
                 if remaining > 0 {
                     out.push_str(&heading);
@@ -176,7 +179,7 @@ impl MemoryIndex {
             if !seen.insert(entry.path.file_name()) {
                 continue;
             }
-            let block = render_entry_block(entry);
+            let block = render_entry_block(entry, &label(&entry.path));
             // Reserve room for the final budget notice.
             if out.len() + block.len() + 100 > RENDERED_CHAR_CAP {
                 dropped += 1;
@@ -287,12 +290,12 @@ fn truncate_bytes(text: &str, cap: usize) -> String {
     format!("{} [truncated]", &text[..end])
 }
 
-fn render_entry_block(entry: &MemoryEntry) -> String {
+fn render_entry_block(entry: &MemoryEntry, source: &Path) -> String {
     let body = truncate_body(&entry.body, ENTRY_BODY_CHAR_CAP);
     format!(
         "- name: {name}  type: {ty}  description: {desc}\n  source: {path}\n  body: {body}\n",
         name = entry.name,
-        path = entry.path.display(),
+        path = source.display(),
         ty = entry.memory_type,
         desc = entry.description,
         body = body.replace('\n', "\n        "),

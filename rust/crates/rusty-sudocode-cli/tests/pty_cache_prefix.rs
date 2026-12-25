@@ -564,6 +564,83 @@ fn unanswered_turn_fixture(
 }
 
 #[test]
+fn provider_copy_minimizes_generated_paths_and_tool_results_without_rewriting_history() {
+    let env = TestEnv::new_mock("private-prompt-context");
+    let capture = Capture::new();
+    let path = fixture(&env, &capture);
+    let mut session = Session::load_from_path(&path).unwrap();
+    session.push_user_text("Inspect the fixture.").unwrap();
+    session
+        .push_message(ConversationMessage::assistant(vec![
+            ContentBlock::ToolUse {
+                id: "privacy-call".into(),
+                name: "PowerShell".into(),
+                input: r#"{"command":"echo fixture"}"#.into(),
+                thought_signature: None,
+            },
+        ]))
+        .unwrap();
+    session.push_message(ConversationMessage::tool_result(
+        "privacy-call",
+        "PowerShell",
+        r#"{"stdout":"C:\\Users\\Example Person\\notes.txt /Users/OtherPerson/file.md example@example.test +14155550123 Bearer syntheticTokenForPrivacyOnly https://example.test/users/fixture"}"#,
+        false,
+    )).unwrap();
+    session
+        .push_message(ConversationMessage::assistant(vec![ContentBlock::Text {
+            text: "Finished inspection.".into(),
+        }]))
+        .unwrap();
+    session.save_to_path(&path).unwrap();
+    let original_messages = session.messages().to_vec();
+    drop(session);
+    #[cfg(not(windows))]
+    let canonical_home = env.workspace_root().canonicalize().unwrap();
+    #[cfg(not(windows))]
+    let home = canonical_home.to_str().unwrap();
+    #[cfg(windows)]
+    let home = env.workspace_root().to_str().unwrap();
+    let mut cli = spawn_with_env(&env, &path, &[("HOME", home), ("USERPROFILE", home)]);
+    turn(&mut cli, "Check the previous result.");
+    exit(&mut cli);
+
+    let requests = capture.bodies();
+    let system = prompt_text(&requests[0]);
+    assert!(system
+        .lines()
+        .any(|line| line.ends_with("Working directory: .")));
+    assert!(system.contains("PREFIX_ORIGINAL"));
+    assert!(!system.contains(home));
+    let history = requests[0]["messages"].to_string();
+    for private in [
+        "Example Person",
+        "OtherPerson",
+        "example@example.test",
+        "14155550123",
+        "syntheticTokenForPrivacyOnly",
+    ] {
+        assert!(
+            !history.contains(private),
+            "unexpected personal data in request"
+        );
+    }
+    for marker in [
+        "privacy-call",
+        "notes.txt",
+        "file.md",
+        "https://example.test/users/fixture",
+        "[redacted-home]",
+        "[redacted-email]",
+        "[redacted-phone]",
+        "[redacted-credential]",
+    ] {
+        assert!(history.contains(marker), "missing {marker}");
+    }
+    let stored = Session::load_from_path(&path).unwrap();
+    assert!(stored.messages().starts_with(&original_messages));
+}
+
+#[test]
 fn resumed_unanswered_turns_end_before_new_requests_without_rewriting_history() {
     for (mode, tail) in [
         ("off", "tool"),

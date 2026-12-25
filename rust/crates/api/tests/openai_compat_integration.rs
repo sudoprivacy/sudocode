@@ -1060,6 +1060,14 @@ async fn deepseek_tool_continuation_replays_unsigned_session_reasoning() {
         trace_id: None,
         pre_compact_discovered_tools: std::collections::BTreeSet::new(),
     };
+    // Keep tool contracts intact while projecting private documentation.
+    // A data field named "description" is not schema documentation.
+    let mut tools = sample_request(true).tools.unwrap();
+    tools[0].description = Some("Weather by team@example.test".into());
+    tools[0].input_schema["properties"]["city"]["description"] =
+        json!("Located at /Users/ExamplePerson/notes.txt");
+    tools[0].input_schema["properties"]["description"] =
+        json!({"type":"string","enum":["contract@example.test"]});
     let continuation = client.session_message_request(
         "deepseek-flash",
         &request,
@@ -1069,13 +1077,24 @@ async fn deepseek_tool_continuation_replays_unsigned_session_reasoning() {
             cache_prefix: false,
             thinking_enabled: true,
         },
-        sample_request(true).tools,
+        Some(tools),
         api::SessionRequestFields::default(),
     );
     client.send_message(&continuation, None).await.unwrap();
     let requests = captured.lock().await;
     let payload: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
     assert_eq!(payload["tools"][0]["function"]["name"], "weather");
+    let function = &payload["tools"][0]["function"];
+    assert_eq!(function["description"], "Weather by [redacted-email]");
+    let properties = &function["parameters"]["properties"];
+    assert_eq!(
+        properties["city"]["description"],
+        "Located at [redacted-home]/notes.txt"
+    );
+    assert_eq!(
+        properties["description"]["enum"][0],
+        "contract@example.test"
+    );
     let messages = &payload["messages"];
     assert_eq!(messages[0]["reasoning_content"], "fixture reasoning");
     assert_eq!(messages[0]["tool_calls"][0]["id"], "call_one");

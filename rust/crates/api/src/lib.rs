@@ -17,6 +17,7 @@ mod request_scope;
 mod sse;
 mod stream_collect;
 mod stream_diagnostics;
+mod tool_privacy;
 mod types;
 
 pub use client::{

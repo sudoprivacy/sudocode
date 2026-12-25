@@ -396,6 +396,25 @@ permissions respect read-only mode and explicit deny/ask rules, including live
 permission-mode switches. Changes to memory files become prompt context in a new
 session; compact and resume keep the snapshot.
 
+### Personal data in model requests
+
+For new prompts, SudoCode displays a workspace under a personal directory as
+`.`. Instruction headings and native memory locations use relative paths,
+home aliases or a read-only legacy label. The platform still describes the
+machine running your tools. A resumed prompt can retain its previous snapshot.
+
+When constructing a provider request, SudoCode masks common personal directory
+prefixes, email addresses, international phone numbers and recognizable tokens
+in text tool results, tool descriptions and schema titles and descriptions.
+This also affects tasks that need literal values from those results. The local
+session still contains the original results. File access and permissions use
+the original paths.
+
+Check instructions, memory contents, messages, tool names and arguments,
+schema examples and attachments before sharing. These are outside the filter.
+Personal names, project identifiers and credentials without a recognizable
+format can still appear.
+
 ## Web search with Bocha
 
 Set `web_search` in `~/.nexus/sudocode/sudocode.json`:

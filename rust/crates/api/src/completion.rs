@@ -63,7 +63,12 @@ fn build_session_request(
         messages,
         system: (!request.system_prompt.is_empty()).then(|| request.system_prompt.render()),
         tools: if options.include_tools {
-            tools.filter(|tools| !tools.is_empty())
+            tools.filter(|tools| !tools.is_empty()).map(|mut tools| {
+                for tool in &mut tools {
+                    crate::tool_privacy::minimize_documentation(tool);
+                }
+                tools
+            })
         } else {
             None
         },
@@ -330,7 +335,7 @@ fn convert_history(messages: &[ConversationMessage], keep_unsigned: bool) -> Vec
                     // describes, and keeping the text is what lets the model see
                     // what a keyword search actually matched.
                     let content: Vec<ToolResultContentBlock> = vec![ToolResultContentBlock::Text {
-                        text: output.clone(),
+                        text: runtime::model_tool_text(output).into_owned(),
                     }];
                     Some(InputContentBlock::ToolResult {
                         tool_use_id: tool_use_id.clone(),

@@ -69,6 +69,7 @@ mod permissions;
 pub mod plugin_lifecycle;
 mod policy_engine;
 mod prompt;
+mod prompt_privacy;
 pub mod recovery_recipes;
 mod remote;
 pub mod response_archive;
@@ -244,6 +245,7 @@ pub use prompt::{
     SystemPrompt, SystemPromptBuilder, SystemPromptOverrides, NEXUS_FILESYSTEM_PLATFORM,
     SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
 };
+pub use prompt_privacy::model_tool_text;
 pub use recovery_recipes::{
     attempt_recovery, recipe_for, EscalationPolicy, FailureScenario, RecoveryContext,
     RecoveryEvent, RecoveryRecipe, RecoveryResult, RecoveryStep,

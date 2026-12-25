@@ -226,6 +226,7 @@ impl MemoryProvider for FileMemoryProvider<'_> {
             ctx.variant,
             &fallbacks,
             ctx.global_memory_dir.as_deref(),
+            ctx.legacy_workspace.as_deref(),
         ))
     }
 }

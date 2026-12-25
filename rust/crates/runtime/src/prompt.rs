@@ -521,7 +521,10 @@ impl SystemPromptBuilder {
         }
         if let Some(project_context) = &self.project_context {
             if !project_context.instruction_files.is_empty() {
-                dynamic_sections.push(render_instruction_files(&project_context.instruction_files));
+                dynamic_sections.push(render_instruction_files(
+                    &project_context.instruction_files,
+                    self.native_workspace(project_context),
+                ));
             }
         }
         dynamic_sections.extend(self.append_sections.iter().cloned());
@@ -562,7 +565,16 @@ impl SystemPromptBuilder {
             "Working directory: {}",
             self.project_context.as_ref().map_or_else(
                 || "unknown".to_string(),
-                |context| context.cwd.display().to_string(),
+                |context| {
+                    if self
+                        .native_workspace(context)
+                        .is_some_and(crate::prompt_privacy::personal_path)
+                    {
+                        ".".to_string()
+                    } else {
+                        context.cwd.display().to_string()
+                    }
+                },
             )
         ));
 
@@ -591,6 +603,12 @@ impl SystemPromptBuilder {
         let mut lines = vec!["# Environment context".to_string()];
         lines.extend(prepend_bullets(env_bullets));
         lines.join("\n")
+    }
+
+    // A mounted VFS path names a different namespace from the host home.
+    fn native_workspace<'a>(&self, context: &'a ProjectContext) -> Option<&'a Path> {
+        (self.os_name.as_deref() != Some(NEXUS_FILESYSTEM_PLATFORM))
+            .then_some(context.cwd.as_path())
     }
 }
 
@@ -692,7 +710,7 @@ fn read_git_output(cwd: &Path, args: &[&str]) -> Option<String> {
     Some(process_text::decode_process_output(&output.stdout).text)
 }
 
-fn render_instruction_files(files: &[ContextFile]) -> String {
+fn render_instruction_files(files: &[ContextFile], cwd: Option<&Path>) -> String {
     let mut sections = vec!["# Project instructions".to_string()];
     let mut remaining_chars = MAX_TOTAL_INSTRUCTION_CHARS;
     for file in files {
@@ -709,7 +727,10 @@ fn render_instruction_files(files: &[ContextFile]) -> String {
         let consumed = rendered_content.chars().count().min(remaining_chars);
         remaining_chars = remaining_chars.saturating_sub(consumed);
 
-        sections.push(format!("## {}", describe_instruction_file(file, files)));
+        sections.push(format!(
+            "## {}",
+            describe_instruction_file(file, files, cwd)
+        ));
         sections.push(rendered_content);
     }
     sections.join("\n\n")
@@ -742,7 +763,11 @@ fn stable_content_hash(content: &str) -> u64 {
     hasher.finish()
 }
 
-fn describe_instruction_file(file: &ContextFile, files: &[ContextFile]) -> String {
+fn describe_instruction_file(
+    file: &ContextFile,
+    files: &[ContextFile],
+    cwd: Option<&Path>,
+) -> String {
     let path = display_context_path(&file.path);
     let scope = files
         .iter()
@@ -750,7 +775,18 @@ fn describe_instruction_file(file: &ContextFile, files: &[ContextFile]) -> Strin
         .find(|parent| file.path.starts_with(parent))
         .map_or_else(
             || "workspace".to_string(),
-            |parent| parent.display().to_string(),
+            |parent| {
+                let Some(cwd) = cwd.filter(|_| crate::prompt_privacy::personal_path(parent)) else {
+                    return parent.display().to_string();
+                };
+                // Match the instruction's actual scope without naming an
+                // ancestor directory or revealing a custom config location.
+                match cwd.ancestors().position(|dir| dir == parent) {
+                    Some(0) => ".".to_string(),
+                    Some(depth) => vec![".."; depth].join("/"),
+                    None => "configuration".to_string(),
+                }
+            },
         );
     format!("{path} (scope: {scope})")
 }
@@ -1488,8 +1524,10 @@ mod tests {
             .instruction_files
             .iter()
             .any(|file| file.path.ends_with(".nexus/sudocode/AGENTS.md")));
-        assert!(render_instruction_files(&context.instruction_files)
-            .contains("nexus agent instructions"));
+        assert!(
+            render_instruction_files(&context.instruction_files, Some(&context.cwd))
+                .contains("nexus agent instructions")
+        );
 
         fs::remove_dir_all(root).expect("cleanup temp dir");
     }
@@ -1598,10 +1636,13 @@ mod tests {
 
     #[test]
     fn renders_instruction_file_metadata() {
-        let rendered = render_instruction_files(&[ContextFile {
-            path: PathBuf::from("/tmp/project/AGENTS.md"),
-            content: "Project rules".to_string(),
-        }]);
+        let rendered = render_instruction_files(
+            &[ContextFile {
+                path: PathBuf::from("/tmp/project/AGENTS.md"),
+                content: "Project rules".to_string(),
+            }],
+            Some(Path::new("/tmp/project")),
+        );
         assert!(rendered.contains("# Project instructions"));
         assert!(rendered.contains("scope: /tmp/project"));
         assert!(rendered.contains("Project rules"));

@@ -101,6 +101,14 @@ async function main(): Promise<void> {
     assert.doesNotThrow(() => validateScodeQuestionResponse(request, { answers: [{ id: 'q', value: 'opaque native value' }] }));
   }
 
+  // A config with an option the function does not accept is refused by that
+  // name, and nothing is exchanged with a child.
+  const exchanged: unknown[] = [];
+  await assert.rejects(connectScode({ ...base, unsupportedOption: true,
+    onProtocol: (_direction: string, message: unknown) => { exchanged.push(message); } } as ScodeAcpConfig),
+    /connectScode does not accept the option "unsupportedOption"/);
+  assert.deepEqual(exchanged, []);
+
   // A client that owns peer input declares it, and scode confirms it.
   const peerOwner = await connectScode({ ...base, onPeerUnread: () => {} });
   try {

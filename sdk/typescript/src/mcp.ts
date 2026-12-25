@@ -42,6 +42,13 @@ function readConfig(file: string): ScodeMcpConfig {
   return config;
 }
 
+/** The scode launch options of a config: every key except the three this
+ * entry reads itself. */
+function scodeOptions(config: ScodeMcpConfig): ScodeAcpConfig {
+  const { version, auditLog, receiverOwner, ...options } = config;
+  return options;
+}
+
 /** What serving needs before it is attached: where to audit and how peers are delivered. */
 export interface ScodeMcpFrame {
   auditLog: string;
@@ -142,7 +149,7 @@ export async function serveScodeMcp(frame: ScodeMcpFrame, resolve: () => Promise
           audit({ phase: 'connecting', sessionId: config.acpSessionId });
           // A Claude Code session is the agent its peers address, so scode
           // reports their unread mail instead of answering it.
-          candidate = await connectScode({ ...config, signal: abort.signal,
+          candidate = await connectScode({ ...scodeOptions(config), signal: abort.signal,
             ...(claude ? { onPeerUnread: (event: ScodePeerUnread) => claude.unread(event.unread) } : {}) }, notification => {
             if (observed && notification.update.sessionUpdate !== 'agent_thought_chunk') {
               const bytes = Buffer.byteLength(JSON.stringify(notification));

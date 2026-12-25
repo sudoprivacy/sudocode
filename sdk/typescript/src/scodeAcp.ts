@@ -106,6 +106,14 @@ export interface ScodeAcpConfig {
   peerInputPeers?: readonly string[];
 }
 
+/** The option names `connectScode` accepts. The record type keeps this list
+ * equal to the interface: a name missing from either one does not compile. */
+const SCODE_ACP_OPTIONS: Record<keyof ScodeAcpConfig, true> = {
+  scodeArgv: true, workspace: true, env: true, acpSessionId: true, startupTimeoutMs: true, closeTimeoutMs: true,
+  signal: true, protocolLog: true, stderrLog: true, onProtocol: true, onError: true, onPermission: true,
+  onQuestion: true, onPeerUnread: true, peerInputPeers: true,
+};
+
 export interface ScodeConnection {
   readonly pid: number;
   readonly sessionId: string;
@@ -187,6 +195,11 @@ export async function connectScode(
   config: ScodeAcpConfig,
   onNotification: (notification: acp.SessionNotification) => void = () => {},
 ): Promise<ScodeConnection> {
+  // A config with an option this function does not accept is refused by that
+  // name before a child exists: connecting without it would not be what the
+  // caller configured.
+  const unaccepted = Object.keys(config).find(name => !Object.hasOwn(SCODE_ACP_OPTIONS, name));
+  if (unaccepted !== undefined) throw new Error(`connectScode does not accept the option ${JSON.stringify(unaccepted)}`);
   if (!Array.isArray(config.scodeArgv) || !config.scodeArgv.length || !config.scodeArgv[0]
       || config.scodeArgv.some(arg => typeof arg !== 'string' || arg.includes('\0'))
       || typeof config.workspace !== 'string' || config.workspace.includes('\0') || !path.isAbsolute(config.workspace)) {

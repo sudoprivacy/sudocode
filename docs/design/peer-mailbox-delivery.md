@@ -288,21 +288,27 @@ Request:
   "ack": ["<token>", "…"],
   "read": { "frameId": "<frameId>", "window": 0, "after": "<next token>" },
   "legacy": [
-    { "eventId": "<uuid>", "message": { "…": "a version 2 peer_message payload" }, "possiblyDelivered": false }
+    { "eventId": "<event id>", "message": { "text": "…", "sessionId": "session-…", "sudocode": { "a2a": { "from": "<peer>" } } }, "possiblyDelivered": false }
   ]
 }
 ```
 
 - `ack` (optional) lists tokens to commit. `read` (optional) reads one frame.
   `window` defaults to 0, and `after` is required when `window` > 0.
-- `legacy` (optional) carries version 2 entries a client holds, oldest
-  first. scode renders them ahead
-  of mailbox frames and keeps no state for them. Their tokens use kind
-  `legacy-ack` over the event ID and the SHA-256 of the message.
-  A legacy entry's body is its message's `text` (the message JSON when it has
-  none); its header carries ` · possiblyDelivered` when set. Legacy entries
-  appear in `text` and `commits`, not in `frames`, and are read alone, or in
-  windows, as `frameId` `legacy:<eventId>`. The SDK's bridges send none.
+- `legacy` (optional) lists entries the client supplies with the request. Each
+  has a non-empty `eventId`, a `message` object and `possiblyDelivered`
+  (default false). scode keeps no state for them: it renders the entries of
+  each request ahead of mailbox frames, in the order given. An entry's body is
+  its message's `text` when that is a string and the message JSON otherwise;
+  its header reads `legacy message` and carries ` · possiblyDelivered` when
+  set. Its token uses kind `legacy-ack` over the event ID and the SHA-256 of
+  the message JSON. When the connection negotiated `peers`, each entry's
+  `message.sessionId` must be this session and its `message.sudocode.a2a.from`
+  one of those peers; otherwise the request fails with `binding_mismatch`. An
+  `ack` that carries an entry's token is reported in `commits` with its
+  `legacyEventId` and status `committed`, and the entry is left out of that
+  response's offer. Entries appear in `text` and `commits`, not in `frames`,
+  and are read alone, or in windows, as `frameId` `legacy:<eventId>`.
 
 Response:
 
@@ -311,7 +317,7 @@ Response:
   "text": "<the scode_inbox result for the model>",
   "commits": [
     { "conversation": "<peer>", "from": 120, "to": 340, "status": "committed" },
-    { "legacyEventId": "<uuid>", "status": "committed" }
+    { "legacyEventId": "<event id>", "status": "committed" }
   ],
   "frames": [
     {
@@ -331,20 +337,21 @@ Response:
 - `commits[].status` is `committed`, `already` (the register is past the
   range) or `refused`. A refusal has a `reason`: `lease_lost` or
   `position_moved`.
-- An `ack` token that matches no unread frame or open legacy entry
+- An `ack` token that matches no unread frame and no entry in `legacy`
   acknowledges nothing and has no commit entry. The result's `text` names it,
   so the model sees which acknowledgements counted, when that line fits
   `maxBytes` after the offer.
 - `frames[].window` is `null` for a frame offered whole. `complete` is true
   when this result carries the frame's `ack` token.
-- `unread` counts mailbox frames not yet committed, legacy entries excluded.
+- `unread` counts mailbox frames not yet committed. Entries in `legacy` are
+  not counted.
 
 Errors are JSON-RPC errors with `data.reason`:
 
 | Code | `data.reason` | Meaning |
 |---|---|---|
 | -32602 | `invalid_params` | malformed request |
-| -32602 | `binding_mismatch` | `sessionId` or `threadId` is not this session's binding |
+| -32602 | `binding_mismatch` | `sessionId` or `threadId` is not this session's binding, or a `legacy` entry names another session or a sender outside the negotiated `peers` |
 | -32602 | `unknown_frame` | `read.frameId` names no unread frame of this session |
 | -32602 | `frame_acknowledged` | `read.frameId` names a frame its conversation's read position has passed: it was acknowledged and cannot be read again |
 | -32602 | `window_token_invalid` | `read.after` does not verify for window `window - 1` |

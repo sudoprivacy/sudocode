@@ -309,12 +309,18 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
     }
     // The bridge starts nothing from a config that is not a mailbox profile, and this command rewrites none.
     const defect = existing && mailboxProfileDefect(configFile, existing);
-    if (defect) {
+    if (existing && defect) {
+      // Step 1 below is finished once the bridge started from this file has stopped. Its port shows whether it has.
+      const filePort = existing.endpoint?.port;
+      const held = Number.isInteger(filePort) && filePort >= 1024 && filePort <= 65535 ? await portInUse(filePort) : undefined;
       throw new SetupStop('refused', 'The Codex bridge config in the config root is not a mailbox profile', [
         defect,
         'The bridge delivers peer messages through the mailbox only and starts nothing from this file. This command does not rewrite it.',
         'To write a current profile, do these things in order:',
         '1. Close every Codex session and wait about two minutes, until a bridge that was started from this file has stopped by itself.',
+        ...(held === undefined ? [] : [held
+          ? `Port ${filePort} of this file is in use now: a bridge started from this file is still running, so step 1 is not finished.`
+          : `Port ${filePort} of this file is free now: no bridge started from this file is running, so step 1 is finished.`]),
         `2. Move ${configFile} aside.`,
         '3. Run "scode a2a setup codex". Every conversation keeps its agent name.']);
     }
@@ -341,12 +347,25 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
         return report.status === 'running' && typeof report.socketPath === 'string' ? report.socketPath : undefined;
       } catch { return undefined; }
     };
-    if ((moving || registered === 'absent') && await portInUse(port)) {
-      throw moving && existing
-        ? await bridgeInUse(configFile, existing.stateDirectory, await serverSocket(environment) !== undefined, callerArgv)
-        : new SetupStop('needs_input', `Port ${port} on this machine is already in use`, [
-          `The bridge needs a free local port and ${port} is taken by another program.`, 'Pass another port with --port.'],
-        [{ why: 'Run again with a free port', argv: [...callerArgv, '--port', String(port + 1)] }]);
+    // The port is checked before a move, before a first registration, and whenever the bridge config
+    // is about to be created: a created file carries a new token for whatever answers on that port.
+    if ((moving || registered === 'absent' || !existing) && await portInUse(port)) {
+      if (moving && existing) {
+        throw await bridgeInUse(configFile, existing.stateDirectory, await serverSocket(environment) !== undefined, callerArgv);
+      }
+      if (!moving && registered === 'current') {
+        // Codex already starts the bridge from this path and the file is absent:
+        // a bridge started from a file that was moved aside may be what holds the port.
+        throw new SetupStop('refused', `Port ${port} on this machine is in use and the bridge config is absent`, [
+          `${configFile} does not exist, so this command would create it with a new token, and port ${port} is in use.`,
+          'If a bridge started from a file that was moved aside is still running, it holds the port until it stops. '
+            + 'Close every Codex session and wait about two minutes: the bridge stops by itself. Then run this command again.',
+          'If another program holds the port, pass another port with --port.'],
+        [{ why: 'Run again once the port is free', argv: callerArgv }]);
+      }
+      throw new SetupStop('needs_input', `Port ${port} on this machine is already in use`, [
+        `The bridge needs a free local port and ${port} is taken by another program.`, 'Pass another port with --port.'],
+      [{ why: 'Run again with a free port', argv: [...callerArgv, '--port', String(port + 1)] }]);
     }
     if (options.commandEntry !== undefined) {
       const target = options.commandEntry;

@@ -512,6 +512,9 @@ async function main(): Promise<void> {
       fs.writeFileSync(stale.config, JSON.stringify({ ...mailboxProfile, peerInputVersion: marker }));
       const bytes = fs.readFileSync(stale.config), entryText = toml(stale), callCount = calls(stale).length;
       const defect = `Codex bridge config ${stale.config} is not a mailbox profile: "peerInputVersion" must be 3 and is ${found}.`;
+      // The refusal says whether the port of the file is held, so the first step can be checked.
+      const portFree = `Port ${stale.port} of this file is free now: no bridge started from this file is running, so step 1 is finished.`;
+      const portHeld = `Port ${stale.port} of this file is in use now: a bridge started from this file is still running, so step 1 is not finished.`;
       const notMoved = await update(stale, { entry: newerServer });
       assert.equal(notMoved.state, 'needs_action', JSON.stringify(notMoved));
       assert.equal(notMoved.instructions[0], 'Codex: ' + defect, 'an update says what is wrong first');
@@ -522,7 +525,13 @@ async function main(): Promise<void> {
         assert.equal(refused.instructions[0], defect);
         assert(refused.instructions.includes(`2. Move ${stale.config} aside.`)
           && refused.instructions.includes('3. Run "scode a2a setup codex". Every conversation keeps its agent name.'), JSON.stringify(refused.instructions));
+        assert(refused.instructions.includes(portFree) && !refused.instructions.includes(portHeld), JSON.stringify(refused.instructions));
       }
+      const running = await occupy(stale.port);
+      const whileRunning = await setup(stale);
+      await release(running);
+      assert.equal(whileRunning.state, 'refused', JSON.stringify(whileRunning));
+      assert(whileRunning.instructions.includes(portHeld) && !whileRunning.instructions.includes(portFree), JSON.stringify(whileRunning.instructions));
       assert(fs.readFileSync(stale.config).equals(bytes), 'the file is left as it is');
       assert.equal(toml(stale), entryText, 'the entry Codex reads is not moved');
       assert.equal(calls(stale).length, callCount, 'nothing is started and the server is asked nothing');
@@ -536,6 +545,16 @@ async function main(): Promise<void> {
     }
     // The way out it names: with the file moved aside, setup writes a current profile and every identity stays.
     fs.renameSync(stale.config, stale.config + '.aside');
+    // While the port of the moved file is held, setup creates no file: a new file carries a new token.
+    const holder = await occupy(stale.port);
+    const waiting = await setup(stale);
+    await release(holder);
+    assert.equal(waiting.state, 'refused', JSON.stringify(waiting));
+    assert.equal(waiting.error, `Port ${stale.port} on this machine is in use and the bridge config is absent`);
+    assert.equal(waiting.changedAnything, false);
+    assert.match(waiting.instructions.join(' '), /Close every Codex session and wait about two minutes: the bridge stops by itself\. Then run this command again\./);
+    assert(waiting.next.length === 1 && !waiting.next[0].argv.includes('--port'), JSON.stringify(waiting.next));
+    assert(!fs.existsSync(stale.config), 'no bridge config is created while the port is held');
     const rewritten = await setup(stale);
     assert.equal(rewritten.state, 'installed', JSON.stringify(rewritten));
     assert.equal((JSON.parse(fs.readFileSync(stale.config, 'utf8')) as { peerInputVersion?: unknown }).peerInputVersion, 3);

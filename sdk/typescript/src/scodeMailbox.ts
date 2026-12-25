@@ -107,7 +107,7 @@ export function openScodeMailbox(connection: ScodeConnection, threadId: string, 
   const capability = (connection.initialized._meta?.sudocode as
     { peerInput?: { version?: number; textBytes?: unknown } } | undefined)?.peerInput;
   if (capability?.version !== PEER_INPUT_VERSION || connection.receiveHealth.inputOwner !== 'client') {
-    throw new Error('Mailbox reception requires negotiated client-owned peerInput v3');
+    throw new Error(`Mailbox reception requires negotiated client-owned peerInput version ${PEER_INPUT_VERSION}`);
   }
   if (capability.textBytes !== 'json') {
     throw new Error('Mailbox reception requires a scode that bounds offer text by its JSON-encoded size; update scode');

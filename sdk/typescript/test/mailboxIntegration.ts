@@ -175,7 +175,7 @@ async function main(): Promise<void> {
     } finally { await direct.close(); }
     const oldLog = path.join(directory, 'older.jsonl');
     await assert.rejects(connectScode({ scodeArgv: [process.execPath, fixture, oldLog, 'older'], workspace: directory,
-      acpSessionId: 'acp-session', onPeerUnread() {} }), /peer input|peerInput/i);
+      acpSessionId: 'acp-session', onPeerUnread() {} }), /requires peerInput version 3 and this scode answered version \d+; update scode/);
     assert.equal(rows(oldLog).filter(row => row.method === 'session/load').length, 0, 'refuse before loading a session on an older scode');
     const unmeasured = await connectScode({ scodeArgv: [process.execPath, fixture, path.join(directory, 'unmeasured.jsonl'), 'unmeasured'],
       workspace: directory, acpSessionId: 'acp-session', onPeerUnread() {} });

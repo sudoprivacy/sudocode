@@ -144,8 +144,11 @@ Peer reception defaults to the configured exact-name allowlist, including when
 the list is empty. For an explicitly selected network-wide installation,
 `--init-codex --peer-policy node-namespace` admits untrusted peer data from that
 verified Node namespace. It applies only after the actual owned session's
-actor/SID/namespace audit succeeds, retains the same SID filter, bounded lane,
-provenance wrapper and no-replay behavior, and does not grant send/tool authority.
+actor/SID/namespace audit succeeds. Under it the session negotiates no sender
+list, so scode offers the unread frames of every sender in that namespace. An
+offer stays bound to the owned session and its thread, keeps the same byte
+bound, and is committed only by the model's ACK token. The policy does not
+grant send/tool authority.
 Other authenticated Agents in that namespace can then supply peer context;
 this is not a claim that they share an owner or are online. Existing
 configs keep their exact-name allowlists. Directory

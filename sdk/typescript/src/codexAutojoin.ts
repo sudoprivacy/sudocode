@@ -138,11 +138,14 @@ export async function connectCodexAutojoin(config: CodexAutojoinConfig): Promise
   if (!existing) await settleInterruptedBindings(config.stateDirectory, bindings);
   const stopOwner = async (owner: Owner) => {
     // An ACK already sent to scode must settle before its transport closes.
-    // Join the child even when the mailbox owner reports a drain failure.
-    const results = await Promise.allSettled([owner.mailbox?.close()]);
-    results.push(...await Promise.allSettled([owner.connection?.close()]));
-    const failed = results.find(result => result.status === 'rejected');
-    if (failed?.status === 'rejected') throw failed.reason;
+    // Join the child even when the mailbox owner reports a drain failure;
+    // that failure is the one reported.
+    try { await owner.mailbox?.close(); }
+    catch (drainFailure) {
+      await owner.connection?.close().catch(() => {});
+      throw drainFailure;
+    }
+    await owner.connection?.close();
   };
   const open = async (thread: Thread) => {
     const binding = existing ?? await claimBinding(config.stateDirectory, bindings, { id: thread.id, cwd: thread.cwd, frontend: 'codex' });

@@ -116,7 +116,7 @@ async function main(): Promise<void> {
   } finally { await peerOwner.close(); }
   // An older scode would answer every peer itself as well; the owner is refused.
   await assert.rejects(connectScode({ ...base, scodeArgv: [process.execPath, fixture, 'no-peer-input'],
-    onPeerUnread: () => {}, onError: () => {} }), /client-owned peer input/);
+    onPeerUnread: () => {}, onError: () => {} }), /requires peerInput version 3 and this scode answered no version; update scode/);
 
   for (const scenario of ['no-load', 'load-fails']) {
     const observed: string[] = [];

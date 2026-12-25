@@ -300,7 +300,7 @@ export async function enroll(argv: string[], claim: CodexAgentClaim): Promise<Co
  * client.
  */
 export async function runCodexMcpOwner(file: string, mailbox?: CodexMailboxAdmission, presentation?: CodexMailboxPresentation): Promise<void> {
-  if (presentation && !mailbox) throw new Error('Presentation measurement requires a mailbox owner');
+  if (presentation && !mailbox) throw new Error('Presentation measurement requires a caller-supplied mailbox admission');
   const {config,sha256} = readMailboxProfile(file);
   const admission = mailbox ?? codexMailboxAdmission();
   const audit = (entry: unknown) => appendFileSync(config.auditLog,JSON.stringify({

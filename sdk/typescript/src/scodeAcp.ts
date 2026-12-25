@@ -383,7 +383,9 @@ export async function connectScode(
     }), startupMs, 'ACP initialize');
     const peerInput = (initialized._meta?.sudocode as { peerInput?: { version?: number; peers?: unknown } } | undefined)?.peerInput;
     if (peerOwned && peerInput?.version !== PEER_INPUT_VERSION) {
-      throw new Error('This scode does not support client-owned peer input; refusing a connection whose peers would be answered twice');
+      // With any other answer the session would answer its peers itself as well.
+      const answered = peerInput?.version === undefined ? 'no version' : `version ${JSON.stringify(peerInput.version)}`;
+      throw new Error(`Client-owned peer input requires peerInput version ${PEER_INPUT_VERSION} and this scode answered ${answered}; update scode`);
     }
     if (requestedPeers !== undefined && (!Array.isArray(peerInput?.peers)
         || peerInput.peers.length !== requestedPeers.length

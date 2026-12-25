@@ -558,24 +558,24 @@ async function main(): Promise<void> {
     // The way out it names: with the file moved aside, setup writes a current profile and every identity stays.
     fs.renameSync(stale.config, stale.config + '.aside');
     // While the port of the moved file is held, setup creates no file: a new file carries a new token.
-    const holder = await occupy(stale.port);
-    const waiting = await setup(stale);
-    await release(holder);
-    assert.equal(waiting.state, 'refused', JSON.stringify(waiting));
-    assert.equal(waiting.error, `Port ${stale.port} on this machine is in use and the bridge config is absent`);
-    assert.equal(waiting.changedAnything, false);
-    assert.match(waiting.instructions.join(' '), /Close every Codex session and wait about two minutes: the bridge stops by itself\. Then run this command again\./);
+    const portHolder = await occupy(stale.port);
+    const notCreated = await setup(stale);
+    await release(portHolder);
+    assert.equal(notCreated.state, 'refused', JSON.stringify(notCreated));
+    assert.equal(notCreated.error, `Port ${stale.port} on this machine is in use and the bridge config is absent`);
+    assert.equal(notCreated.changedAnything, false);
+    assert.match(notCreated.instructions.join(' '), /Close every Codex session and wait about two minutes: the bridge stops by itself\. Then run this command again\./);
     // What it offers is the same command again, on the same port.
-    assert.equal(waiting.next.length, 1, JSON.stringify(waiting.next));
-    assert.equal(waiting.next[0].why, 'Run again once the port is free');
-    assert.deepEqual(waiting.next[0].argv.slice(-2), ['--port', String(stale.port)]);
+    assert.equal(notCreated.next.length, 1, JSON.stringify(notCreated.next));
+    assert.equal(notCreated.next[0].why, 'Run again once the port is free');
+    assert.deepEqual(notCreated.next[0].argv.slice(-2), ['--port', String(stale.port)]);
     assert(!fs.existsSync(stale.config), 'no bridge config is created while the port is held');
     const rewritten = await setup(stale);
     assert.equal(rewritten.state, 'installed', JSON.stringify(rewritten));
-    const written = JSON.parse(fs.readFileSync(stale.config, 'utf8')) as { peerInputVersion?: unknown; stateDirectory: string };
-    assert.equal(written.peerInputVersion, 3);
+    const writtenProfile = JSON.parse(fs.readFileSync(stale.config, 'utf8')) as { peerInputVersion?: unknown; stateDirectory: string };
+    assert.equal(writtenProfile.peerInputVersion, 3);
     // The written profile names the state directory, and the binding the SDK reads from it is the one prepared above.
-    assert.deepEqual(readBindings(written.stateDirectory).get(keptThread), keptBinding);
+    assert.deepEqual(readBindings(writtenProfile.stateDirectory).get(keptThread), keptBinding);
     assertRegistered(stale, server);
     assert.equal((await setup(stale)).state, 'already_installed');
 

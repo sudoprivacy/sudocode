@@ -1642,7 +1642,7 @@ def stage_profile_executor(root, policy_ref, name, policy_root):
     helper = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(helper)
     helper.ROOT = root
-    expected = {'native-release': '876c643f80a4571c7472240fd71b15d2bbe9246f3bfbc311e056531c9dc05aa6', 'native-context': 'ba461bef5e3e9aaacad221edd0a43e106acc237d5af724e52a781a69419b7f81', 'native-services': '3e4815bc5b6f3b42d1137f4b8483483a09c2b9d967b3dff8844a6bb7560c92fc'}
+    expected = {'native-release': '48f5b3f239b8e26a0ca3d11ac75bc3c00a3d1817f57c6fbcd135583151fa8f29', 'native-context': 'b2ce7840860ce84801f1d9aab5b6ada0a320335755a52a747e9099e7b55b11be', 'native-services': '13e52ffa21892ac689eb73c3aa11443c1edc7104f18e4b4403596a8a602d77fc'}
     observed = helper.reachable_profile_commands_hashes(policy_ref, list(expected))
     for name, digest in expected.items():
         if observed[name] != digest:

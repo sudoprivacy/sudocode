@@ -471,15 +471,79 @@ fn install_over(exe: &Path, new_binary: &[u8]) -> R<()> {
     Ok(())
 }
 
+/// How long an update waits for a file that another program has open.
+#[cfg(windows)]
+const BUSY_WAIT: Duration = Duration::from_secs(10);
+
+/// Run `step` again while another program has the file open. A virus scanner
+/// opens an executable for a moment after it is written, and Windows refuses
+/// to rename the file meanwhile (sharing violation 32, access denied 5).
+#[cfg(windows)]
+fn retry_while_busy(mut step: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    let deadline = std::time::Instant::now() + BUSY_WAIT;
+    loop {
+        match step() {
+            Err(error)
+                if matches!(error.raw_os_error(), Some(5 | 32))
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Windows cannot overwrite a running executable, but it can rename one. Move
+/// the running binary aside and the new one into its place. If the new one
+/// cannot be moved in, the old one goes back, so a failed update does not
+/// leave the install path without a binary.
 #[cfg(windows)]
 fn install_over(exe: &Path, new_binary: &[u8]) -> R<()> {
     let dir = exe
         .parent()
         .ok_or("cannot determine the install directory")?;
-    let mut candidate = tempfile::NamedTempFile::new_in(dir)?;
-    candidate.write_all(new_binary)?;
-    candidate.as_file().sync_all()?;
-    self_replace::self_replace(candidate.path())?;
+    let pid = std::process::id();
+    let candidate = dir.join(format!(".{BIN_NAME}.update.{pid}.exe"));
+    let replaced = dir.join(format!(".{BIN_NAME}.replaced.{pid}.exe"));
+
+    let swap = || -> R<()> {
+        {
+            let mut file = std::fs::File::create(&candidate)?;
+            file.write_all(new_binary)?;
+            file.sync_all()?;
+        }
+        retry_while_busy(|| std::fs::rename(exe, &replaced)).map_err(|error| {
+            format!(
+                "the update was not installed: {} is in use by another program, often a \
+                 virus scanner ({error}). Run `scode update` again.",
+                exe.display()
+            )
+        })?;
+        if let Err(error) = retry_while_busy(|| std::fs::rename(&candidate, exe)) {
+            return Err(match retry_while_busy(|| std::fs::rename(&replaced, exe)) {
+                Ok(()) => format!(
+                    "the update was not installed ({error}). The previous scode was put \
+                     back; run `scode update` again."
+                ),
+                Err(rollback) => format!(
+                    "the update was not installed ({error}), and the previous scode could \
+                     not be put back ({rollback}). It is at {}: rename it to {}.",
+                    replaced.display(),
+                    exe.display()
+                ),
+            }
+            .into());
+        }
+        Ok(())
+    };
+    if let Err(error) = swap() {
+        let _ = std::fs::remove_file(&candidate);
+        return Err(error);
+    }
+    // This process still runs from the replaced file. Windows deletes it only
+    // after the process has ended, which the helper started here waits for.
+    let _ = self_replace::self_delete_at(&replaced);
     Ok(())
 }
 

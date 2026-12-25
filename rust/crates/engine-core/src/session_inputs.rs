@@ -57,6 +57,9 @@ impl Default for State {
     }
 }
 
+/// What a direct call is told when the session cannot start it now.
+pub(crate) const DIRECT_BUSY: &str = "Session is busy; the direct call was not started";
+
 #[derive(Default)]
 pub(crate) struct SessionInputs(Mutex<State>, tokio::sync::Notify);
 
@@ -445,7 +448,7 @@ impl SessionInputs {
             || state.interaction_bindings != 0
             || !state.queue.can_start()
         {
-            return Err("Session is busy; the direct call was not started".into());
+            return Err(DIRECT_BUSY.into());
         }
         state.lifecycle_held = Some(Lifecycle::Direct);
         Ok(())

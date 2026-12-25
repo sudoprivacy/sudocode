@@ -494,9 +494,42 @@ fn a_second_direct_call_is_refused_while_one_waits_for_a_binding() {
 }
 
 #[test]
+fn a_direct_call_sent_right_after_a_setting_change_waits_for_the_rebinding() {
+    // The change asks for a rebinding. Sent back to back, the call can reach
+    // the engine before that rebinding has started: it must not run ahead.
+    let session = Binding::start("direct-setting").enabled();
+    session.settled(80);
+    session.host.hold.store(true, Ordering::SeqCst);
+    session.send(EngineCommand::SetModel {
+        model: "another".into(),
+    });
+    session.send(direct(DIRECT));
+    session
+        .entered
+        .recv_timeout(PATIENCE)
+        .expect("the rebinding never reached storage");
+    let during = session.settled(90);
+    assert!(
+        !during.iter().any(|event| answers(event, DIRECT)),
+        "the call must wait for the rebinding: {during:#?}"
+    );
+    assert_eq!(
+        *session.host.ran.lock().unwrap(),
+        Vec::<String>::new(),
+        "the call ran ahead of the rebinding"
+    );
+
+    session.end.send(Ok(())).unwrap();
+    let after = session.events_until(|event| answers(event, DIRECT));
+    assert_eq!(refused(&after, DIRECT), Some(TOOL_ANSWER), "{after:#?}");
+    assert_eq!(session.stop(), ["direct"]);
+}
+
+#[test]
 fn a_direct_call_is_refused_at_once_while_a_host_lifecycle_holds_the_session() {
-    // No binding is in flight: the lifecycle keeps it from starting, and its
-    // holder may be the caller. The call is answered, as before, not kept.
+    // The lifecycle keeps the requested binding from starting, and its holder
+    // may be the caller. The call gets the refusal it got before it could
+    // wait, and is not kept.
     let session = Binding::start("direct-lifecycle").enabled();
     session.send(EngineCommand::Input {
         id: 2,

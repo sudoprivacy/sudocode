@@ -480,7 +480,7 @@ async fn next_session_command(
         if let Ok(command) = tcmd_rx.try_recv() {
             return Some(command);
         }
-        // The binding is done. The prompt it held back runs before the next
+        // The binding is done. The command it held back runs before the next
         // control starts, or a management command would be refused for
         // arriving beside that control.
         if tcmd_rx.waiting.is_some() && !binding_holds_execution(controls, evt_tx) {
@@ -492,7 +492,12 @@ async fn next_session_command(
         // command is refused, as it was before it could wait.
         if controls.binding_blocked() {
             if let Some(command) = tcmd_rx.waiting.take() {
-                refuse_waiting(&command, evt_tx, CONTROL_BUSY);
+                let message = if matches!(command, EngineCommand::DirectTool { .. }) {
+                    crate::session_inputs::DIRECT_BUSY
+                } else {
+                    CONTROL_BUSY
+                };
+                refuse_waiting(&command, evt_tx, message);
             }
         }
         if let Some((command, state)) = evt_tx.inputs.next_prompt() {
@@ -694,16 +699,21 @@ async fn run_direct_command(
     tasks: &runtime::background_tasks::BackgroundTasks,
     controls: &mut InteractionControls,
 ) -> Option<ShutdownReason> {
-    // As a prompt does. The binding is the session's own storage work, started
-    // for instance by the release of a host request that was already answered:
-    // its caller can neither see nor time it, so the call starts a moment later
-    // and is not refused. A second call while one waits is refused as before.
-    if matches!(command, EngineCommand::DirectTool { .. })
-        && tcmd_rx.waiting.is_none()
-        && evt_tx.inputs.interaction_binding_pending()
-    {
-        tcmd_rx.waiting = Some(command);
-        return None;
+    // By the rule a prompt follows. A binding is the session's own storage
+    // work, requested for instance by the release of a host request that was
+    // already answered: its caller can neither see nor time it. The call starts
+    // a moment later, after the rebinding, and is not refused.
+    if matches!(command, EngineCommand::DirectTool { .. }) {
+        if tcmd_rx.waiting.is_some() {
+            // One command waits. A sender that stacks a call behind it is told
+            // so, and the first keeps its place.
+            refuse_waiting(&command, evt_tx, crate::session_inputs::DIRECT_BUSY);
+            return None;
+        }
+        if binding_holds_execution(controls, evt_tx) {
+            tcmd_rx.waiting = Some(command);
+            return None;
+        }
     }
     let call = DirectCall::from_command(command);
     run_direct_tool(delegate, call, evt_tx, tcmd_rx, requests, tasks, controls).await

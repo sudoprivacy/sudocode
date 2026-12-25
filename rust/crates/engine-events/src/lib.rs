@@ -160,6 +160,9 @@ pub enum InputAction {
     },
     Flush,
     FlushOrCancel,
+    /// A second Esc can interrupt a tool for input already sent to it.
+    /// ACP flush_or_cancel only cancels when no follow-up is pending.
+    Escape,
     Recall,
     /// Recall editable text without discarding an ACP image attachment.
     RecallText,
@@ -209,6 +212,9 @@ pub struct InputState {
     /// Local hint only. `TakeCommand` atomically rechecks ownership.
     #[serde(skip)]
     pub native_command_ready: bool,
+    /// Terminal hint from the same decision the engine rechecks on Esc.
+    #[serde(skip)]
+    pub esc_interrupts: bool,
     pub pending: Vec<PendingInput>,
 }
 

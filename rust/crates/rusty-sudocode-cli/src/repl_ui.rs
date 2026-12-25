@@ -1561,11 +1561,9 @@ held_by_loop! {
         /// The status line a resumed session opens with. Part of the first frame,
         /// not a later command, so the editor never accepts input without it.
         initial_turn_result: Option<(u32, Arc<StyledText>)>,
-        /// Empty-buffer `↑` hook: pops the newest **human** queued item out of the
-        /// coordinator's staging area and returns its text for the input slot,
-        /// skipping inbound A2A/peer items. `None` when no queue is wired (the
-        /// handler then walks prompt history as before). Backed by the shared
-        /// `Arc<Mutex<TurnInputCoordinator>>` the coordinator loop also holds.
+        /// Empty-buffer `↑` asks the engine for editable queued human text.
+        /// Peer input and messages with attachments stay queued. With no
+        /// recalled text the editor walks prompt history.
         dequeue_hook: Option<ReadOnInput<DequeueFn>>,
     }
 }

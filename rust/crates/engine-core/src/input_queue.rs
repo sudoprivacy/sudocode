@@ -2,10 +2,8 @@
 //!
 //! Explicitly queued inputs wait for a turn boundary. Steering transfers them
 //! to engine-core, retaining receipts until a durable consumption event arrives.
-//! Esc flushes queued messages; a queued slash command waits for the turn to
-//! end and runs as a command. Cancellation is a separate engine command.
-//! [`TurnInputCoordinator::escape`] is the one place that decides what Esc
-//! does.
+//! `TurnInputCoordinator::escape` decides whether Esc flushes queued messages,
+//! interrupts for held input, or cancels. A queued slash command stays a command.
 
 pub use engine_events::InputSource as QueuedKind;
 use engine_events::{EngineCommand, InputView, TurnInput};
@@ -23,7 +21,6 @@ impl QueueMode {
     /// Default is `Queue` — message queue ON, matching Claude Code parity.
     /// Enter steers independently of the queue setting; `off` starts the REPL
     /// with the queue disabled, as `/config set queue off` does.
-    /// Esc flushes pending input;
     /// Ctrl+C always cancels through the engine control channel.
     #[must_use]
     pub fn from_env() -> Self {
@@ -196,20 +193,16 @@ enum Phase {
     Paused,
 }
 
-/// What Esc leaves for the host to do. The coordinator has already changed
-/// its own state.
-#[derive(Debug)]
-pub enum Escape {
+/// A queue decision used both for the footer and under the session input lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Escape {
     /// Nothing is pending: cancel what is running.
     Cancel,
     /// A message already sent is held behind the running turn's tools and no
-    /// queued message is left to offer. The turn is now cancelling, and its
-    /// end starts the next turn with that message: send `Cancel`.
+    /// queued message is left to offer. Interrupt and resume on the next turn.
     Interrupt,
-    /// These queued messages now steer the running turn.
-    Flush(Vec<TurnInput>),
-    /// No turn is running: the held queue may start.
-    Resume,
+    /// Offer queued messages to the running turn or resume an idle queue.
+    Flush,
 }
 
 #[derive(Debug, Default)]
@@ -367,51 +360,23 @@ impl<R> TurnInputCoordinator<R> {
             .collect()
     }
 
-    /// Whether Esc stops the running turn. Steering never cancels a tool, so
-    /// a sent message waits for every tool already admitted. With no queued
-    /// message left to offer, stopping the turn is all Esc can still do for
-    /// it.
+    /// The initial prompt belongs to the current turn. Only a follow-up
+    /// already sent to a busy turn can interrupt and start a new one.
     #[must_use]
-    pub fn escape_interrupts(&self) -> bool {
-        self.can_deliver()
-            && self.queue.iter().all(|item| item.is_command)
-            && self.steers_followup()
-    }
-
-    /// Esc: flush what is queued, interrupt for a message that is held, or
-    /// cancel.
-    pub fn escape(&mut self) -> Escape {
-        if !self.has_pending_input() {
-            return Escape::Cancel;
-        }
-        if self.escape_interrupts() {
-            self.cancel_turn();
-            self.resume();
-            return Escape::Interrupt;
-        }
-        self.resume();
-        if self.is_running() {
-            Escape::Flush(self.flush())
+    pub(crate) fn escape(&self) -> Escape {
+        let held = self.steering.keys().any(|id| !self.initial.contains(id));
+        if self.queue.is_empty() && !held {
+            Escape::Cancel
+        } else if held && self.can_deliver() && self.queue.iter().all(|item| item.is_command) {
+            Escape::Interrupt
         } else {
-            Escape::Resume
+            Escape::Flush
         }
     }
 
     #[must_use]
     pub fn has_pending_input(&self) -> bool {
         !self.queue.is_empty() || !self.steering.is_empty()
-    }
-
-    /// The initial prompt already belongs to the active turn, even while its
-    /// durable admission is waiting. Only later input can take priority over
-    /// cancellation when the user requests a flush-or-cancel.
-    #[must_use]
-    pub fn has_pending_followup(&self) -> bool {
-        !self.queue.is_empty() || self.steers_followup()
-    }
-
-    fn steers_followup(&self) -> bool {
-        self.steering.keys().any(|id| !self.initial.contains(id))
     }
 
     pub fn committed(&mut self, id: u64) -> Option<R> {

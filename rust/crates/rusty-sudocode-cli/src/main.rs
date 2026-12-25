@@ -3188,9 +3188,8 @@ fn run_repl_iocraft_dispatch(
     // to the shared footer, leaving the upper status area empty until needed.
     let resume_status = cli.resume_status_line();
 
-    // iocraft owns stdin (raw mode) and delivers Ctrl-C / ESC as key events;
-    // Esc flushes pending input; Ctrl+C always sends Cancel across the seam.
-    // There is no separate raw-mode HookAbortMonitor.
+    // iocraft owns stdin. The engine decides what Esc does with pending input.
+    // Ctrl+C always sends Cancel.
     let commands = cli.engine_handle.commands.clone();
     let mut questions = cli::interactions::Questions::new(cli.engine_handle.command_requests());
     if runtime::experiments::is_enabled(runtime::experiments::Experiment::NonblockingInteractions) {
@@ -3584,6 +3583,9 @@ fn run_repl_iocraft_dispatch(
             }
             CoordinatorEvent::InputState(state) => {
                 // This is only a projection. The engine owns every transition.
+                if state.esc_interrupts != input_state.esc_interrupts {
+                    repl_ui_cmd.esc_interrupts(state.esc_interrupts);
+                }
                 for old in input_state.pending.iter().filter(|input| !input.active) {
                     if !state
                         .pending
@@ -3690,8 +3692,9 @@ fn run_repl_iocraft_dispatch(
                         repl_ui_cmd.clear_question();
                         continue;
                     }
-                    match inputs.action(engine_events::InputAction::FlushOrCancel) {
+                    match inputs.action(engine_events::InputAction::Escape) {
                         Ok(receipt) if receipt["flushed"] == false => {
+                            questions.dismiss(&repl_ui_cmd);
                             pending_slash_selection = None;
                             selection_lease = None;
                             cancel_pending_question_answer(&pending_question_answer);

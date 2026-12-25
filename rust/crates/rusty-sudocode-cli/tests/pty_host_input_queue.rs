@@ -175,6 +175,11 @@ fn host_flush_preserves_the_running_tool_and_all_recalled_attachments() {
         .unwrap()
         .iter()
         .all(|item| item["delivery"] == "steer"));
+    // Repeating the host request while the tool holds the messages is
+    // idempotent. Only an explicit terminal Esc interrupts for held input.
+    let repeated = host.input(json!({"action":"flush_or_cancel"}));
+    assert_eq!(repeated["cancelled"], false, "{repeated}");
+    assert_eq!(repeated["state"]["pending"], flushed["state"]["pending"]);
     // The shell appends a tick every 100 ms until released. A loaded host can
     // delay one well past a fixed window, so wait within the shared budget: a
     // cancelled shell never ticks again and still fails here.

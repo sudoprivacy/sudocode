@@ -9,7 +9,7 @@ use engine_events::{
 use runtime::turn_input::TurnInputInbox;
 use serde_json::{json, Value};
 
-use crate::input_queue::{QueuedInput, TurnInputCoordinator};
+use crate::input_queue::{Escape, QueuedInput, TurnInputCoordinator};
 
 #[derive(Debug, Clone)]
 struct Receipt {
@@ -119,6 +119,7 @@ impl State {
                 | InputAction::QueueCommand { .. }
                 | InputAction::Flush
                 | InputAction::FlushOrCancel
+                | InputAction::Escape
         ) {
             return Err("Session control is changing; input was not admitted".into());
         }
@@ -255,6 +256,7 @@ impl State {
             running: self.queue.is_running(),
             paused: self.queue.is_paused(),
             native_command_ready: self.native_command_index().is_some(),
+            esc_interrupts: self.queue.escape() == Escape::Interrupt,
             pending,
         }
     }
@@ -428,7 +430,7 @@ impl SessionInputs {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// An action returns a receipt and, only for an empty flush-or-cancel, cancellation.
+    /// Decide admission, queue changes and cancellation under the same lock.
     pub(crate) fn action(
         &self,
         action: InputAction,
@@ -474,10 +476,13 @@ impl SessionInputs {
                 receipt["id"] = json!(id);
                 prompt = accepted;
             }
-            InputAction::Flush | InputAction::FlushOrCancel => {
-                let pending = state.queue.has_pending_followup();
-                receipt["flushed"] = json!(pending);
-                if pending {
+            InputAction::Flush | InputAction::FlushOrCancel | InputAction::Escape => {
+                let decision = state.queue.escape();
+                let interrupt =
+                    matches!(action, InputAction::Escape) && decision == Escape::Interrupt;
+                let flush = decision != Escape::Cancel && !interrupt;
+                receipt["flushed"] = json!(flush);
+                if flush {
                     state.queue.resume();
                     if state.queue.can_deliver() {
                         let inputs = state.queue.flush_selected(|item| {
@@ -485,10 +490,13 @@ impl SessionInputs {
                         });
                         state.admit(inputs, inbox);
                     }
-                } else if matches!(action, InputAction::FlushOrCancel) {
+                } else if !matches!(action, InputAction::Flush) {
                     cancel = state.queue.is_running();
                     if cancel {
                         state.queue.cancel_turn();
+                        if interrupt {
+                            state.queue.resume();
+                        }
                     }
                 }
                 receipt["cancelled"] = json!(cancel);

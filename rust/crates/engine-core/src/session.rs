@@ -992,6 +992,7 @@ pub(crate) fn admit_input(
         engine_events::InputAction::Submit { .. }
             | engine_events::InputAction::Flush
             | engine_events::InputAction::FlushOrCancel
+            | engine_events::InputAction::Escape
     ) && delegate.tool_control().1
     {
         Err("Tool execution is paused by the user".to_owned())

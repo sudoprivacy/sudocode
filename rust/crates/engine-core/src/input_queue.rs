@@ -4,6 +4,8 @@
 //! to engine-core, retaining receipts until a durable consumption event arrives.
 //! Esc flushes queued messages; a queued slash command waits for the turn to
 //! end and runs as a command. Cancellation is a separate engine command.
+//! [`TurnInputCoordinator::escape`] is the one place that decides what Esc
+//! does.
 
 pub use engine_events::InputSource as QueuedKind;
 use engine_events::{EngineCommand, InputView, TurnInput};
@@ -194,6 +196,22 @@ enum Phase {
     Paused,
 }
 
+/// What Esc leaves for the host to do. The coordinator has already changed
+/// its own state.
+#[derive(Debug)]
+pub enum Escape {
+    /// Nothing is pending: cancel what is running.
+    Cancel,
+    /// A message already sent is held behind the running turn's tools and no
+    /// queued message is left to offer. The turn is now cancelling, and its
+    /// end starts the next turn with that message: send `Cancel`.
+    Interrupt,
+    /// These queued messages now steer the running turn.
+    Flush(Vec<TurnInput>),
+    /// No turn is running: the held queue may start.
+    Resume,
+}
+
 #[derive(Debug, Default)]
 pub struct TurnInputCoordinator<R = ()> {
     queue: VecDeque<QueuedInput<R>>,
@@ -349,6 +367,36 @@ impl<R> TurnInputCoordinator<R> {
             .collect()
     }
 
+    /// Whether Esc stops the running turn. Steering never cancels a tool, so
+    /// a sent message waits for every tool already admitted. With no queued
+    /// message left to offer, stopping the turn is all Esc can still do for
+    /// it.
+    #[must_use]
+    pub fn escape_interrupts(&self) -> bool {
+        self.can_deliver()
+            && self.queue.iter().all(|item| item.is_command)
+            && self.steers_followup()
+    }
+
+    /// Esc: flush what is queued, interrupt for a message that is held, or
+    /// cancel.
+    pub fn escape(&mut self) -> Escape {
+        if !self.has_pending_input() {
+            return Escape::Cancel;
+        }
+        if self.escape_interrupts() {
+            self.cancel_turn();
+            self.resume();
+            return Escape::Interrupt;
+        }
+        self.resume();
+        if self.is_running() {
+            Escape::Flush(self.flush())
+        } else {
+            Escape::Resume
+        }
+    }
+
     #[must_use]
     pub fn has_pending_input(&self) -> bool {
         !self.queue.is_empty() || !self.steering.is_empty()
@@ -359,7 +407,11 @@ impl<R> TurnInputCoordinator<R> {
     /// cancellation when the user requests a flush-or-cancel.
     #[must_use]
     pub fn has_pending_followup(&self) -> bool {
-        !self.queue.is_empty() || self.steering.keys().any(|id| !self.initial.contains(id))
+        !self.queue.is_empty() || self.steers_followup()
+    }
+
+    fn steers_followup(&self) -> bool {
+        self.steering.keys().any(|id| !self.initial.contains(id))
     }
 
     pub fn committed(&mut self, id: u64) -> Option<R> {

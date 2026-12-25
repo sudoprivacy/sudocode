@@ -130,7 +130,8 @@ While the model or tools are working:
 | --- | --- |
 | Enter | Offer the message within the current task. |
 | Tab | Queue the message for the next turn; slash command completion keeps Tab. |
-| Esc with pending messages | Flush the entire queue into the current task. |
+| Esc with queued messages | Flush the entire queue into the current task. |
+| Esc with a sent message still waiting and nothing queued | Interrupt the current turn and start the next one with that message. |
 | Esc without pending messages, or Ctrl+C | Cancel the current turn. Ctrl+C always cancels. |
 
 Steering adds ordinary input to the conversation, without an instruction to
@@ -139,6 +140,10 @@ Sampling yields at replayable text or before a tool is admitted. Consecutive
 thinking blocks remain complete and unchanged. Already admitted tools finish
 and their results reach the model before the new input.
 Flush preserves the unsent draft and does not add an interruption marker.
+A message that was sent can therefore wait as long as a tool runs. Esc then
+stops that tool: the turn ends as a cancelled turn does, and the waiting
+message starts the next turn at once. The footer shows `Esc interrupt and
+send` while Esc does this.
 Cancelling with Esc also keeps the unsent draft; Ctrl+C clears it.
 
 The pending area distinguishes `queued` from `steering`. A steering message
@@ -488,7 +493,9 @@ The final report includes the elapsed time through validation.
 Queued messages remain visible above it. With no pending input the footer
 shows `Esc/Ctrl+C cancel`; with pending input it shows `Esc flush` and
 `Ctrl+C cancel` separately. Flushing requests delivery of pending input;
-compaction finishes before that input can reach a model request. Cancellation
+compaction finishes before that input can reach a model request. Once the
+input is flushed the footer shows `Esc interrupt and send`: a second Esc
+cancels the compaction and starts a turn with that input. Cancellation
 keeps unapplied queued input available for explicit continuation.
 While working or holding pending input, flush/cancel controls lead the other keys and workspace
 position so a long branch name does not hide them on an 80-column terminal.
@@ -704,6 +711,12 @@ A second `message_start` in the same upstream response is a protocol error.
 Sudo Code preserves received partial progress and stops without replaying the
 request or combining usage from the two responses. HTTP failures before a
 response starts remain eligible for the normal transport retry policy.
+
+If the provider fails before producing assistant content, the prompt remains
+unanswered in session history. The error is reported separately. If the
+provider already produced a partial reply, its content and any finished tool
+results are preserved for resume. Usage already reported by the provider stays
+in the session totals even when the failed attempt produced no reply.
 
 Incoming peer messages appear in a separate `Message from <peer>` frame with
 muted framing and a blue peer name. Sender-supplied `Summary:` text appears above
@@ -971,7 +984,9 @@ and queue state. Idle without a queue shows `sudocode ⎇ main · /help`.
 With pending input it shows `Esc flush · Enter send · ↑ edit queued` before
 the workspace position. During work, controls also lead the
 workspace: `Esc/Ctrl+C cancel · Enter steer · Tab queue`, or `Esc flush ·
-Ctrl+C cancel · Enter steer · Tab queue` when input is pending. Typing never changes it,
+Ctrl+C cancel · Enter steer · Tab queue` when input is pending, or `Esc
+interrupt and send · Ctrl+C cancel · Enter steer · Tab queue` when only a sent
+message is waiting for the turn. Typing never changes it,
 so keystrokes never redraw the footer; it changes when a turn starts or ends,
 as the rest of the screen does. The repository is named by its shared git
 directory, so every worktree of one repository shows the same name; a detached

@@ -370,7 +370,7 @@ impl EngineEventRenderer {
             return self.render_event(event);
         }
         let delta = match &event {
-            EngineEvent::TextDelta { text } if !text.is_empty() => {
+            EngineEvent::TextDelta { text, .. } if !text.is_empty() => {
                 Some(PreviewDelta::from_source(text))
             }
             _ => None,
@@ -430,7 +430,7 @@ impl EngineEventRenderer {
                 }
                 RenderOutcome::Continue
             }
-            EngineEvent::TextDelta { text } => {
+            EngineEvent::TextDelta { text, .. } => {
                 self.end_thinking();
                 if !text.is_empty() {
                     if let Some(s) = &self.spinner {
@@ -617,7 +617,7 @@ impl EngineEventRenderer {
             // No transcript output: the REPL event bridge projects lifecycle
             // into live chrome; deltas above update response progress and phase.
             EngineEvent::PermissionDenied { .. }
-            | EngineEvent::ManagedMcpUpdate { .. } | EngineEvent::ManagedMcpRequest { .. } | EngineEvent::HostContextRequest { .. }
+            | EngineEvent::KnowledgeSegments(_) | EngineEvent::ManagedMcpUpdate { .. } | EngineEvent::ManagedMcpRequest { .. } | EngineEvent::HostContextRequest { .. }
             | EngineEvent::TurnStarted { .. }
             | EngineEvent::SessionDisplay(_)
             | EngineEvent::State(_)
@@ -828,9 +828,10 @@ pub(crate) fn replay(messages: &[runtime::ConversationMessage], view: ToolResult
                         ContentBlock::Thinking { thinking, .. } => EngineEvent::ThinkingDelta {
                             text: thinking.clone(),
                         },
-                        ContentBlock::Text { text } => {
-                            EngineEvent::TextDelta { text: text.clone() }
-                        }
+                        ContentBlock::Text { text } => EngineEvent::TextDelta {
+                            text: text.clone(),
+                            origin: None,
+                        },
                         ContentBlock::ToolUse {
                             id, name, input, ..
                         } => EngineEvent::ToolCall {

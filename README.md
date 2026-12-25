@@ -11,8 +11,8 @@
   <a href="docs/acp.md"><img alt="Protocol: ACP" src="https://img.shields.io/badge/protocol-ACP-purple"></a>
 </p>
 
-**The hacker features of Claude Code and Codex CLI, in one Rust agent that
-spends as little memory, CPU and tokens as possible.**
+**A Rust coding agent built for hackers, that spends as little memory, CPU and
+tokens as possible.**
 
 Sudo Code (`scode`) reads your codebase, edits files and runs commands with the
 model, account and permissions you choose. Use it in a terminal, from a script,
@@ -32,30 +32,31 @@ share one agent engine.
 
 Sudo Code follows two rules. Every feature and every change is judged by both.
 
-1. **Take the hacker features from Claude Code and Codex CLI.**
+1. **Build for hackers.**
 2. **Keep performance and cost efficient to the extreme.**
 
-### 1. Hacker features from Claude Code and Codex CLI
+### 1. Built for hackers
 
-Sudo Code takes the power-user features of both tools and runs them on any
-model provider. You stay in control: you choose the model, account, permissions
-and version, and you can interrupt any work. No feature is hidden because
+You see and control everything the agent does: the model, the account, the
+permissions, the version and the work in progress. No feature is hidden because
 someone might misuse it.
 
-| Feature | From |
+| You control | How |
 | --- | --- |
-| Skills, plugins, hooks and MCP servers; reads `.claude-plugin` manifests | Claude Code |
-| Sub-agents, background tasks, context inspection, compaction and resume | Claude Code |
-| `!` shell commands whose output becomes part of the conversation | Claude Code |
-| Enter steers a running turn; Tab queues the next message | Codex CLI |
-| `read-only`, `workspace-write` and `danger-full-access` permission modes | Codex CLI |
-| Markdown, table, code-color and Mermaid rendering | Codex CLI |
-| `AGENTS.md` project instructions; reads `.codex-plugin` manifests | Codex CLI |
+| The running turn | Enter steers it, Tab queues the next message, Esc or Ctrl+C cancels it |
+| The shell | `!` commands run directly, and their output joins the conversation |
+| What the agent may touch | `read-only`, `workspace-write` and `danger-full-access` permission modes |
+| Context and cost | Context inspection, compaction, resume, and the cache share of every turn |
+| Model and account | A provider, account or proxy per project |
+| Extensions | Skills, plugins, hooks, MCP servers and CLI packages |
+| Parallel work | Sub-agents, background tasks, and peer Agents through Nexus |
+| Where it runs | Inline in your terminal, from scripts, or in editors and apps through ACP |
 
-On top of these, Sudo Code adds a provider, account or proxy per project; an
-ACP server with a browser UI for editors and apps; and peer Agents through
-Nexus. Output stays inline in your terminal, so native scrollback, pipes and
-tmux keep working. There is no telemetry unless you opt in.
+Output stays inline in your terminal, so native scrollback, pipes and tmux keep
+working. Plugins written for Claude Code or Codex are read through their
+`.claude-plugin` and `.codex-plugin` manifests; the
+[plugin guide](docs/plugins.md) lists what carries over. There is no telemetry
+unless you opt in.
 
 ### 2. Efficiency to the extreme
 
@@ -97,9 +98,8 @@ Markdown reply, foreground and background tasks, and a 30-turn session
 | Resize redraw (P95) | 41 ms | 100 ms |
 | Paste (P95) | 2–3 ms | 100 ms |
 
-Startup: `scode --version` takes a median 16 ms on an Intel Mac, against 5 ms
-for a minimal Rust binary. Every release candidate must start in under 100 ms
-on Linux, macOS and Windows. Downloads are 11–17 MB per platform.
+Every release build must also start in under 100 ms on Linux, macOS and
+Windows. Downloads are 14–16 MB per platform.
 
 Prompt cache in real use: on one maintainer's machine, 49 Anthropic sessions
 (6,887 requests) read 88.5% of their cached prompt tokens back from the cache
@@ -112,6 +112,35 @@ defines the workloads, and
 [`performance-policy.json`](e2e/terminal-resize/performance-policy.json) holds
 the budgets. [`scode cache stats`](CONTRIBUTING.md#measuring-prompt-cache-behaviour)
 shows your own prompt-cache numbers.
+
+### Next to Claude Code and Codex CLI
+
+One Intel Mac, one empty folder and one prompt for all three, each with no
+extensions loaded: no MCP servers, plugins, apps or hooks. Values are medians
+of five sessions per tool, three of them with one model reply
+([method and raw data](docs/research/agent-footprint-2026-12-21/README.md)).
+
+| | Sudo Code 0.2.48 | Claude Code 2.1.353 | Codex CLI 0.179.0 |
+| --- | ---: | ---: | ---: |
+| Memory idle at the prompt (RSS) | 14 MiB | 108 MiB | 112 MiB |
+| The same, as macOS memory footprint | 6 MB | 39 MB | 49 MB |
+| Peak memory during one reply (RSS) | 27 MiB | 129 MiB | 143 MiB |
+| CPU while idle at the prompt | 0.6 ms per second | 1.2 ms per second | 1.9 ms per second |
+| CPU from launch to an idle prompt | 0.14 s | 0.72 s | 0.96 s |
+| CPU for the first reply | 0.38 s | 0.36 s | 1.50 s |
+| Startup, `--version` | 16 ms | 29 ms | 27 ms |
+| Binary on disk | 43 MB | 316 MB | 319 MB |
+
+Sudo Code holds an eighth to a fifth of the memory of either, and uses the
+least CPU while idle. An idle prompt runs no timer
+([#1715](https://github.com/sudoprivacy/sudocode/pull/1715)); release 0.2.46
+ran one and used 3.4 ms per second
+([history](docs/research/agent-footprint-2026-12-21/README.md#how-idle-cpu-changed)).
+Launch and the first reply together cost Sudo Code 0.67 s of CPU, against
+1.06 s and 2.46 s. On the first reply alone it is level with Claude Code.
+Each tool ran its own default model (Opus 5.5 for Sudo Code and Claude Code,
+GPT-6.2-Sol for Codex), so CPU per reply also depends on the model's stream.
+This is one machine and one short prompt: a snapshot, not a ranking.
 
 <a id="quick-start"></a>
 

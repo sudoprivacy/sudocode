@@ -133,6 +133,7 @@ pub struct PromptContext {
     pub image_policy: ImageInputPolicy,
     /// Explicitly scoped to this foreground prompt, never a session setting.
     pub managed_mcp: Option<runtime::managed_tools::Binding>,
+    pub knowledge: Option<runtime::managed_tools::KnowledgeContext>,
     /// Inputs acknowledged only after the initial prompt has been persisted.
     pub inputs: Vec<TurnInput>,
 }
@@ -418,7 +419,10 @@ pub enum EngineEvent {
     /// Incremental assistant text (was `RuntimeObserver::on_text_delta`).
     TextDelta {
         text: String,
+        origin: Option<runtime::managed_tools::Origin>,
     },
+    /// Only checkpointed foreground model responses can confirm evidence.
+    KnowledgeSegments(Vec<serde_json::Value>),
     /// End of one provider assistant message, before tool execution.
     MessageComplete,
     /// The model requested a tool call (was `RuntimeObserver::on_tool_use`).

@@ -486,6 +486,7 @@ impl SessionDriver {
                 | EngineEvent::SessionDisplay(_)
                 | EngineEvent::InputState(_)
                 | EngineEvent::InputCommitted(_)
+                | EngineEvent::KnowledgeSegments(_)
                 | EngineEvent::ManagedMcpRequest { .. }
                 | EngineEvent::State(_)
                 | EngineEvent::PermissionRequest { .. }

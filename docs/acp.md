@@ -744,6 +744,51 @@ become a fixed message before engine and ACP delivery, including retry notices.
 Short non-secret header values are matched at token boundaries so an ordinary
 region code does not erase parts of a tool name or structured result.
 
+### Per-prompt knowledge and citation receipts
+
+A managed host may additionally offer `knowledgeContext` and
+`managedMcpEvidence` under `clientCapabilities._meta.sudocode`, each with
+`{"version":1}`. Require the corresponding response capabilities before
+using them. Without an offer, managed tools keep their existing behavior.
+
+Send `session/prompt._meta.sudocode.knowledgeContext` with `runId`,
+`promptSeq`, `traceId`, `state`, `mode` and `rules`. A mounted context
+uses the alias of the managed `site:knowledge` server. A blocked context
+has no site, alias or business hints. The legacy mode adds temporary
+instructions to provider requests. The `knowledge_v1` mode also requires
+negotiated evidence receipts. Optional `guidance` and `topics` are bounded
+reference data. These additions are local to this foreground prompt and
+are omitted from durable user messages and child-agent prompts.
+
+[The v1 fixture](../spec/knowledge_evidence_v1.json) provides the wire
+objects and exact digests. After normal authorization, only structured
+results of `search_knowledge`, `grep_chunks` and `read_document` are
+eligible. The agent sends `_sudocode/mcp/evidence` to the host. A
+`prepare` request identifies the call, connection, coverage and candidates
+without their bodies. Text uses LF, FAQ uses the JSON pair of a trimmed
+question and ordered unique answers. Digests are SHA-256 over UTF-8 and
+offsets are half-open UTF-16 code units. The host binds keys to ranges and
+records receipt identity. Each outbound request uses a separate `expose`
+sequence for retained rows and approved carry-over keys. Sequential reads
+also report `visiblePrefix`. If approval shrinks, the agent revises the
+request and confirms again. The provider sees only accepted complete rows.
+Requests with an active grant cannot be replayed by the HTTP transport.
+A fresh synthesis attempt repeats exposure without rerunning the tool.
+
+A follow-up may include `carried` entries containing `key`, `number` and
+optional `anchors`. An anchor binds a UTF-16 `position` to the `digest` of
+an earlier assistant block with each private marker replaced by `〔引用〕`.
+Only a matching authorized block can recover a previous display number.
+The provider does not receive the anchor metadata.
+
+Message deltas identify their origin under
+`update._meta.sudocode.managedMcpEvidence` with `requestSeq` and
+`segmentId`. The prompt result confirms committed segments under the
+same extension in its own metadata. A host must verify the length, digest,
+segment, request, prompt and allowed key for each occurrence before
+resolving it. A lost acknowledgement never authorizes a new search or
+a guessed source. Keep previews under the current reader's authorization.
+
 ### Execution-time host context
 
 `initialize` advertises `_meta.sudocode.hostContext = {"version":1}`. A trusted

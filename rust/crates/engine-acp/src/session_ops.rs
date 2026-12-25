@@ -89,9 +89,16 @@ pub(crate) fn engine_event_to_session_update(
         EngineEvent::ThinkingDelta { text } => SessionUpdate::AgentThoughtChunk(ContentChunk::new(
             AcpContentBlock::Text(TextContent::new(text)),
         )),
-        EngineEvent::TextDelta { text } => SessionUpdate::AgentMessageChunk(ContentChunk::new(
-            AcpContentBlock::Text(TextContent::new(text)),
-        )),
+        EngineEvent::TextDelta { text, origin } => {
+            let mut chunk = ContentChunk::new(AcpContentBlock::Text(TextContent::new(text)));
+            if let Some(origin) = origin {
+                chunk.meta = sudocode_meta(Map::from_iter([(
+                    "managedMcpEvidence".into(),
+                    json!(origin),
+                )]));
+            }
+            SessionUpdate::AgentMessageChunk(chunk)
+        }
         EngineEvent::ManagedMcpUpdate { id, summary } => {
             let status = summary["status"].as_str().unwrap_or("failed");
             let metadata = sudocode_meta(Map::from_iter([("managedMcp".into(), summary.clone())]));

@@ -29,7 +29,7 @@ use crate::permissions::{
 };
 use crate::prompt::SystemPrompt;
 use crate::session::{ContentBlock, ConversationMessage, MessageRole, Session, SessionError};
-use crate::usage::{TokenUsage, UsageAggregation, UsageTracker};
+use crate::usage::{TokenUsage, UsageTracker};
 
 const AUTO_COMPACTION_THRESHOLD_ENV_VAR: &str = "CLAUDE_CODE_AUTO_COMPACT_INPUT_TOKENS";
 
@@ -544,6 +544,13 @@ pub trait ApiClient: Send {
 /// `engine_events::EngineEvent`s forwards all seven `AssistantEvent` variants,
 /// so every hook below must be forwarded from the loop.
 pub trait RuntimeObserver {
+    /// Remove turn-local host references after emitting provider deltas but
+    /// before either the pre-tool checkpoint or the final assistant message.
+    fn redact_assistant_history(&self, _blocks: &mut [ContentBlock]) {}
+
+    /// A normal foreground provider response survived durable checkpointing.
+    fn on_response_committed(&mut self) {}
+
     /// Engine-owned durable interaction authority, shared with the scheduler.
     /// Renderers never supply executable operations through message text.
     fn interaction_journal(
@@ -1215,8 +1222,8 @@ pub struct TurnSummary {
     pub tool_results: Vec<ConversationMessage>,
     pub prompt_cache_events: Vec<PromptCacheEvent>,
     pub iterations: usize,
-    /// Total token usage for all assistant messages in this turn.
-    /// This is the sum of usage from each model request triggered by the user message.
+    /// Reported usage from all task requests in this turn, including requests
+    /// that reported usage before a reply could be saved.
     pub turn_usage: TokenUsage,
     /// Cumulative token usage for the entire session from start to now.
     pub session_usage: TokenUsage,
@@ -2189,7 +2196,7 @@ where
             // Note: This is silent cleanup, no token consumption
         }
         self.finish_current_turn_tracking();
-        let turn_usage = sum_assistant_message_usage(&assistant_messages);
+        let turn_usage = self.usage_tracker.current_turn_total_usage();
         let session_usage = self.usage_tracker.cumulative_usage();
         TurnSummary {
             assistant_messages,
@@ -3789,18 +3796,6 @@ fn build_assistant_message(
         prompt_cache_events,
         response_model,
     })
-}
-
-/// Sums the token usage from all assistant messages in a turn.
-/// Each assistant message carries the usage from one model request.
-fn sum_assistant_message_usage(messages: &[ConversationMessage]) -> TokenUsage {
-    let mut total = UsageAggregation::default();
-    for message in messages {
-        if let Some(usage) = message.usage {
-            total.push(usage);
-        }
-    }
-    total.finish()
 }
 
 fn has_pending_tool_uses(message: &ConversationMessage) -> bool {
@@ -8267,7 +8262,11 @@ mod tests {
             ),
         ];
 
-        let usage = super::sum_assistant_message_usage(&messages);
+        let mut tracker = crate::usage::UsageTracker::new();
+        for message in messages {
+            tracker.record(message.usage.expect("fixture has reported usage"));
+        }
+        let usage = tracker.current_turn_total_usage();
 
         assert_eq!(usage.total_tokens(), 430);
         assert_eq!(usage.cost_units, None);
@@ -8291,7 +8290,11 @@ mod tests {
             }),
         )];
 
-        let usage = super::sum_assistant_message_usage(&messages);
+        let mut tracker = crate::usage::UsageTracker::new();
+        for message in messages {
+            tracker.record(message.usage.expect("fixture has reported usage"));
+        }
+        let usage = tracker.current_turn_total_usage();
 
         assert_eq!(usage.total_tokens(), 180);
         assert_eq!(usage.cost_units, Some(0));

@@ -218,6 +218,7 @@ enum Scenario {
     MultiTurnContext,
     EditFileRoundtrip,
     GlobSearchRoundtrip,
+    GlobSearchExactName,
     WritePlanRoundtrip,
     WritePlanReview,
     PlanExecutionRoundtrip,
@@ -375,6 +376,7 @@ impl Scenario {
             "multi_turn_context" => Some(Self::MultiTurnContext),
             "edit_file_roundtrip" => Some(Self::EditFileRoundtrip),
             "glob_search_roundtrip" => Some(Self::GlobSearchRoundtrip),
+            "glob_search_exact_name" => Some(Self::GlobSearchExactName),
             "write_plan_roundtrip" => Some(Self::WritePlanRoundtrip),
             "write_plan_review" => Some(Self::WritePlanReview),
             "plan_execution_roundtrip" => Some(Self::PlanExecutionRoundtrip),
@@ -461,6 +463,7 @@ impl Scenario {
             Self::MultiTurnContext => "multi_turn_context",
             Self::EditFileRoundtrip => "edit_file_roundtrip",
             Self::GlobSearchRoundtrip => "glob_search_roundtrip",
+            Self::GlobSearchExactName => "glob_search_exact_name",
             Self::WritePlanRoundtrip => "write_plan_roundtrip",
             Self::WritePlanReview => "write_plan_review",
             Self::PlanExecutionRoundtrip => "plan_execution_roundtrip",
@@ -1921,6 +1924,7 @@ fn build_stream_body(request: &MessageRequest, scenario: Scenario) -> String {
         Scenario::MultiTurnContext => stream_multi_turn_context,
         Scenario::EditFileRoundtrip => stream_edit_file_roundtrip,
         Scenario::GlobSearchRoundtrip => stream_glob_search_roundtrip,
+        Scenario::GlobSearchExactName => stream_glob_search_exact_name,
         Scenario::WritePlanRoundtrip | Scenario::WritePlanReview => stream_write_plan_roundtrip,
         Scenario::TodoWriteRoundtrip => stream_todo_write_roundtrip,
         Scenario::TodoWriteEmptyRoundtrip => stream_todo_write_empty_roundtrip,
@@ -2415,6 +2419,26 @@ fn stream_glob_search_roundtrip(request: &MessageRequest, _scenario: Scenario) -
             &[r#"{"pattern":"*.txt"}"#],
         ),
     }
+}
+
+/// Looks one file up by its exact name, with "." for the folder, as a model
+/// does before it reads a file. The final text says whether the search failed.
+fn stream_glob_search_exact_name(request: &MessageRequest, _scenario: Scenario) -> String {
+    match latest_tool_result(request) {
+        Some((tool_output, is_error)) => {
+            final_text_sse(&glob_search_exact_name_text(&tool_output, is_error))
+        }
+        None => tool_use_sse(
+            "toolu_glob_exact_name",
+            "glob_search",
+            &[r#"{"pattern":"fixture.txt","path":"."}"#],
+        ),
+    }
+}
+
+fn glob_search_exact_name_text(tool_output: &str, is_error: bool) -> String {
+    let outcome = if is_error { "failed" } else { "complete" };
+    format!("glob_search exact name {outcome}: {tool_output}")
 }
 
 fn stream_write_plan_roundtrip(request: &MessageRequest, scenario: Scenario) -> String {
@@ -3186,6 +3210,18 @@ fn build_message_response(request: &MessageRequest, scenario: Scenario) -> Messa
                 json!({"pattern": "*.txt"}),
             ),
         },
+        Scenario::GlobSearchExactName => match latest_tool_result(request) {
+            Some((tool_output, is_error)) => text_message_response(
+                "msg_glob_exact_name_final",
+                &glob_search_exact_name_text(&tool_output, is_error),
+            ),
+            None => tool_message_response(
+                "msg_glob_exact_name_tool",
+                "toolu_glob_exact_name",
+                "glob_search",
+                json!({"pattern": "fixture.txt", "path": "."}),
+            ),
+        },
         Scenario::WritePlanRoundtrip | Scenario::WritePlanReview => {
             match latest_tool_result(request) {
                 Some((tool_output, _)) => text_message_response(
@@ -3598,6 +3634,7 @@ fn request_id_for(scenario: Scenario) -> &'static str {
         Scenario::MultiTurnContext => "req_multi_turn_context",
         Scenario::EditFileRoundtrip => "req_edit_file_roundtrip",
         Scenario::GlobSearchRoundtrip => "req_glob_search_roundtrip",
+        Scenario::GlobSearchExactName => "req_glob_search_exact_name",
         Scenario::WritePlanRoundtrip => "req_write_plan_roundtrip",
         Scenario::WritePlanReview => "req_write_plan_review",
         Scenario::PlanExecutionRoundtrip => "req_plan_execution_roundtrip",

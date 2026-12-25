@@ -250,8 +250,9 @@ impl HttpTransport {
     {
         // The compaction orchestrator owns its single global retry budget.
         // Nested provider retries would resend the entire history invisibly.
-        let compaction_active = runtime::compaction_scope::is_active();
-        let max_retries = if compaction_active {
+        let single_attempt =
+            runtime::compaction_scope::is_active() || crate::client::request_bound();
+        let max_retries = if single_attempt {
             0
         } else {
             retry_policy.max_retries
@@ -322,7 +323,7 @@ impl HttpTransport {
                     self.record_failure(attempt, &error);
                     if !error.is_retryable()
                         || attempts > max_retries.saturating_add(1)
-                        || compaction_active
+                        || single_attempt
                     {
                         return Err(error);
                     }

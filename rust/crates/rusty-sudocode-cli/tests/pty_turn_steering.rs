@@ -455,6 +455,79 @@ fn escape_flushes_every_queued_input_without_cancellation() {
     finish(&mut session);
 }
 
+/// Steering never cancels a tool, so a message that was sent waits for every
+/// tool already running. Once nothing is left to flush, Esc stops the turn and
+/// the message starts the next one. `key` sends the message: Enter steers it
+/// at once; Tab queues it, and a first Esc flushes it without cancelling.
+fn escape_interrupts_for_a_held_message(label: &str, key: &str) {
+    let (env, mut session, _release) = start(label, false);
+    submit(
+        &mut session,
+        concat!(
+            "HELD_BEHIND_THE_TOOL: The previous command is cancelled. ",
+            "Do not run it again or use any other tools. Briefly acknowledge this message."
+        ),
+        key,
+    );
+    if key == "\t" {
+        common::expect_screen(
+            &session,
+            |view| view.contains("queued: HELD_BEHIND_THE_TOOL"),
+            common::DEFAULT_TIMEOUT,
+            "queued behind the running tool",
+        );
+        expect_controls(
+            &session,
+            "Esc flush · Ctrl+C cancel · Enter steer · Tab queue",
+        );
+        session.send("\x1b").unwrap();
+    }
+    common::expect_screen(
+        &session,
+        |view| view.contains("steering: HELD_BEHIND_THE_TOOL"),
+        common::DEFAULT_TIMEOUT,
+        "the sent message waits for the tool",
+    );
+    expect_controls(
+        &session,
+        "Esc interrupt and send · Ctrl+C cancel · Enter steer · Tab queue",
+    );
+    session.send("\x1b").unwrap();
+    common::expect_screen_settled(
+        &session,
+        |view| {
+            view.contains("HELD_BEHIND_THE_TOOL")
+                && view.contains("ctx ")
+                && view.contains("/help")
+                && !view.contains("steering:")
+                && !view.contains("queued:")
+                && (!env.is_mock() || env.captured_message_bodies().len() == 2)
+        },
+        common::LIVE_TURN_BUDGET,
+        "the held message ran as the next turn",
+    );
+    session.render(|screen| assert!(!screen.contents().contains("ORIGINAL_TOOL_RESULT")));
+    if env.is_mock() {
+        let next = requests(&env)[1]["messages"].to_string();
+        assert!(next.contains("HELD_BEHIND_THE_TOOL"), "{next}");
+        assert!(
+            next.contains("Command interrupted by user") && !next.contains("ORIGINAL_TOOL_RESULT"),
+            "{next}"
+        );
+    }
+    finish(&mut session);
+}
+
+#[test]
+fn escape_interrupts_a_running_tool_for_a_message_already_sent() {
+    escape_interrupts_for_a_held_message("escape-interrupt", "\r");
+}
+
+#[test]
+fn a_second_escape_interrupts_once_the_queue_is_flushed() {
+    escape_interrupts_for_a_held_message("escape-flush-then-interrupt", "\t");
+}
+
 #[test]
 fn ctrl_c_cancels_with_queued_input_and_busy_management_cannot_block_it() {
     let (env, mut session, _release) = start("hard-cancel-queue", false);

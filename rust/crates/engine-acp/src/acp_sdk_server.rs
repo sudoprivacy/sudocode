@@ -598,13 +598,20 @@ async fn drive_input(
         .map_err(AcpError::internal)
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct ManagedCapabilities {
+    tools: bool,
+    context: bool,
+    evidence: bool,
+}
+
 /// Ordinary controller turns use the same session-bound notification and control routes.
 async fn drive_prompt(
     req: PromptRequest,
     registry: SharedSessionRegistry,
     config: SdkAcpConfig,
     cx: ConnectionTo<Client>,
-    managed: bool,
+    managed: ManagedCapabilities,
 ) -> Result<(PromptResponse, String), AcpError> {
     let (prompt_text, images) = extract_content_from_blocks(&req.prompt)?;
     let sid = req.session_id.to_string();
@@ -649,7 +656,12 @@ async fn drive_prompt(
             "Session control changed while the prompt was queued",
         ));
     }
-    let context = Some(prompt_context(&req, managed && !is_management)?);
+    let context = prompt_context(&req, managed, is_management)?;
+    let evidence = context
+        .knowledge
+        .as_ref()
+        .is_some_and(runtime::managed_tools::KnowledgeContext::evidence);
+    let context = Some(context);
     let holds_cwd_lease =
         is_slash_command && session_ops::slash_command_holds_cwd_lease(&prompt_text);
     let driver = registry
@@ -676,10 +688,16 @@ async fn drive_prompt(
         result,
         assistant_text,
         context,
+        segments,
     } = progress;
     match result {
         Ok((stop_reason, prompt_usage)) => {
-            let response = complete_prompt_response(stop_reason, prompt_usage, context);
+            let response = complete_prompt_response(
+                stop_reason,
+                prompt_usage,
+                context,
+                evidence.then_some(segments),
+            );
             Ok((response, assistant_text))
         }
         Err(error) => {
@@ -701,7 +719,8 @@ async fn drive_prompt(
 
 fn prompt_context(
     req: &PromptRequest,
-    managed: bool,
+    managed: ManagedCapabilities,
+    is_management: bool,
 ) -> Result<engine_core::PromptContext, AcpError> {
     let meta = req.meta.as_ref();
     let trace = meta.and_then(|m| m.get("traceId")?.as_str());
@@ -712,10 +731,24 @@ fn prompt_context(
         .transpose()
         .map_err(|e| AcpError::invalid_params(e.to_string()))?;
     let managed_mcp = namespace
-        .filter(|_| managed)
+        .filter(|_| !is_management && managed.tools)
         .and_then(|m| m.get("managedMcp"))
         .and_then(|v| runtime::managed_tools::Binding::parse(v.clone(), trace));
+    let knowledge = namespace
+        .filter(|_| !is_management && managed.context)
+        .and_then(|m| m.get("knowledgeContext"))
+        .map(|v| {
+            runtime::managed_tools::KnowledgeContext::parse(
+                v.clone(),
+                trace,
+                managed_mcp.as_ref(),
+                managed.evidence,
+            )
+            .ok_or_else(|| AcpError::invalid_params("invalid managed knowledge context"))
+        })
+        .transpose()?;
     Ok(engine_core::PromptContext {
+        knowledge,
         trace_id: trace.unwrap_or_default().to_owned(),
         expected_context,
         managed_mcp,
@@ -761,6 +794,7 @@ fn prompt_engine_command(
 struct PromptEventResult {
     result: Result<(StopReason, Option<PromptUsage>), AcpError>,
     assistant_text: String,
+    segments: Vec<serde_json::Value>,
     context: Option<engine_core::engine_events::ContextRef>,
 }
 
@@ -785,6 +819,7 @@ async fn managed_request(
     let method = match operation {
         runtime::managed_tools::Operation::Resolve => "_sudocode/mcp/resolve",
         runtime::managed_tools::Operation::Authorize => "_sudocode/mcp/authorize",
+        runtime::managed_tools::Operation::Evidence => "_sudocode/mcp/evidence",
     };
     let request = ClientRequest::ExtMethodRequest(ExtRequest::new(
         method,
@@ -809,6 +844,7 @@ async fn collect_prompt_events(
     // delivery for a hot session cannot redirect a credential request.
     let mut requests = tokio::task::JoinSet::new();
     let mut assistant_text = String::new();
+    let mut segments = Vec::new();
     let mut committed_context = None;
     let result = loop {
         tokio::select! {
@@ -823,7 +859,8 @@ async fn collect_prompt_events(
                         let _ = driver.send(engine_core::EngineCommand::ManagedMcpAnswer { id,reply });
                     });
                 }
-                Some(EngineEvent::TextDelta { text }) => assistant_text.push_str(&text),
+                Some(EngineEvent::TextDelta { text, .. }) => assistant_text.push_str(&text),
+                Some(EngineEvent::KnowledgeSegments(confirmed)) => segments.extend(confirmed),
                 Some(EngineEvent::ContextCommitted(context)) => committed_context = Some(context),
                 Some(EngineEvent::TurnComplete(complete)) => {
                     let auto_compacted = complete.auto_compaction.as_ref().is_some_and(|event| event.removed_message_count > 0 || event.report.as_ref().is_none_or(|report| report.outcome == runtime::CompactionOutcome::TargetMet));
@@ -843,6 +880,7 @@ async fn collect_prompt_events(
         result,
         assistant_text,
         context: committed_context,
+        segments,
     }
 }
 
@@ -850,7 +888,9 @@ fn complete_prompt_response(
     stop_reason: StopReason,
     prompt_usage: Option<PromptUsage>,
     context: Option<engine_core::engine_events::ContextRef>,
+    segments: Option<Vec<serde_json::Value>>,
 ) -> PromptResponse {
+    let segments = segments.filter(|_| stop_reason == StopReason::EndTurn);
     let mut response = PromptResponse::new(stop_reason);
     if let Some(u) = prompt_usage {
         let sudocode_meta = sudocode_meta_from_prompt_usage(&u);
@@ -864,12 +904,17 @@ fn complete_prompt_response(
             )
             .meta(Some(meta));
     }
-    if let Some(context) = context {
+    if context.is_some() || segments.is_some() {
         let meta = response.meta.get_or_insert_with(Map::new);
         let ns = meta
             .entry("sudocode".to_string())
             .or_insert_with(|| json!({}));
-        ns["contextRef"] = json!(context);
+        if let Some(context) = context {
+            ns["contextRef"] = json!(context);
+        }
+        if let Some(segments) = segments {
+            ns["managedMcpEvidence"] = json!({"version":1,"segments":segments});
+        }
     }
     response
 }
@@ -3274,7 +3319,7 @@ pub(crate) async fn run_acp_on_transport(
     let peer_offers = Arc::new(PeerOffers::default());
     let subagent_completions = Arc::new(AtomicBool::new(false));
     let task_completions = Arc::new(AtomicBool::new(false));
-    let managed_mcp = Arc::new(AtomicBool::new(false));
+    let managed_mcp = Arc::new(Mutex::new(ManagedCapabilities::default()));
 
     Agent
         .builder()
@@ -3326,15 +3371,24 @@ pub(crate) async fn run_acp_on_transport(
                             ));
                     subagent_completions.store(completion_version, Ordering::SeqCst);
                     let mut meta = initialize_meta(subagent_version);
-                    let managed = !hosted
-                        && subagent_completions::negotiated(
-                            req.client_capabilities.meta.as_ref(),
-                            "managedMcp",
-                        );
-                    managed_mcp.store(managed, Ordering::SeqCst);
-                    if managed {
-                        meta.get_mut("sudocode").unwrap()["managedMcp"] = json!({"version":1});
-                    }
+                    let mut negotiate = |key: &str| {
+                        let enabled = !hosted
+                            && subagent_completions::negotiated(
+                                req.client_capabilities.meta.as_ref(),
+                                key,
+                            );
+                        if enabled {
+                            meta.get_mut("sudocode").unwrap()[key] = json!({"version":1});
+                        }
+                        enabled
+                    };
+                    *managed_mcp
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = ManagedCapabilities {
+                        tools: negotiate("managedMcp"),
+                        context: negotiate("knowledgeContext"),
+                        evidence: negotiate("managedMcpEvidence"),
+                    };
                     // Hosted sessions have no client of their own to own peer
                     // input; their host already routes it.
                     let input = peer_offers.input.get().expect("initialized above");
@@ -3561,7 +3615,11 @@ pub(crate) async fn run_acp_on_transport(
                 async move |req: ProbeRequest,
                             responder: Responder<ProbeResponse>,
                             cx: ConnectionTo<Client>| {
-                    if !enabled.load(Ordering::SeqCst) {
+                    if !enabled
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .tools
+                    {
                         responder.respond_with_error(Error::method_not_found())?;
                         return Ok(());
                     }
@@ -3587,7 +3645,9 @@ pub(crate) async fn run_acp_on_transport(
                     let registry = Arc::clone(&registry);
                     let config = config.clone();
                     let connection = cx.clone();
-                    let managed = managed_mcp.load(Ordering::SeqCst);
+                    let managed = *managed_mcp
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     cx.spawn(async move {
                         match drive_prompt(req, registry, config, connection, managed).await {
                             Ok((response, _)) => responder.respond(response)?,

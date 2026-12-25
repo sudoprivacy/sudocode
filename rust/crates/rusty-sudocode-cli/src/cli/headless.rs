@@ -345,7 +345,7 @@ pub(crate) fn run(options: HeadlessOptions) -> Result<(), Error> {
                     }
                 };
                 match event {
-                    EngineEvent::TextDelta { text } => messages.text.push_str(&text),
+                    EngineEvent::TextDelta { text, .. } => messages.text.push_str(&text),
                     EngineEvent::ToolCall { id, name, input } => {
                         messages.flush_text();
                         let input: Value = serde_json::from_str(&input)?;

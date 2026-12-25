@@ -14,6 +14,8 @@
 mod acp_direct_fences;
 #[path = "support/acp_host_context.rs"]
 mod acp_host_context;
+#[path = "support/acp_knowledge.rs"]
+mod acp_knowledge;
 #[path = "support/acp_managed_mcp.rs"]
 mod acp_managed_mcp;
 #[path = "common/isolated_env.rs"]

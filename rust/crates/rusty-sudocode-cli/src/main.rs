@@ -5180,7 +5180,7 @@ impl LiveCli {
                 EngineEvent::Error { message }
                 | EngineEvent::TurnFailed { message, .. }
                 | EngineEvent::PromptRejected { message } => outcome.error = Some(message.clone()),
-                EngineEvent::TextDelta { text } => outcome.final_text.push_str(text),
+                EngineEvent::TextDelta { text, .. } => outcome.final_text.push_str(text),
                 EngineEvent::ToolCall { id, name, input } => {
                     outcome.final_text.clear();
                     // Staging overlay (iocraft REPL only): the request is

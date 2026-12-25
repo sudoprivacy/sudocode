@@ -138,6 +138,11 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             if response.cancelled || self.hook_abort_signal.is_aborted() {
                 return Ok(self.cancelled_turn_state(&mut state));
             }
+            if !response.yielded {
+                if let Some(observer) = observer.as_deref_mut() {
+                    observer.on_response_committed();
+                }
+            }
             if let Some(action) = response.context_action {
                 self.apply_tool_context_action(action, exchange_start, &mut observer)?;
             }
@@ -529,7 +534,12 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             }
         }
         match assistant {
-            Ok(result) => Ok(std::ops::ControlFlow::Continue(result)),
+            Ok(mut result) => {
+                if let Some(observer) = observer.as_deref() {
+                    observer.redact_assistant_history(&mut result.message.blocks);
+                }
+                Ok(std::ops::ControlFlow::Continue(result))
+            }
             Err(error)
                 if response.yielded && error.message == "assistant stream produced no content" =>
             {

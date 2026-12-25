@@ -22,6 +22,31 @@ pub enum ProviderClient {
     Gemini(GeminiClient),
 }
 
+tokio::task_local! {
+    // Present while a prompt-local projection is on the wire. A bound
+    // projection must be authorized anew before a second provider send.
+    static PROJECTED_REQUEST: bool;
+}
+
+pub async fn with_projected_request<F: std::future::Future>(
+    bound: Option<bool>,
+    send: F,
+) -> F::Output {
+    if let Some(bound) = bound {
+        PROJECTED_REQUEST.scope(bound, send).await
+    } else {
+        send.await
+    }
+}
+
+pub(crate) fn request_bound() -> bool {
+    PROJECTED_REQUEST.try_with(|b| *b).unwrap_or(false)
+}
+
+pub(crate) fn projected() -> bool {
+    PROJECTED_REQUEST.try_with(|_| ()).is_ok()
+}
+
 impl ProviderClient {
     /// Resolve a provider under this session's model egress policy.
     pub fn from_resolved_with_access(
@@ -362,7 +387,7 @@ impl ProviderClient {
         let provider = inner.provider_label();
         Ok(MessageStream {
             inner: Some(inner),
-            replay: Some(ReplayRequest {
+            replay: (!request_bound()).then(|| ReplayRequest {
                 client: self.clone(),
                 request: request.clone(),
                 trace_id: trace_id.map(ToOwned::to_owned),
@@ -600,6 +625,7 @@ impl MessageStream {
                     // Drop the failed body before opening a replacement request.
                     self.inner = None;
                     if self.events_seen == 0
+                        && self.replay.is_some()
                         && !self.replayed
                         && error.is_retryable()
                         && self.scope.has_attempts_left()

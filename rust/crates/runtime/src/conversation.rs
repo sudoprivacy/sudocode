@@ -544,6 +544,13 @@ pub trait ApiClient: Send {
 /// `engine_events::EngineEvent`s forwards all seven `AssistantEvent` variants,
 /// so every hook below must be forwarded from the loop.
 pub trait RuntimeObserver {
+    /// Remove turn-local host references after emitting provider deltas but
+    /// before either the pre-tool checkpoint or the final assistant message.
+    fn redact_assistant_history(&self, _blocks: &mut [ContentBlock]) {}
+
+    /// A normal foreground provider response survived durable checkpointing.
+    fn on_response_committed(&mut self) {}
+
     /// Engine-owned durable interaction authority, shared with the scheduler.
     /// Renderers never supply executable operations through message text.
     fn interaction_journal(

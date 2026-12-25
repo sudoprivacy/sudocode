@@ -411,12 +411,22 @@ impl EngineApiClient {
         &self,
         message_request: MessageRequest,
         is_post_tool: bool,
+        knowledge: Option<ForegroundKnowledge>,
     ) -> Result<AssistantEventStream, RuntimeError> {
-        let provider_stream = self
-            .client
-            .stream_message(&message_request, None)
-            .await
-            .map_err(|error| self.runtime_error(&error))?;
+        let mut projected;
+        let outbound = if let Some(scope) = &knowledge {
+            projected = message_request.clone();
+            scope.apply(&mut projected, false).await;
+            &projected
+        } else {
+            &message_request
+        };
+        let provider_stream = api::with_projected_request(
+            knowledge.as_ref().map(|k| k.turn.request_bound()),
+            self.client.stream_message(outbound, None),
+        )
+        .await
+        .map_err(|error| self.runtime_error(&error))?;
 
         let mut state = StreamState {
             provider_stream,
@@ -433,6 +443,7 @@ impl EngineApiClient {
             retry_request: Some(EmptyResponseRetry {
                 request: message_request,
                 is_post_tool,
+                knowledge,
             }),
         };
 
@@ -546,6 +557,18 @@ impl ApiClient for EngineApiClient {
         let tools = self.foreground_tools(request, false);
         budget.overhead_tokens =
             api::estimate_request_overhead_tokens(system.as_deref(), tools.as_deref()) as usize;
+        if let Some(turn) = self.managed_mcp.active().filter(|turn| turn.has_context()) {
+            let names = site_tool_names(tools.as_deref());
+            let reserve = turn.knowledge_reserve(
+                request,
+                &names,
+                budget
+                    .history_budget()
+                    .saturating_sub(history_tokens(request))
+                    * 4,
+            );
+            budget.overhead_tokens += reserve.div_ceil(4);
+        }
         budget
     }
 
@@ -685,14 +708,29 @@ impl EngineApiClient {
             );
             message_request.tool_choice =
                 (self.enable_tools && allow_tools).then_some(ToolChoice::Auto);
+            let knowledge = self
+                .managed_mcp
+                .active()
+                .filter(|turn| turn.has_context())
+                .map(|turn| ForegroundKnowledge {
+                    turn,
+                    system: request.system_prompt.clone(),
+                    history: history_tokens(&request),
+                });
             if matches!(self.response_delivery, ResponseDelivery::Streaming) {
-                return self.start_stream(message_request, is_post_tool).await;
+                return self
+                    .start_stream(message_request, is_post_tool, knowledge)
+                    .await;
             }
-            let response = self
-                .client
-                .send_message(&message_request, None)
-                .await
-                .map_err(|error| self.runtime_error(&error))?;
+            if let Some(scope) = &knowledge {
+                scope.apply(&mut message_request, false).await;
+            }
+            let response = api::with_projected_request(
+                knowledge.as_ref().map(|k| k.turn.request_bound()),
+                self.client.send_message(&message_request, None),
+            )
+            .await
+            .map_err(|error| self.runtime_error(&error))?;
             let model = response.model.clone();
             let mut events = response_to_events(response);
             if !model.is_empty() {
@@ -798,6 +836,86 @@ struct StreamState {
 struct EmptyResponseRetry {
     request: MessageRequest,
     is_post_tool: bool,
+    knowledge: Option<ForegroundKnowledge>,
+}
+
+fn site_tool_names(tools: Option<&[ToolDefinition]>) -> Vec<&str> {
+    tools
+        .unwrap_or_default()
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect()
+}
+fn history_tokens(request: &ApiRequest) -> usize {
+    request
+        .messages
+        .iter()
+        .flat_map(|m| &m.blocks)
+        .map(runtime::estimate_block_tokens)
+        .sum()
+}
+
+// This wrapper is deliberately downstream of tool selection, history conversion
+// and empty-response rewriting. Retain the unmodified request for a retry.
+struct ForegroundKnowledge {
+    turn: Arc<runtime::managed_tools::Turn>,
+    system: runtime::SystemPrompt,
+    history: usize,
+}
+impl ForegroundKnowledge {
+    async fn apply(&self, request: &mut MessageRequest, synthesis: bool) {
+        let tools = site_tool_names(request.tools.as_deref());
+        let limit = runtime::model_capabilities::context_window_or_default(&request.model) as usize;
+        let overhead = api::estimate_request_overhead_tokens(
+            request.system.as_deref(),
+            request.tools.as_deref(),
+        ) as usize;
+        let bytes = limit.saturating_sub(request.max_tokens as usize + overhead + self.history) * 4;
+        let budget = if synthesis {
+            bytes.saturating_sub(POST_TOOL_FINAL_SYNTHESIS_PROMPT.len())
+        } else {
+            bytes
+        };
+        let mut results: Vec<_> = request
+            .messages
+            .iter_mut()
+            .flat_map(|m| &mut m.content)
+            .filter_map(|block| {
+                if let api::InputContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error: false,
+                } = block
+                {
+                    if let [api::ToolResultContentBlock::Text { text }] = content.as_mut_slice() {
+                        return Some((tool_use_id.as_str(), text));
+                    }
+                }
+                None
+            })
+            .collect();
+        let note = self
+            .turn
+            .project_knowledge(&tools, &mut results, budget)
+            .await;
+        for message in request
+            .messages
+            .iter_mut()
+            .filter(|m| m.role == "assistant")
+        {
+            for block in &mut message.content {
+                if let api::InputContentBlock::Text { text } = block {
+                    self.turn.project_history(text);
+                }
+            }
+        }
+        let mut system = self.system.clone();
+        system.append_dynamic_section(note);
+        request.system = Some(system.render());
+        if let Some(hints) = &mut request.cache_hints {
+            hints.system_dynamic = Some(system.dynamic_text());
+        }
+    }
 }
 
 impl StreamState {
@@ -859,23 +977,30 @@ impl StreamState {
                 // how the gateway framed the end of the stream.
                 if !self.has_content {
                     if let Some(retry_request) = self.retry_request.take() {
-                        let retry_request = build_empty_response_retry_request(
+                        let mut retry = build_empty_response_retry_request(
                             retry_request.request,
                             retry_request.is_post_tool,
                         );
-                        let response = self
-                            .client
-                            .send_message_streamed(&retry_request, None)
-                            .await
-                            .map_err(|error| {
-                                runtime_error_from_api(
-                                    &self.session_id,
-                                    self.account.as_deref(),
-                                    &self.model,
-                                    self.client.session_tracer(),
-                                    &error,
-                                )
-                            })?;
+                        if let Some(scope) = &retry_request.knowledge {
+                            scope.apply(&mut retry, retry_request.is_post_tool).await;
+                        }
+                        let response = Box::pin(api::with_projected_request(
+                            retry_request
+                                .knowledge
+                                .as_ref()
+                                .map(|k| k.turn.request_bound()),
+                            self.client.send_message_streamed(&retry, None),
+                        ))
+                        .await
+                        .map_err(|error| {
+                            runtime_error_from_api(
+                                &self.session_id,
+                                self.account.as_deref(),
+                                &self.model,
+                                self.client.session_tracer(),
+                                &error,
+                            )
+                        })?;
                         self.buffer.extend(response_to_events(response));
                         if let Some(record) = self.client.take_last_prompt_cache_record() {
                             if let Some(evt) = prompt_cache_record_to_event(record) {

@@ -703,7 +703,7 @@ impl AnthropicClient {
         if diagnose_cache {
             self.cache_diagnostics.apply_request(&mut body);
         }
-        dump_request_body("messages", &body);
+        dump_request_body(self.session_tracer(), "messages", &body);
         let mut observation = Some(crate::CacheRequestObservation::from_body(
             &body,
             self.cache_advisor_route_key(),
@@ -876,7 +876,7 @@ impl AnthropicClient {
         apply_cache_hints(&mut request_body, request, self.cache_ttl.one_hour());
         apply_request_metadata(&mut request_body, request);
         self.prepend_oauth_system_prefix(&mut request_body);
-        dump_request_body("count_tokens", &request_body);
+        dump_request_body(self.session_tracer(), "count_tokens", &request_body);
         let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
         if let Some(api_key) = self.auth.api_key() {
             headers.push(("x-api-key".to_string(), api_key.to_string()));
@@ -1849,7 +1849,10 @@ fn cache_diagnostics_enabled() -> bool {
 /// it was supposed to observe. This call site is after serialisation and before
 /// the send, so it can only add a copy on disk — the bytes on the wire are the
 /// same whether it runs or not. That property is the whole point of it.
-pub(super) fn dump_request_body(kind: &str, body: &Value) {
+pub(super) fn dump_request_body(tracer: Option<&SessionTracer>, kind: &str, body: &Value) {
+    if crate::client::projected() || tracer.is_some_and(SessionTracer::content_restricted) {
+        return;
+    }
     let Some(dir) = dump_request_dir() else {
         return;
     };

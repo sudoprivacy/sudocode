@@ -1,0 +1,249 @@
+{
+  "structuredContent": {
+    "results": [
+      {
+        "knowledge_base_id": "00000000-0000-4000-8000-000000000101",
+        "knowledge_id": "00000000-0000-4000-8000-000000000201",
+        "chunk_id": "00000000-0000-4000-8000-000000000301",
+        "chunk_type": "text",
+        "content": "普通采购达到80万元须审批。\r\n紧急采购仍需按规定履行事后备案。"
+      },
+      {
+        "knowledge_base_id": "00000000-0000-4000-8000-000000000101",
+        "knowledge_id": "00000000-0000-4000-8000-000000000201",
+        "faq_id": "00000000-0000-4000-8000-000000000302",
+        "chunk_type": "faq",
+        "faq_standard_question": "　申请方式？ \n",
+        "faq_answers": ["  线下👩‍⚕️\r\n申请。 ", "", "线下👩‍⚕️\n申请。", "网上申请。　"]
+      }
+    ]
+  },
+  "prepare": {
+    "version": 1,
+    "sessionId": "acp-session-example",
+    "runId": "run-example",
+    "promptSeq": 2,
+    "traceId": "trace-example",
+    "connectionId": "connection-example",
+    "phase": "prepare",
+    "serverId": "site:knowledge",
+    "revision": 6,
+    "toolName": "search_knowledge",
+    "toolCallId": "call-example",
+    "coverage": {
+      "partial": false,
+      "modeFallback": false,
+      "omitted": 0,
+      "rerankRejected": 0,
+      "truncated": false,
+      "readMode": "search"
+    },
+    "items": [
+      {
+        "ordinal": 0,
+        "kind": "document",
+        "kbId": "00000000-0000-4000-8000-000000000101",
+        "knowledgeId": "00000000-0000-4000-8000-000000000201",
+        "chunkId": "00000000-0000-4000-8000-000000000301",
+        "contentProfile": "text-v1",
+        "contentDigest": "ff87ac28cc22e12e13dda111002e2e73604d6dbd13cb9545607f48c94cdc0312",
+        "lengthUtf16": 31,
+        "parts": [
+          {
+            "part": 0,
+            "field": "text",
+            "start": 0,
+            "end": 15
+          },
+          {
+            "part": 1,
+            "field": "text",
+            "start": 15,
+            "end": 31
+          }
+        ]
+      },
+      {
+        "ordinal": 1,
+        "kind": "faq",
+        "kbId": "00000000-0000-4000-8000-000000000101",
+        "knowledgeId": "00000000-0000-4000-8000-000000000201",
+        "chunkId": "00000000-0000-4000-8000-000000000302",
+        "contentProfile": "faq-v1",
+        "contentDigest": "ecea3f79ba0492ca1d615d00383ec659e2285602763cb724c9945aafc4def80d",
+        "lengthUtf16": 34,
+        "answerLengths": [11, 5],
+        "parts": [
+          {
+            "part": 0,
+            "field": "answer",
+            "answerIndex": 0,
+            "start": 0,
+            "end": 11
+          },
+          {
+            "part": 1,
+            "field": "answer",
+            "answerIndex": 1,
+            "start": 0,
+            "end": 5
+          }
+        ]
+      }
+    ]
+  },
+  "prepareAck": {
+    "receiptId": "receipt-example",
+    "items": [
+      {
+        "ordinal": 0,
+        "parts": [
+          {
+            "part": 0,
+            "key": "K6"
+          },
+          {
+            "part": 1,
+            "key": "K7"
+          }
+        ]
+      },
+      {
+        "ordinal": 1,
+        "parts": [
+          {
+            "part": 0,
+            "key": "K8"
+          },
+          {
+            "part": 1,
+            "key": "K9"
+          }
+        ]
+      }
+    ],
+    "coverage": "hits",
+    "applicability": [
+      {
+        "ordinal": 0,
+        "status": "unverified"
+      },
+      {
+        "ordinal": 1,
+        "status": "unverified"
+      }
+    ]
+  },
+  "expose": {
+    "version": 1,
+    "sessionId": "acp-session-example",
+    "runId": "run-example",
+    "promptSeq": 2,
+    "traceId": "trace-example",
+    "connectionId": "connection-example",
+    "phase": "expose",
+    "requestSeq": 3,
+    "receipts": [
+      {
+        "receiptId": "receipt-example",
+        "ordinals": [0, 1]
+      }
+    ],
+    "carriedKeys": []
+  },
+  "exposeAck": {
+    "allowedKeys": ["K6", "K7", "K8", "K9"]
+  },
+  "answer": "紧急采购仍需按规定履行事后备案。[[K7]]",
+  "segment": {
+    "requestSeq": 3,
+    "segmentId": "s3"
+  },
+  "terminal": {
+    "version": 1,
+    "segments": [
+      {
+        "requestSeq": 3,
+        "segmentId": "s3",
+        "lengthUtf16": 22,
+        "contentDigest": "23aad5008da0952a19de7e7d972183fbc17b740ea143b544962bab907446abff"
+      }
+    ]
+  },
+  "adjacent": {
+    "rows": [
+      {
+        "knowledge_base_id": "00000000-0000-4000-8000-000000000101",
+        "knowledge_id": "00000000-0000-4000-8000-000000000201",
+        "chunk_id": "00000000-0000-4000-8000-000000000303",
+        "chunk_type": "text",
+        "content": "展品编号为 SPK36B，"
+      },
+      {
+        "knowledge_base_id": "00000000-0000-4000-8000-000000000101",
+        "knowledge_id": "00000000-0000-4000-8000-000000000201",
+        "chunk_id": "00000000-0000-4000-8000-000000000304",
+        "chunk_type": "text",
+        "content": "对应橙色书签。"
+      }
+    ],
+    "items": [
+      {
+        "ordinal": 2,
+        "kind": "document",
+        "kbId": "00000000-0000-4000-8000-000000000101",
+        "knowledgeId": "00000000-0000-4000-8000-000000000201",
+        "chunkId": "00000000-0000-4000-8000-000000000303",
+        "contentProfile": "text-v1",
+        "contentDigest": "f660ed103da2f7ef2443ca75686b3da8d372283ff951716cf07824ed3f3d57f3",
+        "lengthUtf16": 13,
+        "parts": [
+          {
+            "part": 0,
+            "field": "text",
+            "start": 0,
+            "end": 13
+          }
+        ]
+      },
+      {
+        "ordinal": 3,
+        "kind": "document",
+        "kbId": "00000000-0000-4000-8000-000000000101",
+        "knowledgeId": "00000000-0000-4000-8000-000000000201",
+        "chunkId": "00000000-0000-4000-8000-000000000304",
+        "contentProfile": "text-v1",
+        "contentDigest": "a778fe652b1224a69a4d1626b200881a7bf50640c3896e52011da876d9b167d5",
+        "lengthUtf16": 7,
+        "parts": [
+          {
+            "part": 0,
+            "field": "text",
+            "start": 0,
+            "end": 7
+          }
+        ]
+      }
+    ],
+    "ack": [
+      {
+        "ordinal": 2,
+        "parts": [
+          {
+            "part": 0,
+            "key": "K10"
+          }
+        ]
+      },
+      {
+        "ordinal": 3,
+        "parts": [
+          {
+            "part": 0,
+            "key": "K11"
+          }
+        ]
+      }
+    ]
+  }
+}

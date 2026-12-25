@@ -142,6 +142,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         events: &[AssistantEvent],
         event: AssistantEvent,
         assistant_index: &mut Option<usize>,
+        observer: &Option<&mut dyn RuntimeObserver>,
     ) -> Result<ConversationMessage, RuntimeError> {
         let mut prefix = events.to_vec();
         prefix.push(event);
@@ -150,6 +151,9 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             message: mut parent,
             ..
         } = build_assistant_message(prefix).expect("complete tool block supplies content");
+        if let Some(observer) = observer.as_deref() {
+            observer.redact_assistant_history(&mut parent.blocks);
+        }
         parent.model = Some(self.running_model().to_string());
         self.checkpoint_assistant(assistant_index, parent.clone())?;
         parent.history.clone_from(
@@ -162,11 +166,15 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         &mut self,
         events: &[AssistantEvent],
         assistant_index: &mut Option<usize>,
+        observer: &Option<&mut dyn RuntimeObserver>,
     ) -> Result<(), RuntimeError> {
         if assistant_index.is_some() {
             if let Ok(BuiltAssistantMessage { mut message, .. }) =
                 build_assistant_message(events.to_vec())
             {
+                if let Some(observer) = observer.as_deref() {
+                    observer.redact_assistant_history(&mut message.blocks);
+                }
                 message.model = Some(self.running_model().to_string());
                 self.checkpoint_assistant(assistant_index, message)?;
             }
@@ -242,7 +250,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                             if assistant_index.is_none() {
                                 scheduler.initialize_context(self.dispatch_context(observer, prompter));
                             }
-                            let dispatched = self.checkpoint_tool_parent(&events, event.clone(), &mut assistant_index)
+                            let dispatched = self.checkpoint_tool_parent(&events, event.clone(), &mut assistant_index, observer)
                                 .and_then(|parent| scheduler.enqueue(id.clone(), name.clone(), input.clone(), Some(parent)));
                             if let Err(failure) = dispatched { error = Some(failure); break; }
                         }
@@ -250,7 +258,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                         let stopped = matches!(event, AssistantEvent::MessageStop);
                         events.push(event);
                         if stopped {
-                            if let Err(failure) = self.checkpoint_stopped_assistant(&events, &mut assistant_index) { error = Some(failure); break; }
+                            if let Err(failure) = self.checkpoint_stopped_assistant(&events, &mut assistant_index, observer) { error = Some(failure); break; }
                         }
                     }
                     Some(Err(failure)) => { error = Some(failure); break; }

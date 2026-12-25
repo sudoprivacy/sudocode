@@ -17,6 +17,9 @@ use uuid::Uuid;
 
 use crate::managed_mcp::{self, Config, Connection};
 
+mod knowledge;
+pub use knowledge::{KnowledgeContext, Origin};
+
 static DISCOVERY: Semaphore = Semaphore::const_new(3);
 const WAIT: &str = "WaitForMcpServers";
 const BLOCKED: &str = "policy_denied";
@@ -83,6 +86,7 @@ impl Binding {
 pub enum Operation {
     Resolve,
     Authorize,
+    Evidence,
 }
 
 // A resolve answer contains credentials. Never derive Debug for its payload.
@@ -190,6 +194,7 @@ pub struct Turn {
     host: Arc<dyn Host>,
     servers: Vec<Arc<Server>>,
     snapshot: Mutex<Snapshot>,
+    knowledge: Option<knowledge::Knowledge>,
     calls: Mutex<Calls>,
     // Tasks own a single server, never the turn. Drop aborts all late discovery.
     _discovery: tokio::task::JoinSet<()>,
@@ -222,26 +227,33 @@ fn definition_bytes(definition: &Value) -> usize {
 
 impl Turn {
     #[must_use]
-    pub fn start(binding: Binding, host: Arc<dyn Host>) -> Arc<Self> {
+    pub fn start(
+        binding: Option<Binding>,
+        knowledge: Option<KnowledgeContext>,
+        host: Arc<dyn Host>,
+    ) -> Arc<Self> {
         let mut discovery = tokio::task::JoinSet::new();
         let mut servers = Vec::new();
-        for reference in binding.servers {
-            let server = Arc::new(Server {
-                alias: reference.alias,
-                params: json!({"runId": binding.run_id,"promptSeq": binding.prompt_seq,
+        if let Some(binding) = binding {
+            for reference in binding.servers {
+                let server = Arc::new(Server {
+                    alias: reference.alias,
+                    params: json!({"runId": binding.run_id,"promptSeq": binding.prompt_seq,
                     "traceId":binding.trace_id,"serverId":reference.id,"revision":reference.revision}),
-                ready: watch::channel(None).0,
-            });
-            servers.push(server.clone());
-            let host = host.clone();
-            discovery.spawn(async move {
-                let result = timeout(Duration::from_secs(10), server.connect(host.as_ref()))
-                    .await
-                    .unwrap_or(Err("timeout"));
-                server.ready.send_replace(Some(result));
-            });
+                    ready: watch::channel(None).0,
+                });
+                servers.push(server.clone());
+                let host = host.clone();
+                discovery.spawn(async move {
+                    let result = timeout(Duration::from_secs(10), server.connect(host.as_ref()))
+                        .await
+                        .unwrap_or(Err("timeout"));
+                    server.ready.send_replace(Some(result));
+                });
+            }
         }
         Arc::new(Self {
+            knowledge: knowledge.map(knowledge::Knowledge::new),
             host,
             servers,
             snapshot: Mutex::default(),
@@ -570,6 +582,7 @@ impl Turn {
             summary["status"] = json!("unknown");
             summary["errorCode"] = json!(UNKNOWN);
         }
+        let read_query = args["query"].as_str().is_some_and(|s| !s.trim().is_empty());
         let result = timeout(Duration::from_secs(30), connection.call(tool, args))
             .await
             .unwrap_or(Err(UNKNOWN));
@@ -582,6 +595,24 @@ impl Turn {
                 .expect("summary object")
                 .remove("errorCode");
         }
-        result
+        let value = result?;
+        if let Some(knowledge) = self.knowledge.as_ref().filter(|k| {
+            k.evidence()
+                && target.server.params["serverId"] == "site:knowledge"
+                && matches!(tool, "search_knowledge" | "grep_chunks" | "read_document")
+        }) {
+            return Ok(knowledge
+                .prepare(self.host.as_ref(), target, id, tool, value, read_query)
+                .await);
+        }
+        let mut text = match value {
+            Value::String(text) => text,
+            _ => value.to_string(),
+        };
+        if text.len() > 65536 {
+            text.truncate(text.floor_char_boundary(65520));
+            text.push_str("\n[truncated]");
+        }
+        Ok(text)
     }
 }

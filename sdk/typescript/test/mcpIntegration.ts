@@ -477,6 +477,29 @@ async function checkClaudeAutojoin(): Promise<void> {
     'the newer of this session\'s two deliveries wakes it, and none of another session\'s');
 }
 
+/** The fixed-session entry delivers nothing into a Codex thread: a config that
+ * asks for it is refused before an audit record, an scode or a tool exists. */
+async function checkCodexDeliveryRefusal(): Promise<void> {
+  const config = path.join(directory, 'codex-delivery.json');
+  const log = path.join(directory, 'codex-delivery-fixture.jsonl'), auditLog = path.join(directory, 'codex-delivery-audit.jsonl');
+  fs.writeFileSync(config, JSON.stringify({ version: 1, scodeArgv: [process.execPath, fixture], workspace: directory,
+    acpSessionId: 'same-native-session', auditLog, env: { HYDRA_DIRECT_FIXTURE_JOURNAL: log },
+    codexCallback: { codexArgv: [process.execPath], threadId: 'existing-thread', peers: [], log: path.join(directory, 'codex-delivery.jsonl') },
+  }), { mode: 0o600 });
+  const child = spawn(process.execPath, [process.argv[2] ?? path.join(root, 'dist/server.cjs'), '--config', config],
+    { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, NODE_PATH: '' } });
+  let stdout = '', stderr = '';
+  child.stdout!.on('data', bytes => { stdout += String(bytes); });
+  child.stderr!.on('data', bytes => { stderr += String(bytes); });
+  const code = await new Promise<number | null>(resolve => child.on('close', resolve));
+  assert.equal(code, 1, stderr);
+  assert.equal(stdout, '');
+  assert.ok(stderr.includes(`Error: MCP config ${path.resolve(config)} has a "codexCallback" block, and this fixed-session entry delivers nothing `
+    + 'into a Codex thread: started as written, the scode session would answer its peers itself. '
+    + 'Codex receives peer messages through its mailbox attachment. Write that profile with: scode a2a setup codex'), stderr);
+  assert.ok(!fs.existsSync(auditLog) && !fs.existsSync(log), 'a refused config starts no owner and no scode');
+}
+
 async function main(): Promise<void> {
   // A focused regression control can supply the previous bridge executable.
   // Normal source and portable-package acceptance still run every case below.
@@ -485,6 +508,7 @@ async function main(): Promise<void> {
     await checkMcp('delayed-initialize');
     return;
   }
+  await checkCodexDeliveryRefusal();
   await checkClaudeHooks();
   await checkClaudeDelivery();
   await checkClaudeOwners();

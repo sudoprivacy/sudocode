@@ -56,9 +56,6 @@ const app = acp.agent({ name: 'mailbox-wire-fixture', version: '1' })
       commits.push({ conversation: 'conversation', from: 0, to: 100, status: retired ? 'already' : 'committed' });
       retired = true;
     }
-    for (const entry of ctx.params.legacy ?? []) {
-      if (ctx.params.ack?.includes(`legacy-ack:${entry.eventId}`)) commits.push({ legacyEventId: entry.eventId, status: 'committed' });
-    }
     if (ctx.params.ack?.includes('refuse')) commits.push({ conversation: 'conversation', from: 0, to: 100,
       status: 'refused', reason: 'lease_lost' });
     if (read?.frameId === 'oversize') text = 'x'.repeat(ctx.params.maxBytes + 1);

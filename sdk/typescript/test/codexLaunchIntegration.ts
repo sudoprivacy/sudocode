@@ -24,7 +24,7 @@ async function main():Promise<void>{
   }));
   const native=[process.execPath,path.join(root,'test/fixtures/codex-launch-native.mjs')];
   fs.writeFileSync(config,JSON.stringify({version:1,mode:'codex-autojoin',native:{codexArgv:native},
-    stateDirectory:path.join(dir,'bindings'),auditLog:path.join(dir,'audit.jsonl'),peers:[],
+    stateDirectory:path.join(dir,'bindings'),auditLog:path.join(dir,'audit.jsonl'),peers:[],peerInputVersion:3,
     enrollmentArgv:[process.execPath,'never-run'],endpoint:{port:23262,token:'a'.repeat(64)}}));
   const run=async(args:string[])=>{
     fs.writeFileSync(calls,'');const before=reads.length;

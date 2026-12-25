@@ -499,6 +499,48 @@ async function main(): Promise<void> {
       assert.equal(fs.existsSync(gone.codexHome), kind !== 'uninstalled');
     }
 
+    // A bridge config that is not a mailbox profile: an update and setup refuse it before anything
+    // moves and name the way to a current one, and the bridge starts nothing from it.
+    const stale = await home('stale-profile');
+    assert.equal((await setup(stale, ['--issuer', 'https://founder.example:2126'])).state, 'installed');
+    const keptIdentity = path.join(stale.configRoot, 'codex', 'codex-agents', 'thread.json');
+    fs.mkdirSync(path.dirname(keptIdentity), { recursive: true });
+    fs.writeFileSync(keptIdentity, '{"actor":"codex-kept"}');
+    const mailboxProfile = JSON.parse(fs.readFileSync(stale.config, 'utf8')) as Record<string, unknown>;
+    assert.equal(mailboxProfile.peerInputVersion, 3);
+    for (const [found, marker] of [['absent', undefined], ['2', 2]] as const) {
+      fs.writeFileSync(stale.config, JSON.stringify({ ...mailboxProfile, peerInputVersion: marker }));
+      const bytes = fs.readFileSync(stale.config), entryText = toml(stale), callCount = calls(stale).length;
+      const defect = `Codex bridge config ${stale.config} is not a mailbox profile: "peerInputVersion" must be 3 and is ${found}.`;
+      const notMoved = await update(stale, { entry: newerServer });
+      assert.equal(notMoved.state, 'needs_action', JSON.stringify(notMoved));
+      assert.equal(notMoved.instructions[0], 'Codex: ' + defect, 'an update says what is wrong first');
+      for (const refused of [notMoved.frontends[0], await setup(stale, [], { entry: newerServer, port: false }), await setup(stale)]) {
+        assert.equal(refused.state, 'refused', JSON.stringify(refused));
+        assert.equal(refused.error, 'The Codex bridge config in the config root is not a mailbox profile');
+        assert.equal(refused.changedAnything, false);
+        assert.equal(refused.instructions[0], defect);
+        assert(refused.instructions.includes(`2. Move ${stale.config} aside.`)
+          && refused.instructions.includes('3. Run "scode a2a setup codex". Every conversation keeps its agent name.'), JSON.stringify(refused.instructions));
+      }
+      assert(fs.readFileSync(stale.config).equals(bytes), 'the file is left as it is');
+      assert.equal(toml(stale), entryText, 'the entry Codex reads is not moved');
+      assert.equal(calls(stale).length, callCount, 'nothing is started and the server is asked nothing');
+      // What Codex starts for a session refuses the same file in the same words.
+      const startedBridge = spawnSync(process.execPath, [server, '--codex', '--config', stale.config],
+        { env: stale.env, encoding: 'utf8', windowsHide: true, timeout: 30000 });
+      assert.equal(startedBridge.status, 1, startedBridge.stderr);
+      assert(startedBridge.stderr.includes(defect) && startedBridge.stderr.includes('Write a current profile with: scode a2a setup codex'), startedBridge.stderr);
+    }
+    // The way out it names: with the file moved aside, setup writes a current profile and every identity stays.
+    fs.renameSync(stale.config, stale.config + '.aside');
+    const rewritten = await setup(stale);
+    assert.equal(rewritten.state, 'installed', JSON.stringify(rewritten));
+    assert.equal((JSON.parse(fs.readFileSync(stale.config, 'utf8')) as { peerInputVersion?: unknown }).peerInputVersion, 3);
+    assert.equal(fs.readFileSync(keptIdentity, 'utf8'), '{"actor":"codex-kept"}');
+    assertRegistered(stale, server);
+    assert.equal((await setup(stale)).state, 'already_installed');
+
     if (!windows) {
       // A launcher is written only where the caller names it, and moves with the package.
       const launching = await home('launcher');

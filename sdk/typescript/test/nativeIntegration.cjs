@@ -87,7 +87,7 @@ let a,b,client,transport;
     sameSidReload:sid,actor:config.actors[0].name,recipient:config.actors[1].name,
     directInferenceRequests,recipientResponseInferenceRequests:requests.filter(x=>x.actor===config.actors[1].name&&x.method!=='GET').length,discoveryRequests:discovery,received:delivered,modelRequests:requests,
     sent,agents,forged,childStatus:nativeStatus,
-    limits:['not a true idle Codex callback test','not in-flight pause/loss acceptance','not a fleet migration']};
+    limits:['not an idle Codex wake test','not in-flight pause/loss acceptance','not a fleet migration']};
   fs.writeFileSync(path.join(config.root,'native-sdk.receipt.json'),JSON.stringify(receipt,null,2)+'\n');
   console.log(JSON.stringify({success:true,actor:receipt.actor,recipient:receipt.recipient,directInferenceRequests,realTlsNode:true,sameSidReload:sid}));
 })().catch(e=>{console.error(e);process.exitCode=1;}).finally(async()=>{

@@ -3,22 +3,19 @@ import * as path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { connectedScodeBuild, connectScode, ScodeCleanupUnknownError, type ScodeAcpConfig, type ScodeConnection, type ScodePeerMessage, type ScodePeerUnread } from './scodeAcp';
+import { connectedScodeBuild, connectScode, ScodeCleanupUnknownError, type ScodeAcpConfig, type ScodeConnection, type ScodePeerUnread } from './scodeAcp';
 import type { ScodeMailbox } from './scodeMailbox';
 import { listScodeAgents, requireScodeNodeIdentity, ScodeA2aError } from './scodeA2a';
 import { registerScodeMcpTools } from './mcpTools';
 import { registerCommandShutdown } from './lifecycle';
-import { connectCodexCallback, type CodexCallback, type CodexCallbackConfig } from './codexCallback';
-import { CodexCleanupUnknownError } from './codexConnection';
 import { acquireReceiverOwner, validateReceiverOwner, ReceiverOwnerCleanupUnknownError, type ReceiverOwnerIdentity, type ReceiverOwnerLease } from './receiverOwner';
 import type { ClaudeDelivery } from './claudeDelivery';
 
 export interface ScodeMcpConfig extends ScodeAcpConfig {
   version: 1;
   auditLog: string;
-  codexCallback?: CodexCallbackConfig;
   /** Optional binding for a receiver attached to an existing Windows frontend.
-   * SID/callback identity stays in this same config, never in a guard sidecar. */
+   * The identity stays in this same config, never in a guard sidecar. */
   receiverOwner?: ReceiverOwnerIdentity;
 }
 
@@ -27,6 +24,13 @@ function readConfig(file: string): ScodeMcpConfig {
   if (!config || config.version !== 1 || typeof config.acpSessionId !== 'string' || !config.acpSessionId.trim()
       || typeof config.auditLog !== 'string' || !path.isAbsolute(config.auditLog)) {
     throw new Error('MCP config requires version:1, an existing acpSessionId and an absolute auditLog');
+  }
+  // This entry leaves peer input to the scode session. A config that asks for
+  // delivery into a Codex thread is refused, never served without it.
+  if ('codexCallback' in config) {
+    throw new Error(`MCP config ${path.resolve(file)} has a "codexCallback" block, and this fixed-session entry delivers nothing `
+      + 'into a Codex thread: started as written, the scode session would answer its peers itself. '
+      + 'Codex receives peer messages through its mailbox attachment. Write that profile with: scode a2a setup codex');
   }
   if (config.receiverOwner !== undefined) validateReceiverOwner(config.receiverOwner);
   return config;
@@ -71,7 +75,6 @@ export async function serveScodeMcp(frame: ScodeMcpFrame, resolve: () => Promise
   const abort = new AbortController();
   let scode: ScodeConnection | undefined;
   let mailbox: ScodeMailbox | undefined;
-  let callback: CodexCallback | undefined;
   let ownerTask: Promise<void> | undefined;
   let ownerLease: ReceiverOwnerLease | undefined;
   let cleanupUnknown: unknown;
@@ -85,9 +88,7 @@ export async function serveScodeMcp(frame: ScodeMcpFrame, resolve: () => Promise
     stopping ??= (async () => {
       abort.abort();
       await ownerTask;
-      const results = await Promise.allSettled([callback?.close(), scode?.close()]);
-      const rejected = results.find(result => result.status === 'rejected');
-      if (rejected?.status === 'rejected') cleanupUnknown = rejected.reason;
+      try { await scode?.close(); } catch (error) { cleanupUnknown = error; }
       if (cleanupUnknown) throw cleanupUnknown;
       // Graceful shutdown includes the ownership lease, not just the MCP
       // transport. The signal adapter must await its actual cleanup outcome.
@@ -103,7 +104,7 @@ export async function serveScodeMcp(frame: ScodeMcpFrame, resolve: () => Promise
   process.stdin.once('end', onEof);
   try {
     // Only this already-bound session may reconnect. A command submitted on a
-    // dead connection is never replayed; the callback's durable inbox survives.
+    // dead connection is never replayed.
     ownerTask = (async () => {
       let attachRetryMs = 1000;
       while (!abort.signal.aborted && !config) {
@@ -133,23 +134,17 @@ export async function serveScodeMcp(frame: ScodeMcpFrame, resolve: () => Promise
         let candidate: ScodeConnection | undefined;
         try {
           audit({ phase: 'connecting', sessionId: config.acpSessionId });
-          if (!callback && config.codexCallback) callback = await connectCodexCallback(config.codexCallback, config.acpSessionId!);
-          if (abort.signal.aborted) break;
-          // A Codex callback or a Claude Code session is the agent its peers
-          // address, so scode hands their input over instead of answering it.
-          const peerOwner = callback;
+          // A Claude Code session is the agent its peers address, so scode
+          // reports their unread mail instead of answering it.
           candidate = await connectScode({ ...config, signal: abort.signal,
-            ...(claude ? { peerInputVersion: 3 as const, onPeerUnread: (event: ScodePeerUnread) => claude.unread(event.unread) }
-              : peerOwner ? { peerInputVersion: 2 as const, onPeerMessage: (message: ScodePeerMessage) => {
-              peerOwner.receive(message);
-            } } : {}) }, notification => {
+            ...(claude ? { onPeerUnread: (event: ScodePeerUnread) => claude.unread(event.unread) } : {}) }, notification => {
             if (observed && notification.update.sessionUpdate !== 'agent_thought_chunk') {
               const bytes = Buffer.byteLength(JSON.stringify(notification));
               if (observed.bytes+bytes <= 512 * 1024) { observed.updates.push(notification); observed.bytes += bytes; }
               else observed.truncated = true;
             }
-            // MCP delivery is an event, not a prompt result. This notification alone
-            // does not claim to wake an idle Codex frontend; its callback owner does.
+            // MCP delivery is an event, not a prompt result. This notification
+            // alone does not claim to wake an idle frontend.
             if (initialized) void server.server.notification({ method: 'notifications/scode/session_update', params: { notification } })
               .catch(error => process.stderr.write(`scode notification: ${String(error)}\n`));
           });
@@ -172,7 +167,7 @@ export async function serveScodeMcp(frame: ScodeMcpFrame, resolve: () => Promise
         } catch (error) {
           ownerError = String(error);
           process.stderr.write(`scode owner: ${ownerError}\n`);
-          if (error instanceof ScodeCleanupUnknownError || error instanceof CodexCleanupUnknownError) throw error;
+          if (error instanceof ScodeCleanupUnknownError) throw error;
           audit({ phase: 'connection_failed', sessionId: config.acpSessionId, error: ownerError });
         } finally {
           scode = undefined;
@@ -193,8 +188,7 @@ export async function serveScodeMcp(frame: ScodeMcpFrame, resolve: () => Promise
       // The original process must remain the exclusive receiver owner when a
       // child close was not observed. Stopping MCP must not release its lock
       // and silently permit a replacement while that child might still live.
-      if (error instanceof ScodeCleanupUnknownError || error instanceof CodexCleanupUnknownError
-          || error instanceof ReceiverOwnerCleanupUnknownError) cleanupUnknown = error;
+      if (error instanceof ScodeCleanupUnknownError || error instanceof ReceiverOwnerCleanupUnknownError) cleanupUnknown = error;
       process.stderr.write(`scode recovery stopped: ${ownerError}\n`);
     });
     // MCP initialization must not wait for ACP/native availability. A slow

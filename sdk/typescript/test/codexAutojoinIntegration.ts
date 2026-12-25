@@ -10,9 +10,10 @@ import { WebSocketServer } from 'ws';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { codexOwnerObservation } from '../src/codexOwnerObservation';
+import { CODEX_MAILBOX_DELIVERY_PROVENANCE } from '../src/codexMailboxWake';
 import type { CodexAutojoin, CodexAgentClaim } from '../src/codexAutojoin';
 const root = path.resolve(__dirname,'../..');
-const {connectCodexAutojoin,sendScodeMessage,CodexEnrollmentError} = require(process.env.SCODE_AUTOJOIN_TEST_LIBRARY
+const {connectCodexAutojoin,codexMailboxAdmission,sendScodeMessage,CodexEnrollmentError} = require(process.env.SCODE_AUTOJOIN_TEST_LIBRARY
   ?? path.join(root,'dist/index.cjs')) as typeof import('../src/index');
 const directory = fs.mkdtempSync(path.join(os.tmpdir(),process.platform==='win32'
   ? "codex-owner ' & 🧪-" : 'codex-autojoin-'));
@@ -33,10 +34,10 @@ let auditFailureOwner: ChildProcess | undefined;
 let windowsOwnerTask: ReturnType<typeof import('../src/codexMcp')['prepareWindowsCodexOwner']> | undefined;
 let holdReads = false;
 let initialNativeOffline = true;
-let dropQueueOnce = false;
-let nativeDurableQueue = false;
+let nativeMailbox = false;
 let retiringRead: {id: string; absent: boolean} | undefined;
 const pendingReads: Array<()=>void> = [];
+const queued: Array<{threadId:string;id:string;clientUserMessageId:string}> = [];
 const server = new WebSocketServer({host:'127.0.0.1',port:0});
 const proxyEnv: Record<string,string> = {SCODE_NATIVE_ENV_SENTINEL:'owned-proxy'};
 for(const [key,value] of Object.entries(process.env))if(value!==undefined && key!=='CODEX_THREAD_ID')proxyEnv[key]=value;
@@ -44,7 +45,11 @@ server.on('connection',socket=>socket.on('message',bytes=>{
   const call=JSON.parse(bytes.toString());calls.push(call);
   if(call.id===undefined)return;
   if(initialNativeOffline) { socket.terminate(); return; }
-  if(dropQueueOnce && call.method==='thread/queue/addOnce') { dropQueueOnce=false;socket.terminate();return; }
+  // A native server without the thread-scoped mailbox methods refuses them.
+  if(!nativeMailbox && ['thread/queue/list','thread/turns/list','thread/queue/add'].includes(call.method)) {
+    socket.send(JSON.stringify({jsonrpc:'2.0',id:call.id,error:{code:-32601,message:`Method not found: ${call.method}`}}));
+    return;
+  }
   const retiring=retiringRead;
   if(call.method==='thread/read'&&retiring&&call.params.threadId===retiring.id){
     if(retiring.absent)loaded=loaded.filter(id=>id!==retiring.id);
@@ -52,12 +57,17 @@ server.on('connection',socket=>socket.on('message',bytes=>{
     return;
   }
   const thread={id:call.params?.threadId,cwd:nativeWorkspace,status:{type:'idle'},
-    parentThreadId:null as string|null,threadSource:'user',ephemeral:false,canAcceptDirectInput:true};
+    parentThreadId:null as string|null,threadSource:'user',ephemeral:false,canAcceptDirectInput:true,turns:[]};
   if(thread.id===ids[2]){thread.threadSource='subagent';thread.parentThreadId=ids[0];}
   if(thread.id===ids[3])thread.threadSource='guardian_review';
-  const result=call.method==='initialize'?{userAgent:'fixture',...(nativeDurableQueue?{serverCapabilities:{durableQueueAddOnce:1}}:{})}:call.method==='thread/loaded/list'
+  if(call.method==='thread/queue/add')queued.push({threadId:call.params.threadId,id:`queued-${queued.length}`,
+    clientUserMessageId:call.params.clientUserMessageId});
+  const result=call.method==='initialize'?{userAgent:'fixture'}:call.method==='thread/loaded/list'
     ?{data:loaded,nextCursor:null}:call.method==='thread/read'?{thread}
-      :call.method==='thread/queue/addOnce'?{queuedSubmission:{id:call.params.clientUserMessageId,clientUserMessageId:call.params.clientUserMessageId,input:call.params.input}}:{};
+      :call.method==='thread/turns/list'?{data:[],nextCursor:null}
+      :call.method==='thread/queue/list'?{data:queued.filter(row=>row.threadId===call.params.threadId)
+        .map(({id,clientUserMessageId})=>({id,clientUserMessageId})),nextCursor:null}
+      :call.method==='thread/queue/add'?{queuedSubmission:queued.at(-1)}:{};
   const reply = () => {if(socket.readyState===1)socket.send(JSON.stringify({jsonrpc:'2.0',id:call.id,result}));};
   if(holdReads&&call.method==='thread/read')pendingReads.push(reply);else reply();
 }));
@@ -67,6 +77,7 @@ async function main() {
   const address=server.address();assert.ok(address&&typeof address!=='string');
   const config={native:{codexArgv:[process.execPath,path.join(root,'test/fixtures/codex-stdio-proxy.mjs'),String(address.port),'normal'],
     socket:'fixture-native.sock',env:proxyEnv,closeTimeoutMs:600},stateDirectory:path.join(directory,'bindings'),peers:[],pollIntervalMs:100000,
+    mailbox:codexMailboxAdmission(),
     async resolveAgent(claim: CodexAgentClaim){
       enrollments.push(claim);
       if(claim.threadId===ids[4])throw new Error('Provider lost response after possible enrollment');
@@ -85,12 +96,13 @@ async function main() {
   assert.throws(()=>owner!.connectionFor(ids[0]), /inventory unavailable/);
   initialNativeOffline=false;
   await new Promise(resolve=>setTimeout(resolve,1100)); await owner.refresh();
-  assert.equal(enrollments.length,0,'a reachable old native daemon cannot enroll or acknowledge peer input');
-  assert.equal(owner.canRetire,false,'unsupported ingress is not an empty native inventory');
-  assert.equal(rows().length,0,'unsupported native starts no Scode receiver');
-  assert.throws(()=>owner!.connectionFor(ids[0]),/did not negotiate durable/);
-  nativeDurableQueue=true;
-  await new Promise(resolve=>setTimeout(resolve,1100)); await owner.refresh();
+  assert.equal(enrollments.length,0,'a native server without the mailbox methods cannot enroll or receive peer input');
+  assert.equal(owner.canRetire,false,'an unqualified root is not an empty native inventory');
+  assert.equal(rows().length,0,'an unqualified native server starts no Scode receiver');
+  assert.throws(()=>owner!.connectionFor(ids[0]),/native_unqualified/);
+  assert.deepEqual(owner.status().map(row=>row.state),['native_unqualified','native_unqualified']);
+  nativeMailbox=true;
+  await new Promise(resolve=>setTimeout(resolve,5100)); await owner.refresh();
   assert.equal(owner.status().length,2,'subagents and feature workers never become root Agents');
   const first=owner.status();assert.equal(new Set(first.map(row=>row.actor)).size,2);
   for(const row of first) {
@@ -216,7 +228,7 @@ async function main() {
     codexArgv:[...config.native.codexArgv.slice(0,-1),'fail-reconnect-close'],
     env:{...config.native.env,SCODE_FIXTURE_RECONNECT_JOURNAL:mcpJournal}};
   fs.writeFileSync(mcpConfig,JSON.stringify({version:1,mode:'codex-autojoin',native:mcpNative,
-    stateDirectory:path.join(directory,'mcp-bindings'),auditLog:path.join(directory,'mcp-audit.jsonl'),peers:[],
+    stateDirectory:path.join(directory,'mcp-bindings'),auditLog:path.join(directory,'mcp-audit.jsonl'),peers:[],peerInputVersion:3,
     enrollmentArgv:[process.execPath,path.join(root,'test/fixtures/codexAgentEnrollment.cjs'),directory],
     endpoint:{port:reserved.port,token:'01'.repeat(32)},
   }),{mode:0o600});
@@ -258,7 +270,7 @@ async function main() {
     assert.ok(Date.now()<readyDeadline,'MCP owner did not attach its native observer');
     await new Promise(resolve=>setTimeout(resolve,25));
   }
-  assert.ok(!(await mcp.listTools()).tools.some(tool=>tool.name==='scode_inbox'),'the v2 callback presents no mailbox tool');
+  assert.ok((await mcp.listTools()).tools.some(tool=>tool.name==='scode_inbox'),'the bridge presents the mailbox tool');
   assert.deepEqual(observeOwner().agents, []);
   if(process.platform!=='win32') {
     for(const client of server.clients)client.terminate();
@@ -413,11 +425,19 @@ async function main() {
   assert.ok(!rows().some(row=>['session/new','session/prompt'].includes(row.method)));
   await owner.close();owner=undefined;
 
-  // Codex is the agent its peers address: the owned scode hands each admitted
-  // peer message to the original thread and never answers it with its model.
+  // Codex is the agent its peers address: the owned scode offers its unread
+  // peer frame to the mailbox owner, which wakes the original thread once, and
+  // never answers the peer with its own model.
   loaded=[ids[0]];
   const deliveryCalls=calls.length,deliveryRows=rows().length;
-  owner=await connectCodexAutojoin({...config,peers:['fixture-peer'],stateDirectory:path.join(directory,'delivery-bindings')});
+  owner=await connectCodexAutojoin({...config,peers:['fixture-peer'],stateDirectory:path.join(directory,'delivery-bindings'),
+    async resolveAgent(claim) {
+      const resolved=await config.resolveAgent(claim);
+      const profile=JSON.parse(fs.readFileSync(resolved.configFile,'utf8'));
+      profile.scodeArgv.push('mailbox');
+      fs.writeFileSync(resolved.configFile,JSON.stringify(profile));
+      return resolved;
+    }});
   const peerSession=owner.connectionFor(ids[0]);
   await peerSession.request('_fixture/input-state',{update:{kind:'error',message:'old model health probe failure'}});
   await peerSession.request('_fixture/input-state',{update:{kind:'state',state:{revision:1,paused:true,running:false,pending:[]}}});
@@ -427,28 +447,31 @@ async function main() {
   assert.equal(paused.state,'connected','client-owned peer delivery is independent of a paused model queue');
   assert.equal(paused.receiver?.sessionId,peerSession.sessionId);
   assert.equal(paused.receiver?.pid,peerSession.pid);
-  await peerSession.request('_fixture/peer',{from:'stranger',text:'the allowlist must refuse'});
-  await assert.rejects(peerSession.request('_fixture/peer',{from:'fixture-peer',text:'another session must refuse',wrongSession:true}));
-  await peerSession.request('_fixture/peer',{from:'fixture-peer',text:'peer data 零 🧪'});
-  type TurnStart={method:string;params:{threadId:string;input:Array<{type:string;text:string}>}};
-  const turnStarts=()=>calls.slice(deliveryCalls).filter(call=>call.method==='thread/queue/addOnce') as TurnStart[];
+  type Wake={method:string;params:{threadId:string;clientUserMessageId:string;input:Array<{type:string;text:string}>}};
+  const wakes=()=>calls.slice(deliveryCalls).filter(call=>call.method==='thread/queue/add') as Wake[];
   const deliveryDeadline=Date.now()+5000;
-  while(!turnStarts().length){
-    assert.ok(Date.now()<deliveryDeadline,'peer message did not reach the Codex thread');
+  while(!wakes().length){
+    assert.ok(Date.now()<deliveryDeadline,'the unread peer frame did not wake the Codex thread');
     await new Promise(resolve=>setTimeout(resolve,25));
   }
   await new Promise(resolve=>setTimeout(resolve,200));
-  assert.equal(turnStarts().length,1,'only the allowlisted peer on the original session is admitted');
-  assert.equal(owner.status()[0].delivery?.state,'idle');
-  assert.equal(owner.status()[0].delivery?.pendingCount,0);
-  assert.ok(owner.status()[0].delivery?.lastQueuedAt,'actual durable queue acceptance is reported separately');
-  assert.equal(turnStarts()[0].params.threadId,ids[0]);
-  const delivered=JSON.parse(turnStarts()[0].params.input[0].text.split('\n').slice(1).join('\n'));
-  assert.equal(delivered.message.sudocode.a2a.from,'fixture-peer');
-  assert.equal(delivered.message.body,'peer data 零 🧪');
+  assert.equal(wakes().length,1,'one unread frame spends one wake of the original thread');
+  assert.equal(wakes()[0].params.threadId,ids[0]);
+  assert.deepEqual(wakes()[0].params.input,[{type:'text',text:CODEX_MAILBOX_DELIVERY_PROVENANCE+'\nPeer body 🧪\n⟦ack fixture-ack⟧'}]);
+  assert.deepEqual(owner.status()[0].mailbox,{state:'submitted',deliveryId:'delivery-one',
+    clientId:wakes()[0].params.clientUserMessageId,submissions:1});
+  const mailbox=owner.mailboxFor(ids[0]);assert.ok(mailbox);
+  assert.deepEqual((await mailbox.inbox({})).content,[{type:'text',text:'Peer body 🧪\n⟦ack fixture-ack⟧'}]);
+  assert.deepEqual((await mailbox.inbox({ack:['fixture-ack']})).content,[{type:'text',text:'No unread mailbox frames'}],
+    'only the acknowledgement retires the frame');
   const deliveryJournal=rows().slice(deliveryRows);
-  assert.ok(deliveryJournal.some(row=>row.method==='initialize'&&row.peerOwned),'the owned scode hands peer input over');
+  const handover=deliveryJournal.find(row=>row.method==='initialize');
+  assert.equal(handover.peerOwned,3,'the owned scode hands peer input over');
+  assert.deepEqual(handover.peers,['fixture-peer'],'the owned scode admits the fixed allowlist only');
+  assert.ok(deliveryJournal.filter(row=>row.method==='peer_offer').every(row=>row.params.sessionId===peerSession.sessionId
+    &&row.params.threadId===ids[0]),'every offer names the original session and thread');
   assert.ok(!deliveryJournal.some(row=>row.method==='session/prompt'),'no scode model turn for a peer');
+  assert.ok(!calls.slice(deliveryCalls).some(call=>['thread/queue/start','turn/start','turn/steer'].includes(call.method)));
   await owner.close();owner=undefined;loaded=[legacyId];
 
   // Initial agent_list can fail with a VALID native audit. It must preserve
@@ -493,7 +516,7 @@ async function main() {
     assert.deepEqual(fs.readFileSync(binding.configFile),originalProfile);
     const afterRows=rows().slice(beforeRows);
     assert.ok(!afterRows.some(row=>['session/new','session/prompt','_sudocode/a2a/send'].includes(row.method)));
-    assert.ok(!calls.slice(beforeCalls).some(call=>call.method==='thread/queue/addOnce'));
+    assert.ok(!calls.slice(beforeCalls).some(call=>call.method==='thread/queue/add'));
     assert.throws(()=>process.kill(firstLoad.pid,0),{code:'ESRCH'},'the original owned ACP actually exited');
     if(cleanupUnknown) {
       assert.ok(fs.existsSync(failureFile+'.drained'),'bounded stderr holder ended naturally');
@@ -513,29 +536,37 @@ async function main() {
   }
 
   if(process.platform!=='win32') {
-    // A delayed replacement preserves the sibling receiver and pending durable delivery.
+    // A delayed replacement of the native proxy preserves the sibling receiver.
     loaded=[ids[0]];
     const failureDirectory=path.join(directory,'cleanup-bindings');
     const reconnectJournal=path.join(directory,'autojoin-reconnect.jsonl');
-    owner=await connectCodexAutojoin({...config,peers:['fixture-peer'],stateDirectory:failureDirectory,
+    const exitWaits: number[]=[];
+    owner=await connectCodexAutojoin({...config,stateDirectory:failureDirectory,
+      onProxyExitWait:pid=>{if(pid!==undefined)exitWaits.push(pid);},
       native:{...config.native,codexArgv:[...config.native.codexArgv.slice(0,-1),'fail-reconnect-close'],
         closeTimeoutMs:300,env:{...proxyEnv,SCODE_FIXTURE_RECONNECT_JOURNAL:reconnectJournal}}});
     const sibling=owner.connectionFor(ids[0]);
-    dropQueueOnce=true;
-    await sibling.request('_fixture/peer',{from:'fixture-peer',text:'cleanup propagation regression'});
-    const callbackLog=path.join(failureDirectory,`${ids[0]}.callback.jsonl`);
+    for(const socket of server.clients)socket.terminate();
     const deadline=Date.now()+15000;
-    const waitForLog=async (needle:string) => {
-      while(!fs.readFileSync(callbackLog,'utf8').includes(needle)) {
-        assert.ok(Date.now()<deadline,`callback did not record ${needle}`);
-        await new Promise(resolve=>setTimeout(resolve,25));
+    let stalled=false;
+    for(;;) {
+      await owner.refresh();
+      let attached: unknown;
+      try {attached=owner.connectionFor(ids[0]);}
+      catch(error) {
+        if(String(error).includes('Waiting for exit of Codex proxy pid')) {
+          stalled=true;
+          assert.equal(sibling.closed,false,'the receiver stays attached while the replacement waits');
+        }
       }
-    };
-    await waitForLog('Waiting for exit of Codex proxy pid');
-    assert.equal(owner.status()[0].delivery?.pendingCount,1);
-    assert.equal(sibling.closed,false);
-    await waitForLog('"phase":"queued"');
-    assert.equal(owner.status()[0].delivery?.pendingCount,0);
+      if(stalled&&attached)break;
+      assert.ok(Date.now()<deadline,'the native proxy replacement did not stall and recover');
+      await new Promise(resolve=>setTimeout(resolve,25));
+    }
+    const proxies=fs.readFileSync(reconnectJournal,'utf8').trim().split('\n').map(line=>JSON.parse(line))
+      .filter(row=>row.phase==='proxy');
+    assert.equal(proxies.length,3);
+    assert.equal(exitWaits.at(-1),proxies[1].pid,'the replacement waited for the exit of its refused proxy');
     assert.equal(owner.connectionFor(ids[0]),sibling);
     assert.ok(fs.existsSync(reconnectJournal+'.drained'));
     await owner.close();

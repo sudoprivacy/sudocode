@@ -8,7 +8,7 @@ import { atomicWrite, attachment, attachmentEnvironment, findWindowsCommand, jou
   samePath, setupConfigRoot, setupFailure, SetupStop, shellWord, splitShellWords, windowsCommandArgv, windowsCommandStop,
   type SetupOptions, type SetupResult, type SetupStep } from './a2aSetup';
 import { readBindings } from './codexBindings';
-import { codexMcpInstallationCommands, observeCodexOwner, prepareCodexMcp, type CodexMcpConfig } from './codexMcp';
+import { codexMcpInstallationCommands, mailboxProfileDefect, observeCodexOwner, prepareCodexMcp, type CodexMcpConfig } from './codexMcp';
 import { checkCodexNative } from './codexSetup';
 import { prepareWindowsOwnerTask, registerWindowsOwnerTask, systemExecutable, windowsOwnerAction, windowsOwnerTaskName,
   windowsOwnerTaskStanding } from './windowsCodexOwner';
@@ -307,6 +307,17 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
         `${configFile} exists but does not keep its state under ${codexDirectory}.`,
         'Move that file aside, or choose another folder with --config-root, then run again.']);
     }
+    // The bridge starts nothing from a config that is not a mailbox profile, and this command rewrites none.
+    const defect = existing && mailboxProfileDefect(configFile, existing);
+    if (defect) {
+      throw new SetupStop('refused', 'The Codex bridge config in the config root is not a mailbox profile', [
+        defect,
+        'The bridge delivers peer messages through the mailbox only and starts nothing from this file. This command does not rewrite it.',
+        'To write a current profile, do these things in order:',
+        '1. Close every Codex session and wait about two minutes, until a bridge that was started from this file has stopped by itself.',
+        `2. Move ${configFile} aside.`,
+        '3. Run "scode a2a setup codex". Every conversation keeps its agent name.']);
+    }
     if (existing && options.port !== undefined && options.port !== existing.endpoint.port) {
       throw new SetupStop('refused', '--port differs from the existing bridge config', [
         `${configFile} already uses port ${existing.endpoint.port}; this command does not rewrite it.`, 'Omit --port to keep it.']);
@@ -361,7 +372,7 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
     if (!existing) {
       journalLine(journal, { frontend: 'codex', step: 'config', file: configFile });
       prepareCodexMcp(configFile, ownerEnvironment ? { codexArgv: codex, env: ownerEnvironment } : codex, shared.enrollmentArgv, [],
-        options.entry, port, 'node-namespace', undefined, 3);
+        options.entry, port, 'node-namespace');
       changed.push(`created bridge config ${configFile}`);
     } else if (!sameWords(existing.native.codexArgv, codex) || !sameWords(existing.enrollmentArgv, shared.enrollmentArgv)
         || JSON.stringify(existing.native.env) !== JSON.stringify(keptEnvironment)) {

@@ -49,7 +49,7 @@ export interface CodexMcpConfig {
 export function codexMcpInstallationCommands(file: string, entry: string): {
   native: CodexConnectionConfig; registrationArgv: string[]; nativePreparationArgv: string[];
 } {
-  const {config} = readConfig(file);
+  const {config} = readMailboxProfile(file);
   if (!path.isAbsolute(entry) || !statSync(entry).isFile()) throw new Error('An existing absolute bridge entry is required');
   return {native:config.native,...nativeCommands(file,config.native.codexArgv,entry)};
 }
@@ -86,7 +86,7 @@ export function prepareCodexMcp(file: string, nativeCommand: string | string[] |
     endpoint:{port,token:randomBytes(32).toString('hex')}};
   // Validate before publishing. This initializer neither runs the enrollment
   // command nor copies its authority into the runtime package.
-  validateConfig(config,file);
+  validateRuntimeShape(config);
   writeFileSync(file,JSON.stringify(config,null,2)+'\n',{flag:'wx',mode:0o600});
   return {configFile:file,...(process.platform==='win32'
       ? {ownerPreparationArgv:[process.execPath,entry,'--prepare-codex-owner','--config',file]} : {}),
@@ -96,13 +96,15 @@ export function prepareCodexMcp(file: string, nativeCommand: string | string[] |
 
 /** Validate the same private runtime before preparing its Windows owner action. */
 export function prepareWindowsCodexOwner(file: string, entry: string): WindowsCodexOwnerPreparation {
-  readConfig(file);
+  readMailboxProfile(file);
   return prepareWindowsOwnerTask(file, entry);
 }
 
-/** The ordinary user entry and the bridge share one validated native prefix. */
+/** The ordinary user entry starts Codex with the native prefix of a runtime
+ * file of valid shape. It serves no peer messages, so it starts from a file
+ * whether or not the file is a mailbox profile. */
 export async function launchCodexFromConfig(file: string, args: string[]): Promise<number> {
-  return runCodexUserEntry(readConfig(file).config.native,args);
+  return runCodexUserEntry(readRuntimeFile(file).config.native,args);
 }
 
 export interface ExistingCodexAgentBinding {
@@ -119,7 +121,7 @@ export interface ExistingCodexAgentBinding {
 export async function prepareExistingCodexBinding(file: string, existing: ExistingCodexAgentBinding): Promise<{
   prepared: true; startedAgent: false; threadId: string; actor: string; acpSessionId: string;
 }> {
-  const {config} = readConfig(file);
+  const {config} = readMailboxProfile(file);
   if (!existing || Object.keys(existing).some(key=>!['threadId','workspace','actor','configFile','acpSessionId'].includes(key))
       || !identifier(existing.threadId) || typeof existing.actor !== 'string'
       || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(existing.actor)
@@ -147,7 +149,7 @@ export async function prepareExistingCodexBinding(file: string, existing: Existi
 /** Settle one original binding from the configured operator's completed records. */
 export async function recoverCompletedCodexBinding(file: string, threadId: string, originalGrant?: string) {
   if (!identifier(threadId)) throw new Error('An original Codex thread ID is required');
-  const {config} = readConfig(file);
+  const {config} = readMailboxProfile(file);
   const argv = config.enrollmentArgv;
   if (argv.length !== 5 || !path.isAbsolute(argv[1]) || argv[2] !== '--enroll-codex'
       || argv[3] !== '--config' || !path.isAbsolute(argv[4])) {
@@ -208,7 +210,18 @@ export function mailboxProfileDefect(file: string, config: {peerInputVersion?: u
   return `Codex bridge config ${file} is not a mailbox profile: "peerInputVersion" must be ${PEER_INPUT_VERSION} and is ${found}.`;
 }
 
-function validateConfig(config: CodexMcpConfig, file: string): void {
+/** How to replace a file that is not a mailbox profile. Every step depends
+ * only on the file, so it holds wherever the file was written. */
+const MAILBOX_PROFILE_RECOVERY = 'Nothing is started from this file. To replace it, close every Codex session and wait until '
+  + 'the bridge started from this file has stopped, move the file aside, and write it again with the command that wrote it: '
+  + '--init-codex with the same arguments, or "scode a2a setup codex" for a file in its config root. '
+  + 'The codex-agents folder beside the file is kept, so every conversation keeps its agent name.';
+
+/** A runtime file of valid shape. It is a mailbox profile when its
+ * `peerInputVersion` is the marker. */
+type CodexRuntimeFile = Omit<CodexMcpConfig, 'peerInputVersion'> & {peerInputVersion?: unknown};
+
+function validateRuntimeShape(config: CodexRuntimeFile): void {
   if (config?.version !== 1 || config.mode !== 'codex-autojoin'
       || !path.isAbsolute(config.stateDirectory) || !path.isAbsolute(config.auditLog)
       || !Array.isArray(config.enrollmentArgv) || !config.enrollmentArgv.length
@@ -218,20 +231,30 @@ function validateConfig(config: CodexMcpConfig, file: string): void {
       || (config.peerPolicy!==undefined && !['allowlist','node-namespace'].includes(config.peerPolicy))
       || !Number.isInteger(config.endpoint?.port) || config.endpoint.port < 1024 || config.endpoint.port > 65535
       || !/^[0-9a-f]{64}$/.test(config.endpoint.token)) throw new Error('Invalid Codex autojoin MCP configuration');
-  const defect = mailboxProfileDefect(file, config);
-  if (defect) {
-    throw new Error(`${defect} The bridge delivers peer messages through the mailbox only, so nothing is started from this file. `
-      + 'Write a current profile with: scode a2a setup codex');
-  }
   validateCodexConnectionConfig(config.native);
 }
 
-function readConfig(file: string): {config: CodexMcpConfig; sha256: string} {
+function requireMailboxProfile(config: CodexRuntimeFile, file: string): asserts config is CodexMcpConfig {
+  const defect = mailboxProfileDefect(file, config);
+  if (defect) throw new Error(`${defect} ${MAILBOX_PROFILE_RECOVERY}`);
+}
+
+/** Read a runtime file and check its shape. The launcher reads the file this
+ * way: it starts the ordinary Codex command and uses only `native`. */
+function readRuntimeFile(file: string): {config: CodexRuntimeFile; sha256: string} {
   if (!path.isAbsolute(file)) throw new Error('An absolute private Codex MCP config is required');
   const bytes = readFileSync(file);
-  const config = JSON.parse(bytes.toString('utf8')) as CodexMcpConfig;
-  validateConfig(config,file);
+  const config = JSON.parse(bytes.toString('utf8')) as CodexRuntimeFile;
+  validateRuntimeShape(config);
   return {config,sha256:createHash('sha256').update(bytes).digest('hex')};
+}
+
+/** Read a runtime file of valid shape that is a mailbox profile. Every entry
+ * that serves, observes, installs or changes the bridge reads the file this way. */
+function readMailboxProfile(file: string): {config: CodexMcpConfig; sha256: string} {
+  const {config,sha256} = readRuntimeFile(file);
+  requireMailboxProfile(config,file);
+  return {config,sha256};
 }
 
 function equal(a: unknown, b: string): boolean {
@@ -278,7 +301,7 @@ export async function enroll(argv: string[], claim: CodexAgentClaim): Promise<Co
  */
 export async function runCodexMcpOwner(file: string, mailbox?: CodexMailboxAdmission, presentation?: CodexMailboxPresentation): Promise<void> {
   if (presentation && !mailbox) throw new Error('Presentation measurement requires a mailbox owner');
-  const {config,sha256} = readConfig(file);
+  const {config,sha256} = readMailboxProfile(file);
   const admission = mailbox ?? codexMailboxAdmission();
   const audit = (entry: unknown) => appendFileSync(config.auditLog,JSON.stringify({
     ...entry as object,at:new Date().toISOString(),provenance:'codex-autojoin-owner',pid:process.pid,
@@ -446,7 +469,7 @@ async function authenticateOwner(socket: Socket, config: CodexMcpConfig, sha256:
 
 /** Read the existing owner without entering its election or enrollment path. */
 export async function observeCodexOwner(file: string) {
-  const {config, sha256} = readConfig(file);
+  const {config, sha256} = readMailboxProfile(file);
   const socket = await dial(config.endpoint.port, AbortSignal.timeout(3000));
   const client = new Client({name: 'scode-owner-observer', version: '1'});
   try {
@@ -472,7 +495,7 @@ export async function observeCodexOwner(file: string) {
  */
 export async function runCodexMcp(file: string, entry: string, registrationId?: string): Promise<void> {
   if (registrationId !== undefined && !identifier(registrationId)) throw new Error('Invalid MCP registration ID');
-  const {config,sha256} = readConfig(file);
+  const {config,sha256} = readMailboxProfile(file);
   const connectOwner = (signal?: AbortSignal) => connectMcpOwner(config, sha256, file, entry, registrationId, signal);
   const first = await connectOwner();
   await relayCodexMcp(first, async signal => {

@@ -530,7 +530,9 @@ async function main(): Promise<void> {
       const startedBridge = spawnSync(process.execPath, [server, '--codex', '--config', stale.config],
         { env: stale.env, encoding: 'utf8', windowsHide: true, timeout: 30000 });
       assert.equal(startedBridge.status, 1, startedBridge.stderr);
-      assert(startedBridge.stderr.includes(defect) && startedBridge.stderr.includes('Write a current profile with: scode a2a setup codex'), startedBridge.stderr);
+      assert(startedBridge.stderr.includes(defect + ' Nothing is started from this file. To replace it, close every Codex session')
+        && startedBridge.stderr.includes('or "scode a2a setup codex" for a file in its config root. '
+          + 'The codex-agents folder beside the file is kept, so every conversation keeps its agent name.'), startedBridge.stderr);
     }
     // The way out it names: with the file moved aside, setup writes a current profile and every identity stays.
     fs.renameSync(stale.config, stale.config + '.aside');

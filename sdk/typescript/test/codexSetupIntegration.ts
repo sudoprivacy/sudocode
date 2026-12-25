@@ -104,24 +104,39 @@ async function main():Promise<void>{
     assert(!fs.existsSync(path.join(check.work,'registration.json')));
 
     // A bridge config that is not a mailbox profile is refused where it is
-    // parsed: every entry that reads the file stops before it starts, reaches
-    // or writes anything, and names the command that writes a current profile.
+    // parsed: every entry that serves, observes, installs or changes the bridge
+    // stops before it starts, reaches or writes anything, and says how to
+    // replace the file.
     for(const [found,marker] of [['absent',undefined],['2',2]] as const){
       const stale=fixture('profile-'+found);
       fs.writeFileSync(stale.config,JSON.stringify({...JSON.parse(fs.readFileSync(stale.config,'utf8')),peerInputVersion:marker}));
       const entry=fs.readFileSync(stale.target),runtime=fs.readFileSync(stale.config);
       const reached=nativeMethods.length;
+      const thread='0a1b2c3d-0000-4000-8000-00000000000a';
+      const mapping=path.join(stale.work,'mapping.json');
+      fs.writeFileSync(mapping,JSON.stringify({threadId:thread,workspace:stale.work,actor:'codex-existing',
+        configFile:path.join(stale.work,'acp-profile.json'),acpSessionId:'existing-session'}),{mode:0o600});
       const refusal=`Error: Codex bridge config ${stale.config} is not a mailbox profile: "peerInputVersion" must be 3 and is ${found}. `
-        +'The bridge delivers peer messages through the mailbox only, so nothing is started from this file. '
-        +'Write a current profile with: scode a2a setup codex';
-      for(const mode of [['--check-codex-native'],['--codex'],['--codex-owner'],['--launch-codex'],['--observe-codex-owner'],
-        ['--prepare-codex-owner'],['--install-codex','--command-entry',stale.target]]){
+        +'Nothing is started from this file. To replace it, close every Codex session and wait until the bridge started from this file '
+        +'has stopped, move the file aside, and write it again with the command that wrote it: --init-codex with the same arguments, '
+        +'or "scode a2a setup codex" for a file in its config root. '
+        +'The codex-agents folder beside the file is kept, so every conversation keeps its agent name.';
+      for(const mode of [['--check-codex-native'],['--codex'],['--codex-owner'],['--observe-codex-owner'],
+        ['--prepare-codex-owner'],['--install-codex','--command-entry',stale.target],
+        ['--bind-codex','--binding',mapping],['--recover-codex-binding',thread]]){
         const refused=await run([process.execPath,server,...mode,'--config',stale.config]);
         assert.equal(refused.code,1,mode[0]);assert.equal(refused.stdout,'',mode[0]);
         assert(refused.stderr.includes(refusal),mode[0]+': '+refused.stderr);
       }
       assert.equal(nativeMethods.length,reached,'a refused profile reaches no native server');
       assert.deepEqual(stale.calls(),[],'a refused profile runs no native command');
+      // The launcher starts the ordinary Codex command and reads only the
+      // native command of the file, so it starts from this file as well.
+      const launched=await run([process.execPath,server,'--launch-codex','--config',stale.config,'--',...args]);
+      assert.equal(launched.code,17,launched.stderr);
+      assert.deepEqual(JSON.parse(launched.stdout).foregroundArgs,args);
+      assert.deepEqual(stale.calls(),[args],'the launcher runs the native command with the given arguments and nothing else');
+      assert.equal(nativeMethods.length,reached,'the launcher reaches no native server for these arguments');
       assert(fs.readFileSync(stale.target).equals(entry));assert(fs.readFileSync(stale.config).equals(runtime));
       assert(!fs.existsSync(stale.config+'.installation.json'));
       assert(!fs.existsSync(path.join(stale.home,'.sudocode-a2a-installation.json')));
@@ -199,7 +214,7 @@ async function main():Promise<void>{
     assert.equal((await partial.install()).code,1);assert.equal(partial.calls().filter(c=>c[1]==='add').length,count);
     assert(nativeMethods.includes('initialize'));
     assert(nativeMethods.every(method=>method==='initialize'||method==='initialized'));
-    console.log('Codex setup process integration PASS: actual proxy negotiation precedes global writes; a config that is not a mailbox profile is refused by every entry before anything starts; transport refusal preserves config/entry with no owner Task; read-only preflight and handshake edit refusal; canonical MCP/delegate, running readback, conflicts and uncertain setup retained');
+    console.log('Codex setup process integration PASS: actual proxy negotiation precedes global writes; a config that is not a mailbox profile is refused by every entry that requires one before anything starts, and the launcher starts Codex from it; transport refusal preserves config/entry with no owner Task; read-only preflight and handshake edit refusal; canonical MCP/delegate, running readback, conflicts and uncertain setup retained');
   }finally{
     for(const socket of nativeServer.clients)socket.terminate();
     await new Promise<void>((resolve,reject)=>nativeServer.close(error=>error?reject(error):resolve()));

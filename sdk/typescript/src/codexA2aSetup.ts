@@ -348,7 +348,7 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
       } catch { return undefined; }
     };
     // The port is checked before a move, before a first registration, and whenever the bridge config
-    // is about to be created: a created file carries a new token for whatever answers on that port.
+    // is about to be created: a created file carries a new token, which a bridge already on that port does not accept.
     if ((moving || registered === 'absent' || !existing) && await portInUse(port)) {
       if (moving && existing) {
         throw await bridgeInUse(configFile, existing.stateDirectory, await serverSocket(environment) !== undefined, callerArgv);

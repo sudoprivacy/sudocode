@@ -532,7 +532,7 @@ fn binding_holds_execution(controls: &InteractionControls, sink: &EventSink) -> 
 /// and its sender gets the answer a command that did not run always gets.
 fn cancel_waiting(commands: &mut SessionCommands, sink: &EventSink) {
     if let Some(command) = commands.waiting.take() {
-        refuse_waiting(
+        refuse_before_start(
             command,
             sink,
             "Cancelled before it started; nothing was run",
@@ -540,13 +540,19 @@ fn cancel_waiting(commands: &mut SessionCommands, sink: &EventSink) {
     }
 }
 
-/// Tell the sender of a command that waited for a binding that it never ran.
-fn refuse_waiting(command: EngineCommand, sink: &EventSink, message: &str) {
+fn refuse_while_binding(command: EngineCommand, sink: &EventSink) {
+    let message = if matches!(command, EngineCommand::DirectTool { .. }) {
+        crate::session_inputs::DIRECT_BUSY
+    } else {
+        CONTROL_BUSY
+    };
+    refuse_before_start(command, sink, message);
+}
+
+/// Reply on the command's own channel and preserve the caller's identifiers.
+fn refuse_before_start(command: EngineCommand, sink: &EventSink, message: &str) {
     if let EngineCommand::DirectTool { request_id, .. } = command {
-        let _ = sink.send(EngineEvent::CommandResult {
-            id: request_id,
-            result: Ok(serde_json::json!({ "refused": message })),
-        });
+        refuse_direct(request_id, sink, message);
     } else {
         let _ = sink.reject_prompt(message.into(), TurnInput::from_command(command).ids());
     }
@@ -576,12 +582,7 @@ async fn next_session_command(
         // command is refused, as it was before it could wait.
         if controls.binding_blocked() {
             if let Some(command) = tcmd_rx.waiting.take() {
-                let message = if matches!(command, EngineCommand::DirectTool { .. }) {
-                    crate::session_inputs::DIRECT_BUSY
-                } else {
-                    CONTROL_BUSY
-                };
-                refuse_waiting(command, evt_tx, message);
+                refuse_while_binding(command, evt_tx);
             }
         }
         if let Some((command, state)) = evt_tx.inputs.next_prompt() {
@@ -673,8 +674,11 @@ async fn drive(
                 request_id,
                 agent_id,
             } => handle_subagent_cancel(request_id, &agent_id, &evt_tx),
-            command @ (EngineCommand::Prompt { .. } | EngineCommand::Management { .. }) => {
-                if let Some(reason) = run_prompt_command(
+            command @ (EngineCommand::Prompt { .. }
+            | EngineCommand::Management { .. }
+            | EngineCommand::DirectTool { .. }
+            | EngineCommand::ResumeDirectInteraction { .. }) => {
+                if let Some(reason) = run_foreground_command(
                     &delegate,
                     command,
                     &evt_tx,
@@ -696,23 +700,6 @@ async fn drive(
             }
             EngineCommand::BackgroundTask { action } => {
                 handle_background_task(action, &tasks, &evt_tx);
-            }
-            command @ (EngineCommand::DirectTool { .. }
-            | EngineCommand::ResumeDirectInteraction { .. }) => {
-                if let Some(reason) = run_direct_command(
-                    &delegate,
-                    command,
-                    &evt_tx,
-                    &mut tcmd_rx,
-                    &requests,
-                    &tasks,
-                    &mut controls,
-                )
-                .await
-                {
-                    shutdown = reason;
-                    break;
-                }
             }
             // Cancellation also reaches a lifecycle operation, such as manual
             // compaction, that holds the session's shared abort signal.
@@ -740,8 +727,8 @@ async fn drive(
     finish_engine_session(delegate.as_ref(), &evt_tx, shutdown);
 }
 
-/// Run a prompt or management command, or keep it until a binding is done.
-async fn run_prompt_command(
+/// A storage binding holds one new foreground command across all hosts.
+async fn run_foreground_command(
     delegate: &Arc<dyn EngineDelegate>,
     command: EngineCommand,
     evt_tx: &EventSink,
@@ -750,49 +737,11 @@ async fn run_prompt_command(
     tasks: &runtime::background_tasks::BackgroundTasks,
     controls: &mut InteractionControls,
 ) -> Option<ShutdownReason> {
-    if tcmd_rx.waiting.is_some() {
-        // One prompt waits. A sender that stacks another behind it is told
-        // so, and the first keeps its place.
-        let _ = evt_tx.reject_prompt(CONTROL_BUSY.into(), TurnInput::from_command(command).ids());
-        return None;
-    }
-    if binding_holds_execution(controls, evt_tx) {
-        // As `next_prompt` does for queued input: the sender sees a turn that
-        // starts a moment later, not a refusal to retry.
-        tcmd_rx.waiting = Some(command);
-        return None;
-    }
-    // A management command does not run beside a control that is no binding,
-    // such as a scan for replies. That one is refused, not held.
-    if matches!(command, EngineCommand::Management { .. })
-        && evt_tx.inputs.has_interaction_controls()
-    {
-        let _ = evt_tx.reject_prompt(CONTROL_BUSY.into(), TurnInput::from_command(command).ids());
-        return None;
-    }
-    let input = TurnInput::from_command(command);
-    run_one_turn(delegate, input, evt_tx, tcmd_rx, requests, tasks, controls).await
-}
-
-/// Run a direct call, or keep it until a binding is done.
-async fn run_direct_command(
-    delegate: &Arc<dyn EngineDelegate>,
-    command: EngineCommand,
-    evt_tx: &EventSink,
-    tcmd_rx: &mut SessionCommands,
-    requests: &RequestTable,
-    tasks: &runtime::background_tasks::BackgroundTasks,
-    controls: &mut InteractionControls,
-) -> Option<ShutdownReason> {
-    // By the rule a prompt follows. A binding is the session's own storage
-    // work, requested for instance by the release of a host request that was
-    // already answered: its caller can neither see nor time it. The call starts
-    // a moment later, after the rebinding, and is not refused.
-    if matches!(command, EngineCommand::DirectTool { .. }) {
+    // A resumed interaction already owns its place. It can unblock the
+    // binding that a new call is waiting for.
+    if !matches!(command, EngineCommand::ResumeDirectInteraction { .. }) {
         if tcmd_rx.waiting.is_some() {
-            // One command waits. A sender that stacks a call behind it is told
-            // so, and the first keeps its place.
-            refuse_waiting(command, evt_tx, crate::session_inputs::DIRECT_BUSY);
+            refuse_while_binding(command, evt_tx);
             return None;
         }
         if binding_holds_execution(controls, evt_tx) {
@@ -800,8 +749,22 @@ async fn run_direct_command(
             return None;
         }
     }
-    let call = DirectCall::from_command(command);
-    run_direct_tool(delegate, call, evt_tx, tcmd_rx, requests, tasks, controls).await
+    match command {
+        EngineCommand::DirectTool { .. } | EngineCommand::ResumeDirectInteraction { .. } => {
+            let call = DirectCall::from_command(command);
+            run_direct_tool(delegate, call, evt_tx, tcmd_rx, requests, tasks, controls).await
+        }
+        // A management command cannot run beside other interaction controls,
+        // such as a scan for replies. Only a binding can hold it for later.
+        EngineCommand::Management { .. } if evt_tx.inputs.has_interaction_controls() => {
+            refuse_while_binding(command, evt_tx);
+            None
+        }
+        _ => {
+            let input = TurnInput::from_command(command);
+            run_one_turn(delegate, input, evt_tx, tcmd_rx, requests, tasks, controls).await
+        }
+    }
 }
 
 #[inline]
@@ -1447,9 +1410,13 @@ impl DirectCall {
 /// A direct call that arrives while other work holds the engine is refused, not
 /// queued: nothing ran, so the caller has a definite answer.
 fn refuse_busy(request_id: u64, sink: &EventSink) {
+    refuse_direct(request_id, sink, "the session is busy; nothing was run");
+}
+
+fn refuse_direct(id: u64, sink: &EventSink, message: &str) {
     let _ = sink.send(EngineEvent::CommandResult {
-        id: request_id,
-        result: Ok(serde_json::json!({ "refused": "the session is busy; nothing was run" })),
+        id,
+        result: Ok(serde_json::json!({ "refused": message })),
     });
 }
 
@@ -1557,10 +1524,7 @@ async fn run_direct_tool(
     };
     if let Err(message) = evt_tx.inputs.begin_direct() {
         if let Some(id) = request_id {
-            let _ = evt_tx.send(EngineEvent::CommandResult {
-                id,
-                result: Ok(serde_json::json!({"refused": message})),
-            });
+            refuse_direct(id, evt_tx, &message);
         } else {
             let _ = evt_tx.send(EngineEvent::InteractionError { message });
         }

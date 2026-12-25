@@ -473,6 +473,60 @@ fn a_cancel_reaches_a_direct_call_that_waits_for_a_binding() {
 }
 
 #[test]
+fn a_waiting_prompt_keeps_its_place_when_a_direct_call_arrives() {
+    let session = Binding::start("prompt-before-direct");
+    session.send(prompt("first"));
+    session.send(direct(DIRECT));
+    let during = session.settled(90);
+    assert_eq!(
+        refused(&during, DIRECT),
+        Some("Session is busy; the direct call was not started"),
+        "{during:#?}"
+    );
+    assert!(rejections(&during).is_empty(), "{during:#?}");
+    session.end.send(Ok(())).unwrap();
+    session.events_until(turn_complete);
+    assert_eq!(session.stop(), ["first"]);
+}
+
+#[test]
+fn a_prompt_behind_a_direct_call_gets_its_own_input_ids_back() {
+    let session = Binding::start("direct-before-prompt");
+    session.send(direct(DIRECT));
+    let inputs = [71, 72].map(|id| engine_events::TurnInput {
+        id,
+        text: id.to_string(),
+        display: id.to_string(),
+        source: engine_events::InputSource::Human,
+        pasted: Vec::new(),
+        attachments: Vec::new(),
+    });
+    session.send(EngineCommand::Prompt {
+        blocks: vec![ContentBlock::Text {
+            text: "71 72".into(),
+        }],
+        context: Some(engine_events::PromptContext {
+            inputs: inputs.into(),
+            ..Default::default()
+        }),
+        shown: Vec::new(),
+    });
+    let during = session.settled(90);
+    assert_eq!(rejections(&during), [BUSY], "{during:#?}");
+    assert!(
+        during.iter().any(|event| matches!(
+            event, EngineEvent::PromptRejected { inputs, .. } if inputs.as_slice() == [71, 72]
+        )),
+        "{during:#?}"
+    );
+    assert!(!during.iter().any(|event| answers(event, DIRECT)));
+    session.end.send(Ok(())).unwrap();
+    let after = session.events_until(|event| answers(event, DIRECT));
+    assert_eq!(refused(&after, DIRECT), Some(TOOL_ANSWER), "{after:#?}");
+    assert_eq!(session.stop(), ["direct"]);
+}
+
+#[test]
 fn a_second_direct_call_is_refused_while_one_waits_for_a_binding() {
     let session = Binding::start("direct-second");
     session.send(direct(DIRECT));

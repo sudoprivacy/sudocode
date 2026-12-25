@@ -109,7 +109,16 @@ impl Workspace {
                         message["role"] == role && message["content"].to_string().contains(text)
                     })
                 };
-                contains("assistant", previous_answer) && contains("user", current_prompt)
+                if !contains("user", current_prompt) {
+                    return false;
+                }
+                assert!(
+                    body["tools"]
+                        .as_array()
+                        .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "read_file")),
+                    "the resumed provider request did not offer read_file"
+                );
+                contains("assistant", previous_answer)
             });
         assert!(
             restored,
@@ -333,13 +342,13 @@ fn managed_scode_reads_cancels_exits_and_resumes_in_a_new_process() {
     assert_bound_session(&operator, &second, &sid);
     let updated = format!("MANAGED_UPDATED_{}", fresh());
     std::fs::write(cwd.join("fixture.txt"), &updated).unwrap();
-    let followup = "The file changed. Read fixture.txt again and report its current contents.";
+    let followup = "The cancelled shell command is over. The file changed. Call read_file on fixture.txt now and reply with only its new contents.";
     let text = prompt(&controller, followup, "read_file_roundtrip");
+    workspace.assert_restored_request(&nonce, followup);
     assert!(
         text.contains(&updated),
         "restored process did not read changed contents: {text}"
     );
-    workspace.assert_restored_request(&nonce, followup);
     stop(&operator, &second, controller, new_pid);
     println!(
         "MANAGED SCODE PROCESS OK: old_pid={pid}, new_pid={new_pid}, restored ACP session={sid}"

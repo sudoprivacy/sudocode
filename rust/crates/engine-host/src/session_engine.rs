@@ -1692,6 +1692,12 @@ pub trait SessionLifecycle: Send + Sync + 'static {
     fn goal_command(&self, args: &str) -> Result<String, String>;
     fn next_goal_input(&self) -> Result<Option<engine_core::engine_events::TurnInput>, String>;
     fn return_goal_input(&self, input: &engine_core::engine_events::TurnInput);
+
+    /// Manage this session's primary memory with an explicit client action.
+    fn manage_memory(
+        &self,
+        operation: runtime::memory::management::MemoryOperation,
+    ) -> runtime::memory::management::MemoryResult;
     /// File-tool root without cloning the conversation history.
     fn workspace_root(&self) -> Result<String, String>;
     /// A clone of the current session (for export / status / read inspection).
@@ -1827,6 +1833,38 @@ impl SessionLifecycle for SessionEngine {
 
     fn return_goal_input(&self, input: &engine_core::engine_events::TurnInput) {
         engine_core::EngineDelegate::retire_goal(self, input.source, false);
+    }
+
+    fn manage_memory(
+        &self,
+        operation: runtime::memory::management::MemoryOperation,
+    ) -> runtime::memory::management::MemoryResult {
+        use runtime::memory::{management, MemoryContext, MemoryPromptVariant};
+        if operation.is_write() && self.locked_permission_mode() == PermissionMode::ReadOnly {
+            return management::MemoryResult::Unavailable;
+        }
+        let session = self.lock_session();
+        if !session.memory.is_enabled() {
+            return management::MemoryResult::Unavailable;
+        }
+        use runtime::fs_backend::ManagedRoot;
+        let backend = session.host.fs.as_ref();
+        // A managed session without an agent scope must never expose daemon memory.
+        if backend.managed_root(ManagedRoot::Sessions).is_some()
+            && backend.managed_root(ManagedRoot::Memory).is_none()
+        {
+            return management::MemoryResult::Unavailable;
+        }
+        let Ok(root) = backend.working_root() else {
+            return management::MemoryResult::Unavailable;
+        };
+        let (context, fs) = MemoryContext::for_session(
+            backend,
+            std::path::Path::new(&root),
+            None,
+            MemoryPromptVariant::Compact,
+        );
+        management::manage(&context, fs, operation)
     }
 
     fn workspace_root(&self) -> Result<String, String> {

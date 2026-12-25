@@ -1,12 +1,13 @@
-//! A direct prompt that arrives while an interaction binding is in flight
-//! waits for it. The host here keeps the binding open exactly as long as a test
-//! wants, which is what slow session storage does to a real one.
+//! A direct prompt or direct tool call that arrives while an interaction
+//! binding is in flight waits for it. The host here keeps the binding open
+//! exactly as long as a test wants, which is what slow session storage does to
+//! a real one.
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, Once};
 use std::time::Duration;
 
-use engine_core::{EngineDelegate, EngineHandle, EngineSession};
+use engine_core::{DirectToolError, EngineDelegate, EngineHandle, EngineSession};
 use engine_events::{
     ContentBlock, EngineCommand, EngineEvent, EngineState, InputAction, InteractionAction,
     InteractionDeliveryOwner, ManagementContext, PermissionMode, TurnComplete,
@@ -19,6 +20,9 @@ use runtime::{
 const PATIENCE: Duration = Duration::from_secs(20);
 const CONFIGURE: u64 = 1;
 const BUSY: &str = "Interaction control is still changing the session; retry this operation";
+const DIRECT: u64 = 50;
+/// What this host's direct tool answers once a call has reached it.
+const TOOL_ANSWER: &str = "the test tool ran and has nothing to return";
 
 struct SlowStorage {
     journal: Arc<InteractionJournal>,
@@ -75,6 +79,16 @@ impl EngineDelegate for SlowStorage {
     ) -> Result<bool, RuntimeError> {
         self.ran.lock().unwrap().push(line.to_owned());
         Ok(false)
+    }
+
+    fn run_direct_tool(
+        &self,
+        name: &str,
+        _input: &str,
+        _prompter: &mut dyn PermissionPrompter,
+    ) -> Result<runtime::external_a2a::ExternalToolResult, DirectToolError> {
+        self.ran.lock().unwrap().push(name.to_owned());
+        Err(DirectToolError::Refused(TOOL_ANSWER.into()))
     }
 
     fn set_question_prompter(&self, _prompter: Box<dyn QuestionPrompter>) {}
@@ -229,6 +243,26 @@ fn prompt(text: &str) -> EngineCommand {
         context: None,
         shown: Vec::new(),
     }
+}
+
+fn direct(request_id: u64) -> EngineCommand {
+    EngineCommand::DirectTool {
+        request_id,
+        name: "direct".into(),
+        input: "{}".into(),
+    }
+}
+
+/// Why the direct call `id` was answered without a result, by the engine or
+/// by the tool itself.
+fn refused(events: &[EngineEvent], id: u64) -> Option<&str> {
+    events.iter().find_map(|event| match event {
+        EngineEvent::CommandResult {
+            id: answered,
+            result: Ok(value),
+        } if *answered == id => value["refused"].as_str(),
+        _ => None,
+    })
 }
 
 fn rejections(events: &[EngineEvent]) -> Vec<&str> {
@@ -399,4 +433,127 @@ fn a_prompt_is_refused_when_a_host_lifecycle_keeps_the_binding_from_starting() {
     assert_eq!(rejections(&released), Vec::<&str>::new(), "{released:#?}");
     assert_eq!(rejections(&after), Vec::<&str>::new(), "{after:#?}");
     assert_eq!(session.stop(), ["second"]);
+}
+
+#[test]
+fn a_direct_call_sent_during_a_binding_waits_and_runs_when_it_is_done() {
+    let session = Binding::start("direct");
+    session.send(direct(DIRECT));
+    let during = session.settled(90);
+    assert!(
+        !during.iter().any(|event| answers(event, DIRECT)),
+        "the call must wait for the binding: {during:#?}"
+    );
+
+    session.end.send(Ok(())).unwrap();
+    let after = session.events_until(|event| answers(event, DIRECT));
+    assert!(
+        after.iter().any(|event| answers(event, CONFIGURE)),
+        "the call must run after the binding has answered: {after:#?}"
+    );
+    assert_eq!(refused(&after, DIRECT), Some(TOOL_ANSWER), "{after:#?}");
+    assert_eq!(session.stop(), ["direct"]);
+}
+
+#[test]
+fn a_cancel_reaches_a_direct_call_that_waits_for_a_binding() {
+    let session = Binding::start("direct-cancel");
+    session.send(direct(DIRECT));
+    session.send(EngineCommand::Cancel);
+    let during = session.settled(90);
+    assert_eq!(
+        refused(&during, DIRECT),
+        Some("Cancelled before it started; nothing was run"),
+        "{during:#?}"
+    );
+
+    session.end.send(Ok(())).unwrap();
+    session.events_until(|event| answers(event, CONFIGURE));
+    assert_eq!(session.stop(), Vec::<String>::new());
+}
+
+#[test]
+fn a_second_direct_call_is_refused_while_one_waits_for_a_binding() {
+    let session = Binding::start("direct-second");
+    session.send(direct(DIRECT));
+    session.send(direct(DIRECT + 1));
+    let during = session.settled(90);
+    assert_eq!(
+        refused(&during, DIRECT + 1),
+        Some("Session is busy; the direct call was not started"),
+        "{during:#?}"
+    );
+    assert!(
+        !during.iter().any(|event| answers(event, DIRECT)),
+        "the first call keeps its place: {during:#?}"
+    );
+
+    session.end.send(Ok(())).unwrap();
+    let after = session.events_until(|event| answers(event, DIRECT));
+    assert_eq!(refused(&after, DIRECT), Some(TOOL_ANSWER), "{after:#?}");
+    assert_eq!(session.stop(), ["direct"]);
+}
+
+#[test]
+fn a_direct_call_sent_right_after_a_setting_change_waits_for_the_rebinding() {
+    // The change asks for a rebinding. Sent back to back, the call can reach
+    // the engine before that rebinding has started: it must not run ahead.
+    let session = Binding::start("direct-setting").enabled();
+    session.settled(80);
+    session.host.hold.store(true, Ordering::SeqCst);
+    session.send(EngineCommand::SetModel {
+        model: "another".into(),
+    });
+    session.send(direct(DIRECT));
+    session
+        .entered
+        .recv_timeout(PATIENCE)
+        .expect("the rebinding never reached storage");
+    let during = session.settled(90);
+    assert!(
+        !during.iter().any(|event| answers(event, DIRECT)),
+        "the call must wait for the rebinding: {during:#?}"
+    );
+    assert_eq!(
+        *session.host.ran.lock().unwrap(),
+        Vec::<String>::new(),
+        "the call ran ahead of the rebinding"
+    );
+
+    session.end.send(Ok(())).unwrap();
+    let after = session.events_until(|event| answers(event, DIRECT));
+    assert_eq!(refused(&after, DIRECT), Some(TOOL_ANSWER), "{after:#?}");
+    assert_eq!(session.stop(), ["direct"]);
+}
+
+#[test]
+fn a_direct_call_is_refused_at_once_while_a_host_lifecycle_holds_the_session() {
+    // The lifecycle keeps the requested binding from starting, and its holder
+    // may be the caller. The call gets the refusal it got before it could
+    // wait, and is not kept.
+    let session = Binding::start("direct-lifecycle").enabled();
+    session.send(EngineCommand::Input {
+        id: 2,
+        action: InputAction::AcquireLifecycle {
+            token: 7,
+            allow_inputs: true,
+        },
+    });
+    session.send(EngineCommand::SetModel {
+        model: "another".into(),
+    });
+    session.send(direct(DIRECT));
+    let during = session.events_until(|event| answers(event, DIRECT));
+    assert_eq!(
+        refused(&during, DIRECT),
+        Some("Session is busy; the direct call was not started"),
+        "{during:#?}"
+    );
+
+    session.send(EngineCommand::Input {
+        id: 3,
+        action: InputAction::ReleaseLifecycle { token: 7 },
+    });
+    session.events_until(|event| answers(event, 3));
+    assert_eq!(session.stop(), Vec::<String>::new());
 }

@@ -242,7 +242,7 @@ impl ModelCatalog {
             // A valid empty list is an authoritative empty entitlement; it must
             // not resurrect models from another key or the bundled catalog.
             for entry in entries {
-                let curated = bundled.models.get(&entry.id);
+                let curated = bundled.for_wire_id(&entry.id);
                 let cap = ModelCapability {
                     context_window: entry
                         .context_window
@@ -261,7 +261,9 @@ impl ModelCatalog {
                         .or_else(|| curated.and_then(|c| c.image_max_dimension)),
                     endpoint_types: entry.supported_endpoint_types,
                     tool_calling_supported: entry.tool_calling_supported,
-                    anthropic_thinking_mode: curated.and_then(|c| c.anthropic_thinking_mode),
+                    anthropic_thinking_mode: entry
+                        .anthropic_thinking_mode
+                        .or_else(|| curated.and_then(|c| c.anthropic_thinking_mode)),
                 };
                 models.insert(entry.id, cap);
             }

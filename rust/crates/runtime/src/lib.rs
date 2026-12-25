@@ -60,6 +60,7 @@ pub mod mcp_tool_bridge;
 mod mcp_ws;
 pub mod memory;
 pub mod model_capabilities;
+mod model_defaults;
 pub mod model_discovery;
 pub mod nexus_mailbox;
 mod oauth;
@@ -211,6 +212,7 @@ pub use mcp_server_manager::{
     McpToolCallResult, McpToolDiscoveryReport, PendingMcpToolCall, UnsupportedMcpServer,
 };
 pub use mcp_stdio::{spawn_mcp_stdio_process, McpStdioProcess};
+pub use model_defaults::{claude_defaults, pricing_for_model, ClaudeDefaults, ModelPricing};
 pub use oauth::{
     clear_oauth_credentials, clear_oauth_credentials_from_keyring, clear_oauth_credentials_with,
     code_challenge_s256, credentials_path, generate_pkce_pair, generate_state,
@@ -282,8 +284,8 @@ pub use todo_store::{todo_store_path, Todo, TodoStatus, TodoStore};
 #[cfg(test)]
 pub use trust_resolver::{TrustConfig, TrustDecision, TrustEvent, TrustPolicy, TrustResolver};
 pub use usage::{
-    format_usd, parse_usage_cost_currency, pricing_for_model, ModelPricing, TokenUsage,
-    UsageCostCurrency, UsageCostEstimate, UsageTracker,
+    format_usd, parse_usage_cost_currency, TokenUsage, UsageCostCurrency, UsageCostEstimate,
+    UsageTracker,
 };
 pub use worker_boot::{
     Worker, WorkerEvent, WorkerEventKind, WorkerEventPayload, WorkerFailure, WorkerFailureKind,

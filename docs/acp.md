@@ -496,7 +496,11 @@ code `-32602` and `error.data.sudocode.directA2a` containing
 `{ "version": 1, "outcome": "not_submitted" }` attests that the host rejected
 the request before tool execution. This includes an unknown session, invalid
 params, paused tools, a busy session and a session control change. The reason
-is carried in `error.data.detail`. After
+is carried in `error.data.detail`. A call that arrives while the session is
+rebinding its interaction journal, for example right after
+`session/setPermissionMode` returned, is not refused: it waits for that binding
+and then runs. A call cancelled during that wait never runs and is answered
+`not_submitted`. After
 admission, driver or response failures use `-32603` with top-level
 `error.data.outcome: "unknown"` and matching versioned phase metadata. A
 cancelled call never returns a partial tool result as if final. Generic

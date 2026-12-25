@@ -112,7 +112,7 @@ async fn discovery_refreshes_live_limits_and_isolates_endpoint_and_key() {
     // `supported_endpoint_types`.
     *state.body.lock().unwrap() = json!({"data":[
         {"id":"claude-opus-5-5","supported_endpoint_types":["anthropic"]},
-        {"id":"claude-opus-5-6","max_output_tokens":100000},
+        {"id":"claude-opus-5-6","max_output_tokens":100_000},
         {"id":"vendor/claude-opus-5-6","max_output_tokens":8192},
         {"id":"vendor/claude-sonnet-5-6","anthropic_thinking_mode":"future_mode"},
         {"id":"gateway-only-model","supported_endpoint_types":["openai"],

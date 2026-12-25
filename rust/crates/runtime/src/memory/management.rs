@@ -172,10 +172,17 @@ fn mutate(
     if bytes.len() > MAX_DOCUMENT_BYTES || std::str::from_utf8(bytes).is_err() {
         return Ok(MemoryResult::Unavailable);
     }
-    let (id, expected) = match &op {
-        MemoryOperation::Delete { id, revision }
-        | MemoryOperation::Replace { id, revision, .. } => (id, revision),
-        _ => return Ok(MemoryResult::Unavailable),
+    let (MemoryOperation::Delete {
+        id,
+        revision: expected,
+    }
+    | MemoryOperation::Replace {
+        id,
+        revision: expected,
+        ..
+    }) = &op
+    else {
+        return Ok(MemoryResult::Unavailable);
     };
     if revision(id, bytes) != *expected {
         return Ok(MemoryResult::Conflict);

@@ -72,19 +72,20 @@ pub(crate) async fn invoke(
         seconds: u64,
     ) -> Option<Value> {
         timeout(Duration::from_secs(seconds), async {
+            const MAX_REPLY: usize = 128 * 1024;
             let mut bytes = serde_json::to_vec(&message).ok()?;
-            if bytes.len() > 32768 {
+            if bytes.len() > 32 * 1024 {
                 return None;
             }
             bytes.push(b'\n');
             io.write_all(&bytes).await.ok()?;
             io.flush().await.ok()?;
             let mut line = Vec::new();
-            BufReader::new(io.take(131073))
+            BufReader::new(io.take(MAX_REPLY as u64 + 1))
                 .read_until(b'\n', &mut line)
                 .await
                 .ok()?;
-            if line.last() != Some(&b'\n') || line.len() > 131072 {
+            if line.last() != Some(&b'\n') || line.len() > MAX_REPLY {
                 return None;
             }
             serde_json::from_slice(&line).ok()
@@ -104,7 +105,7 @@ pub(crate) async fn invoke(
         return serde_json::to_string(response.get("tools")?.as_array()?).ok();
     }
     let challenge = response.get("challenge")?.as_str()?;
-    if challenge.is_empty() || challenge.len() > 65536 {
+    if challenge.is_empty() || challenge.len() > 64 * 1024 {
         return None;
     }
     let approval = timeout(

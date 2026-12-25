@@ -616,6 +616,11 @@ struct ManagedCapabilities {
     tools: bool,
     context: bool,
     evidence: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ConnectionCapabilities {
+    mcp: ManagedCapabilities,
     memory: bool,
     vault_approval: bool,
 }
@@ -626,7 +631,7 @@ async fn drive_prompt(
     registry: SharedSessionRegistry,
     config: SdkAcpConfig,
     cx: ConnectionTo<Client>,
-    managed: ManagedCapabilities,
+    capabilities: ConnectionCapabilities,
 ) -> Result<(PromptResponse, String), AcpError> {
     let (prompt_text, images) = extract_content_from_blocks(&req.prompt)?;
     let sid = req.session_id.to_string();
@@ -671,7 +676,7 @@ async fn drive_prompt(
             "Session control changed while the prompt was queued",
         ));
     }
-    let context = prompt_context(&req, managed, is_management)?;
+    let context = prompt_context(&req, capabilities.mcp, is_management)?;
     let evidence = context
         .knowledge
         .as_ref()
@@ -682,7 +687,7 @@ async fn drive_prompt(
     let driver = registry
         .driver(&sid)
         .ok_or_else(|| AcpError::internal("missing engine session driver"))?;
-    let (_listener, mut events) = driver.listen(cx.clone(), managed.vault_approval);
+    let (_listener, mut events) = driver.listen(cx.clone(), capabilities.vault_approval);
     let _cwd_guard = if holds_cwd_lease {
         let cwd = session_cwd.clone().unwrap_or_else(|| PathBuf::from("."));
         Some(
@@ -3407,7 +3412,7 @@ pub(crate) async fn run_acp_on_transport(
     let peer_offers = Arc::new(PeerOffers::default());
     let subagent_completions = Arc::new(AtomicBool::new(false));
     let task_completions = Arc::new(AtomicBool::new(false));
-    let capabilities = Arc::new(Mutex::new(ManagedCapabilities::default()));
+    let capabilities = Arc::new(Mutex::new(ConnectionCapabilities::default()));
 
     Agent
         .builder()
@@ -3472,13 +3477,19 @@ pub(crate) async fn run_acp_on_transport(
                     };
                     *capabilities
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = ManagedCapabilities {
-                        tools: negotiate("managedMcp", !hosted),
-                        context: negotiate("knowledgeContext", !hosted),
-                        evidence: negotiate("managedMcpEvidence", !hosted),
-                        memory: negotiate("memoryManagement", true),
-                        vault_approval: negotiate("vaultApproval", engine_host::vault_available()),
-                    };
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        ConnectionCapabilities {
+                            mcp: ManagedCapabilities {
+                                tools: negotiate("managedMcp", !hosted),
+                                context: negotiate("knowledgeContext", !hosted),
+                                evidence: negotiate("managedMcpEvidence", !hosted),
+                            },
+                            memory: negotiate("memoryManagement", true),
+                            vault_approval: negotiate(
+                                "vaultApproval",
+                                engine_host::vault_available(),
+                            ),
+                        };
                     // Hosted sessions have no client of their own to own peer
                     // input; their host already routes it.
                     let input = peer_offers.input.get().expect("initialized above");
@@ -3708,6 +3719,7 @@ pub(crate) async fn run_acp_on_transport(
                     if !enabled
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .mcp
                         .tools
                     {
                         responder.respond_with_error(Error::method_not_found())?;
@@ -3735,11 +3747,11 @@ pub(crate) async fn run_acp_on_transport(
                     let registry = Arc::clone(&registry);
                     let config = config.clone();
                     let connection = cx.clone();
-                    let managed = *capabilities
+                    let negotiated = *capabilities
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     cx.spawn(async move {
-                        match drive_prompt(req, registry, config, connection, managed).await {
+                        match drive_prompt(req, registry, config, connection, negotiated).await {
                             Ok((response, _)) => responder.respond(response)?,
                             Err(error) => responder.respond_with_error(acp_error_to_sdk(&error))?,
                         }

@@ -1845,6 +1845,7 @@ impl SessionLifecycle for SessionEngine {
         &self,
         operation: runtime::memory::management::MemoryOperation,
     ) -> runtime::memory::management::MemoryResult {
+        use runtime::fs_backend::ManagedRoot;
         use runtime::memory::{management, MemoryContext, MemoryPromptVariant};
         if operation.is_write() && self.locked_permission_mode() == PermissionMode::ReadOnly {
             return management::MemoryResult::Unavailable;
@@ -1853,7 +1854,6 @@ impl SessionLifecycle for SessionEngine {
         if !session.memory.is_enabled() {
             return management::MemoryResult::Unavailable;
         }
-        use runtime::fs_backend::ManagedRoot;
         let backend = session.host.fs.as_ref();
         // A managed session without an agent scope must never expose daemon memory.
         if backend.managed_root(ManagedRoot::Sessions).is_some()

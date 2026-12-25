@@ -102,7 +102,10 @@ async fn memory_is_scoped_negotiated_and_revision_checked_without_model_traffic(
         .send_request(MEMORY, json!({"sessionId":sid, "operation":{"op":"list"}}))
         .await;
     assert!(denied.get("error").is_some());
-    assert!(server.captured_requests().await.is_empty());
+    assert!(
+        server.captured_requests().await.is_empty(),
+        "memory management invoked the model"
+    );
     client.shutdown().await;
     ws.cleanup();
 }
@@ -196,6 +199,32 @@ async fn skill_contents_are_requested_per_use_and_revocation_has_no_local_fallba
 }
 
 #[cfg(unix)]
+async fn answer_review(client: &mut AcpTestClient, sid: &str, choice: &str, version: u64) {
+    let (_, question) = client
+        .recv_until(RECV_TIMEOUT, |v| {
+            is_server_request(v, "session/request_permission")
+        })
+        .await
+        .unwrap();
+    let request = &question["params"];
+    assert_eq!(request["sessionId"], sid);
+    assert_eq!(
+        request["toolCall"]["_meta"]["sudocode"]["vaultApproval"]["challenge"],
+        "PRIVATE_PREVIEW"
+    );
+    let options = request["options"].as_array().unwrap();
+    assert_eq!(options.len(), 2);
+    assert_eq!(options[0]["kind"], "allow_once");
+    assert_eq!(options[1]["kind"], "reject_once");
+    client
+        .send_raw(&json!({"jsonrpc":"2.0","id":question["id"],"result":{
+            "outcome":{"outcome":"selected","optionId":choice},
+            "_meta":{"sudocode":{"vaultApproval":{"version":version,"receipt":"PRIVATE_RECEIPT"}}}
+        }}))
+        .await;
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn vault_requires_a_one_time_receipt_and_never_returns_proofs_to_the_model() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -214,7 +243,7 @@ async fn vault_requires_a_one_time_receipt_and_never_returns_proofs_to_the_model
         &[],
         &[("SCODE_VAULT_SOCKET", path.to_str().unwrap())],
     );
-    let (_,init) = client.send_request("initialize",json!({
+    let (_, init) = client.send_request("initialize", json!({
         "protocolVersion":1,"clientCapabilities":{"_meta":{"sudocode":{"vaultApproval":{"version":1}}}}
     })).await;
     assert_eq!(
@@ -260,26 +289,7 @@ async fn vault_requires_a_one_time_receipt_and_never_returns_proofs_to_the_model
             .write_all(b"{\"challenge\":\"PRIVATE_PREVIEW\"}\n")
             .await
             .unwrap();
-        let (_, question) = client
-            .recv_until(RECV_TIMEOUT, |v| {
-                is_server_request(v, "session/request_permission")
-            })
-            .await
-            .unwrap();
-        let request = &question["params"];
-        assert_eq!(request["sessionId"], sid);
-        assert_eq!(
-            request["toolCall"]["_meta"]["sudocode"]["vaultApproval"]["challenge"],
-            "PRIVATE_PREVIEW"
-        );
-        let options = request["options"].as_array().unwrap();
-        assert_eq!(options.len(), 2);
-        assert_eq!(options[0]["kind"], "allow_once");
-        assert_eq!(options[1]["kind"], "reject_once");
-        client.send_raw(&json!({"jsonrpc":"2.0","id":question["id"],"result":{
-            "outcome":{"outcome":"selected","optionId":choice},
-            "_meta":{"sudocode":{"vaultApproval":{"version":version,"receipt":"PRIVATE_RECEIPT"}}}
-        }})).await;
+        answer_review(&mut client, &sid, choice, version).await;
         line.clear();
         timeout(RECV_TIMEOUT, io.read_line(&mut line))
             .await

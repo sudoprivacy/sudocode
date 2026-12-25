@@ -262,24 +262,30 @@ impl SessionDriver {
         }
     }
 
+    fn host_connection(
+        &self,
+        call: &engine_core::engine_events::HostCall,
+    ) -> Option<ConnectionTo<Client>> {
+        if matches!(call, engine_core::engine_events::HostCall::VaultApproval(_)) {
+            self.listener
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .and_then(|route| route.vault_reviewer.clone())
+        } else {
+            self.connection
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .connection
+                .clone()
+        }
+    }
+
     fn answer_interaction(self: &Arc<Self>, session_id: &str, event: &EngineEvent) -> bool {
         if let EngineEvent::HostContextRequest { id, call } = event {
             let call = call.clone();
             let id = *id;
-            let connection =
-                if matches!(call, engine_core::engine_events::HostCall::VaultApproval(_)) {
-                    self.listener
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .as_ref()
-                        .and_then(|route| route.vault_reviewer.clone())
-                } else {
-                    self.connection
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .connection
-                        .clone()
-                };
+            let connection = self.host_connection(&call);
             let driver = Arc::clone(self);
             let session_id = session_id.to_owned();
             let task = tokio::spawn(async move {

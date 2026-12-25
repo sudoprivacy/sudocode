@@ -185,6 +185,12 @@ The body becomes the prompt content when the model invokes
 `/skills hello`.
 ```
 
+Inline `name` and `description` values support double-quoted YAML escapes
+and doubled apostrophes in single quotes. For example, `name: "Weekly \"review\""`
+appears as `Weekly "review"` in the skill list. Pass that name to the `Skill`
+tool, including spaces inside the quotes. A literal name such as `$weekly`
+takes precedence over a shortcut or an older escaped spelling.
+
 **Precedence.** Plugin skills rank **below** project-local skills
 (`.nexus/sudocode/skills/`) and user skills. If a plugin skill shadows
 one of those, `scode skills` will tag it as

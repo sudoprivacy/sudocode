@@ -220,22 +220,26 @@ overrides need an explicit migration; a global entry cannot override them.
 
 The runtime file carries `"peerInputVersion": 3`. That field marks a mailbox
 profile: peer messages reach the Codex thread through `scode_inbox` and one
-queued wake. Every entry that reads the file checks the marker before it does
-anything else: `--codex`, `--codex-owner`, `--launch-codex`, `--install-codex`,
-`--check-codex-native`, the owner preparation and observation commands and the
-binding commands. A file without the field, or with another value, starts
-nothing. The entry exits 1 and prints:
+queued wake. `--codex`, `--codex-owner`, `--install-codex`,
+`--check-codex-native`, `--prepare-codex-owner`, `--observe-codex-owner`,
+`--bind-codex` and `--recover-codex-binding` require a mailbox profile. Given a
+file without the field, or with another value, each of them starts nothing,
+exits 1 and prints:
 
 ```text
-Error: Codex bridge config FILE is not a mailbox profile: "peerInputVersion" must be 3 and is absent. The bridge delivers peer messages through the mailbox only, so nothing is started from this file. Write a current profile with: scode a2a setup codex
+Error: Codex bridge config FILE is not a mailbox profile: "peerInputVersion" must be 3 and is absent. Nothing is started from this file. To replace it, close every Codex session and wait until the bridge started from this file has stopped, move the file aside, and write it again with the command that wrote it: --init-codex with the same arguments, or "scode a2a setup codex" for a file in its config root. The codex-agents folder beside the file is kept, so every conversation keeps its agent name.
 ```
 
+`--launch-codex` starts the ordinary Codex command and reads only the native
+command of the file. It requires a file of valid shape and starts Codex from
+one with or without the marker.
+
+The printed steps are the recovery for any such file, wherever it was written.
+The command that writes the file again sets its state directory to the
+`codex-agents` folder beside it, so every conversation keeps its agent name.
 `scode a2a setup codex` and `scode a2a update` report the same defect for the
-file in their config root and change nothing. Their instructions are the
-recovery: close every Codex session and wait until a bridge started from that
-file has stopped, move the file aside, then run `scode a2a setup codex`. The
-new profile uses the same state directory, so every conversation keeps its
-agent name.
+file in their config root, change nothing, and give these steps as their
+instructions, with `scode a2a setup codex` as the command that writes the file.
 
 On Windows, the initializer also returns `ownerPreparationArgv`. Run that
 preparation command before installing the MCP entry, review the generated

@@ -356,8 +356,10 @@ queue. On unload or owner exit, it drains an ACK already in flight before
 closing its ACP child.
 
 The initializer writes `peerInputVersion: 3`, the marker of a mailbox profile.
-Every entry that reads the runtime file refuses one without that marker and
-names `scode a2a setup codex` as the command that writes a current profile; the
+Every entry that serves, observes, installs or changes the bridge refuses a
+runtime file without that marker and prints how to replace the file. The
+launcher of the ordinary Codex command reads only the native command and starts
+from any runtime file of valid shape. The
 [SDK instructions](../../sdk/typescript/README.md#global-native-codex-attachment)
 give the message and the recovery. The default
 peer policy admits the names in `--peers`. The SDK checks that scode confirmed

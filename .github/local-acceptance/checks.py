@@ -32,25 +32,44 @@ def github_api_request(url, accept):
     return request
 
 
-def github_asset_download(repository, tag, filename, destination):
-    """Fetch one named release asset through GitHub's public metadata/binary API."""
+def github_asset_download(repository, tag, filename, destination, *, sha256=None):
+    """Fetch a release asset. Only a pinned public file can use the anonymous quota fallback."""
+    from urllib.error import HTTPError
+
     endpoint = f'https://api.github.com/repos/{repository}'
-    request = github_api_request(f'{endpoint}/releases/tags/{tag}', 'application/vnd.github+json')
-    with urllib.request.urlopen(request, timeout=30) as response:
-        release = json.load(response)
-    assets = [asset for asset in release['assets'] if asset['name'] == filename]
-    if release['tag_name'] != tag or len(assets) != 1:
-        raise RuntimeError(f'Expected exactly one pinned GitHub release asset: {repository}/{tag}/{filename}')
-    asset_id = assets[0]['id']
-    if not isinstance(asset_id, int) or asset_id <= 0:
-        raise RuntimeError('The pinned GitHub release returned an invalid asset identity')
-    download = f'{endpoint}/releases/assets/{asset_id}'
-    print('GITHUB_ASSET_DOWNLOAD=' + json.dumps({
-        'repository': repository, 'tag': tag, 'filename': filename, 'api': download,
-    }), flush=True)
-    request = github_api_request(download, 'application/octet-stream')
-    with urllib.request.urlopen(request, timeout=30) as response:
-        destination.write_bytes(response.read())
+
+    def from_api():
+        request = github_api_request(f'{endpoint}/releases/tags/{tag}', 'application/vnd.github+json')
+        with urllib.request.urlopen(request, timeout=30) as response:
+            release = json.load(response)
+        assets = [asset for asset in release['assets'] if asset['name'] == filename]
+        if release['tag_name'] != tag or len(assets) != 1:
+            raise RuntimeError(f'Expected exactly one pinned GitHub release asset: {repository}/{tag}/{filename}')
+        asset_id = assets[0]['id']
+        if not isinstance(asset_id, int) or asset_id <= 0:
+            raise RuntimeError('The pinned GitHub release returned an invalid asset identity')
+        download = f'{endpoint}/releases/assets/{asset_id}'
+        print('GITHUB_ASSET_DOWNLOAD=' + json.dumps({
+            'repository': repository, 'tag': tag, 'filename': filename, 'api': download,
+        }), flush=True)
+        request = github_api_request(download, 'application/octet-stream')
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.read()
+
+    try:
+        contents = from_api()
+    except HTTPError as error:
+        if (not sha256 or os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN')
+                or error.code not in (403, 429) or error.headers.get('X-RateLimit-Remaining') != '0'
+                or not error.url.startswith(endpoint + '/releases/')):
+            raise
+        url = f'https://github.com/{repository}/releases/download/{tag}/{filename}'
+        print(f'Anonymous GitHub API quota exhausted. Fetching checksum-pinned asset {url}', flush=True)
+        with urllib.request.urlopen(url, timeout=30) as response:
+            contents = response.read()
+    if sha256 is not None and hashlib.sha256(contents).hexdigest() != sha256:
+        raise RuntimeError(f'GitHub release archive checksum mismatch: {repository}/{tag}/{filename}')
+    destination.write_bytes(contents)
 
 
 def nextest_binary(output):
@@ -85,9 +104,8 @@ def nextest_binary(output):
         with tempfile.NamedTemporaryFile(dir=cache, suffix='.download', delete=False) as temporary:
             temporary_path = Path(temporary.name)
         try:
-            github_asset_download('nextest-rs/nextest', f'cargo-nextest-{version}', filename, temporary_path)
-            if hashlib.sha256(temporary_path.read_bytes()).hexdigest() != hashes[triplet]:
-                raise RuntimeError(f'nextest archive checksum mismatch: {source}')
+            github_asset_download('nextest-rs/nextest', f'cargo-nextest-{version}', filename, temporary_path,
+                                  sha256=hashes[triplet])
             os.replace(temporary_path, archive)
         finally:
             temporary_path.unlink(missing_ok=True)
@@ -693,7 +711,7 @@ def compiler_cache_profiles():
 def prepare_compiler_cache(output):
     """Bind the separate cache implementation before loading or executing it."""
     contents = Path(__file__).with_name("compiler_cache.py").read_bytes().replace(b"\r\n", b"\n")
-    if hashlib.sha256(contents).hexdigest() != "c6f265ee1a4805e415b5cc389a6f449eb2b4c0c40e15ee9a2eec31b39350040e":
+    if hashlib.sha256(contents).hexdigest() != "78c9e8d04cc030b325ff20568254627d2f14404cf72c288650efe3f14706028e":
         raise RuntimeError(f"Compiler-cache input {Path(__file__).with_name('compiler_cache.py')} changed: "
                            f"SHA256 {hashlib.sha256(contents).hexdigest()}. Update the reviewed source pin in "
                            "prepare_compiler_cache, then rerun the original supported contract-update command. "
@@ -1506,9 +1524,9 @@ def native_guard_files():
         "e2e/local-acceptance/compiler-objects.Cargo.toml": "03837bb466ab1efb3445df6c8f320676e5e88230d3b00bbdc62b3e150269da02",
         "e2e/local-acceptance/compiler-objects.Cargo.lock": "c88ac7c8fa05c6a2779bc8a9d3399b903807914ef87bc3172ec3d1e9a39c0755",
         "e2e/local-acceptance/compiler_objects_acceptance.py": "1308faa13a6a40c55d26a30da2d8f3b706550e5e352b5336c4356355575e86d6",
-        ".github/local-acceptance/compiler_cache.py": "c6f265ee1a4805e415b5cc389a6f449eb2b4c0c40e15ee9a2eec31b39350040e",
+        ".github/local-acceptance/compiler_cache.py": "78c9e8d04cc030b325ff20568254627d2f14404cf72c288650efe3f14706028e",
         "e2e/nexus-a2a/lib.sh": "44bd7d3f6a857c6397ebdece41a396825c43d6d1b8382a3d8279089ca3d90073",
-        "e2e/local-acceptance/github_asset_credentials.py": "c448a1ddaa1b38890092251ab8a2e6a47b654fae89a12f0fefca174b41f58a4d",
+        "e2e/local-acceptance/github_asset_credentials.py": "ee108ab38bba987d709af10f0d586430e067556bbaf3969cc5bd11e41aae0d72",
         ".github/local-acceptance/prepare_tools.py": "de97e4ded288d9b5f6eb5df668663f9628dcf58f5ab15046ac1146ac2b6ae2fb",
         ".github/actions/rust-toolchain/action.yml": "f4df1878c64a86d2c4258bc2fd572680739f64f5934eea3b703b01ae81cdb73f",
         ".github/actions/rust-toolchain/cache-command.mjs": "f1d47b1b8a55b967b59123ce14f06be652299d9a50a9ac3b4ad12c4d8f12720d",

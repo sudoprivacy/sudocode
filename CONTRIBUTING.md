@@ -945,6 +945,11 @@ archives resolve their exact tag and filename through GitHub's public release
 metadata and asset API. The existing nextest archive/executable digests and
 protoc executable version still qualify the result. This avoids failing browser
 download redirects; the canonical artifact URL in the tool receipt stays stable.
+If GitHub reports an exhausted anonymous API quota, nextest and sccache can
+use the same tag and filename at the public GitHub release URL. The downloader
+checks the pinned SHA-256 before writing either archive. Authenticated requests,
+protoc downloads without a pinned digest and ordinary permission errors still
+fail on the original API error.
 The Docker image provisions the same protected downloader. Tool preparation stays
 inside the invocation's total elapsed time; test selection and retries are unchanged.
 Windows uses `--max-fail 1:immediate`: the first failed test terminates

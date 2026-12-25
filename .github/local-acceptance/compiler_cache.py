@@ -313,7 +313,8 @@ def prepare(download, cache=None, *, variant=None):
     if archive.is_symlink() or binary.is_symlink():
         raise RuntimeError("Compiler-cache tool inputs must be regular private cache files")
     if not archive.exists():
-        download(definition["repository"], definition["release_tag"], definition["filename"], archive)
+        download(definition["repository"], definition["release_tag"], definition["filename"], archive,
+                 sha256=definition["sha256"])
     expected = executable_bytes(archive, definition)
     if binary.exists():
         if binary.read_bytes() != expected:

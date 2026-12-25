@@ -3583,8 +3583,8 @@ fn run_repl_iocraft_dispatch(
             }
             CoordinatorEvent::InputState(state) => {
                 // This is only a projection. The engine owns every transition.
-                if state.esc_interrupts != input_state.esc_interrupts {
-                    repl_ui_cmd.esc_interrupts(state.esc_interrupts);
+                if state.escape != input_state.escape {
+                    repl_ui_cmd.escape_action(state.escape);
                 }
                 for old in input_state.pending.iter().filter(|input| !input.active) {
                     if !state

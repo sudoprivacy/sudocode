@@ -46,7 +46,7 @@ use crate::render::wake::{
     self, held_by_loop, shared_with_loop, Animating, HeldByLoop, Local, OnInput, ReadOnInput,
     SharedWithLoop, Wake, WakeListener, WakingSender,
 };
-use engine_events::EngineState;
+use engine_events::{EngineState, EscapeAction};
 use iocraft::prelude::*;
 
 mod agents;
@@ -596,8 +596,7 @@ pub enum UiCommand {
         delivery: engine_events::InputDelivery,
     },
     InputRemove(u64),
-    /// Whether Esc now stops the turn for a message that is held behind it.
-    EscInterrupts(bool),
+    Escape(EscapeAction),
 }
 
 shared_with_loop! {
@@ -757,8 +756,8 @@ impl UiCommandSender {
         self.send(UiCommand::InputRemove(id));
     }
 
-    pub(crate) fn esc_interrupts(&self, interrupts: bool) {
-        self.send(UiCommand::EscInterrupts(interrupts));
+    pub(crate) fn escape_action(&self, action: EscapeAction) {
+        self.send(UiCommand::Escape(action));
     }
 }
 
@@ -1322,16 +1321,13 @@ fn review_shortcut(code: KeyCode, modifiers: KeyModifiers, slot: AttentionSlot) 
 /// The footer's keys while a turn runs.
 #[must_use]
 #[inline]
-pub(crate) const fn running_input_controls(
-    has_pending_input: bool,
-    esc_interrupts: bool,
-) -> &'static str {
-    if esc_interrupts {
-        "Esc interrupt and send · Ctrl+C cancel · Enter steer · Tab queue"
-    } else if has_pending_input {
-        "Esc flush · Ctrl+C cancel · Enter steer · Tab queue"
-    } else {
-        "Esc/Ctrl+C cancel · Enter steer · Tab queue"
+pub(crate) const fn running_input_controls(action: EscapeAction) -> &'static str {
+    match action {
+        EscapeAction::Interrupt => {
+            "Esc interrupt and send · Ctrl+C cancel · Enter steer · Tab queue"
+        }
+        EscapeAction::Flush => "Esc flush · Ctrl+C cancel · Enter steer · Tab queue",
+        EscapeAction::Cancel => "Esc/Ctrl+C cancel · Enter steer · Tab queue",
     }
 }
 
@@ -1673,7 +1669,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let mut tab_index = hooks.use_state(|| 0usize);
     let mut footer_hint = hooks.use_state(|| None::<(String, Instant)>);
     let mut footer_tips = hooks.use_state(FooterTips::default);
-    let mut esc_interrupts = hooks.use_state(|| false);
+    let mut escape = hooks.use_state(EscapeAction::default);
     let mut dialpad_cursor = hooks.use_state(|| 0usize);
     // Free-text buffer for a DialPad's built-in custom-input row. Every DialPad
     // has this row (empty until the question opts in via `allow_custom_input`);
@@ -1721,7 +1717,6 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let _stdout_for_events = stdout.clone();
 
     hooks.use_terminal_events({
-        let _pending_for_keys = Arc::clone(&pending);
         let input_frame = input_frame.clone();
         let editor_frame = editor_frame.clone();
         let record_input = move |input, frame_current| {
@@ -2578,7 +2573,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             }
                             frame.set(frame.get().wrapping_add(1));
                         }
-                        Ok(UiCommand::EscInterrupts(interrupts)) => esc_interrupts.set(interrupts),
+                        Ok(UiCommand::Escape(action)) => escape.set(action),
                         Err(TryRecvError::Empty) => break,
                         Err(TryRecvError::Disconnected) => break,
                     }
@@ -2776,17 +2771,12 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
 
     let perm = active_permission_mode.read().clone();
     let sep = "\u{2500}".repeat(w);
-    let pending_input = pending
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .any(|item| matches!(item, PendingItem::Input { .. }));
-    // Only turn and queue state choose the keys — never typing — so the footer changes when
-    // a turn starts or ends, as the rest of the screen does, and keystrokes
-    // never redraw it. While queued input exists, Esc flushes it; once only a
-    // sent message is held behind the turn, Esc interrupts for it.
+    // The engine publishes this hint on queue transitions. The overlay also
+    // contains tool cards and need not be scanned to choose the footer.
+    let escape = escape.get();
+    let pending_input = escape != EscapeAction::Cancel;
     let keys = if turn_active {
-        running_input_controls(pending_input, esc_interrupts.get())
+        running_input_controls(escape)
     } else if pending_input {
         "Esc flush · Enter send · ↑ edit queued"
     } else if submitted {

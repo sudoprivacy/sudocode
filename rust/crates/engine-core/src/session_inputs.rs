@@ -3,13 +3,13 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use engine_events::{
-    ContentBlock, EngineCommand, EngineEvent, InputAction, InputState, PendingInput, PromptContext,
-    TurnInput,
+    ContentBlock, EngineCommand, EngineEvent, EscapeAction, InputAction, InputState, PendingInput,
+    PromptContext, TurnInput,
 };
 use runtime::turn_input::TurnInputInbox;
 use serde_json::{json, Value};
 
-use crate::input_queue::{Escape, QueuedInput, TurnInputCoordinator};
+use crate::input_queue::{QueuedInput, TurnInputCoordinator};
 
 #[derive(Debug, Clone)]
 struct Receipt {
@@ -256,7 +256,7 @@ impl State {
             running: self.queue.is_running(),
             paused: self.queue.is_paused(),
             native_command_ready: self.native_command_index().is_some(),
-            esc_interrupts: self.queue.escape() == Escape::Interrupt,
+            escape: self.queue.escape(),
             pending,
         }
     }
@@ -479,8 +479,8 @@ impl SessionInputs {
             InputAction::Flush | InputAction::FlushOrCancel | InputAction::Escape => {
                 let decision = state.queue.escape();
                 let interrupt =
-                    matches!(action, InputAction::Escape) && decision == Escape::Interrupt;
-                let flush = decision != Escape::Cancel && !interrupt;
+                    matches!(action, InputAction::Escape) && decision == EscapeAction::Interrupt;
+                let flush = decision != EscapeAction::Cancel && !interrupt;
                 receipt["flushed"] = json!(flush);
                 if flush {
                     state.queue.resume();

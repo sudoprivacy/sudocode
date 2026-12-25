@@ -6,7 +6,7 @@
 //! interrupts for held input, or cancels. A queued slash command stays a command.
 
 pub use engine_events::InputSource as QueuedKind;
-use engine_events::{EngineCommand, InputView, TurnInput};
+use engine_events::{EngineCommand, EscapeAction, InputView, TurnInput};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Whether the REPL queues inputs that land while a turn is running.
@@ -193,18 +193,6 @@ enum Phase {
     Paused,
 }
 
-/// A queue decision used both for the footer and under the session input lock.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Escape {
-    /// Nothing is pending: cancel what is running.
-    Cancel,
-    /// A message already sent is held behind the running turn's tools and no
-    /// queued message is left to offer. Interrupt and resume on the next turn.
-    Interrupt,
-    /// Offer queued messages to the running turn or resume an idle queue.
-    Flush,
-}
-
 #[derive(Debug, Default)]
 pub struct TurnInputCoordinator<R = ()> {
     queue: VecDeque<QueuedInput<R>>,
@@ -363,14 +351,14 @@ impl<R> TurnInputCoordinator<R> {
     /// The initial prompt belongs to the current turn. Only a follow-up
     /// already sent to a busy turn can interrupt and start a new one.
     #[must_use]
-    pub(crate) fn escape(&self) -> Escape {
+    pub(crate) fn escape(&self) -> EscapeAction {
         let held = self.steering.keys().any(|id| !self.initial.contains(id));
         if self.queue.is_empty() && !held {
-            Escape::Cancel
+            EscapeAction::Cancel
         } else if held && self.can_deliver() && self.queue.iter().all(|item| item.is_command) {
-            Escape::Interrupt
+            EscapeAction::Interrupt
         } else {
-            Escape::Flush
+            EscapeAction::Flush
         }
     }
 

@@ -161,7 +161,7 @@ pub enum InputAction {
     Flush,
     FlushOrCancel,
     /// A second Esc can interrupt a tool for input already sent to it.
-    /// ACP flush_or_cancel only cancels when no follow-up is pending.
+    /// ACP `flush_or_cancel` only cancels when no follow-up is pending.
     Escape,
     Recall,
     /// Recall editable text without discarding an ACP image attachment.
@@ -201,6 +201,18 @@ pub struct QueuedCommand {
     pub pasted: Vec<std::ops::Range<usize>>,
 }
 
+/// Terminal action for the current queue. The engine rechecks it on Esc.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EscapeAction {
+    /// No follow-up is pending.
+    #[default]
+    Cancel,
+    /// Offer queued messages to the running turn or resume an idle queue.
+    Flush,
+    /// Interrupt the running tool and resume with the held messages.
+    Interrupt,
+}
+
 /// Authoritative projection. Clients render this instead of scheduling inputs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -212,9 +224,8 @@ pub struct InputState {
     /// Local hint only. `TakeCommand` atomically rechecks ownership.
     #[serde(skip)]
     pub native_command_ready: bool,
-    /// Terminal hint from the same decision the engine rechecks on Esc.
     #[serde(skip)]
-    pub esc_interrupts: bool,
+    pub escape: EscapeAction,
     pub pending: Vec<PendingInput>,
 }
 

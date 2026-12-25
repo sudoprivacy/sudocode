@@ -6458,9 +6458,10 @@ fn build_agent_system_prompt(
     if let Some(section) = commands::render_cli_packages_prompt_section(&shell_root) {
         prompt.append_dynamic_section(section);
     }
-    if let Some(section) =
-        runtime::spawn_task::cohost_shell_prompt_section(&cwd.to_string_lossy(), &shell_root)
-    {
+    if let Some(section) = runtime::spawn_task::cohost_shell_prompt_section(
+        runtime::fs_backend::prompt_workspace(fs, &cwd.to_string_lossy()),
+        &shell_root,
+    ) {
         prompt.append_dynamic_section(section);
     }
     if subagent_type == "fork" {

@@ -911,7 +911,11 @@ pub(crate) fn build_runtime_with_plugin_state(
         runtime::SessionPromptSnapshot {
             prompt: config.system_prompt.clone(),
             memory_enabled: config.memory.is_enabled(),
-            workspace_root,
+            workspace_root: runtime::fs_backend::prompt_workspace(
+                host.fs.as_ref(),
+                &workspace_root,
+            )
+            .to_owned(),
             agent_name,
         },
         &tool_registry,

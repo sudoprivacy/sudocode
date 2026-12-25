@@ -921,7 +921,17 @@ fn load_system_prompt_impl(
     {
         // A VFS path may also exist on the daemon's host. Running host git
         // against it would import another workspace's state into this prompt.
-        ProjectContext::discover_with_fs(&cwd, current_date.into(), fs)?
+        let mut context = ProjectContext::discover_with_fs(&cwd, current_date.into(), fs)?;
+        let displayed = crate::fs_backend::prompt_workspace(fs, &cwd.to_string_lossy()).to_owned();
+        if displayed == "." {
+            context.cwd = PathBuf::from(displayed);
+            for file in &mut context.instruction_files {
+                if let Ok(relative) = file.path.strip_prefix(&cwd) {
+                    file.path = context.cwd.join(relative);
+                }
+            }
+        }
+        context
     } else {
         ProjectContext::discover_with_git_fs(&cwd, current_date.into(), fs)?
     };

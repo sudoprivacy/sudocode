@@ -200,6 +200,13 @@ impl SessionEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(guard));
         self
     }
+
+    /// Capture once during host registration, before the turn lock is held.
+    #[must_use]
+    pub fn task_reader(&self) -> Option<runtime::session_tasks::TaskReader> {
+        self.lock_session().runtime.session().task_reader()
+    }
+
     pub(crate) fn session_cwd(&self) -> PathBuf {
         self.lock_session().cwd.clone()
     }

@@ -509,6 +509,7 @@ fn shared_goal_claims_progress_reviews_and_forks_have_distinct_ownership() {
     let mut b = load(&path, false);
     a.activate_persistence().unwrap();
     b.activate_persistence().unwrap();
+    let observer = a.task_reader().unwrap();
     let first = a.task_store().unwrap();
     let second = b.task_store().unwrap();
     first.slash("Verify the shared task").unwrap();
@@ -526,6 +527,10 @@ fn shared_goal_claims_progress_reviews_and_forks_have_distinct_ownership() {
     writer.todos(items("first")).unwrap();
     sibling.todos(items("second")).unwrap();
     assert_eq!(a.current_todos(), items("second"));
+    assert_eq!(
+        observer.snapshot().unwrap()["todos"][0]["content"],
+        "second"
+    );
     let verification = TaskSpec {
         how_to_verify: "Run the focused suite".into(),
         ..TaskSpec::default()
@@ -547,6 +552,10 @@ fn shared_goal_claims_progress_reviews_and_forks_have_distinct_ownership() {
     let approved = first.command(GoalCommand::Get).unwrap();
     assert_eq!(approved["task"]["how_to_verify"], "Run the focused suite");
     assert_eq!(approved["approval_revision"], approved["plan_revision"]);
+    let view = observer.snapshot().unwrap();
+    assert_eq!(view["plan"]["implementation"], "Use an isolated fixture");
+    assert_eq!(view["plan"]["revision"], approved["approval_revision"]);
+    assert!(view.get("plan_task").is_none());
     assert_shared_turn_reports(a.clone(), b.clone());
     assert_eq!(
         first.command(GoalCommand::Get).unwrap()["goal"]["usage"]["turns"],
@@ -569,6 +578,10 @@ fn shared_goal_claims_progress_reviews_and_forks_have_distinct_ownership() {
         .unwrap();
     assert!(!doc.contains("Verify the shared task"));
     unrelated.approve(&doc, next).unwrap();
+    let view = observer.snapshot().unwrap();
+    assert_eq!(view["plan"]["implementation"], "Independent review");
+    assert!(view["plan_task"].is_object());
+    assert_eq!(view["task"], approved["task"]);
     assert_eq!(
         first.command(GoalCommand::Get).unwrap()["task"],
         approved["task"]

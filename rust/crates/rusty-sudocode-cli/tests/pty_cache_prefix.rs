@@ -1970,6 +1970,16 @@ fn goal_native_acp_drains_automatic_turns_without_visible_queue_entries() {
     let _ = fixture(&env, &capture);
     let mut host = acp_pty::Host::new(&env);
     assert_eq!(host.snapshot()["running"], false);
+    let query = json!({"sessionId":host.session});
+    let method = "_sudocode/session/tasks";
+    let empty = host.request(method, &query);
+    assert_eq!(empty["sessionId"], host.session);
+    assert!(empty["snapshot"]["goal"].is_null());
+    assert!(host.response(method, &json!({"sessionId":"unbound"}))["error"].is_object());
+    assert!(
+        host.response(method, &json!({"sessionId":host.session,"action":"clear"}))["error"]
+            .is_object()
+    );
     let response = host.request(
         "session/prompt",
         &json!({
@@ -1987,6 +1997,13 @@ fn goal_native_acp_drains_automatic_turns_without_visible_queue_entries() {
         std::thread::sleep(Duration::from_millis(25));
     }
     assert_eq!(host.idle()["pending"], json!([]));
+    let observation = host.request(method, &query);
+    let snapshot = &observation["snapshot"];
+    assert_eq!(snapshot["goal"]["status"], "complete", "{observation}");
+    assert_eq!(snapshot["task"]["objective"], "GOAL_WIRE_CHECK");
+    assert!(snapshot.get("outcomes").is_none());
+    assert!(snapshot.get("claim").is_none());
+    assert_eq!(host.request(method, &query), observation);
     host.close();
     let requests = capture.bodies();
     assert_eq!(requests.len(), 4);

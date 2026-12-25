@@ -293,7 +293,7 @@ pub(crate) struct ResumeToolsResponse {}
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct RuntimeStatusRequest {
+pub(crate) struct SessionObservationRequest {
     pub session_id: String,
 }
 
@@ -304,6 +304,7 @@ pub(crate) struct RuntimeStatusRequest {
 // Served from the catch-all dispatch rather than as typed handlers: every typed
 // handler nests the server's type one level deeper, and the chain is already at
 // the depth the compiler lays out by default in every crate that runs it.
+const TASKS_METHOD: &str = "_sudocode/session/tasks";
 const RUNTIME_STATUS_METHOD: &str = "_sudocode/session/status";
 const DIRECT_SEND_METHOD: &str = "_sudocode/a2a/send";
 const DIRECT_AGENT_LIST_METHOD: &str = "_sudocode/a2a/agent_list";
@@ -1842,6 +1843,7 @@ fn initialize_meta(subagent_events: Option<u64>) -> Map<String, serde_json::Valu
             json!({ "version": 1, "experimental": true }),
         );
     }
+    sudocode_ns.insert("tasks".to_string(), json!({ "version": 1 }));
     sudocode_ns.insert("attention".to_string(), json!({ "version": 1 }));
     // `_sudocode/a2a/send` and `_sudocode/a2a/agent_list`.
     sudocode_ns.insert(
@@ -2379,6 +2381,7 @@ pub trait HostedSessionFactory: Send + Sync {
 }
 
 struct SessionEntry {
+    tasks: Option<runtime::session_tasks::TaskReader>,
     /// The single-session engine this ACP session wraps — `Arc` so a turn in
     /// flight keeps it alive across a concurrent `session/close`.
     engine: Arc<SessionEngine>,
@@ -2714,6 +2717,7 @@ impl SessionRegistry {
         };
         let abort = engine.abort_signal();
         let agent = engine.agent_name();
+        let tasks = engine.task_reader();
         let driver = crate::session_driver::SessionDriver::start(
             Arc::clone(&engine),
             subagents.as_ref(),
@@ -2725,6 +2729,7 @@ impl SessionRegistry {
         self.lock_sessions().insert(
             session_id,
             SessionEntry {
+                tasks,
                 engine,
                 agent,
                 driver,
@@ -3097,10 +3102,30 @@ pub(crate) fn answer_permission(
 async fn read_session_observation(
     registry: Arc<SessionRegistry>,
     params: serde_json::Value,
-    command: fn(u64) -> engine_core::EngineCommand,
+    method: &str,
 ) -> Result<serde_json::Value, Error> {
-    let request: RuntimeStatusRequest = serde_json::from_value(params)
+    let request: SessionObservationRequest = serde_json::from_value(params)
         .map_err(|error| Error::invalid_params().data(error.to_string()))?;
+    if method == TASKS_METHOD {
+        let reader = registry
+            .lock_sessions()
+            .get(&request.session_id)
+            .ok_or_else(|| Error::invalid_params().data("Unknown session"))?
+            .tasks
+            .clone()
+            .ok_or_else(|| Error::invalid_params().data("Session is not persistent"))?;
+        let snapshot = tokio::task::spawn_blocking(move || reader.snapshot())
+            .await
+            .map_err(|_| Error::internal_error())?
+            .map_err(|_| Error::internal_error().data("Could not read session tasks"))?;
+        return Ok(json!({"sessionId":request.session_id,"snapshot":snapshot}));
+    }
+    let command: fn(u64) -> engine_core::EngineCommand =
+        if method == crate::attention_control::METHOD {
+            |request_id| engine_core::EngineCommand::Attention { request_id }
+        } else {
+            |request_id| engine_core::EngineCommand::RuntimeStatus { request_id }
+        };
     let driver = registry
         .driver(&request.session_id)
         .ok_or_else(|| Error::invalid_params().data("Unknown session"))?;
@@ -4422,21 +4447,14 @@ pub(crate) async fn run_acp_on_transport(
                     Dispatch::Request(message, responder)
                         if matches!(
                             message.method(),
-                            RUNTIME_STATUS_METHOD | crate::attention_control::METHOD
+                            RUNTIME_STATUS_METHOD | crate::attention_control::METHOD | TASKS_METHOD
                         ) =>
                     {
                         let registry = Arc::clone(&registry);
                         let (method, params) = message.into_parts();
-                        let command: fn(u64) -> engine_core::EngineCommand = if method
-                            == crate::attention_control::METHOD
-                        {
-                            |request_id| engine_core::EngineCommand::Attention { request_id }
-                        } else {
-                            |request_id| engine_core::EngineCommand::RuntimeStatus { request_id }
-                        };
                         cx.spawn(async move {
                             responder.respond_with_result(
-                                read_session_observation(registry, params, command).await,
+                                read_session_observation(registry, params, &method).await,
                             )?;
                             Ok(())
                         })?;

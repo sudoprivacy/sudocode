@@ -340,8 +340,9 @@ struct SessionCommands {
     after_delivery: Option<(u64, u64)>,
     receiver: tokio_mpsc::UnboundedReceiver<EngineCommand>,
     pending: Option<EngineCommand>,
-    /// A direct prompt that arrived while an interaction binding was in flight.
-    /// The idle pump dispatches it once the binding is done.
+    /// A direct prompt or direct tool call that arrived while an interaction
+    /// binding was in flight. The idle pump dispatches it once the binding is
+    /// done.
     waiting: Option<EngineCommand>,
 }
 
@@ -443,11 +444,27 @@ fn binding_holds_execution(controls: &InteractionControls, sink: &EventSink) -> 
     controls.binding_pending() || sink.inputs.interaction_binding_pending()
 }
 
-/// A cancel reaches a prompt that still waits for a binding: it never runs,
-/// and its sender gets the answer a prompt that did not run always gets.
+/// A cancel reaches a command that still waits for a binding: it never runs,
+/// and its sender gets the answer a command that did not run always gets.
 fn cancel_waiting(commands: &mut SessionCommands, sink: &EventSink) {
-    if commands.waiting.take().is_some() {
-        let _ = sink.reject_prompt("Cancelled before it started; nothing was run".into());
+    if let Some(command) = commands.waiting.take() {
+        refuse_waiting(
+            &command,
+            sink,
+            "Cancelled before it started; nothing was run",
+        );
+    }
+}
+
+/// Tell the sender of a command that waited for a binding that it never ran.
+fn refuse_waiting(command: &EngineCommand, sink: &EventSink, message: &str) {
+    if let EngineCommand::DirectTool { request_id, .. } = command {
+        let _ = sink.send(EngineEvent::CommandResult {
+            id: *request_id,
+            result: Ok(serde_json::json!({ "refused": message })),
+        });
+    } else {
+        let _ = sink.reject_prompt(message.into());
     }
 }
 
@@ -463,7 +480,7 @@ async fn next_session_command(
         if let Ok(command) = tcmd_rx.try_recv() {
             return Some(command);
         }
-        // The binding is done. The prompt it held back runs before the next
+        // The binding is done. The command it held back runs before the next
         // control starts, or a management command would be refused for
         // arriving beside that control.
         if tcmd_rx.waiting.is_some() && !binding_holds_execution(controls, evt_tx) {
@@ -471,10 +488,17 @@ async fn next_session_command(
         }
         controls.start_next(delegate, evt_tx);
         // A host lifecycle keeps the binding from starting, and its holder
-        // may be the sender of the waiting prompt: neither would end. The
-        // prompt is refused, as it was before it could wait.
-        if controls.binding_blocked() && tcmd_rx.waiting.take().is_some() {
-            let _ = evt_tx.reject_prompt(CONTROL_BUSY.into());
+        // may be the sender of the waiting command: neither would end. The
+        // command is refused, as it was before it could wait.
+        if controls.binding_blocked() {
+            if let Some(command) = tcmd_rx.waiting.take() {
+                let message = if matches!(command, EngineCommand::DirectTool { .. }) {
+                    crate::session_inputs::DIRECT_BUSY
+                } else {
+                    CONTROL_BUSY
+                };
+                refuse_waiting(&command, evt_tx, message);
+            }
         }
         if let Some((command, state)) = evt_tx.inputs.next_prompt() {
             let _ = evt_tx.send(EngineEvent::InputState(state));
@@ -588,10 +612,9 @@ async fn drive(
             }
             command @ (EngineCommand::DirectTool { .. }
             | EngineCommand::ResumeDirectInteraction { .. }) => {
-                let call = DirectCall::from_command(command);
-                if let Some(reason) = run_direct_tool(
+                if let Some(reason) = run_direct_command(
                     &delegate,
-                    call,
+                    command,
                     &evt_tx,
                     &mut tcmd_rx,
                     &requests,
@@ -664,6 +687,36 @@ async fn run_prompt_command(
     }
     let input = TurnInput::from_command(command);
     run_one_turn(delegate, input, evt_tx, tcmd_rx, requests, tasks, controls).await
+}
+
+/// Run a direct call, or keep it until a binding is done.
+async fn run_direct_command(
+    delegate: &Arc<dyn EngineDelegate>,
+    command: EngineCommand,
+    evt_tx: &EventSink,
+    tcmd_rx: &mut SessionCommands,
+    requests: &RequestTable,
+    tasks: &runtime::background_tasks::BackgroundTasks,
+    controls: &mut InteractionControls,
+) -> Option<ShutdownReason> {
+    // By the rule a prompt follows. A binding is the session's own storage
+    // work, requested for instance by the release of a host request that was
+    // already answered: its caller can neither see nor time it. The call starts
+    // a moment later, after the rebinding, and is not refused.
+    if matches!(command, EngineCommand::DirectTool { .. }) {
+        if tcmd_rx.waiting.is_some() {
+            // One command waits. A sender that stacks a call behind it is told
+            // so, and the first keeps its place.
+            refuse_waiting(&command, evt_tx, crate::session_inputs::DIRECT_BUSY);
+            return None;
+        }
+        if binding_holds_execution(controls, evt_tx) {
+            tcmd_rx.waiting = Some(command);
+            return None;
+        }
+    }
+    let call = DirectCall::from_command(command);
+    run_direct_tool(delegate, call, evt_tx, tcmd_rx, requests, tasks, controls).await
 }
 
 fn finish_engine_session(delegate: &dyn EngineDelegate, shutdown: ShutdownReason) {

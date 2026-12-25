@@ -1968,10 +1968,21 @@ fn goal_native_acp_drains_automatic_turns_without_visible_queue_entries() {
     let env = TestEnv::new_mock("goal-acp-native");
     let capture = Capture::new();
     let _ = fixture(&env, &capture);
-    let mut host = acp_pty::Host::new(&env);
+    let method = "_sudocode/session/tasks";
+    {
+        let mut legacy = acp_pty::Host::new(&env);
+        let answer = legacy.response(method, &json!({"sessionId":legacy.session}));
+        assert_eq!(answer["error"]["code"], -32601);
+        legacy.close();
+    }
+    let mut host = acp_pty::Host::with_client_capabilities(
+        &env,
+        true,
+        &[],
+        &json!({"_meta":{"sudocode":{"tasks":{"version":1}}}}),
+    );
     assert_eq!(host.snapshot()["running"], false);
     let query = json!({"sessionId":host.session});
-    let method = "_sudocode/session/tasks";
     let empty = host.request(method, &query);
     assert_eq!(empty["sessionId"], host.session);
     assert!(empty["snapshot"]["goal"].is_null());

@@ -1498,8 +1498,10 @@ controls writer compatibility.
 
 ### Session tasks (v1)
 
-`initialize.result._meta.sudocode.tasks.version = 1` advertises a read-only
-query for an already registered, persistent session. Send
+Set `initialize.params.clientCapabilities._meta.sudocode.tasks.version = 1`.
+Only clients that opt in receive `initialize.result._meta.sudocode.tasks.version = 1`
+and can query an already registered, persistent session on that connection.
+Without negotiation the method returns `-32601`. Send
 `_sudocode/session/tasks` with only `{ "sessionId": "…" }`. The response
 contains the same `sessionId` and one `snapshot` of the native task store.
 The request does not load a session, start a turn, or change any approvals.

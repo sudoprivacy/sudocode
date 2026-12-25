@@ -1843,7 +1843,6 @@ fn initialize_meta(subagent_events: Option<u64>) -> Map<String, serde_json::Valu
             json!({ "version": 1, "experimental": true }),
         );
     }
-    sudocode_ns.insert("tasks".to_string(), json!({ "version": 1 }));
     sudocode_ns.insert("attention".to_string(), json!({ "version": 1 }));
     // `_sudocode/a2a/send` and `_sudocode/a2a/agent_list`.
     sudocode_ns.insert(
@@ -3344,6 +3343,7 @@ pub(crate) async fn run_acp_on_transport(
     let peer_offers = Arc::new(PeerOffers::default());
     let subagent_completions = Arc::new(AtomicBool::new(false));
     let task_completions = Arc::new(AtomicBool::new(false));
+    let task_observations = Arc::new(AtomicBool::new(false));
     let managed_mcp = Arc::new(Mutex::new(ManagedCapabilities::default()));
 
     Agent
@@ -3356,6 +3356,7 @@ pub(crate) async fn run_acp_on_transport(
                 let subagent_events = Arc::clone(&subagent_events);
                 let subagent_completions = Arc::clone(&subagent_completions);
                 let task_completions = Arc::clone(&task_completions);
+                let task_observations = Arc::clone(&task_observations);
                 let peer_offers = Arc::clone(&peer_offers);
                 async move |req: InitializeRequest,
                             responder: Responder<InitializeResponse>,
@@ -3396,6 +3397,16 @@ pub(crate) async fn run_acp_on_transport(
                             ));
                     subagent_completions.store(completion_version, Ordering::SeqCst);
                     let mut meta = initialize_meta(subagent_version);
+                    // Hosted sessions also support observations. Preserve the
+                    // initialize wire for clients that did not request them.
+                    let observe = subagent_completions::negotiated(
+                        req.client_capabilities.meta.as_ref(),
+                        "tasks",
+                    );
+                    task_observations.store(observe, Ordering::SeqCst);
+                    if observe {
+                        meta.get_mut("sudocode").unwrap()["tasks"] = json!({"version": 1});
+                    }
                     let mut negotiate = |key: &str| {
                         let enabled = !hosted
                             && subagent_completions::negotiated(
@@ -4447,8 +4458,9 @@ pub(crate) async fn run_acp_on_transport(
                     Dispatch::Request(message, responder)
                         if matches!(
                             message.method(),
-                            RUNTIME_STATUS_METHOD | crate::attention_control::METHOD | TASKS_METHOD
-                        ) =>
+                            RUNTIME_STATUS_METHOD | crate::attention_control::METHOD
+                        ) || (message.method() == TASKS_METHOD
+                            && task_observations.load(Ordering::SeqCst)) =>
                     {
                         let registry = Arc::clone(&registry);
                         let (method, params) = message.into_parts();

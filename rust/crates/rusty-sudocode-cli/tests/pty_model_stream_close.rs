@@ -6,6 +6,7 @@ mod request_evidence;
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -1808,13 +1809,7 @@ fn check_terminal_rate_limit(case: StreamRateLimit, attempts: usize, completes: 
         assert_eq!(requests[0], requests[1], "replay the same turn and session");
     }
     if matches!(case, StreamRateLimit::AfterHistoryRestore) {
-        let log = std::fs::read_to_string(&log_path).unwrap();
-        let attempts: Vec<_> = log
-            .lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .filter(|row| {
-                row["event"] == "request_started" && row["attributes"]["path"] == "/v1/messages"
-            })
+        let attempts: Vec<_> = anthropic_message_request_starts(&log_path)
             .map(|row| row["attributes"]["attempt"].as_u64().unwrap())
             .collect();
         assert_eq!(attempts, [1, 2], "retry inside the original request budget");
@@ -1845,13 +1840,7 @@ fn check_terminal_rate_limit(case: StreamRateLimit, attempts: usize, completes: 
             | StreamRateLimit::WithFrameDelay
             | StreamRateLimit::AfterOutput
     ) {
-        let log = std::fs::read_to_string(log_path).unwrap();
-        let starts: Vec<_> = log
-            .lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .filter(|row| {
-                row["event"] == "request_started" && row["attributes"]["path"] == "/v1/messages"
-            })
+        let starts: Vec<_> = anthropic_message_request_starts(&log_path)
             .map(|row| row["attributes"]["timestamp_ms"].as_u64().unwrap())
             .collect();
         assert_eq!(starts.len(), 2);
@@ -1860,6 +1849,15 @@ fn check_terminal_rate_limit(case: StreamRateLimit, attempts: usize, completes: 
             "server asked for a two-second delay"
         );
     }
+}
+
+fn anthropic_message_request_starts(log_path: &Path) -> impl Iterator<Item = Value> {
+    BufReader::new(std::fs::File::open(log_path).unwrap())
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap())
+        .filter(|row| {
+            row["event"] == "request_started" && row["attributes"]["path"] == "/v1/messages"
+        })
 }
 
 fn liveness_response(

@@ -201,6 +201,10 @@ impl SessionEngine {
         self
     }
 
+    pub fn cron_store(&self) -> Result<runtime::session_cron::SessionCron, String> {
+        self.lock_session().runtime.session().cron_store()
+    }
+
     /// Capture once during host registration, before the turn lock is held.
     #[must_use]
     pub fn task_reader(&self) -> Option<runtime::session_tasks::TaskReader> {

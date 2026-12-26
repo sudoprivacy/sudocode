@@ -15,17 +15,17 @@ use crate::cron_registry::{CronEntry, CronKind};
 /// Validate a `(kind, schedule, tz)` triple at create time so the CLI /
 /// tool can reject bad input up front rather than silently never firing.
 pub fn validate(kind: CronKind, schedule: &str, tz: Option<&str>) -> Result<(), String> {
+    if let Some(tzname) = tz {
+        tzname
+            .parse::<Tz>()
+            .map_err(|_| format!("unknown timezone: {tzname:?}"))?;
+    }
     match kind {
         CronKind::Cron => {
             let six = to_six_field(schedule)
                 .ok_or_else(|| format!("cron schedule must have 5 fields, got: {schedule:?}"))?;
             cron::Schedule::from_str(&six)
                 .map_err(|e| format!("invalid cron expression {schedule:?}: {e}"))?;
-            if let Some(tzname) = tz {
-                tzname
-                    .parse::<Tz>()
-                    .map_err(|_| format!("unknown timezone: {tzname:?}"))?;
-            }
             Ok(())
         }
         CronKind::Every => {
@@ -115,15 +115,79 @@ fn next_cron(expr5: &str, tz: Option<&str>, after_secs: u64) -> Option<u64> {
     }
 }
 
-/// The `cron` crate wants a 6-field expression (with a leading seconds
-/// field); CC-standard input is 5-field. Prepend `0` seconds. Accept an
-/// already-6-field expression too, for forward flexibility.
+/// Five-field expressions use Unix weekdays. The underlying parser uses
+/// Sun=1 through Sat=7. Expand numeric ranges and steps before translating,
+/// so e.g. 5-7, 0-6/2 and 1,7 all preserve their Unix meaning.
+fn unix_weekdays(field: &str) -> Option<String> {
+    if field == "*" || field == "?" {
+        return Some(field.to_owned());
+    }
+    let day = |s: &str| -> Option<u8> {
+        let named = [
+            "Sunday",
+            "Monday",
+            "Tuesday",
+            "Wednesday",
+            "Thursday",
+            "Friday",
+            "Saturday",
+        ];
+        named
+            .iter()
+            .position(|name| s.eq_ignore_ascii_case(name) || s.eq_ignore_ascii_case(&name[..3]))
+            .and_then(|i| u8::try_from(i).ok())
+            .or_else(|| s.parse::<u8>().ok().filter(|v| *v <= 7))
+    };
+    let mut days = std::collections::BTreeSet::new();
+    for item in field.split(',') {
+        let (base, step) = match item.split_once('/') {
+            Some((base, stride)) => (base, stride.parse::<usize>().ok().filter(|v| *v > 0)?),
+            None => (item, 1),
+        };
+        let (start, end) = if base == "*" {
+            (0, 6)
+        } else if let Some((a, b)) = base.split_once('-') {
+            let a = day(a)?;
+            let b = if (b.eq_ignore_ascii_case("SUN") || b.eq_ignore_ascii_case("Sunday")) && a > 0
+            {
+                7
+            } else {
+                day(b)?
+            };
+            (a, b)
+        } else {
+            let n = day(base)?;
+            (n, if item.contains('/') { 7 } else { n })
+        };
+        if end < start {
+            return None;
+        }
+        days.extend((start..=end).step_by(step).map(|n| n % 7 + 1));
+    }
+    Some(
+        days.into_iter()
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(","),
+    )
+}
+
 fn to_six_field(expr: &str) -> Option<String> {
-    let fields: Vec<&str> = expr.split_whitespace().collect();
-    match fields.len() {
-        5 => Some(format!("0 {}", fields.join(" "))),
-        6 => Some(fields.join(" ")),
+    let fields: Vec<_> = expr.split_whitespace().collect();
+    match fields.as_slice() {
+        [m, h, dom, month, dow] => Some(format!("0 {m} {h} {dom} {month} {}", unix_weekdays(dow)?)),
+        // An explicit seconds field has always selected the native dialect.
+        [_, _, _, _, _, _] => Some(fields.join(" ")),
         _ => None,
+    }
+}
+
+/// Before store v2 five-field jobs were interpreted as native weekdays.
+/// Make that dialect explicit on load, retaining the old firing days.
+pub(crate) fn preserve_native_weekdays(expr: &mut String) {
+    let fields: Vec<_> = expr.split_whitespace().collect();
+    if fields.len() == 5 && fields[4].bytes().any(|b| b.is_ascii_digit()) {
+        *expr = format!("0 {}", fields.join(" "));
     }
 }
 

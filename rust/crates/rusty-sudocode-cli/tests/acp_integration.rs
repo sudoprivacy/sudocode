@@ -11731,3 +11731,58 @@ async fn acp_cron_methods_manage_the_shared_store_and_report_changes() {
     client.shutdown().await;
     workspace.cleanup();
 }
+
+#[tokio::test]
+async fn acp_cron_registered_delivery_uses_a_scoped_native_turn() {
+    let server = MockAnthropicService::spawn().await.expect("mock service");
+    let workspace = TestWorkspace::new("session-cron");
+    workspace.create();
+    workspace.write_sudocode_json(&server.base_url());
+    let mut client = spawn_stdio_client(&workspace);
+    let (_, init) = client
+        .send_request(
+            "initialize",
+            json!({"protocolVersion":1,
+        "clientCapabilities":{"_meta":{"sudocode":{"sessionCron":{"version":1}}}}}),
+        )
+        .await;
+    assert_eq!(
+        init["result"]["_meta"]["sudocode"]["sessionCron"]["version"], 1,
+        "{init}"
+    );
+    let (_, global) = client.send_request("_sudocode/cron/list", json!({})).await;
+    assert!(global["error"].is_object(), "{global}");
+    let (_, new) = client
+        .send_request(
+            "session/new",
+            json!({"cwd":workspace.root.to_string_lossy(),"mcpServers":[]}),
+        )
+        .await;
+    let sid = new["result"]["sessionId"].as_str().unwrap();
+    let method = "_sudocode/session/cron";
+    let mut args = json!({"sessionId":sid,"bindingId":"a2354690-4ffc-4108-a5bd-d3cf918ce365","operation":{
+        "op":"create","request_id":"ee3b6674-b41e-4d31-b804-2e6da26c87f9","cron":{
+            "name":"scheduled test","kind":"every","schedule":"600","prompt":format!("{SCENARIO_PREFIX}single_turn_text"),"delivery":"queue"}}});
+    let (_, saved) = client.send_request(method, args.clone()).await;
+    let id = &saved["result"]["snapshot"]["crons"][0]["cron_id"];
+    assert!(id.is_string(), "{saved}");
+    args["operation"] =
+        json!({"op":"trigger","cron_id":id,"request_id":"5fb01032-2bb8-463d-bcaa-e17795210966"});
+    let (_, fired) = client.send_request(method, args.clone()).await;
+    assert_eq!(fired["result"]["run"]["status"], "ok", "{fired}");
+    let (_, dedup) = client.send_request(method, args.clone()).await;
+    assert!(dedup["result"]["run"].is_null(), "{dedup}");
+    assert_eq!(
+        dedup["result"]["snapshot"]["crons"][0]["run_count"], 1,
+        "{dedup}"
+    );
+    let requests = server.captured_requests().await;
+    assert_eq!(requests.len(), 1, "a replay must not call the model");
+    assert_eq!(requests[0].scenario, "single_turn_text");
+    args["bindingId"] = json!("ed3b6674-b41e-4d31-b804-2e6da26c87f9");
+    args["operation"] = json!({"op":"list"});
+    let (_, wrong) = client.send_request(method, args).await;
+    assert!(wrong["error"].is_object(), "{wrong}");
+    client.shutdown().await;
+    workspace.cleanup();
+}

@@ -447,6 +447,36 @@ impl ColorTheme {
         ansi_fg(self.color(role))
     }
 
+    fn surface_rgb(self) -> Rgb {
+        terminal_palette::background().unwrap_or(if self.light_background {
+            (255, 255, 255)
+        } else {
+            (24, 24, 24)
+        })
+    }
+
+    /// A review has its own surface next to the chat draft. Keep the heading
+    /// distinct even on terminals without a background color.
+    pub(crate) fn review_styles(self, support: ColorSupport) -> (ContentStyle, ContentStyle) {
+        let mut body = self.style_for(TextRole::Body, support);
+        let mut accent = self.overlay(
+            self.style_for(TextRole::Brand, support),
+            TextRole::Strong,
+            support,
+        );
+        if matches!(support, ColorSupport::TrueColor | ColorSupport::Ansi256) {
+            let (r, g, b) = color_math::blend(self.brand_rgb(), self.surface_rgb(), 0.15);
+            let fill = support.color(Color::Rgb { r, g, b });
+            body.background_color = Some(fill);
+            body.foreground_color = self.prompt_style().foreground_color;
+            accent.background_color = Some(fill);
+            accent.foreground_color = accent
+                .foreground_color
+                .map(|fg| Self::readable_on(fg, Some(fill), support));
+        }
+        (body, accent)
+    }
+
     /// One prompt surface for live input, committed prompts and restored history.
     /// Resolve the terminal palette once, outside redraw and typing hot paths.
     pub(crate) fn prompt_style(self) -> ContentStyle {
@@ -457,8 +487,7 @@ impl ColorTheme {
                 return ContentStyle::default();
             }
             let light = self.light_background;
-            let fallback = if light { (255, 255, 255) } else { (24, 24, 24) };
-            let (r, g, b) = terminal_palette::background().unwrap_or(fallback);
+            let (r, g, b) = self.surface_rgb();
             let alpha: u16 = if light { 4 } else { 12 };
             let target: u16 = if light { 0 } else { 255 };
             let blend = |channel: u8| {

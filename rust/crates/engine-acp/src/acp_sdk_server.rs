@@ -317,6 +317,7 @@ pub(crate) struct SessionObservationRequest {
 // Served from the catch-all dispatch rather than as typed handlers: every typed
 // handler nests the server's type one level deeper, and the chain is already at
 // the depth the compiler lays out by default in every crate that runs it.
+mod scheduled;
 const TASKS_METHOD: &str = "_sudocode/session/tasks";
 const RUNTIME_STATUS_METHOD: &str = "_sudocode/session/status";
 const DIRECT_SEND_METHOD: &str = "_sudocode/a2a/send";
@@ -624,6 +625,16 @@ struct ConnectionCapabilities {
     mcp: ManagedCapabilities,
     memory: bool,
     vault_approval: bool,
+    session_cron: bool,
+    tasks: bool,
+}
+
+impl ConnectionCapabilities {
+    fn snapshot(shared: &Mutex<Self>) -> Self {
+        *shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 /// Ordinary controller turns use the same session-bound notification and control routes.
@@ -652,7 +663,7 @@ async fn drive_prompt(
     // Same-session ordering: wait (asynchronously) for this
     // session's lane; other sessions are unaffected.
     let _lane = registry.enter_lane(&sid).await;
-    let _lifecycle = registry
+    let lifecycle = registry
         .driver(&sid)
         .ok_or_else(|| AcpError::invalid_params("Unknown session"))?
         .lifecycle(!is_management)
@@ -688,6 +699,11 @@ async fn drive_prompt(
     let driver = registry
         .driver(&sid)
         .ok_or_else(|| AcpError::internal("missing engine session driver"))?;
+    let mut watch = if capabilities.session_cron && !is_management {
+        scheduled::Watch::open(&engine, &req).await?
+    } else {
+        None
+    };
     let (_listener, mut events) = driver.listen(cx.clone(), capabilities.vault_approval);
     let _cwd_guard = if holds_cwd_lease {
         let cwd = session_cwd.clone().unwrap_or_else(|| PathBuf::from("."));
@@ -703,37 +719,64 @@ async fn drive_prompt(
     let progress = {
         let command = prompt_engine_command(prompt_text, images, context, is_management, &config);
         driver.send(command).map_err(AcpError::internal)?;
-        collect_prompt_events(&mut events, &engine, is_management, &driver, &cx, &sid).await
-    };
-    let PromptEventResult {
-        result,
-        assistant_text,
-        context,
-        segments,
-    } = progress;
-    match result {
-        Ok((stop_reason, prompt_usage)) => {
-            let response = complete_prompt_response(
-                stop_reason,
-                prompt_usage,
-                context,
-                evidence.then_some(segments),
-            );
-            Ok((response, assistant_text))
+        let mut progress = collect_prompt_events(
+            &mut events,
+            &engine,
+            is_management,
+            &driver,
+            &cx,
+            &sid,
+            &mut watch,
+        )
+        .await;
+        if let Some(watch) = watch {
+            drop(lifecycle);
+            watch
+                .finish(&mut progress, &mut events, &engine, &driver, &cx, &sid)
+                .await?;
         }
-        Err(error) => {
-            if matches!(error, AcpError::InvalidParams(_)) {
-                return Err(error);
+        progress
+    };
+    progress.into_response(&cx, &sid, evidence)
+}
+
+impl PromptEventResult {
+    fn into_response(
+        self,
+        cx: &ConnectionTo<Client>,
+        sid: &str,
+        evidence: bool,
+    ) -> Result<(PromptResponse, String), AcpError> {
+        let PromptEventResult {
+            result,
+            assistant_text,
+            context,
+            segments,
+        } = self;
+        match result {
+            Ok((stop_reason, prompt_usage)) => {
+                let response = complete_prompt_response(
+                    stop_reason,
+                    prompt_usage,
+                    context,
+                    evidence.then_some(segments),
+                );
+                Ok((response, assistant_text))
             }
-            let user_message = error.user_friendly_message();
-            let error_notification = SessionNotification::new(
-                sid.clone(),
-                SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
-                    TextContent::new(&user_message),
-                ))),
-            );
-            let _ = cx.send_notification(error_notification);
-            Err(error)
+            Err(error) => {
+                if matches!(error, AcpError::InvalidParams(_)) {
+                    return Err(error);
+                }
+                let user_message = error.user_friendly_message();
+                let error_notification = SessionNotification::new(
+                    sid.to_owned(),
+                    SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                        TextContent::new(&user_message),
+                    ))),
+                );
+                let _ = cx.send_notification(error_notification);
+                Err(error)
+            }
         }
     }
 }
@@ -860,6 +903,7 @@ async fn collect_prompt_events(
     driver: &Arc<Delivery>,
     connection: &ConnectionTo<Client>,
     session_id: &str,
+    cron: &mut Option<scheduled::Watch>,
 ) -> PromptEventResult {
     // Use only the connection that actually submitted this prompt. Rebinding
     // delivery for a hot session cannot redirect a credential request.
@@ -880,6 +924,9 @@ async fn collect_prompt_events(
                         let _ = driver.send(engine_core::EngineCommand::ManagedMcpAnswer { id,reply });
                     });
                 }
+                Some(EngineEvent::InputCommitted(input)) => {
+                    if let Some(watch) = cron { watch.committed(input.id); }
+                }
                 Some(EngineEvent::TextDelta { text, .. }) => assistant_text.push_str(&text),
                 Some(EngineEvent::KnowledgeSegments(confirmed)) => segments.extend(confirmed),
                 Some(EngineEvent::ContextCommitted(context)) => committed_context = Some(context),
@@ -894,6 +941,9 @@ async fn collect_prompt_events(
                 Some(EngineEvent::Error { message }) => break Err(AcpError::internal(message)),
                 Some(_) => {}
                 None => break Err(AcpError::internal("engine session closed before turn completion")),
+            },
+            () = scheduled::deadline(cron.as_ref()) => {
+                if let Some(watch) = cron { watch.deliver(driver, connection).await; }
             }
         }
     };
@@ -3437,7 +3487,6 @@ pub(crate) async fn run_acp_on_transport(
     let subagent_completions = Arc::new(AtomicBool::new(false));
     let task_completions = Arc::new(AtomicBool::new(false));
     let capabilities = Arc::new(Mutex::new(ConnectionCapabilities::default()));
-    let task_observations = Arc::new(AtomicBool::new(false));
 
     Agent
         .builder()
@@ -3449,7 +3498,6 @@ pub(crate) async fn run_acp_on_transport(
                 let subagent_events = Arc::clone(&subagent_events);
                 let subagent_completions = Arc::clone(&subagent_completions);
                 let task_completions = Arc::clone(&task_completions);
-                let task_observations = Arc::clone(&task_observations);
                 let peer_offers = Arc::clone(&peer_offers);
                 async move |req: InitializeRequest,
                             responder: Responder<InitializeResponse>,
@@ -3501,7 +3549,6 @@ pub(crate) async fn run_acp_on_transport(
                         }
                         enabled
                     };
-                    task_observations.store(negotiate("tasks", true), Ordering::SeqCst);
                     *capabilities
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) =
@@ -3511,6 +3558,8 @@ pub(crate) async fn run_acp_on_transport(
                                 context: negotiate("knowledgeContext", !hosted),
                                 evidence: negotiate("managedMcpEvidence", !hosted),
                             },
+                            tasks: negotiate("tasks", true),
+                            session_cron: negotiate("sessionCron", true),
                             memory: negotiate("memoryManagement", true),
                             vault_approval: negotiate(
                                 "vaultApproval",
@@ -3743,12 +3792,7 @@ pub(crate) async fn run_acp_on_transport(
                 async move |req: ProbeRequest,
                             responder: Responder<ProbeResponse>,
                             cx: ConnectionTo<Client>| {
-                    if !enabled
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .mcp
-                        .tools
-                    {
+                    if !ConnectionCapabilities::snapshot(&enabled).mcp.tools {
                         responder.respond_with_error(Error::method_not_found())?;
                         return Ok(());
                     }
@@ -3774,9 +3818,7 @@ pub(crate) async fn run_acp_on_transport(
                     let registry = Arc::clone(&registry);
                     let config = config.clone();
                     let connection = cx.clone();
-                    let negotiated = *capabilities
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let negotiated = ConnectionCapabilities::snapshot(&capabilities);
                     cx.spawn(async move {
                         match drive_prompt(req, registry, config, connection, negotiated).await {
                             Ok((response, _)) => responder.respond(response)?,
@@ -4332,14 +4374,11 @@ pub(crate) async fn run_acp_on_transport(
         .on_receive_request(
             {
                 let registry = Arc::clone(&registry);
+                let capabilities = Arc::clone(&capabilities);
                 async move |req: MemoryRequest,
                             responder: Responder<MemoryResponse>,
                             cx: ConnectionTo<Client>| {
-                    if !capabilities
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .memory
-                    {
+                    if !ConnectionCapabilities::snapshot(&capabilities).memory {
                         responder.respond_with_error(Error::invalid_request())?;
                         return Ok(());
                     }
@@ -4598,7 +4637,7 @@ pub(crate) async fn run_acp_on_transport(
                             message.method(),
                             RUNTIME_STATUS_METHOD | crate::attention_control::METHOD
                         ) || (message.method() == TASKS_METHOD
-                            && task_observations.load(Ordering::SeqCst)) =>
+                            && ConnectionCapabilities::snapshot(&capabilities).tasks) =>
                     {
                         let registry = Arc::clone(&registry);
                         let (method, params) = message.into_parts();
@@ -4662,7 +4701,24 @@ pub(crate) async fn run_acp_on_transport(
                         Ok(Handled::Yes)
                     }
                     Dispatch::Request(message, responder)
-                        if crate::cron_control::matches(message.method()) =>
+                        if message.method() == scheduled::METHOD
+                            && ConnectionCapabilities::snapshot(&capabilities).session_cron =>
+                    {
+                        let registry = Arc::clone(&registry);
+                        let connection = cx.clone();
+                        cx.spawn(async move {
+                            let (_, params) = message.into_parts();
+                            responder.respond_with_result(
+                                scheduled::serve(registry, connection, params).await,
+                            )?;
+                            Ok(())
+                        })?;
+                        Ok(Handled::Yes)
+                    }
+                    Dispatch::Request(message, responder)
+                        if crate::cron_control::matches(message.method())
+                            && !hosted
+                            && !ConnectionCapabilities::snapshot(&capabilities).session_cron =>
                     {
                         if !cron_watching.swap(true, std::sync::atomic::Ordering::SeqCst) {
                             let watcher = cx.clone();

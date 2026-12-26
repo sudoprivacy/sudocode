@@ -2585,9 +2585,6 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             // A turn that has just started shows its first frame at once.
             let is_animating = Animating::when(state).is_some();
             let is_animation_due = is_animating && now >= animation_due;
-            if is_animation_due {
-                animation_due = now + ANIMATION_INTERVAL;
-            }
             if state == EngineState::Idle && background_animation.get() {
                 let since = background_since.get_or_insert(now);
                 if now.duration_since(*since) >= BACKGROUND_ANIMATION_INTERVAL {
@@ -2605,6 +2602,10 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             }
             if is_animation_due || is_preview_changed {
                 frame.set(idx.wrapping_add(1));
+                // Any frame redraws the whole status row, so one drawn for new
+                // text is an animation frame too. While text keeps arriving
+                // the timer adds no frames of its own.
+                animation_due = now + ANIMATION_INTERVAL;
             }
             // A result line stays until later work starts. The state cannot
             // say when that is: the line and its own turn's idle state come

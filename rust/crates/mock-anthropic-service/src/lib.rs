@@ -1505,7 +1505,7 @@ fn subagent_events_step(request: &MessageRequest, scenario: Scenario) -> Subagen
         |rest: &str| with_subagent_release(request, child("subagent_slow_child", rest));
     match (scenario, done) {
         (Scenario::SubagentEventsSync | Scenario::SubagentEventsSyncSlow, None) => {
-            subagent_sync_launch(scenario, child)
+            subagent_sync_launch(scenario, child, subagent_model(request))
         }
         (Scenario::SubagentEventsBackground, None) => SubagentStep::Tools(vec![
             (
@@ -1600,6 +1600,20 @@ fn subagent_child_answer(request: &MessageRequest) -> String {
     }
 }
 
+/// The model a `SUBAGENT_MODEL:<name>` prompt token has the parent name for
+/// its child, in place of the scenario's own.
+fn subagent_model(request: &MessageRequest) -> Option<String> {
+    request.messages.iter().rev().find_map(|message| {
+        message.content.iter().rev().find_map(|block| match block {
+            InputContentBlock::Text { text } => text
+                .split_whitespace()
+                .find_map(|token| token.strip_prefix("SUBAGENT_MODEL:"))
+                .map(str::to_string),
+            _ => None,
+        })
+    })
+}
+
 fn with_subagent_release(request: &MessageRequest, prompt: String) -> String {
     match subagent_release_path(request) {
         Some(path) => format!("{prompt} SUBAGENT_RELEASE:{}", json!(path)),
@@ -1650,24 +1664,25 @@ fn cohost_delegate_step(request: &MessageRequest) -> SubagentStep {
 fn subagent_sync_launch(
     scenario: Scenario,
     child: impl FnOnce(&str, &str) -> String,
+    model: Option<String>,
 ) -> SubagentStep {
-    SubagentStep::Tools(vec![(
-        "toolu_events_sync",
-        "Agent",
-        agent_call_input(
-            "sync child",
-            &child(
-                if scenario == Scenario::SubagentEventsSyncSlow {
-                    "subagent_slow_child"
-                } else {
-                    "subagent_tool_child"
-                },
-                "list the workspace",
-            ),
-            "general-purpose",
-            false,
+    let mut input = agent_call_input(
+        "sync child",
+        &child(
+            if scenario == Scenario::SubagentEventsSyncSlow {
+                "subagent_slow_child"
+            } else {
+                "subagent_tool_child"
+            },
+            "list the workspace",
         ),
-    )])
+        "general-purpose",
+        false,
+    );
+    if let Some(model) = model {
+        input["model"] = json!(model);
+    }
+    SubagentStep::Tools(vec![("toolu_events_sync", "Agent", input)])
 }
 
 fn subagent_events_sse(request: &MessageRequest, scenario: Scenario) -> String {

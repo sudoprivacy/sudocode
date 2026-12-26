@@ -982,7 +982,7 @@ impl ConfigLoader {
 
         for entry in self.discover() {
             crate::config_validate::check_unsupported_format(&entry.path)?;
-            let Some(parsed) = read_optional_json_object(&entry.path)? else {
+            let Some(mut parsed) = read_optional_json_object(&entry.path)? else {
                 continue;
             };
             let validation = crate::config_validate::validate_config_file(
@@ -997,6 +997,16 @@ impl ConfigLoader {
             all_warnings.extend(validation.warnings);
             validate_optional_hooks_config(&parsed.object, &entry.path)?;
             merge_mcp_servers(&mut mcp_servers, entry.source, &parsed.object, &entry.path)?;
+            // A file whose `model` is `auto` names none, so it must not hide
+            // the model a lower-precedence file chose.
+            if parsed
+                .object
+                .get("model")
+                .and_then(JsonValue::as_str)
+                .is_some_and(is_auto_model)
+            {
+                parsed.object.remove("model");
+            }
             deep_merge_objects(&mut merged, &parsed.object);
             loaded_entries.push(entry);
         }
@@ -1775,6 +1785,14 @@ fn absolutize_plugin_mcp_server(root: &Path, config: &mut McpServerConfig) {
         let command_path = command_path.strip_prefix(".").unwrap_or(command_path);
         stdio.command = root.join(command_path).display().to_string();
     }
+}
+
+/// `auto` as a model name means "no model chosen here": the place that says
+/// it behaves as if it had named none. The one definition of the keyword,
+/// shared by settings, `--model`, `ANTHROPIC_MODEL`, `/model` and sub-agents.
+#[must_use]
+pub fn is_auto_model(model: &str) -> bool {
+    model.trim().eq_ignore_ascii_case("auto")
 }
 
 fn parse_optional_model(root: &JsonValue) -> Option<String> {

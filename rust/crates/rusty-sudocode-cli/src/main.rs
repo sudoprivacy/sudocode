@@ -151,8 +151,8 @@ impl ModelProvenance {
     }
 
     /// Look up the default model from env, then cwd config, then the compiled-in
-    /// fallback. Called when no `--model` flag was passed. Shares its primitive
-    /// (`lookup_default_model`) with `resolve_repl_model`, so the splash, the
+    /// fallback. Called when no `--model` flag named a model. Shares its primitive
+    /// (`lookup_default_model`) with `default_model`, so the splash, the
     /// one-shot Prompt action, and the status banner all agree on the active
     /// model.
     fn from_default_lookup() -> Self {

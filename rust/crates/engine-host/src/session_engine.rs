@@ -21,9 +21,9 @@ use runtime::{
 use serde_json::{Map, Value};
 
 use crate::config::{
-    default_permission_mode, load_sudocode_config_for_current_dir, load_sudocode_config_for_cwd,
-    require_sudocode_config_for_cwd, resolve_auth_mode, resolve_model_alias_with_config,
-    resolve_model_switch_auth_mode, resolve_repl_model, AllowedToolSet,
+    default_model, default_permission_mode, load_sudocode_config_for_current_dir,
+    load_sudocode_config_for_cwd, require_sudocode_config_for_cwd, resolve_auth_mode,
+    resolve_model_alias_with_config, resolve_model_switch_auth_mode, AllowedToolSet,
 };
 use crate::context_usage::{
     collect_context_occupancy, collect_context_usage, ContextOccupancy, ContextUsage,
@@ -34,12 +34,16 @@ use crate::session::{
     load_session_reference, new_cli_session_for, SessionHandle,
 };
 
-/// Resolve which model a resumed session runs on — the Claude Code rule, where
-/// the config is the single source of truth for the model.
+/// Resolve which model a session runs on, for a new session and a resumed one
+/// alike — the Claude Code rule, where the config is the single source of
+/// truth for the model.
 ///
-/// - An explicit `--model` flag always wins (`model_flag_raw` is `Some`).
-/// - Otherwise the current config default is used (`resolve_repl_model`), so
-///   changing the global model applies to resumed sessions too.
+/// - A `--model` that names a model always wins (`model_flag_raw` is `Some`);
+///   `flag_model` is that flag, already alias-resolved by the caller.
+/// - Otherwise the session runs [`default_model`], looked up now in this
+///   session's workspace, so changing the configured model applies to the next
+///   session and to resumed ones. `--model auto` names no model and arrives
+///   here as no flag.
 ///
 /// The persisted transcript's `session.model` is deliberately NOT consulted: it
 /// is only a descriptive record of the model the transcript last ran on (shown
@@ -47,17 +51,10 @@ use crate::session::{
 /// a session are runtime-only and do not survive resume. Auto-compaction sizes
 /// the context window from the runtime's active model (this same config SSOT),
 /// so it stays correct regardless of what the transcript records.
-///
-/// `already_resolved_default` is the model the caller already computed for the
-/// no-flag case (the config default); when a flag was passed it is the resolved
-/// flag value. Kept as one helper so every resume path resolves identically.
-fn resume_model_from_config_ssot(
-    model_flag_raw: Option<&str>,
-    already_resolved_default: &str,
-) -> String {
+fn session_model(model_flag_raw: Option<&str>, flag_model: &str) -> String {
     match model_flag_raw {
-        Some(_) => already_resolved_default.to_string(),
-        None => resolve_repl_model(already_resolved_default.to_string()),
+        Some(_) => flag_model.to_string(),
+        None => default_model(),
     }
 }
 
@@ -102,7 +99,7 @@ pub struct AcpCliSession {
 /// core — nothing renders here.
 ///
 /// The active model is the model the runtime was built with from the config
-/// SSOT (see [`resume_model_from_config_ssot`] and `ConversationRuntime`'s
+/// SSOT (see [`session_model`] and `ConversationRuntime`'s
 /// `running_model`); `session.model` is only a descriptive record.
 /// Outcome of a model switch, returned by [`SessionEngine::set_model_impl`] so
 /// each seam consumer formats it its own way: the REPL renders a
@@ -346,11 +343,7 @@ impl SessionEngine {
     ) -> Result<Self, String> {
         let cwd = canonical_session_cwd(cwd)?;
         let _scope = runtime::WorkspaceRootScope::enter(&cwd);
-        let resolved_model = if model_flag_raw.is_some() {
-            model.to_owned()
-        } else {
-            resolve_repl_model(model.to_owned())
-        };
+        let resolved_model = session_model(model_flag_raw, model);
         let permission_mode = permission_mode_override.unwrap_or_else(default_permission_mode);
         let session_state =
             new_cli_session_for(&cwd).map_err(|e| format!("failed to create session: {e}"))?;
@@ -434,8 +427,8 @@ impl SessionEngine {
         let cwd = canonical_session_cwd(cwd)?;
         let _scope = runtime::WorkspaceRootScope::enter(&cwd);
         // Model resolution on resume follows Claude Code: the config is the
-        // single source of truth. See [`resume_model_from_config_ssot`].
-        let resolved_model = resume_model_from_config_ssot(model_flag_raw, model);
+        // single source of truth. See [`session_model`].
+        let resolved_model = session_model(model_flag_raw, model);
         session.model = Some(resolved_model.clone());
         let permission_mode = permission_mode_override.unwrap_or_else(default_permission_mode);
         let sudocode_config = require_sudocode_config_for_cwd(&cwd)?;
@@ -2192,13 +2185,13 @@ impl SessionLifecycle for SessionEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::resume_model_from_config_ssot;
+    use super::session_model;
 
     #[test]
     fn resume_model_flag_wins_and_is_used_verbatim() {
         // An explicit --model flag (already alias-resolved by the caller) is
         // used as-is on resume, regardless of what the transcript recorded.
-        let resolved = resume_model_from_config_ssot(Some("claude-opus-4-8"), "claude-opus-4-8");
+        let resolved = session_model(Some("claude-opus-4-8"), "claude-opus-4-8");
         assert_eq!(resolved, "claude-opus-4-8");
     }
 
@@ -2210,7 +2203,7 @@ mod tests {
         // selection. This test documents that contract at the type level; if
         // someone re-adds a `session.model` argument, it will fail to compile
         // against this call and force a review of the SSOT rule.
-        let with_flag = resume_model_from_config_ssot(Some("m"), "m");
+        let with_flag = session_model(Some("m"), "m");
         assert_eq!(with_flag, "m");
     }
 }

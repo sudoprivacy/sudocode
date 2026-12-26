@@ -621,12 +621,17 @@ struct ManagedCapabilities {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
+struct SessionCapabilities {
+    memory: bool,
+    tasks: bool,
+    cron: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
 struct ConnectionCapabilities {
     mcp: ManagedCapabilities,
-    memory: bool,
+    session: SessionCapabilities,
     vault_approval: bool,
-    session_cron: bool,
-    tasks: bool,
 }
 
 impl ConnectionCapabilities {
@@ -699,7 +704,7 @@ async fn drive_prompt(
     let driver = registry
         .driver(&sid)
         .ok_or_else(|| AcpError::internal("missing engine session driver"))?;
-    let mut watch = if capabilities.session_cron && !is_management {
+    let mut watch = if capabilities.session.cron && !is_management {
         scheduled::Watch::open(&engine, &req).await?
     } else {
         None
@@ -3558,9 +3563,11 @@ pub(crate) async fn run_acp_on_transport(
                                 context: negotiate("knowledgeContext", !hosted),
                                 evidence: negotiate("managedMcpEvidence", !hosted),
                             },
-                            tasks: negotiate("tasks", true),
-                            session_cron: negotiate("sessionCron", true),
-                            memory: negotiate("memoryManagement", true),
+                            session: SessionCapabilities {
+                                tasks: negotiate("tasks", true),
+                                cron: negotiate("sessionCron", true),
+                                memory: negotiate("memoryManagement", true),
+                            },
                             vault_approval: negotiate(
                                 "vaultApproval",
                                 engine_host::vault_available(),
@@ -4378,7 +4385,10 @@ pub(crate) async fn run_acp_on_transport(
                 async move |req: MemoryRequest,
                             responder: Responder<MemoryResponse>,
                             cx: ConnectionTo<Client>| {
-                    if !ConnectionCapabilities::snapshot(&capabilities).memory {
+                    if !ConnectionCapabilities::snapshot(&capabilities)
+                        .session
+                        .memory
+                    {
                         responder.respond_with_error(Error::invalid_request())?;
                         return Ok(());
                     }
@@ -4637,7 +4647,9 @@ pub(crate) async fn run_acp_on_transport(
                             message.method(),
                             RUNTIME_STATUS_METHOD | crate::attention_control::METHOD
                         ) || (message.method() == TASKS_METHOD
-                            && ConnectionCapabilities::snapshot(&capabilities).tasks) =>
+                            && ConnectionCapabilities::snapshot(&capabilities)
+                                .session
+                                .tasks) =>
                     {
                         let registry = Arc::clone(&registry);
                         let (method, params) = message.into_parts();
@@ -4702,7 +4714,7 @@ pub(crate) async fn run_acp_on_transport(
                     }
                     Dispatch::Request(message, responder)
                         if message.method() == scheduled::METHOD
-                            && ConnectionCapabilities::snapshot(&capabilities).session_cron =>
+                            && ConnectionCapabilities::snapshot(&capabilities).session.cron =>
                     {
                         let registry = Arc::clone(&registry);
                         let connection = cx.clone();
@@ -4718,7 +4730,7 @@ pub(crate) async fn run_acp_on_transport(
                     Dispatch::Request(message, responder)
                         if crate::cron_control::matches(message.method())
                             && !hosted
-                            && !ConnectionCapabilities::snapshot(&capabilities).session_cron =>
+                            && !ConnectionCapabilities::snapshot(&capabilities).session.cron =>
                     {
                         if !cron_watching.swap(true, std::sync::atomic::Ordering::SeqCst) {
                             let watcher = cx.clone();

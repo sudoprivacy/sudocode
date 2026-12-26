@@ -1003,3 +1003,137 @@ fn live_runtime_history_restores_both_branches_after_daemon_restart() {
         "sid":receipt["sid"], "real_tool_result":true, "b_compacted_view":true});
     std::fs::write(path.with_extension("after-restart.json"), proof.to_string()).unwrap();
 }
+
+fn managed_goal_session() -> (Fixture, Arc<file_cas::FileCasBackend>, Session) {
+    std::env::set_var("SUDOCODE_EXPERIMENT_SHARED_SESSION_HISTORY", "1");
+    let root = std::env::temp_dir().join(format!("scode-goal-log-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let fs = Arc::new(file_cas::FileCasBackend::managed_logs(&root).with_gate(&root));
+    let session = Session::new()
+        .with_workspace_root(&root)
+        .with_persistence_path(root.join("session.jsonl"))
+        .with_fs_backend(fs.clone());
+    session.initialize_persistence().unwrap();
+    (Fixture(root), fs, session)
+}
+
+fn reopen_managed_goal(root: &Path, fs: &Arc<file_cas::FileCasBackend>) -> Session {
+    let mut loaded = Session::load_from_path_with(fs.as_ref(), root.join("session.jsonl"))
+        .unwrap()
+        .with_fs_backend(fs.clone());
+    loaded.activate_persistence().unwrap();
+    loaded
+}
+
+#[test]
+fn managed_goal_only_one_concurrent_claim_wins_across_cold_replay() {
+    let (root, fs, a) = managed_goal_session();
+    let first = a.task_store().unwrap();
+    first.slash("Claim at most once").unwrap();
+    let b = reopen_managed_goal(&root.0, &fs);
+    let second = b.task_store().unwrap();
+    let hold = root.0.join("hold");
+    std::fs::write(&hold, b"").unwrap();
+    let blocked = thread::spawn(move || first.continuation());
+    let start = Instant::now();
+    while !root.0.join("entered").exists() {
+        assert!(
+            start.elapsed() < WAIT && !blocked.is_finished(),
+            "writer did not reach append"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(second.continuation().unwrap().is_some());
+    std::fs::remove_file(hold).unwrap();
+    assert!(blocked.join().unwrap().unwrap_err().contains("changed"));
+    let cold = reopen_managed_goal(&root.0, &fs);
+    assert!(cold.task_store().unwrap().continuation().unwrap().is_none());
+}
+
+#[test]
+fn managed_goal_unknown_commit_never_dispatches_or_repeats_work() {
+    let (root, fs, session) = managed_goal_session();
+    let tasks = session.task_store().unwrap();
+    tasks.slash("Do not replay work").unwrap();
+    for committed in [false, true] {
+        fs.inject_unknown(committed);
+        assert!(tasks.continuation().unwrap_err().contains("unknown"));
+    }
+    let restored = reopen_managed_goal(&root.0, &fs);
+    assert!(restored
+        .task_store()
+        .unwrap()
+        .continuation()
+        .unwrap()
+        .is_none());
+    // A lost binding must never silently recreate a goal at the same path.
+    std::fs::remove_file(root.0.join("session.tasks.json")).unwrap();
+    assert!(tasks.continuation().is_err());
+}
+
+#[test]
+fn managed_goal_waits_for_interaction_and_rejects_uncertain_decisions() {
+    use runtime::session_interactions::{InteractionJournal, InteractionReply, InteractionRequest};
+    use runtime::{QuestionField, QuestionKind, QuestionPresentation, QuestionPromptRequest};
+    let (root, fs, session) = managed_goal_session();
+    let tasks = session.task_store().unwrap();
+    tasks.slash("Confirm the operator's decision").unwrap();
+    let journal = InteractionJournal::open(&session, &root.0).unwrap();
+    let item = journal
+        .register(
+            "prompt-1".into(),
+            InteractionRequest::Question(QuestionPromptRequest {
+                presentation: QuestionPresentation::Question,
+                title: None,
+                description: None,
+                fields: vec![QuestionField {
+                    id: "change".into(),
+                    prompt: "Which change?".into(),
+                    kind: QuestionKind::Text,
+                    required: true,
+                    allow_custom_input: false,
+                    custom_input_hint: None,
+                    options: vec![],
+                }],
+            }),
+        )
+        .unwrap();
+    let other = reopen_managed_goal(&root.0, &fs);
+    assert!(other
+        .task_store()
+        .unwrap()
+        .continuation()
+        .unwrap()
+        .is_none());
+    fs.inject_unknown(true);
+    let reply = InteractionReply::Cancelled {
+        reason: "operator cancelled".into(),
+    };
+    assert!(journal
+        .resolve(&item.id, item.revision, reply)
+        .unwrap_err()
+        .contains("unknown"));
+    assert!(journal.snapshot().is_err());
+    let restored = InteractionJournal::open(&other, &root.0).unwrap();
+    assert_eq!(restored.snapshot().unwrap().revision, 2);
+    assert!(InteractionJournal::open(&other, &root.0.join("different")).is_err());
+}
+
+#[test]
+fn managed_goal_cannot_adopt_an_existing_file_or_an_unbound_stream() {
+    use runtime::fs_backend::RecordLogMode;
+    let (root, fs, session) = managed_goal_session();
+    let file = root.0.join("session.tasks.json");
+    let tasks = session.task_store().unwrap();
+    std::fs::write(&file, b"retained").unwrap();
+    assert!(tasks.slash("Do not convert").is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), b"retained");
+    std::fs::remove_file(&file).unwrap();
+    let foreign = fs
+        .record_log(&file.to_string_lossy(), RecordLogMode::CreateNew)
+        .unwrap();
+    assert!(tasks.slash("Do not initialize").is_err());
+    foreign.append(b"{\"unrelated\":true}\n").unwrap();
+    assert!(tasks.slash("Do not adopt").is_err());
+    assert_eq!(foreign.read(0).unwrap().0, b"{\"unrelated\":true}\n");
+}

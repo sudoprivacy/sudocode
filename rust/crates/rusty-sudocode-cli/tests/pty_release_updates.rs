@@ -439,6 +439,92 @@ fn a_bad_checksum_preserves_the_installed_executable() {
     assert!(!env.workspace_root().join("restart arguments.txt").exists());
 }
 
+/// Open `path` as a virus scanner does right after a file is written: while
+/// the handle lives, Windows refuses to rename the file.
+#[cfg(windows)]
+fn hold_open(path: &std::path::Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    // `FILE_SHARE_READ` alone: no other program may rename or delete the file.
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(path)
+        .unwrap()
+}
+
+/// An installed scode, the release it is updated to, and the mirror serving it.
+#[cfg(windows)]
+fn busy_update(label: &str) -> (common::TestEnv, std::path::PathBuf, Vec<u8>, Mirror) {
+    use sha2::{Digest, Sha256};
+    let env = common::TestEnv::new(label);
+    let installed = env.workspace_root().join("scode.exe");
+    prepare_installed(&env, &installed);
+    let payload = replacement_release(
+        env.workspace_root(),
+        r#"fn main() { println!("busy update fixture"); }"#,
+    );
+    let (name, archive) = payload_archive(&payload);
+    let checksum = format!("{:x}  {name}\n", Sha256::digest(&archive));
+    let mirror = Mirror::with_files(
+        "v999.0.0",
+        true,
+        HashMap::from([
+            (format!("/release/v0.2.44/{name}"), archive),
+            (
+                "/release/v0.2.44/SHA256SUMS.txt".into(),
+                checksum.into_bytes(),
+            ),
+        ]),
+    );
+    (env, installed, payload, mirror)
+}
+
+#[cfg(windows)]
+const BUSY_UPDATE: [&str; 4] = ["update", "--version", "v0.2.44", "--yes"];
+
+#[cfg(windows)]
+#[test]
+fn an_update_waits_for_a_binary_another_program_holds_for_a_moment() {
+    let (env, installed, payload, mirror) = busy_update("release-busy-moment");
+    let held = hold_open(&installed);
+    let mut child = spawn_installed(&env, &installed, &mirror.base, &BUSY_UPDATE);
+    child
+        .expect("checksum verified")
+        .unwrap_or_else(|error| panic!("download: {error}\n{}", child.render(screen_contents)));
+    // The update has reached the installed binary and finds it held.
+    std::thread::sleep(Duration::from_secs(1));
+    drop(held);
+    child
+        .expect("busy update fixture")
+        .unwrap_or_else(|error| panic!("update: {error}\n{}", child.render(screen_contents)));
+    assert_eq!(child.expect_eof().unwrap(), 0);
+    assert_eq!(std::fs::read(&installed).unwrap(), payload);
+}
+
+#[cfg(windows)]
+#[test]
+fn an_update_leaves_a_binary_another_program_keeps_holding() {
+    let (env, installed, _payload, mirror) = busy_update("release-busy-held");
+    let original = std::fs::read(&installed).unwrap();
+    let held = hold_open(&installed);
+    let mut child = spawn_installed(&env, &installed, &mirror.base, &BUSY_UPDATE);
+    // The update waits ten seconds for the file before it gives up.
+    child.set_default_timeout(Duration::from_secs(60));
+    child
+        .expect("the update was not installed")
+        .unwrap_or_else(|error| panic!("refusal: {error}\n{}", child.render(screen_contents)));
+    assert_ne!(child.expect_eof().unwrap(), 0);
+    drop(held);
+    assert_eq!(std::fs::read(&installed).unwrap(), original);
+    let strays: Vec<String> = std::fs::read_dir(env.workspace_root())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".scode."))
+        .collect();
+    assert!(strays.is_empty(), "half-installed files stay: {strays:?}");
+}
+
 impl Drop for Mirror {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::SeqCst);

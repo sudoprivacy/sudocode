@@ -74,6 +74,12 @@ impl Host {
         );
         assert_eq!(init["_meta"]["sudocode"]["inputDelivery"]["version"], 1);
         assert_eq!(init["_meta"]["sudocode"]["runtimeStatus"]["version"], 1);
+        assert_eq!(
+            init["_meta"]["sudocode"]["tasks"]["version"].as_u64(),
+            capabilities["_meta"]["sudocode"]["tasks"]["version"]
+                .as_u64()
+                .filter(|v| *v == 1),
+        );
         assert_eq!(init["_meta"]["sudocode"]["attention"]["version"], 1);
         let created = host.request(
             "session/new",

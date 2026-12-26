@@ -115,35 +115,54 @@ impl State {
     }
 }
 
+/// Read-only handle captured before the session starts processing turns.
+/// It retains neither the writer lease nor the conversation lock.
 #[derive(Clone)]
-pub struct TaskStore {
+pub struct TaskReader {
     fs: Arc<dyn FsBackend>,
     path: String,
-    interactions: String,
     sid: String,
+}
+
+#[derive(Clone)]
+pub struct TaskStore {
+    reader: TaskReader,
+    interactions: String,
     writer: Arc<SessionWriter>,
 }
 
 impl std::fmt::Debug for TaskStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TaskStore")
-            .field("sid", &self.sid)
+            .field("sid", &self.reader.sid)
             .finish_non_exhaustive()
     }
 }
 
 impl Session {
+    #[must_use]
+    pub fn task_reader(&self) -> Option<TaskReader> {
+        self.persistence_path()
+            .map(|path| self.task_reader_at(path))
+    }
+
+    fn task_reader_at(&self, path: &Path) -> TaskReader {
+        TaskReader {
+            fs: self.fs_handle(),
+            path: storage_path(path).to_string_lossy().into_owned(),
+            sid: self.session_id.clone(),
+        }
+    }
+
     pub fn task_store(&self) -> Result<TaskStore, String> {
         let path = self
             .persistence_path()
             .ok_or("Goals require a persistent session")?;
         Ok(TaskStore {
-            fs: self.fs_handle(),
-            path: storage_path(path).to_string_lossy().into_owned(),
+            reader: self.task_reader_at(path),
             interactions: crate::session_interactions::storage_path(path)
                 .to_string_lossy()
                 .into_owned(),
-            sid: self.session_id.clone(),
             writer: self.persisted_writer()?,
         })
     }
@@ -165,12 +184,8 @@ impl Session {
     /// Explicit operator overrides and pre-session lists remain readable.
     #[must_use]
     pub fn current_todos(&self) -> Vec<Todo> {
-        if let Some(path) = self.persistence_path().filter(|_| !todo_override()) {
-            let fs = self.fs_handle();
-            let path = storage_path(path);
-            let stored = snapshot::inspect(fs.as_ref(), &path.to_string_lossy())
-                .and_then(|(bytes, _)| State::decode(bytes.as_deref(), &self.session_id));
-            match stored {
+        if let Some(reader) = self.task_reader().filter(|_| !todo_override()) {
+            match reader.read() {
                 Ok(state) => {
                     if let Some(progress) = state.progress {
                         return progress.items;
@@ -190,7 +205,7 @@ fn todo_override() -> bool {
     std::env::var_os("SUDOCODE_TODO_STORE").is_some()
 }
 
-impl TaskStore {
+impl TaskReader {
     fn read(&self) -> Result<State, String> {
         // Some backends have no conditional write support. Ordinary turns
         // with no task state must remain usable on those backends.
@@ -205,10 +220,27 @@ impl TaskStore {
         )
     }
 
+    /// One validated revision for the host. Never expose claims, outcomes or
+    /// unrelated session history. A standalone plan can have its own spec.
+    pub fn snapshot(&self) -> Result<Value, String> {
+        let state = self.read()?;
+        let mut view = state.view();
+        let tasks = &state.tasks;
+        view["plan"] = json!(tasks.plan);
+        if let Some(plan) = &tasks.plan {
+            if Some(plan.task_spec_ref) != tasks.goal.as_ref().map(|g| g.task_spec_ref) {
+                view["plan_task"] = json!(tasks.plan_spec());
+            }
+        }
+        Ok(view)
+    }
+}
+
+impl TaskStore {
     fn change<T>(&self, apply: impl FnOnce(&mut State) -> Result<T, String>) -> Result<T, String> {
         let guard = self.writer.write()?;
-        let (bytes, version) = snapshot::read(self.fs.as_ref(), &self.path, &guard)?;
-        let mut state = State::decode(bytes.as_deref(), &self.sid)?;
+        let (bytes, version) = snapshot::read(self.reader.fs.as_ref(), &self.reader.path, &guard)?;
+        let mut state = State::decode(bytes.as_deref(), &self.reader.sid)?;
         let value = apply(&mut state)?;
         state.tasks.validate()?;
         let updated = serde_json::to_vec(&state).map_err(|e| e.to_string())?;
@@ -219,7 +251,13 @@ impl TaskStore {
         if bytes.len() > snapshot::MAX_BYTES {
             return Err("Session tasks exceed the storage limit".into());
         }
-        snapshot::write(self.fs.as_ref(), &self.path, &version, &bytes, &guard)?;
+        snapshot::write(
+            self.reader.fs.as_ref(),
+            &self.reader.path,
+            &version,
+            &bytes,
+            &guard,
+        )?;
         Ok(value)
     }
 
@@ -229,7 +267,7 @@ impl TaskStore {
         project: impl FnOnce(&State) -> T,
     ) -> Result<T, String> {
         if matches!(command, Command::Get) {
-            return Ok(project(&self.read()?));
+            return Ok(project(&self.reader.read()?));
         }
         self.change(|state| {
             state.apply(command)?;
@@ -281,7 +319,7 @@ impl TaskStore {
     }
 
     fn claim(&self) -> Result<Option<Uuid>, String> {
-        let current = self.read()?;
+        let current = self.reader.read()?;
         if !current.tasks.ready() {
             return Ok(None);
         }
@@ -298,7 +336,7 @@ impl TaskStore {
                 }
                 return Ok(None);
             }
-            if crate::session_interactions::needs_attention(self.fs.as_ref(), &self.interactions, &self.sid)? {
+            if crate::session_interactions::needs_attention(self.reader.fs.as_ref(), &self.interactions, &self.reader.sid)? {
                 return Ok(None);
             }
             let goal = state.tasks.goal.as_ref().ok_or("Missing goal")?;
@@ -339,7 +377,7 @@ impl TaskStore {
     }
 
     pub fn plan_spec(&self, document: &str, revision: Uuid) -> Result<TaskSpec, String> {
-        let tasks = self.read()?.tasks;
+        let tasks = self.reader.read()?.tasks;
         if tasks.plan.as_ref().is_none_or(|p| p.revision != revision)
             || tasks.plan_document().as_deref() != Some(document)
         {
@@ -369,7 +407,7 @@ pub struct TaskTurn {
 
 impl TaskTurn {
     pub fn begin(store: TaskStore, ticket: Option<Uuid>) -> Result<(Self, Option<String>), String> {
-        let state = store.read()?;
+        let state = store.reader.read()?;
         let owner = store.writer.execution_owner()?;
         if let Some(ticket) = ticket {
             if !state.tasks.ready()
@@ -480,7 +518,7 @@ impl TaskTurn {
                 }
             }
             if todo_override() {
-                let _ = TodoStore::open(&self.store.fs).set(items);
+                let _ = TodoStore::open(&self.store.reader.fs).set(items);
             } else {
                 progress.items = items;
             }

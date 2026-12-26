@@ -29,6 +29,11 @@ arguments and working directory. Self-update works on macOS, Linux and Windows;
 build as well. An unavailable service leaves the terminal usable and retains the
 previous metadata.
 
+On Windows another program, often a virus scanner, can have `scode.exe` open
+for a moment. An update waits up to ten seconds for it. If the file stays in
+use, the update reports that it was not installed and the installed version is
+unchanged; run `scode update` again.
+
 The default source is GitHub, with COS as the metadata fallback. Choose the China
 mirror explicitly with `SCODE_MIRROR`:
 

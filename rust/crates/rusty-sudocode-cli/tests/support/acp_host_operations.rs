@@ -31,14 +31,19 @@ async fn memory_is_scoped_negotiated_and_revision_checked_without_model_traffic(
             "initialize",
             json!({
                 "protocolVersion": 1, "clientCapabilities": {"_meta": {"sudocode": {
-                    "memoryManagement":{"version":1}, "vaultApproval":{"version":1}
+                    "memoryManagement":{"version":1}, "vaultApproval":{"version":1},
+                    "tasks":{"version":1}, "sessionCron":{"version":1}
                 }}}
             }),
         )
         .await;
     let caps = &init["result"]["_meta"]["sudocode"];
-    assert_eq!(caps["memoryManagement"]["version"], 1);
+    for feature in ["memoryManagement", "tasks", "sessionCron"] {
+        assert_eq!(caps[feature]["version"], 1, "{feature}");
+    }
     assert!(caps.get("vaultApproval").is_none());
+    let (_, global) = client.send_request("_sudocode/cron/list", json!({})).await;
+    assert!(global["error"].is_object(), "{global}");
     let sid = session_id_of(&session_new_with_meta(&mut client, &ws.root, json!({})).await);
     let read = json!({"op":"read","id":"topic.md"});
     let before = memory(&mut client, &sid, read.clone()).await;

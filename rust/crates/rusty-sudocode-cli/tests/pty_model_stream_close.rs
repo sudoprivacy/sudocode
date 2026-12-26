@@ -1808,7 +1808,7 @@ fn check_terminal_rate_limit(case: StreamRateLimit, attempts: usize, completes: 
         assert_eq!(requests[0], requests[1], "replay the same turn and session");
     }
     if matches!(case, StreamRateLimit::AfterHistoryRestore) {
-        let log = std::fs::read_to_string(log_path).unwrap();
+        let log = std::fs::read_to_string(&log_path).unwrap();
         let attempts: Vec<_> = log
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())

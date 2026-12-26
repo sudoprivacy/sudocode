@@ -708,35 +708,46 @@ async fn drive_prompt(
         }
         progress
     };
-    let PromptEventResult {
-        result,
-        assistant_text,
-        context,
-        segments,
-    } = progress;
-    match result {
-        Ok((stop_reason, prompt_usage)) => {
-            let response = complete_prompt_response(
-                stop_reason,
-                prompt_usage,
-                context,
-                evidence.then_some(segments),
-            );
-            Ok((response, assistant_text))
-        }
-        Err(error) => {
-            if matches!(error, AcpError::InvalidParams(_)) {
-                return Err(error);
+    progress.into_response(&cx, &sid, evidence)
+}
+
+impl PromptEventResult {
+    fn into_response(
+        self,
+        cx: &ConnectionTo<Client>,
+        sid: &str,
+        evidence: bool,
+    ) -> Result<(PromptResponse, String), AcpError> {
+        let PromptEventResult {
+            result,
+            assistant_text,
+            context,
+            segments,
+        } = self;
+        match result {
+            Ok((stop_reason, prompt_usage)) => {
+                let response = complete_prompt_response(
+                    stop_reason,
+                    prompt_usage,
+                    context,
+                    evidence.then_some(segments),
+                );
+                Ok((response, assistant_text))
             }
-            let user_message = error.user_friendly_message();
-            let error_notification = SessionNotification::new(
-                sid.clone(),
-                SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
-                    TextContent::new(&user_message),
-                ))),
-            );
-            let _ = cx.send_notification(error_notification);
-            Err(error)
+            Err(error) => {
+                if matches!(error, AcpError::InvalidParams(_)) {
+                    return Err(error);
+                }
+                let user_message = error.user_friendly_message();
+                let error_notification = SessionNotification::new(
+                    sid.to_owned(),
+                    SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                        TextContent::new(&user_message),
+                    ))),
+                );
+                let _ = cx.send_notification(error_notification);
+                Err(error)
+            }
         }
     }
 }

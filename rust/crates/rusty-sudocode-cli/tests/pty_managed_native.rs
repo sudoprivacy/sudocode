@@ -1620,7 +1620,7 @@ async fn native_control_handshake(
     observe_tasks: bool,
 ) {
     let capabilities = if observe_tasks {
-        json!({"_meta":{"sudocode":{"tasks":{"version":1}}}})
+        json!({"_meta":{"sudocode":{"tasks":{"version":1},"sessionCron":{"version":1}}}})
     } else {
         json!({})
     };
@@ -1638,6 +1638,7 @@ async fn native_control_handshake(
         observe_tasks.then_some(1)
     );
     assert_eq!(meta["sessionRecovery"]["version"], 1);
+    assert!(meta.get("sessionCron").is_none(), "{meta}");
     assert_eq!(
         init["result"]["_meta"]["sudocode"]["nativeTerminalControl"]["inputOwner"],
         "shared"
@@ -1647,6 +1648,11 @@ async fn native_control_handshake(
     assert_eq!(list["result"]["sessions"][0]["sessionId"], sid);
     for (id, method, params) in [
         (3, "session/new", json!({"cwd":cwd,"mcpServers":[]})),
+        (
+            4,
+            "_sudocode/session/cron",
+            json!({"sessionId":sid,"bindingId":"1b8b6028-05a8-46c0-a0bf-b17c39199588","operation":{"op":"list"}}),
+        ),
         (
             5,
             "session/setPermissionMode",

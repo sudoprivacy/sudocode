@@ -748,8 +748,11 @@ async fn drive_prompt(
         let mut progress = collect_prompt_events(
             &mut events,
             &engine,
-            is_management,
-            None,
+            if is_management {
+                PromptTarget::Management
+            } else {
+                PromptTarget::Conversation
+            },
             &driver,
             &cx,
             &sid,
@@ -856,8 +859,16 @@ async fn submit_native_prompt(
     let id = receipt["id"]
         .as_u64()
         .ok_or_else(|| AcpError::internal("Missing input receipt"))?;
-    let result =
-        collect_prompt_events(&mut events, engine, false, Some(id), driver, &cx, sid).await;
+    let result = collect_prompt_events(
+        &mut events,
+        engine,
+        PromptTarget::NativeInput(id),
+        driver,
+        &cx,
+        sid,
+        &mut None,
+    )
+    .await;
     let (reason, usage) = result.result?;
     Ok((
         complete_prompt_response(reason, usage, result.context, None),
@@ -1000,16 +1011,28 @@ async fn managed_request(
         .map(runtime::managed_tools::Reply)
 }
 
+/// The terminal accounts for its own turns. Its ACP listener must wait for
+/// the specific queued input, even when another turn is already running.
+#[derive(Clone, Copy)]
+enum PromptTarget {
+    Conversation,
+    Management,
+    NativeInput(u64),
+}
+
 async fn collect_prompt_events(
     events: &mut tokio::sync::mpsc::UnboundedReceiver<EngineEvent>,
     engine: &SessionEngine,
-    is_management: bool,
-    target_input: Option<u64>,
+    target: PromptTarget,
     driver: &Arc<Delivery>,
     connection: &ConnectionTo<Client>,
     session_id: &str,
     cron: &mut Option<scheduled::Watch>,
 ) -> PromptEventResult {
+    let target_input = match target {
+        PromptTarget::NativeInput(id) => Some(id),
+        PromptTarget::Conversation | PromptTarget::Management => None,
+    };
     // Use only the connection that actually submitted this prompt. Rebinding
     // delivery for a hot session cannot redirect a credential request.
     let mut requests = tokio::task::JoinSet::new();
@@ -1053,8 +1076,8 @@ async fn collect_prompt_events(
                 Some(EngineEvent::ContextCommitted(context)) => committed_context = Some(context),
                 Some(EngineEvent::TurnComplete(complete)) => {
                     let auto_compacted = complete.auto_compaction.as_ref().is_some_and(|event| event.removed_message_count > 0 || event.report.as_ref().is_none_or(|report| report.outcome == runtime::CompactionOutcome::TargetMet));
-                    if !is_management && target_input.is_none() { session_ops::record_turn_usage(engine, &complete); }
-                    let usage = if is_management { None } else if let Some(view) = &display {
+                    if matches!(target, PromptTarget::Conversation) { session_ops::record_turn_usage(engine, &complete); }
+                    let usage = if matches!(target, PromptTarget::Management) { None } else if let Some(view) = &display {
                         session_ops::build_prompt_usage_from_display(view, &complete, auto_compacted)
                     } else { session_ops::build_prompt_usage(engine, &complete, auto_compacted) };
                     break Ok((if complete.cancelled { StopReason::Cancelled } else { StopReason::EndTurn }, usage));
@@ -1065,7 +1088,7 @@ async fn collect_prompt_events(
                 Some(_) => {}
                 None => break Err(AcpError::internal("engine session closed before turn completion")),
             },
-            () = scheduled::deadline(cron.as_ref()) => {
+            () = scheduled::deadline(cron.as_ref()), if cron.is_some() => {
                 if let Some(watch) = cron { watch.deliver(driver, connection).await; }
             }
         }
@@ -3743,7 +3766,9 @@ pub(crate) async fn run_acp_on_transport(
                     if observe {
                         meta.get_mut("sudocode").unwrap()["tasks"] = json!({"version": 1});
                     }
-                    let cron = subagent_completions::negotiated(
+                    // A registered schedule needs exclusive session ownership.
+                    // The terminal can switch transcripts behind its control address.
+                    let cron = !native_control && subagent_completions::negotiated(
                         req.client_capabilities.meta.as_ref(),
                         "sessionCron",
                     );

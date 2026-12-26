@@ -1442,6 +1442,11 @@ factories do not advertise this extension until they implement its storage contr
 
 ## Registered session scheduling v1
 
+Registered scheduling requires a controller that owns the loaded session.
+An ACP client attached to `scode managed` can share prompts and approvals,
+but the terminal controls which transcript is active. This attachment does
+not negotiate `sessionCron` and rejects scheduling requests.
+
 Offer `clientCapabilities._meta.sudocode.sessionCron.version = 1` and require
 `initialize.result._meta.sudocode.sessionCron.version = 1`. The controller
 authenticates the owner, validates placement, loads the authorized session,

@@ -318,7 +318,9 @@ async function main() {
   const legacyId=randomUUID();
   const legacyProfile=path.join(directory,'legacy-profile.json');
   const legacySession='original-existing-acp-session';
-  fs.writeFileSync(legacyProfile,JSON.stringify({scodeArgv:[process.execPath,path.join(root,'test/fixtures/scode-direct-a2a-agent.mjs')],
+  // The profile of an existing fixed-session agent is that entry's config file, with the keys --init writes.
+  fs.writeFileSync(legacyProfile,JSON.stringify({version:1,auditLog:path.join(directory,'external-commands.jsonl'),
+    scodeArgv:[process.execPath,path.join(root,'test/fixtures/scode-direct-a2a-agent.mjs')],
     workspace:otherWorkspace,acpSessionId:legacySession,closeTimeoutMs:300,
     env:{HYDRA_DIRECT_FIXTURE_JOURNAL:journal,SCODE_DIRECT_FIXTURE_ACTOR:'existing-agent'},
   }));

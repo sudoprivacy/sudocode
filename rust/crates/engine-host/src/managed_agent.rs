@@ -30,12 +30,12 @@ const MODEL_LABEL: &str = "model";
 const DEFAULT_MODEL: &str = "claude-sonnet-4-6";
 
 /// The model a managed agent runs: its descriptor's `model` label, or the
-/// default when it carries none.
+/// default when it carries none. A label of `auto` names no model.
 #[must_use]
 pub fn managed_model(desc: &runtime::spawn_task::AgentDescriptor) -> String {
     desc.labels
         .get(MODEL_LABEL)
-        .filter(|model| !model.is_empty())
+        .filter(|model| !model.is_empty() && !runtime::is_auto_model(model))
         .cloned()
         .unwrap_or_else(|| DEFAULT_MODEL.to_string())
 }

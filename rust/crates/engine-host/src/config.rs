@@ -48,13 +48,14 @@ impl ModelSource {
 
 /// Single source of truth for the env-or-config default model lookup. Returns
 /// `(resolved, raw, source)` when env or config wins, `None` to defer to the
-/// compiled-in default.
+/// compiled-in default. A source that says `auto` names no model, so the
+/// lookup moves on; settings files are already filtered by the loader.
 #[must_use]
 pub fn lookup_default_model() -> Option<(String, String, ModelSource)> {
     if let Some(env_model) = env::var("ANTHROPIC_MODEL")
         .ok()
         .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
+        .filter(|value| !value.is_empty() && !runtime::is_auto_model(value))
     {
         return Some((
             resolve_model_alias_with_config(&env_model),
@@ -72,6 +73,14 @@ pub fn lookup_default_model() -> Option<(String, String, ModelSource)> {
     None
 }
 
+/// The model a session runs when nothing names one: `ANTHROPIC_MODEL`, then
+/// the settings `model`, then the compiled-in default. This is what `auto`
+/// stands for wherever a session's model can be named.
+#[must_use]
+pub fn default_model() -> String {
+    lookup_default_model().map_or_else(|| DEFAULT_MODEL.to_string(), |(resolved, _, _)| resolved)
+}
+
 // ---------------------------------------------------------------------------
 // Model / alias resolution
 // ---------------------------------------------------------------------------
@@ -79,18 +88,12 @@ pub fn lookup_default_model() -> Option<(String, String, ModelSource)> {
 #[must_use]
 pub fn resolve_model_alias(model: &str) -> &str {
     match model {
-        // `auto` means "no explicit model chosen — use the default". It resolves
-        // to the compiled-in default model (the same one config falls back to),
-        // NOT to a specific family: picking sonnet here silently overrode a
-        // user's configured default. Kept as a concrete constant rather than a
-        // re-lookup so there is no recursion when a config default is itself
-        // `auto`.
         "claude-sonnet" | "sonnet" => "claude-sonnet-4-6",
         // `opus` follows the compiled-in default rather than pinning a family of
         // its own. Two constants both meaning "the opus to use" drifted apart:
         // the default said one generation while this alias said an older one, so
         // `scode` and `scode --model opus` reached different models. One source.
-        "auto" | "claude-opus" | "opus" => DEFAULT_MODEL,
+        "claude-opus" | "opus" => DEFAULT_MODEL,
         "claude-haiku" | "haiku" => "claude-haiku-4-5-20251213",
         _ => model,
     }
@@ -99,6 +102,11 @@ pub fn resolve_model_alias(model: &str) -> &str {
 #[must_use]
 pub fn resolve_model_alias_with_config(model: &str) -> String {
     let trimmed = model.trim();
+    // `auto` names no model, so it stands for the default. The default lookup
+    // skips `auto` at every source, so this cannot call itself.
+    if runtime::is_auto_model(trimmed) {
+        return default_model();
+    }
     let config = load_sudocode_config_for_current_dir();
     if let Some(alias) = resolve_config_model_alias(trimmed, &config) {
         return alias;
@@ -275,16 +283,6 @@ pub fn extract_sudorouter_credentials(
     Some((base_url.clone(), api_key.to_string()))
 }
 
-#[must_use]
-pub fn resolve_repl_model(cli_model: String) -> String {
-    if cli_model != DEFAULT_MODEL {
-        return cli_model;
-    }
-    lookup_default_model()
-        .map(|(resolved, _, _)| resolved)
-        .unwrap_or(cli_model)
-}
-
 /// Canonicalize a user-supplied permission-mode label to its wire form, or
 /// `None` if it is not one of the three supported modes.
 #[must_use]
@@ -379,14 +377,6 @@ fn resolve_configured_auth_mode_for_entry(
 #[cfg(test)]
 mod tests {
     use super::{resolve_model_alias, DEFAULT_MODEL};
-
-    #[test]
-    fn auto_alias_resolves_to_the_default_model_not_sonnet() {
-        // `auto` means "use the default", so it must resolve to the compiled-in
-        // default, NOT hardcode a specific family.
-        assert_eq!(resolve_model_alias("auto"), DEFAULT_MODEL);
-        assert_ne!(resolve_model_alias("auto"), "claude-sonnet-4-6");
-    }
 
     #[test]
     fn family_aliases_still_resolve_to_their_family() {

@@ -410,14 +410,18 @@ fn isolated_command(workspace: &TestWorkspace, binary: &Path) -> Command {
 }
 
 fn base_command(workspace: &TestWorkspace) -> Command {
+    command_for(workspace, "sonnet", "read-only")
+}
+
+fn command_for(workspace: &TestWorkspace, model: &str, permission_mode: &str) -> Command {
     let mut cmd = isolated_command(workspace, Path::new(env!("CARGO_BIN_EXE_scode")));
     cmd.args([
         "--auth",
         "api-key",
         "--model",
-        "sonnet",
+        model,
         "--permission-mode",
-        "read-only",
+        permission_mode,
     ]);
     cmd
 }
@@ -443,10 +447,23 @@ fn spawn_stdio_client_with_args_and_env(
     env: &[(&str, &str)],
 ) -> AcpTestClient {
     let mut cmd = base_command(workspace);
-    cmd.arg("acp")
-        .args(extra)
-        .envs(env.iter().copied())
-        .stdin(Stdio::piped())
+    cmd.arg("acp").args(extra).envs(env.iter().copied());
+    stdio_client(cmd)
+}
+
+/// Like [`spawn_stdio_client`] but with a chosen `--model` and permission mode.
+fn spawn_stdio_client_for(
+    workspace: &TestWorkspace,
+    model: &str,
+    permission_mode: &str,
+) -> AcpTestClient {
+    let mut cmd = command_for(workspace, model, permission_mode);
+    cmd.arg("acp");
+    stdio_client(cmd)
+}
+
+fn stdio_client(mut cmd: Command) -> AcpTestClient {
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -3518,6 +3535,101 @@ fn spawn_stdio_client_danger_with_allowed(
         last_available_commands: None,
         raw_lines: Vec::new(),
     }
+}
+
+/// `--model auto` names no model, so each session runs the model its settings
+/// name when it starts. One long-lived `acp` process therefore follows a
+/// changed default without a restart; A2A helpers are launched this way.
+#[tokio::test]
+async fn acp_model_auto_follows_the_settings_model_for_each_new_session() {
+    let server = MockAnthropicService::spawn()
+        .await
+        .expect("mock service should start");
+    let workspace = TestWorkspace::new("model-auto-per-session");
+    workspace.create();
+    workspace.write_sudocode_json(&server.base_url());
+
+    let mut client = spawn_stdio_client_for(&workspace, "auto", "read-only");
+    scenario_initialize(&mut client).await;
+    for (configured, wire) in [
+        ("sonnet", "claude-sonnet-4-6"),
+        ("haiku", "claude-haiku-4-5-20251213"),
+    ] {
+        fs::write(
+            workspace.config_home.join("settings.json"),
+            json!({ "model": configured }).to_string(),
+        )
+        .expect("write settings");
+        let session_id = scenario_session_new(&mut client, &workspace.root).await;
+        let before = server.captured_requests().await.len();
+        run_marked_turn(&mut client, &session_id, "MODEL_AUTO").await;
+
+        let requests = server.captured_requests().await;
+        let request = requests[before..]
+            .iter()
+            .rfind(|request| request.path == "/v1/messages")
+            .expect("the prompt should reach the model");
+        let body: Value = serde_json::from_str(&request.raw_body).expect("request body is JSON");
+        assert_eq!(
+            body["model"], wire,
+            "a session started under settings model {configured}"
+        );
+    }
+    client.shutdown().await;
+}
+
+/// A sub-agent asked for with `model: "auto"` is asked for with no model. It
+/// runs its parent's model: not the workspace default, and not a model named
+/// `auto`.
+#[tokio::test]
+async fn acp_subagent_model_auto_inherits_the_parents_model() {
+    const PARENT_WIRE_MODEL: &str = "claude-haiku-4-5-20251213";
+
+    let server = MockAnthropicService::spawn()
+        .await
+        .expect("mock service should start");
+    let workspace = subagent_events_workspace("subagent-model-auto", &server.base_url());
+    // A workspace default other than the parent's model, so inheriting can be
+    // told apart from falling back to the default.
+    fs::write(
+        workspace.config_home.join("settings.json"),
+        json!({ "model": "sonnet" }).to_string(),
+    )
+    .expect("write settings");
+
+    let mut client = spawn_stdio_client_for(&workspace, "haiku", "danger-full-access");
+    scenario_initialize(&mut client).await;
+    let session_id = scenario_session_new(&mut client, &workspace.root).await;
+    prompt_scenario(
+        &mut client,
+        &session_id,
+        "subagent_events_sync SUBAGENT_MODEL:auto",
+    )
+    .await;
+
+    let requests = server.captured_requests().await;
+    let models = |scenario: &str| -> Vec<Value> {
+        requests
+            .iter()
+            .filter(|request| request.path == "/v1/messages" && request.scenario == scenario)
+            .map(|request| {
+                serde_json::from_str::<Value>(&request.raw_body).expect("request body is JSON")
+                    ["model"]
+                    .clone()
+            })
+            .collect()
+    };
+    let parent = models("subagent_events_sync");
+    let child = models("subagent_tool_child");
+    assert!(!parent.is_empty(), "the parent should reach the model");
+    assert!(!child.is_empty(), "the sub-agent should reach the model");
+    for model in parent.iter().chain(&child) {
+        assert_eq!(
+            model, PARENT_WIRE_MODEL,
+            "parent {parent:?}, child {child:?}"
+        );
+    }
+    client.shutdown().await;
 }
 
 /// A model switch rebuilds the session runtime. Cancellation must keep using

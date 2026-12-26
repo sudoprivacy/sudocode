@@ -1,4 +1,5 @@
 //! Explicit default model -> actual file read -> resume/headless wire requests.
+//! `auto` names no model, so the same runs then carry the settings model.
 //! CI checks CLI precedence with a deterministic transport on all platforms.
 //! `SCODE_TEST_BACKEND=live` additionally probes the compiled-in default provider.
 mod common;
@@ -19,26 +20,59 @@ use serde_json::{json, Value};
 
 const BUDGET: Duration = common::LIVE_TURN_BUDGET;
 
+/// The settings and environment default the explicit-flag tests must override.
+const CONFLICTING_DEFAULT: &str = "sonnet";
+
 fn setup(label: &str, model: &str) -> TestEnv {
     let env = TestEnv::new(label);
-    if env.is_mock() {
-        let path = env.config_home().join("sudocode.json");
-        let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        config["models"][model] = json!({
-            "alias":model,"name":"Explicit model fixture","input":["text"],
-            "providers":{"api-key":{"provider":"anthropic","model":model}}
-        });
-        fs::write(path, config.to_string()).unwrap();
+    register_model(&env, model);
+    set_settings_model(&env, CONFLICTING_DEFAULT);
+    env
+}
+
+/// Make `model` routable on the deterministic transport under its own name.
+fn register_model(env: &TestEnv, model: &str) {
+    if !env.is_mock() {
+        return;
     }
+    let path = env.config_home().join("sudocode.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    config["models"][model] = json!({
+        "alias":model,"name":"Explicit model fixture","input":["text"],
+        "providers":{"api-key":{"provider":"anthropic","model":model}}
+    });
+    fs::write(path, config.to_string()).unwrap();
+}
+
+fn set_settings_model(env: &TestEnv, model: &str) {
     let path = env.config_home().join("settings.json");
     let mut settings: Value = fs::read(&path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_else(|| json!({}));
-    settings["model"] = json!("sonnet");
+    settings["model"] = json!(model);
     settings["thinking"] = json!(false);
     fs::write(path, settings.to_string()).unwrap();
-    env
+}
+
+/// The workspace's own settings file, which overrides the user-level one.
+fn set_project_settings_model(env: &TestEnv, model: &str) {
+    let directory = env.workspace_root().join(".nexus").join("sudocode");
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(
+        directory.join("settings.json"),
+        json!({ "model": model }).to_string(),
+    )
+    .unwrap();
+}
+
+/// A canonical wire model, so a request assertion also checks routing. It is
+/// not the compiled-in default, which keeps "settings chose it" observable.
+fn settings_model() -> String {
+    std::env::var("SCODE_LIVE_MODEL")
+        .ok()
+        .filter(|model| !model.trim().is_empty())
+        .unwrap_or_else(|| "claude-sonnet-4-6".to_string())
 }
 
 fn request_directory(env: &TestEnv) -> std::path::PathBuf {
@@ -48,7 +82,7 @@ fn request_directory(env: &TestEnv) -> std::path::PathBuf {
     )
 }
 
-fn spawn(env: &TestEnv, args: &[&str]) -> PtySession {
+fn spawn(env: &TestEnv, args: &[&str], environment_model: &str) -> PtySession {
     let requests = request_directory(env);
     let home = env.workspace_root().join("home");
     common::spawn_scode_in_dir_with_env(
@@ -59,7 +93,7 @@ fn spawn(env: &TestEnv, args: &[&str]) -> PtySession {
             ("SUDO_CODE_CONFIG_HOME", env.config_home()),
             ("HOME", &home),
             ("USERPROFILE", &home),
-            ("ANTHROPIC_MODEL", Path::new("sonnet")),
+            ("ANTHROPIC_MODEL", Path::new(environment_model)),
             ("SCODE_SKIP_CONFIG_MIGRATION", Path::new("1")),
             ("SUDOCODE_DUMP_REQUESTS", &requests),
         ],
@@ -109,7 +143,7 @@ fn assert_requests(env: &TestEnv, model: &str, minimum: usize, nonce: &str) {
     let mut results = std::collections::BTreeSet::new();
     let mut has_fixture_result = false;
     for request in requests {
-        assert_eq!(request["model"], model, "explicit flag changed on the wire");
+        assert_eq!(request["model"], model, "wrong model on the wire");
         for block in wire_requests::request_tool_blocks(&request)
             .iter()
             .filter(|block| block["type"] == "tool_result")
@@ -174,12 +208,24 @@ fn assert_answer(env: &TestEnv, nonce: &str) {
 }
 
 fn turn(env: &TestEnv, model: &str, resume: bool) -> String {
+    turn_with(env, model, CONFLICTING_DEFAULT, None, resume)
+}
+
+/// One interactive run: `--model flag` with `ANTHROPIC_MODEL=environment_model`,
+/// an optional `/model` command first, then the file-read task.
+fn turn_with(
+    env: &TestEnv,
+    flag: &str,
+    environment_model: &str,
+    model_command: Option<&str>,
+    resume: bool,
+) -> String {
     let auth = if env.is_live() { "proxy" } else { "api-key" };
     let mut args = vec![
         "--auth",
         auth,
         "--model",
-        model,
+        flag,
         "--permission-mode",
         "read-only",
     ];
@@ -187,12 +233,24 @@ fn turn(env: &TestEnv, model: &str, resume: bool) -> String {
         args.push("--resume");
     }
     let (prompt, nonce) = task(env, resume);
-    let mut cli = spawn(env, &args);
+    let mut cli = spawn(env, &args, environment_model);
     // The input helper checks one prompt row. Keep the full absolute path and
     // the resume instruction on that row instead of timing out on a wrap.
     let columns = u16::try_from(prompt.chars().count() + 8).unwrap().max(200);
     cli.resize(48, columns).unwrap();
     common::expect_input_line_cleared(&cli, BUDGET, "interactive prompt ready after replay");
+    if let Some(command) = model_command {
+        cli.send(command).unwrap();
+        common::expect_input_line(&cli, command, BUDGET, "model command input");
+        cli.send("\r").unwrap();
+        common::expect_screen(
+            &cli,
+            |screen| common::screen_contains(screen, "Model updated"),
+            BUDGET,
+            "model switch report",
+        );
+        common::expect_input_line_cleared(&cli, BUDGET, "prompt ready after the model switch");
+    }
     cli.send(&prompt).unwrap();
     common::expect_input_line(&cli, &prompt, BUDGET, "task input");
     cli.send("\r").unwrap();
@@ -245,12 +303,8 @@ fn explicit_default_model_survives_repl_and_resume_with_conflicting_defaults() {
 
 #[test]
 fn configured_model_reads_updated_file_after_resume() {
-    // Use a canonical wire model so the request assertion also checks routing.
     // The compiled-default tests above remain independent of this live pin.
-    let model = std::env::var("SCODE_LIVE_MODEL")
-        .ok()
-        .filter(|model| !model.trim().is_empty())
-        .unwrap_or_else(|| "claude-sonnet-4-6".to_string());
+    let model = settings_model();
     let env = setup("configured-model-resume", &model);
     let nonce = turn(&env, &model, false);
     assert_requests(&env, &model, 2, &nonce);
@@ -258,18 +312,18 @@ fn configured_model_reads_updated_file_after_resume() {
     assert_requests(&env, &model, 4, &nonce);
 }
 
-#[test]
-fn explicit_default_model_reaches_headless_file_tools_with_conflicting_defaults() {
-    let env = setup("model-flag-headless", DEFAULT_MODEL);
+/// One `-p` run of the file-read task: `--model flag` with
+/// `ANTHROPIC_MODEL=environment_model`.
+fn headless(env: &TestEnv, flag: &str, environment_model: &str) -> String {
     let auth = if env.is_live() { "proxy" } else { "api-key" };
-    let (prompt, nonce) = task(&env, false);
+    let (prompt, nonce) = task(env, false);
     let mut cli = spawn(
-        &env,
+        env,
         &[
             "--auth",
             auth,
             "--model",
-            DEFAULT_MODEL,
+            flag,
             "--permission-mode",
             "read-only",
             "-p",
@@ -277,6 +331,7 @@ fn explicit_default_model_reaches_headless_file_tools_with_conflicting_defaults(
             "stream-json",
             &prompt,
         ],
+        environment_model,
     );
     assert_eq!(
         cli.expect_eof().unwrap(),
@@ -289,6 +344,63 @@ fn explicit_default_model_reaches_headless_file_tools_with_conflicting_defaults(
         screen.contains(&nonce),
         "headless response lacks the file contents: {screen}"
     );
-    assert_answer(&env, &nonce);
+    assert_answer(env, &nonce);
+    nonce
+}
+
+#[test]
+fn explicit_default_model_reaches_headless_file_tools_with_conflicting_defaults() {
+    let env = setup("model-flag-headless", DEFAULT_MODEL);
+    let nonce = headless(&env, DEFAULT_MODEL, CONFLICTING_DEFAULT);
     assert_requests(&env, DEFAULT_MODEL, 2, &nonce);
+}
+
+/// `auto` names no model. With `--model auto`, `ANTHROPIC_MODEL=auto` and a
+/// workspace settings file that says `auto`, the user-level settings model is
+/// the one on the wire, before and after a resume.
+#[test]
+fn auto_at_the_flag_environment_and_workspace_leaves_the_choice_to_user_settings() {
+    let model = settings_model();
+    let env = setup("model-auto-resume", &model);
+    set_settings_model(&env, &model);
+    set_project_settings_model(&env, "auto");
+    let nonce = turn_with(&env, "auto", "auto", None, false);
+    assert_requests(&env, &model, 2, &nonce);
+    let nonce = turn_with(&env, "auto", "auto", None, true);
+    assert_requests(&env, &model, 4, &nonce);
+}
+
+/// `--model auto` is no flag, so an environment that names a model still wins
+/// over settings, as it does without the flag.
+#[test]
+fn auto_flag_leaves_the_choice_to_an_environment_that_names_a_model() {
+    let model = settings_model();
+    let env = setup("model-auto-environment", &model);
+    register_model(&env, DEFAULT_MODEL);
+    set_settings_model(&env, DEFAULT_MODEL);
+    let nonce = headless(&env, "auto", &model);
+    assert_requests(&env, &model, 2, &nonce);
+}
+
+/// With `auto` at every source nothing names a model, and the compiled-in
+/// default is what remains.
+#[test]
+fn auto_at_every_source_leaves_the_compiled_in_default() {
+    let env = setup("model-auto-everywhere", DEFAULT_MODEL);
+    set_settings_model(&env, "auto");
+    set_project_settings_model(&env, "auto");
+    let nonce = headless(&env, "auto", "auto");
+    assert_requests(&env, DEFAULT_MODEL, 2, &nonce);
+}
+
+/// `/model auto` drops the session's own choice: a run started on an explicit
+/// model goes back to the settings model.
+#[test]
+fn slash_model_auto_returns_an_explicit_session_to_the_settings_model() {
+    let model = settings_model();
+    let env = setup("model-auto-slash", &model);
+    register_model(&env, DEFAULT_MODEL);
+    set_settings_model(&env, &model);
+    let nonce = turn_with(&env, DEFAULT_MODEL, "auto", Some("/model auto"), false);
+    assert_requests(&env, &model, 2, &nonce);
 }

@@ -6499,7 +6499,13 @@ fn resolve_agent_model(
 ) -> Result<String, String> {
     model
         .map(str::trim)
-        .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("inherit"))
+        // `auto` names no model, which for a sub-agent is the same as
+        // omitting it: inherit the parent's.
+        .filter(|model| {
+            !model.is_empty()
+                && !model.eq_ignore_ascii_case("inherit")
+                && !runtime::is_auto_model(model)
+        })
         .or_else(|| {
             ctx.and_then(|ctx| ctx.parent_assistant_message.as_ref())
                 .and_then(|message| message.model.as_deref())

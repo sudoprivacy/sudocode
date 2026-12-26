@@ -360,10 +360,11 @@ fn owned_storage_remains(
     Ok(false)
 }
 
-fn sidecars(transcript: &Path) -> [PathBuf; 2] {
+fn sidecars(transcript: &Path) -> [PathBuf; 3] {
     [
         crate::session_interactions::storage_path(transcript),
         crate::session_tasks::storage_path(transcript),
+        crate::session_cron::storage_path(transcript),
     ]
 }
 

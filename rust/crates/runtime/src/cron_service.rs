@@ -31,7 +31,7 @@ pub fn registry() -> CronRegistry {
     CronRegistry::open(store_path())
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -41,6 +41,14 @@ fn now_secs() -> u64 {
 /// Validate, create, and arm the first run. An invalid schedule or target is
 /// refused up front, so no caller can create a job that never fires.
 pub fn create(params: CronCreateParams) -> Result<CronEntry, String> {
+    create_in(&registry(), params, None)
+}
+
+pub(crate) fn create_in(
+    registry: &CronRegistry,
+    params: CronCreateParams,
+    stable_id: Option<String>,
+) -> Result<CronEntry, String> {
     cron_schedule::validate(params.kind, &params.schedule, params.tz.as_deref())?;
     if let CronTarget::Agent { name } = &params.target {
         if name.trim().is_empty() {
@@ -50,9 +58,7 @@ pub fn create(params: CronCreateParams) -> Result<CronEntry, String> {
     if params.prompt.trim().is_empty() {
         return Err("a scheduled job needs a message".into());
     }
-    let registry = registry();
-    let entry = registry.create_full(params);
-    arm(&registry, &entry.cron_id)
+    registry.try_create(params, stable_id)
 }
 
 #[must_use]
@@ -71,15 +77,13 @@ pub fn remove(cron_id: &str) -> Result<CronEntry, String> {
 
 /// Enabling re-arms the next run from now; disabling keeps the job.
 pub fn set_enabled(cron_id: &str, enabled: bool) -> Result<CronEntry, String> {
-    let registry = registry();
-    registry.set_enabled(cron_id, enabled)?;
-    if enabled {
-        arm(&registry, cron_id)
-    } else {
-        registry
-            .get(cron_id)
-            .ok_or_else(|| format!("cron not found: {cron_id}"))
-    }
+    update(
+        cron_id,
+        CronUpdate {
+            enabled: Some(enabled),
+            ..CronUpdate::default()
+        },
+    )
 }
 
 /// What [`update`] may change. Absent fields keep their value. Field names
@@ -102,33 +106,47 @@ pub struct CronUpdate {
 /// Change a job. The result is validated as a whole before anything is
 /// written, and a changed schedule re-arms the next run from now.
 pub fn update(cron_id: &str, change: CronUpdate) -> Result<CronEntry, String> {
-    let registry = registry();
-    let current = registry
-        .get(cron_id)
-        .ok_or_else(|| format!("cron not found: {cron_id}"))?;
-    let kind = change.kind.unwrap_or(current.kind);
-    let schedule = change
-        .schedule
-        .clone()
-        .unwrap_or_else(|| current.schedule.clone());
-    let tz = change.tz.clone().or_else(|| current.tz.clone());
-    let rescheduled = kind != current.kind || schedule != current.schedule || tz != current.tz;
-    if rescheduled {
-        cron_schedule::validate(kind, &schedule, tz.as_deref())?;
-    }
-    if let Some(CronTarget::Agent { name }) = &change.target {
-        if name.trim().is_empty() {
-            return Err("a scheduled message needs an agent name to deliver to".into());
+    update_in(&registry(), cron_id, change)
+}
+
+pub(crate) fn update_in(
+    registry: &CronRegistry,
+    cron_id: &str,
+    change: CronUpdate,
+) -> Result<CronEntry, String> {
+    registry.edit(cron_id, |current| {
+        let kind = change.kind.unwrap_or(current.kind);
+        let schedule = change
+            .schedule
+            .clone()
+            .unwrap_or_else(|| current.schedule.clone());
+        let tz = change.tz.clone().or_else(|| current.tz.clone());
+        let rescheduled = kind != current.kind || schedule != current.schedule || tz != current.tz;
+        if rescheduled {
+            cron_schedule::validate(kind, &schedule, tz.as_deref())?;
         }
-    }
-    if change
-        .prompt
-        .as_deref()
-        .is_some_and(|prompt| prompt.trim().is_empty())
-    {
-        return Err("a scheduled job needs a message".into());
-    }
-    registry.modify(cron_id, |entry| {
+        if let Some(CronTarget::Agent { name }) = &change.target {
+            if name.trim().is_empty() {
+                return Err("a scheduled message needs an agent name to deliver to".into());
+            }
+        }
+        if change
+            .prompt
+            .as_deref()
+            .is_some_and(|prompt| prompt.trim().is_empty())
+        {
+            return Err("a scheduled job needs a message".into());
+        }
+        if change.enabled == Some(true)
+            && !rescheduled
+            && current.kind == CronKind::At
+            && current.last_fire_id.is_some()
+            && current.next_run_at.is_none()
+        {
+            return Err("Choose a new time before re-enabling a completed one-shot".into());
+        }
+        let entry = current;
+        entry.updated_at = now_secs();
         entry.kind = kind;
         entry.schedule = schedule;
         entry.tz = tz;
@@ -150,24 +168,17 @@ pub fn update(cron_id: &str, change: CronUpdate) -> Result<CronEntry, String> {
         if let Some(delivery) = change.delivery {
             entry.delivery = delivery;
         }
-    })?;
-    match change.enabled {
-        Some(enabled) => set_enabled(cron_id, enabled),
-        None if rescheduled => arm(&registry, cron_id),
-        None => registry
-            .get(cron_id)
-            .ok_or_else(|| format!("cron not found: {cron_id}")),
-    }
-}
-
-fn arm(registry: &CronRegistry, cron_id: &str) -> Result<CronEntry, String> {
-    let entry = registry
-        .get(cron_id)
-        .ok_or_else(|| format!("cron not found: {cron_id}"))?;
-    registry.set_next_run(cron_id, cron_schedule::first_run_at(&entry, now_secs()))?;
-    registry
-        .get(cron_id)
-        .ok_or_else(|| format!("cron not found: {cron_id}"))
+        if let Some(enabled) = change.enabled {
+            entry.enabled = enabled;
+            if enabled {
+                entry.retry_count = 0;
+            }
+        }
+        if rescheduled || change.enabled == Some(true) {
+            entry.next_run_at = cron_schedule::first_run_at(entry, entry.updated_at);
+        }
+        Ok(entry.clone())
+    })
 }
 
 #[cfg(test)]

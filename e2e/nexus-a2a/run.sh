@@ -126,6 +126,10 @@ RECORD_RECEIPT="$AUTHON_DATA_DIR/record-log.json"
 NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$CLIENT_BUNDLE" \
   NEXUS_RECORD_LOG_RECEIPT="$(native_path "$RECORD_RECEIPT")" \
   "${RECORD_TEST[@]}" live_record_log_commits_large_frames_from_independent_clients -- --ignored --nocapture
+NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$CLIENT_BUNDLE" \
+  NEXUS_CRON_RECEIPT="$(native_path "$AUTHON_DATA_DIR/registered-cron.json")" \
+  cargo_in_workspace test --manifest-path "$RUST_DIR/Cargo.toml" -q -p runtime --test session_cron \
+    live_registered_cron_claim -- --ignored --exact --nocapture
 
 echo "== [deterministic] runtime resume inherits the completed turn while a native tool runs =="
 cargo_in_workspace test --manifest-path "$RUST_DIR/Cargo.toml" -q -p runtime --test shared_runtime_history -- --nocapture
@@ -154,6 +158,10 @@ wait_for_writable_leader
 NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$CLIENT_BUNDLE" \
   NEXUS_RECORD_LOG_RECEIPT="$(native_path "$RECORD_RECEIPT")" \
   "${RECORD_TEST[@]}" live_record_log_recovers_after_daemon_restart -- --ignored --nocapture
+NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$CLIENT_BUNDLE" \
+  NEXUS_CRON_RECEIPT="$(native_path "$AUTHON_DATA_DIR/registered-cron.json")" \
+  cargo_in_workspace test --manifest-path "$RUST_DIR/Cargo.toml" -q -p runtime --test session_cron \
+    live_registered_cron_recovery -- --ignored --exact --nocapture
 
 NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$CLIENT_BUNDLE" \
   NEXUS_HISTORY_RECEIPT="$(native_path "$HISTORY_RECEIPT")" \

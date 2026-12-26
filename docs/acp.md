@@ -1500,6 +1500,27 @@ publication ordinal, ACK and context. Protocol capability negotiation controls
 which completion payloads the controller can handle; the storage binding
 controls writer compatibility.
 
+### Session tasks (v1)
+
+Set `initialize.params.clientCapabilities._meta.sudocode.tasks.version = 1`.
+Only clients that opt in receive `initialize.result._meta.sudocode.tasks.version = 1`
+and can query an already registered, persistent session on that connection.
+Without negotiation the method returns `-32601`. Send
+`_sudocode/session/tasks` with only `{ "sessionId": "…" }`. The response
+contains the same `sessionId` and one `snapshot` of the native task store.
+The request does not load a session, start a turn, or change any approvals.
+An unknown session or an unreadable store returns an error. Clients should
+distinguish these errors and an absent capability from an empty snapshot.
+
+- `goal`, `task`, `proposed`, `plan_revision`, `approval_revision` and `todos`
+  follow `get_goal`. Use the reported goal status even if all todos are done.
+- `plan` includes the current implementation and revision. It can exist
+  without a goal. When the plan uses a different definition, `plan_task`
+  supplies that definition. Otherwise use `task`.
+- `todos` may be null or an entire replacement list, including an empty
+  list. Refresh after a turn or reconnect. Preserve the native session ID
+  and use the original session for goal changes and plan review.
+
 ### Outstanding request attention (v1)
 
 `initialize.result._meta.sudocode.attention.version = 1` advertises a read-only

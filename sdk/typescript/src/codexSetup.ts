@@ -6,6 +6,7 @@ import * as path from 'node:path';
 import { promisify } from 'node:util';
 import { codexMcpInstallationCommands, prepareWindowsCodexOwner } from './codexMcp';
 import { connectCodex, type CodexConnectionConfig } from './codexConnection';
+import { PEER_INPUT_VERSION } from './scodeAcp';
 
 const execute=promisify(execFile);
 const digest=(bytes:Buffer|string)=>createHash('sha256').update(bytes).digest('hex');
@@ -75,11 +76,11 @@ function matchesRegistration(value:unknown,file:string,entry:string):boolean {
 }
 
 /** Inspect the actual existing server through the configured proxy, not the
- * wrapper's version. The v2 callback requires durableQueueAddOnce. The v3
- * mailbox needs a reachable server here; its admission reads each thread's
- * mailbox inventory on the connection that serves it. Not a delivery probe. */
-async function checkNativeReceiver(native:CodexConnectionConfig,peerInputVersion:2|3):Promise<void> {
-  const connection=await connectCodex({...native,requireDurableQueue:peerInputVersion===2});
+ * wrapper's version. The mailbox needs a reachable server here; its admission
+ * reads each thread's mailbox inventory on the connection that serves it. Not
+ * a delivery probe. */
+async function checkNativeReceiver(native:CodexConnectionConfig):Promise<void> {
+  const connection=await connectCodex(native);
   await connection.close();
 }
 
@@ -88,20 +89,18 @@ async function checkNativeReceiver(native:CodexConnectionConfig,peerInputVersion
  * `environment` selects the Codex installation when the runtime pins none and
  * it is not the caller's own. */
 export async function checkCodexNative(file:string,entry:string,environment?:NodeJS.ProcessEnv):Promise<{
-  checked:true; peerInputVersion:2|3; requiredCapability:'durableQueueAddOnce'|'mailboxInventory';
-  checkedAt:'preflight'|'attach'; version:1; a2aJourneyVerified:false;
+  checked:true; peerInputVersion:typeof PEER_INPUT_VERSION; requiredCapability:'mailboxInventory';
+  checkedAt:'attach'; version:1; a2aJourneyVerified:false;
 }> {
   const before=digest(readFileSync(file));
-  const {native,peerInputVersion}=codexMcpInstallationCommands(file,entry);
+  const {native}=codexMcpInstallationCommands(file,entry);
   const env=native.env||!environment?undefined:Object.fromEntries(Object.entries(environment)
     .filter((pair):pair is [string,string]=>typeof pair[1]==='string'&&!pair[0].includes('=')));
-  await checkNativeReceiver(env?{...native,env}:native,peerInputVersion);
+  await checkNativeReceiver(env?{...native,env}:native);
   if(digest(readFileSync(file))!==before)throw new Error('The selected runtime changed during native preflight; run the check for its new configuration');
-  // v3 preflight proves only a reachable server; each thread's mailbox
+  // The preflight proves only a reachable server; each thread's mailbox
   // inventory is checked when that thread attaches.
-  return peerInputVersion===2
-    ? {checked:true,peerInputVersion,requiredCapability:'durableQueueAddOnce',checkedAt:'preflight',version:1,a2aJourneyVerified:false}
-    : {checked:true,peerInputVersion,requiredCapability:'mailboxInventory',checkedAt:'attach',version:1,a2aJourneyVerified:false};
+  return {checked:true,peerInputVersion:PEER_INPUT_VERSION,requiredCapability:'mailboxInventory',checkedAt:'attach',version:1,a2aJourneyVerified:false};
 }
 
 /** One installation of an explicitly prepared, operator-authorized machine.
@@ -179,7 +178,7 @@ export async function installCodexMcp(file:string,entry:string,target:string):Pr
     // Refuse before registering a Task, changing global MCP configuration or
     // replacing the ordinary command. Runtime admission still checks every
     // connection, since a successful check cannot pin a future daemon.
-    await checkNativeReceiver(plan.native,plan.peerInputVersion);
+    await checkNativeReceiver(plan.native);
     unchanged();state.completed.push('nativeReceiverPreflight');delete state.inFlight;save(journal,state);
     if(process.platform==='win32'){
       const owner=prepareWindowsCodexOwner(file,entry);

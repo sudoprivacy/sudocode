@@ -2,7 +2,6 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { Duplex } from 'node:stream';
 import WebSocket from 'ws';
 import { spawnWindowsProxy, WindowsProxyCleanupError, type OwnedProxy } from './windowsProxyJob';
-import { requireDurableCodexQueue } from './codexCapabilities';
 
 export interface CodexConnectionConfig {
   codexArgv: string[];
@@ -11,8 +10,6 @@ export interface CodexConnectionConfig {
   env?: Record<string, string>;
   closeTimeoutMs?: number;
   onNotificationError?: (error: unknown) => void | Promise<void>;
-  /** Require a versioned response from every actual server connection. */
-  requireDurableQueue?: boolean;
 }
 
 export interface CodexNotification {
@@ -50,8 +47,7 @@ export function validateCodexConnectionConfig(config: CodexConnectionConfig): vo
         || Object.entries(config.env).some(([name, value]) => !name || /[=\0]/.test(name)
           || typeof value !== 'string' || value.includes('\0'))))
       || (config.closeTimeoutMs !== undefined && (!Number.isFinite(config.closeTimeoutMs) || config.closeTimeoutMs <= 0))
-      || (config.onNotificationError !== undefined && typeof config.onNotificationError !== 'function')
-      || (config.requireDurableQueue !== undefined && typeof config.requireDurableQueue !== 'boolean')) {
+      || (config.onNotificationError !== undefined && typeof config.onNotificationError !== 'function')) {
     throw new Error('Invalid native Codex connection configuration');
   }
 }
@@ -214,15 +210,14 @@ async function connectOwnedCodex(config: CodexConnectionConfig,
       child.once('error', error => { clearTimeout(timer); reject(error); });
     });
     const initialized = await request('initialize', { clientInfo: { name: 'scode-acp-client', version: '1.0.0' }, capabilities: { experimentalApi: true } });
-    if (config.requireDurableQueue) requireDurableCodexQueue(initialized);
     socket.send(JSON.stringify({ jsonrpc: '2.0', method: 'initialized' }));
     return { initialized, request, close, exited, get connected() { return !closed && !failure && socket.readyState === WebSocket.OPEN; },
       get lastNotificationError() { return lastNotificationError; } };
   } catch (error) { await close(); throw error; }
 }
 
-/** Reconnect the owned proxy to the SAME server. Never replay an arbitrary
- * in-flight RPC: only the durable inbox owns idempotent delivery retries. */
+/** Reconnect the owned proxy to the SAME server. Never replay an in-flight
+ * RPC: its caller receives the unknown outcome and decides. */
 export async function connectRecoveringCodex(config: CodexConnectionConfig,
   onNotification?: (notification: CodexNotification) => void | Promise<void>,
   onExitWait?: (pid: number | undefined) => void): Promise<CodexConnection> {

@@ -9,7 +9,6 @@ import { WebSocketServer } from 'ws';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import type { CodexMailboxAdmission } from '../src/index';
-import { journalHash } from '../src/codexJournal';
 import { CODEX_MAILBOX_DELIVERY_PROVENANCE, mailboxSubmissionTextBudget } from '../src/codexMailboxWake';
 
 const sdk = path.resolve(__dirname, '../..');
@@ -35,20 +34,9 @@ async function enroll(directory: string) {
 async function main() {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'scode-mailbox-owner-'));
   fs.chmodSync(directory, 0o700);
-  const stateDirectory = path.join(directory, 'state'), callbackLog = path.join(stateDirectory, `${threadId}.callback.jsonl`);
-  fs.mkdirSync(callbackLog + '.inbox', { recursive: true, mode: 0o700 });
+  const stateDirectory = path.join(directory, 'state'), wakeJournal = path.join(stateDirectory, `${threadId}.callback.jsonl.wake.jsonl`);
   fs.writeFileSync(path.join(directory, 'qualified'), 'no', { mode: 0o600 });
-  const legacy = ['11111111-1111-1111-1111-111111111111', '22222222-2222-2222-2222-222222222222',
-    '55555555-5555-5555-5555-555555555555'];
-  const oldFiles = legacy.map((eventId, i) => {
-    const message = { sessionId: 'acp-session', text: 'original legacy body', body: 'original legacy body',
-      sudocode: { a2a: { from: 'peer', kind: 'message' } } };
-    const file = path.join(callbackLog + '.inbox', eventId + '.json');
-    fs.writeFileSync(file, JSON.stringify({ version: 1, threadId, sessionId: 'acp-session', eventId,
-      messageHash: journalHash(message), message, receivedAt: 1, sequence: i + 1, state: 'pending', attempts: i ? 0 : 1 }), { mode: 0o600 });
-    return file;
-  });
-  const originalHashes = oldFiles.map(hash);
+  const earlierInput = '11111111-1111-1111-1111-111111111111', unboundThread = '55555555-5555-5555-5555-555555555555';
   const endpoint = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   await once(endpoint, 'listening');
   const address = endpoint.address(); assert.ok(address && typeof address !== 'string');
@@ -64,7 +52,7 @@ async function main() {
       const call = JSON.parse(bytes.toString()); calls.push(call);
       if (call.id === undefined) return;
       let result: unknown;
-      if (call.method === 'initialize') result = { userAgent: 'unqualified-fixture-without-addOnce' };
+      if (call.method === 'initialize') result = { userAgent: 'unqualified-fixture' };
       else if (call.method === 'mcpServerStatus/list') {
         assert.equal(call.params.serverName, 'nexus_scode');
         assert.equal(call.params.detail, 'full');
@@ -77,10 +65,10 @@ async function main() {
       else if (call.method === 'thread/read') result = { thread: { id: call.params.threadId, cwd: directory,
         status: { type: 'idle' }, parentThreadId: null, threadSource: 'user', ephemeral: false, canAcceptDirectInput: true, turns: [] } };
       else if (call.method === 'thread/turns/list') result = call.params.cursor ? { data: [{ id: 'old-native-turn', status: 'completed',
-        items: [{ type: 'userMessage', clientId: legacy[0] }] }], nextCursor: null } : { data: [], nextCursor: 'page-two' };
+        items: [{ type: 'userMessage', clientId: earlierInput }] }], nextCursor: null } : { data: [], nextCursor: 'page-two' };
       else if (call.method === 'thread/queue/list') result = { data: queue, nextCursor: null };
       else if (call.method === 'thread/queue/add') {
-        assert.equal(rows(callbackLog + '.wake.jsonl').at(-1).value.clientId, call.params.clientUserMessageId);
+        assert.equal(rows(wakeJournal).at(-1).value.clientId, call.params.clientUserMessageId);
         const presentation = rows(path.join(directory, 'acp.jsonl')).filter(row => row.method === 'peer_offer_result').at(-1).response.text;
         assert.equal(call.params.input[0].text, CODEX_MAILBOX_DELIVERY_PROVENANCE + '\n' + presentation);
         assert.ok(Buffer.byteLength(JSON.stringify(call.params)) <= 4096, 'independent submission budget includes provenance');
@@ -98,7 +86,7 @@ async function main() {
   const ownerAddress = reservation.address(); assert.ok(ownerAddress && typeof ownerAddress !== 'string');
   await new Promise<void>(resolve => reservation.close(() => resolve()));
   fs.writeFileSync(runtime, JSON.stringify({ version: 1, mode: 'codex-autojoin', native, stateDirectory, auditLog: audit,
-    peers: ['peer','conversation'], enrollmentArgv: [process.execPath, __filename, '--enroll', directory],
+    peers: ['peer','conversation'], peerInputVersion: 3, enrollmentArgv: [process.execPath, __filename, '--enroll', directory],
     endpoint: { port: ownerAddress.port, token: '12'.repeat(32) } }), { mode: 0o600 });
   const attach = async (registrationId?: string) => {
     const transport = new StdioClientTransport({ command: process.execPath, stderr: 'inherit',
@@ -154,28 +142,20 @@ async function main() {
     assert.equal(rows(path.join(directory, 'enrollment.jsonl')).length, 1);
     assert.equal(rows(path.join(directory, 'acp.jsonl')).find(row => row.method === 'initialize').peerOwned, 3);
     assert.deepEqual(rows(path.join(directory, 'acp.jsonl')).find(row => row.method === 'initialize').peers, ['conversation','peer']);
-    assert.deepEqual(rows(callbackLog + '.migration.jsonl').map(row => row.value.state), ['native_custody', 'offered', 'offered']);
-    assert.deepEqual(offers()[0].params.legacy.map((entry: any) => entry.eventId), legacy.slice(1));
-    assert.equal(rows(callbackLog + '.wake.jsonl')[0].value.key.conversation, `legacy:${legacy[1]}`,
-      'only the first pending legacy entry is known to fit the fresh bounded offer');
+    const firstSlot = rows(wakeJournal)[0].value.key;
+    assert.deepEqual([firstSlot.conversation, firstSlot.start, firstSlot.epoch], ['conversation', 0, 'old-native-turn'],
+      'the wake budget is keyed by the offered head and the native epoch from history page two');
     const { actor } = rows(path.join(directory, 'enrollment.jsonl'))[0];
     assert.equal(offers()[0].params.maxBytes, mailboxSubmissionTextBudget(actor, threadId, 4096),
       'the queue bound less its provenance and identity is the whole encoded text budget');
     assert.equal((await call('scode_inbox', {}, '44444444-4444-4444-4444-444444444444')).isError, true);
-    const offered = await call('scode_inbox');
-    assert.deepEqual(offered.content, [{ type: 'text', text: `original legacy body\n⟦ack legacy-ack:${legacy[1]}⟧` }]);
-    const secondLegacy = await call('scode_inbox', { ack: [`legacy-ack:${legacy[1]}`] });
-    assert.deepEqual(secondLegacy.content, [{ type: 'text', text: `original legacy body\n⟦ack legacy-ack:${legacy[2]}⟧` }]);
-    const peer = await call('scode_inbox', { ack: [`legacy-ack:${legacy[2]}`] });
+    const peer = await call('scode_inbox');
     assert.deepEqual(peer.content, [{ type: 'text', text: 'Peer body 🧪\n⟦ack fixture-ack⟧' }]);
     await call('scode_inbox', { ack: ['fixture-ack'] });
     const deadline = performance.now() + 5000;
     while ((await status())[0].mailbox?.state !== 'idle' && performance.now() < deadline) await pause(20);
     assert.equal((await status())[0].mailbox.state, 'idle');
-    assert.deepEqual(rows(callbackLog + '.migration.jsonl').map(row => row.value.state),
-      ['native_custody', 'offered', 'offered', 'committed', 'committed']);
     assert.equal(queue.length, 1, 'reading and ACKing cannot spend another wake slot while the first is queued');
-    assert.deepEqual(oldFiles.map(hash), originalHashes);
     fs.writeFileSync(path.join(directory, 'qualified'), 'no');
     const before = offers().length;
     assert.equal((await call('scode_inbox', { ack: ['fixture-ack'] })).isError, true);
@@ -188,12 +168,12 @@ async function main() {
     const originalBindingHash = hash(originalBindingFile);
     const existingBinding = {threadId, actor: ready.actor, acpSessionId: ready.acp.sessionId};
     const otherFile = path.join(stateDirectory, otherThread + '.json');
-    fs.writeFileSync(otherFile, JSON.stringify({ version: 2, origin: 'enrollment', operationId: legacy[0],
+    fs.writeFileSync(otherFile, JSON.stringify({ version: 2, origin: 'enrollment', operationId: randomUUID(),
       threadId: otherThread, actor: 'unrelated-agent', workspace: directory, canonicalWorkspace: ready.canonicalWorkspace,
       state: 'provisioning' }), {flag: 'wx', mode: 0o600});
     const otherHash = hash(otherFile);
     otherLoaded = true;
-    for (const mismatch of [{ actor: 'different' }, { acpSessionId: 'different' }, { threadId: legacy[2] },
+    for (const mismatch of [{ actor: 'different' }, { acpSessionId: 'different' }, { threadId: unboundThread },
       { threadId: otherThread, actor: 'unrelated-agent' }]) {
       await assert.rejects(connectCodexAutojoin({ native, stateDirectory, peers: [], peerPolicy: 'node-namespace',
         mailbox: { encodedResultBytes: 4096, encodedSubmissionBytes: 4096, existingBinding: { ...existingBinding, ...mismatch },
@@ -228,7 +208,7 @@ async function main() {
       assert.equal(client!.getServerVersion()?.description, 'SCode registration ' + registrationId);
     } finally { await otherClient.close(); }
     const replacement = await attach(registrationId);
-    const reader = await connectCodex({ ...native, requireDurableQueue: false });
+    const reader = await connectCodex(native);
     try {
       selectedClient = client;
       await assert.rejects(presentation.prepare(reader, otherThread, registrationId, 4096), /no matching live/);
@@ -250,7 +230,6 @@ async function main() {
     }
     assert.equal((await call('scode_inbox')).isError, undefined);
     assert.equal(rows(path.join(directory, 'enrollment.jsonl')).length, 1, 'ready binding retains actor, operation and ACP session');
-    assert.equal(offers().at(-1).params.legacy, undefined, 'restart retains completed migration outcomes');
     assert.equal(queue.length, 1, 'restart reconciles the existing native wake');
     loaded = false;
     assert.equal((await call('scode_inbox')).isError, true);
@@ -260,9 +239,8 @@ async function main() {
     assert.equal(hash(originalBindingFile), originalBindingHash, 'Adoption kept the original actor, operation and session');
     assert.ok(!calls.some(call => call.method === 'thread/read' && call.params.threadId === otherThread));
     assert.equal(failure, undefined);
-    assert.ok(!calls.some(call => ['thread/queue/addOnce', 'thread/queue/start', 'turn/start', 'turn/steer'].includes(call.method)));
-    assert.deepEqual(oldFiles.map(hash), originalHashes);
-    console.log('PASS composed v3 owner/MCP process: admission before enrollment/ACP, verified identity, immutable v2 migration, persisted wake, revoked qualification, ready-binding restart, unload cleanup. Fixture admission is not native qualification.');
+    assert.ok(!calls.some(call => ['thread/queue/start', 'turn/start', 'turn/steer'].includes(call.method)));
+    console.log('PASS composed v3 owner/MCP process: admission before enrollment/ACP, verified identity, persisted wake, revoked qualification, ready-binding restart, unload cleanup. Fixture admission is not native qualification.');
   } finally {
     await close();
     for (const socket of endpoint.clients) socket.terminate();

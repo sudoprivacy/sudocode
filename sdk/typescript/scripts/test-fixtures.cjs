@@ -14,7 +14,6 @@ const setupAndOwner = [
   ['dist/testing/mailboxOwnerIntegration.cjs'],
   ['test/mailboxCloseDrain.cjs'],
   ['dist/testing/operatorEnrollmentIntegration.cjs'],
-  ['dist/testing/nativeQueueIntegration.cjs'],
   ['test/nativeTuiGuard.cjs'],
   ['test/nativeSocket.cjs'],
   ['test/receiverOwner.cjs'],

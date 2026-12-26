@@ -2,7 +2,6 @@ import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { createHash } from 'node:crypto';
 import { fork, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { WebSocketServer, type WebSocket } from 'ws';
@@ -15,25 +14,17 @@ import { openScodeMailbox, mailboxTextBudget } from '../src/scodeMailbox';
 import { registerScodeMcpTools } from '../src/mcpTools';
 import { connectCodex, type CodexConnectionConfig } from '../src/codexConnection';
 import { CODEX_MAILBOX_DELIVERY_PROVENANCE, openCodexMailboxWake, readCodexMailboxSnapshot, type CodexMailboxHead } from '../src/codexMailboxWake';
-import { openCodexMailboxMigration } from '../src/codexMailboxMigration';
-import { journalHash } from '../src/codexJournal';
 
 const root = path.resolve(__dirname, '../..');
 const fixture = path.join(root, 'test/fixtures/scode-mailbox-agent.mjs');
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const rows = (file: string): any[] => fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map(row => JSON.parse(row)) : [];
-const bytesHash = (file: string) => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const deliveryText = '最新 peer body 🧪\n"\\\u0001\n⟦ack fresh-token⟧';
 
 async function mcpChild(directory: string): Promise<void> {
   const wire = await connectScode({ scodeArgv: [process.execPath, fixture, path.join(directory, 'acp.jsonl')],
-    workspace: directory, acpSessionId: 'acp-session', peerInputVersion: 3, peerInputPeers: ['peer'], onPeerUnread() {}, closeTimeoutMs: 900 });
-  const native = await connectCodex(JSON.parse(fs.readFileSync(path.join(directory, 'native.json'), 'utf8')));
-  const snapshot = await readCodexMailboxSnapshot(native, 'root-thread');
-  assert.ok(snapshot.loaded, 'migration requires a complete loaded native inventory');
-  const migration = await openCodexMailboxMigration(path.join(directory, 'v2'), path.join(directory, 'migration.jsonl'),
-    { threadId: 'root-thread', sessionId: 'acp-session' }, async () => new Set([...snapshot.queued, ...snapshot.running, ...snapshot.finished]));
-  const mailbox = openScodeMailbox(wire, 'root-thread', 8192, migration);
+    workspace: directory, acpSessionId: 'acp-session', peerInputPeers: ['peer'], onPeerUnread() {}, closeTimeoutMs: 900 });
+  const mailbox = openScodeMailbox(wire, 'root-thread', 8192);
   const server = new McpServer({ name: 'mailbox-process-fixture', version: '1' });
   registerScodeMcpTools(server, extra => {
     if (extra._meta?.threadId !== 'root-thread') throw new Error('Host thread binding missing or mismatched');
@@ -42,7 +33,7 @@ async function mcpChild(directory: string): Promise<void> {
   const transport = new StdioServerTransport();
   let closing: Promise<void> | undefined;
   const close = () => closing ??= (async () => {
-    await server.close(); await mailbox.close(); migration.close(); await wire.close(); await native.close();
+    await server.close(); await mailbox.close(); await wire.close();
   })();
   process.stdin.once('end', () => { void close().catch(error => { console.error(error); process.exitCode = 1; }); });
   process.once('SIGTERM', () => { void close().catch(error => { console.error(error); process.exitCode = 1; }); });
@@ -95,9 +86,8 @@ async function main(): Promise<void> {
   let paginated = false, invalidItemPage = false;
   let queue: Array<{ id: string; clientUserMessageId: string }> = [];
   let turns: Array<{ id: string; status: string; items: object[] }> = [];
-  const legacyCustody = '11111111-1111-1111-1111-111111111111';
-  const legacyClean = '22222222-2222-2222-2222-222222222222';
-  const legacyUnresolved = '33333333-3333-3333-3333-333333333333';
+  const ordinaryInput = '11111111-1111-1111-1111-111111111111';
+  const queuedInput = '22222222-2222-2222-2222-222222222222';
   const makeTurn = (id: string, clientId: string | null, state = 'completed') => ({ id, status: state,
     items: [{ type: 'userMessage', clientId, content: [{ type: 'text', text: 'input' }] }] });
   const nativeCalls = () => calls.filter(row => row.method === 'thread/queue/add');
@@ -176,7 +166,7 @@ async function main(): Promise<void> {
     const notifications: ScodePeerUnread[] = [], errors: unknown[] = [];
     const directLog = path.join(directory, 'direct.jsonl');
     const direct = await connectScode({ scodeArgv: [process.execPath, fixture, directLog], workspace: directory,
-      acpSessionId: 'acp-session', peerInputVersion: 3, onPeerUnread: value => { notifications.push(value); }, onError: value => { errors.push(value); } });
+      acpSessionId: 'acp-session', onPeerUnread: value => { notifications.push(value); }, onError: value => { errors.push(value); } });
     try {
       await direct.request('_fixture/unread', {});
       await direct.request('_fixture/unread', { sessionId: 'other-session' });
@@ -185,10 +175,10 @@ async function main(): Promise<void> {
     } finally { await direct.close(); }
     const oldLog = path.join(directory, 'older.jsonl');
     await assert.rejects(connectScode({ scodeArgv: [process.execPath, fixture, oldLog, 'older'], workspace: directory,
-      acpSessionId: 'acp-session', peerInputVersion: 3, onPeerUnread() {} }), /peer input|peerInput/i);
-    assert.equal(rows(oldLog).filter(row => row.method === 'session/load').length, 0, 'refuse before loading a v2 peer');
+      acpSessionId: 'acp-session', onPeerUnread() {} }), /requires peerInput version 3 and this scode answered version \d+; update scode/);
+    assert.equal(rows(oldLog).filter(row => row.method === 'session/load').length, 0, 'refuse before loading a session on an older scode');
     const unmeasured = await connectScode({ scodeArgv: [process.execPath, fixture, path.join(directory, 'unmeasured.jsonl'), 'unmeasured'],
-      workspace: directory, acpSessionId: 'acp-session', peerInputVersion: 3, onPeerUnread() {} });
+      workspace: directory, acpSessionId: 'acp-session', onPeerUnread() {} });
     try {
       assert.throws(() => openScodeMailbox(unmeasured, 'root-thread', 8192), /JSON-encoded size; update scode/,
         'a scode that bounds UTF-8 text could exceed the encoded budget, so no mailbox opens on it');
@@ -196,35 +186,10 @@ async function main(): Promise<void> {
     for (const [scenario, peers] of [['unscoped', []], ['different-peers', ['peer']]] as const) {
       const log = path.join(directory, scenario + '.jsonl');
       await assert.rejects(connectScode({ scodeArgv: [process.execPath, fixture, log, scenario], workspace: directory,
-        acpSessionId: 'acp-session', peerInputVersion: 3, peerInputPeers: peers, onPeerUnread() {} }), /confirm the requested peer allowlist/);
+        acpSessionId: 'acp-session', peerInputPeers: peers, onPeerUnread() {} }), /confirm the requested peer allowlist/);
       assert.deepEqual(rows(log).map(row => row.method), ['initialize']);
     }
 
-    fs.mkdirSync(path.join(directory, 'v2'), { mode: 0o700 });
-    const oldFiles: string[] = [];
-    const unlisted = '44444444-4444-4444-4444-444444444444';
-    for (const [index, eventId] of [legacyCustody, legacyClean, legacyUnresolved, unlisted].entries()) {
-      const from = eventId === unlisted ? 'other-peer' : 'peer';
-      const message = { sessionId: 'acp-session', text: '原始 legacy 🧪', body: 'body', sudocode: { a2a: { from, kind: 'message' } } };
-      const file = path.join(directory, 'v2', eventId + '.json'); oldFiles.push(file);
-      fs.writeFileSync(file, JSON.stringify({ version: 1, threadId: 'root-thread', sessionId: 'acp-session', eventId,
-        messageHash: journalHash(message), message, receivedAt: 1, sequence: eventId === unlisted ? 1 : index + 2,
-        state: 'pending', attempts: index === 1 ? 0 : 1 }), { mode: 0o600 });
-    }
-    const originalHashes = oldFiles.map(bytesHash);
-    const changedInbox = path.join(directory, 'changed-inbox'), changedLedger = path.join(directory, 'changed-ledger.jsonl');
-    fs.mkdirSync(changedInbox, { mode: 0o700 });
-    const changedRecord = path.join(changedInbox, path.basename(oldFiles[0]));
-    const pendingReceipt = fs.readFileSync(oldFiles[0], 'utf8');
-    fs.writeFileSync(changedRecord, JSON.stringify({ ...JSON.parse(pendingReceipt), state: 'done' }), { mode: 0o600 });
-    await assert.rejects(openCodexMailboxMigration(changedInbox, changedLedger,
-      { threadId: 'root-thread', sessionId: 'acp-session' }, async pendingIds => {
-        assert.deepEqual(pendingIds, []);
-        fs.writeFileSync(changedRecord, pendingReceipt);
-        return new Set();
-      }), /Legacy inbox changed/);
-    assert.equal(fs.existsSync(changedLedger), false, 'a receipt changed during the native check cannot transfer custody');
-    turns = [makeTurn('irrelevant', 'other-id'), makeTurn('custodied', legacyCustody)];
     const session = async (check: (client: Client) => Promise<void>) => {
       const transport = new StdioClientTransport({ command: process.execPath, args: [__filename, '--mcp-child', directory], stderr: 'pipe' });
       let stderr = ''; transport.stderr?.on('data', bytes => { stderr += String(bytes); });
@@ -247,8 +212,6 @@ async function main(): Promise<void> {
       assert.deepEqual(offered.map(row => row.method), ['offer-start', 'offer-end', 'offer-start', 'offer-end']);
       assert.deepEqual(parallel[0].content, [{ type: 'text', text: offered[1].response.text }], 'MCP preserves exact UTF-8 presentation');
       assert.equal(offered[3].response.frames[0].redelivery, true);
-      assert.deepEqual(offered[0].params.legacy.map((entry: any) => [entry.eventId, entry.possiblyDelivered]), [[legacyClean, false], [legacyUnresolved, true]],
-        'native history page two closes custody; unresolved entries retain their marker and order');
       assert.equal(offered[0].params.maxBytes, mailboxTextBudget(8192));
       assert.equal(offered[0].params.ack, undefined, 'reading does not synthesize acknowledgements');
       assert.match(JSON.stringify(await call(client, { read: 'window' })), /fixture-next/);
@@ -269,37 +232,18 @@ async function main(): Promise<void> {
       assert.equal(Buffer.byteLength(JSON.stringify({ content: [{ type: 'text', text: fullText }] })), 8192,
         'escape-heavy text at the budget fills the encoded result exactly and passes MCP unchanged');
       await call(client, { ack: ['refuse'] });
-      await call(client, { ack: [`legacy-ack:${legacyClean}`] });
-      assert.deepEqual(rows(path.join(directory, 'migration.jsonl')).map(row => [row.value.eventId, row.value.state]),
-        [[legacyCustody,'native_custody'],[legacyClean,'offered'],[legacyUnresolved,'offered'],[unlisted,'offered'],[legacyClean,'committed']]);
     });
-    await session(async client => {
-      await call(client, {});
-      const last = rows(path.join(directory, 'acp.jsonl')).filter(row => row.method === 'offer-start').at(-1);
-      assert.deepEqual(last.params.legacy.map((entry: any) => entry.eventId), [legacyUnresolved], 'restart continues the persisted cutover');
-      await call(client, { ack: [`legacy-ack:${legacyUnresolved}`] });
-      await call(client, {});
-      assert.equal(rows(path.join(directory, 'acp.jsonl')).filter(row => row.method === 'offer-start').at(-1).params.legacy, undefined);
-    });
-    assert.deepEqual(oldFiles.map(bytesHash), originalHashes, 'all original v2 receipt bytes remain untouched');
-    const restored = await openCodexMailboxMigration(path.join(directory, 'v2'), path.join(directory, 'migration.jsonl'),
-      {threadId:'root-thread',sessionId:'acp-session'}, async () => new Set([legacyCustody]));
-    try { assert.deepEqual(restored.pending().map(entry => entry.eventId), [unlisted]); }
-    finally { restored.close(); }
-    assert.ok(!fs.readFileSync(path.join(directory, 'migration.jsonl'), 'utf8').includes('原始'), 'new ledger holds no peer bodies');
 
     // Hold the original ACP response beyond its deadline, then settle that same
     // request. An independently issued read must never replay its ACK.
     const lateOffers = await Promise.allSettled((['read', 'ack', 'refused', 'invalid', 'closed'] as const).map(async scenario => {
       const log = path.join(directory, `late-${scenario}.jsonl`);
       const wire = await connectScode({ scodeArgv: [process.execPath, fixture, log, 'hold-first-offer'],
-        workspace: directory, acpSessionId: 'acp-session', peerInputVersion: 3, onPeerUnread() {} });
-      const ledger = await openCodexMailboxMigration(path.join(directory, 'v2'), path.join(directory, `late-${scenario}-ledger.jsonl`),
-        {threadId:'root-thread',sessionId:'acp-session'}, async () => new Set([legacyCustody]));
-      const mailbox = openScodeMailbox(wire, 'root-thread', 8192, ledger);
+        workspace: directory, acpSessionId: 'acp-session', onPeerUnread() {} });
+      const mailbox = openScodeMailbox(wire, 'root-thread', 8192);
       try {
         const expected = scenario === 'read' ? /read timed out/ : /ACK outcome unknown/;
-        const ack = scenario === 'refused' ? ['refuse'] : ['fixture-ack', `legacy-ack:${legacyClean}`];
+        const ack = scenario === 'refused' ? ['refuse'] : ['fixture-ack'];
         const original = scenario === 'read' ? mailbox.inspect()
           : mailbox.inbox({ ack, ...(scenario === 'invalid' ? {read:'oversize'} : {}) });
         await assert.rejects(original, expected);
@@ -315,8 +259,6 @@ async function main(): Promise<void> {
         // The ACP round trip orders the assertions after the original reply.
         await wire.request('_fixture/unread', {});
         assert.equal(rows(log).filter(row => row.method === 'offer-start').length, 1);
-        const pending = ledger.pending().some(entry => entry.eventId === legacyClean);
-        assert.equal(pending, scenario !== 'ack', 'only a verified live-owner receipt retires the legacy entry');
         if (scenario === 'invalid' || scenario === 'closed') {
           await assert.rejects(mailbox.inspect(), scenario === 'closed' ? /closed/ : expected);
           assert.equal(rows(log).filter(row => row.method === 'offer-start').length, 1);
@@ -327,7 +269,7 @@ async function main(): Promise<void> {
           assert.equal(requests[1].params.ack, undefined);
           assert.equal(offer.frames.length, scenario === 'ack' ? 0 : 1);
         }
-      } finally { await mailbox.close(); ledger.close(); await wire.close(); }
+      } finally { await mailbox.close(); await wire.close(); }
     }));
     for (const result of lateOffers) if (result.status === 'rejected') throw result.reason;
 
@@ -336,7 +278,7 @@ async function main(): Promise<void> {
     for (const failure of ['lost', 'timeout']) {
       const log = path.join(directory, `${failure}.jsonl`);
       const wire = await connectScode({ scodeArgv: [process.execPath, fixture, log], workspace: directory,
-        acpSessionId: 'acp-session', peerInputVersion: 3, onPeerUnread() {} });
+        acpSessionId: 'acp-session', onPeerUnread() {} });
       const mailbox = openScodeMailbox(wire, 'root-thread', 8192);
       try {
         await assert.rejects(mailbox.inbox({ read: failure, ack: ['fixture-ack'] }));
@@ -350,15 +292,15 @@ async function main(): Promise<void> {
     paginated = true;
     turns = [{ id: 'continued', status: 'completed', items: [{ type: 'commandExecution' }] },
       { id: 'mixed', status: 'completed', items: [makeTurn('unused', 'scode-wake:fixture').items[0], makeTurn('unused', null).items[0]] },
-      makeTurn('terminal', legacyCustody), makeTurn('orphan', 'scode-wake:running', 'inProgress'), makeTurn('older', 'old-id')];
+      makeTurn('terminal', ordinaryInput), makeTurn('orphan', 'scode-wake:running', 'inProgress'), makeTurn('older', 'old-id')];
     const reader = await connectCodex(config);
     try {
       const start = calls.length;
-      const selected = await readCodexMailboxSnapshot(reader, 'root-thread', () => new Set([legacyCustody]));
+      const selected = await readCodexMailboxSnapshot(reader, 'root-thread', () => new Set([ordinaryInput]));
       assert.equal(selected.epoch, 'mixed');
       assert.deepEqual([...selected.running], ['scode-wake:running']);
       assert.equal(selected.recoveryIdle, false, 'an older unfinished wake still blocks recovery');
-      assert.deepEqual([...selected.finished], [legacyCustody]);
+      assert.deepEqual([...selected.finished], [ordinaryInput]);
       assert.ok(!calls.slice(start).some(row => row.params?.turnId === 'older'));
       const absent = await readCodexMailboxSnapshot(reader, 'root-thread', () => new Set(['absent']));
       assert.equal(absent.finished.size, 0);
@@ -366,7 +308,7 @@ async function main(): Promise<void> {
       invalidItemPage = true;
       await assert.rejects(readCodexMailboxSnapshot(reader, 'root-thread', () => new Set()), /requested turn/);
       invalidItemPage = false;
-      const ordinary = makeTurn('ordinary', legacyCustody, 'inProgress');
+      const ordinary = makeTurn('ordinary', ordinaryInput, 'inProgress');
       const completed = makeTurn('human', null);
       const snapshot = () => readCodexMailboxSnapshot(reader, 'root-thread', () => new Set());
       status = 'idle'; queue = []; turns = [ordinary];
@@ -375,9 +317,9 @@ async function main(): Promise<void> {
       assert.equal((await snapshot()).recoveryIdle, false, 'newer unfinished input');
       turns = [completed, ordinary];
       const historical = await snapshot();
-      assert.ok(historical.running.has(legacyCustody) && !historical.finished.has(legacyCustody));
+      assert.ok(historical.running.has(ordinaryInput) && !historical.finished.has(ordinaryInput));
       assert.equal(historical.recoveryIdle, true, 'older ordinary input is retained while the thread is idle');
-      queue = [{ id: 'item', clientUserMessageId: legacyClean }];
+      queue = [{ id: 'item', clientUserMessageId: queuedInput }];
       assert.equal((await snapshot()).recoveryIdle, false, 'nonempty queue');
       queue = []; status = 'active';
       assert.equal((await snapshot()).recoveryIdle, false, 'active native thread');
@@ -429,7 +371,7 @@ async function main(): Promise<void> {
     // Official paginated history can retain an ordinary inProgress input even
     // after a newer human turn completed and the thread returned to idle.
     paginated = true;
-    turns.push(makeTurn('historical-input', legacyCustody, 'inProgress'));
+    turns.push(makeTurn('historical-input', ordinaryInput, 'inProgress'));
     await owner.request('set', { qualified: true, heads: [{ ...head, start: 100, deliveryId: 'head-two' }] });
     loseRequest = true;
     assert.equal((await owner.request('evaluate')).state, 'submitted'); assert.equal(nativeCalls().length, 5);
@@ -444,7 +386,7 @@ async function main(): Promise<void> {
     await owner.request('set', { qualified: false, heads: [head] });
     assert.equal((await owner.request('evaluate')).state, 'native_unqualified'); assert.equal(nativeCalls().length, 6);
     await owner.close();
-    assert.ok(calls.every(row => !['turn/start', 'turn/steer', 'thread/queue/start', 'thread/start', 'thread/resume', 'thread/queue/addOnce'].includes(row.method)));
+    assert.ok(calls.every(row => !['turn/start', 'turn/steer', 'thread/queue/start', 'thread/start', 'thread/resume'].includes(row.method)));
     assert.equal(new Set(nativeCalls().map(row => row.params.clientUserMessageId)).size, nativeCalls().length);
     assert.ok(!fs.readFileSync(path.join(directory, 'wake.jsonl'), 'utf8').includes('fresh-token'),
       'submission journal persists identity and budget, not peer presentation');
@@ -452,7 +394,7 @@ async function main(): Promise<void> {
     fs.appendFileSync(path.join(directory, 'wake.jsonl'), '{torn');
     await assert.rejects(startWake(), /incomplete tail/);
     assert.equal(nativeCalls().length, 6, 'a damaged log cannot reuse a previously sent number');
-    console.log('PASS mailbox process boundaries: exact v3 ACP/MCP, strict host selection, serialized opaque ACKs/windows, typed errors, response loss, read-only v2 migration, paged native reconciliation, persisted three-slot wake cap, actual 60 s delay. Native/model qualification remains separate.');
+    console.log('PASS mailbox process boundaries: exact v3 ACP/MCP, strict host selection, serialized opaque ACKs/windows, typed errors, response loss, paged native reconciliation, persisted three-slot wake cap, actual 60 s delay. Native/model qualification remains separate.');
   } finally {
     for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
     await Promise.allSettled([...children].filter(child => child.exitCode === null && child.signalCode === null).map(child => once(child, 'exit')));

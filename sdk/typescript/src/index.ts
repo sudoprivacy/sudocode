@@ -4,8 +4,6 @@ export * from './scodeMailbox';
 export * from './mcp';
 export { connectCodex, CodexRequestError, CodexCleanupUnknownError } from './codexConnection';
 export type { CodexConnection, CodexConnectionConfig, CodexNotification, CodexRequestOutcome } from './codexConnection';
-export * from './codexCallback';
-export * from './codexNativeQueue';
 export * from './codexAutojoin';
 export * from './codexMailboxAdmission';
 export type { CodexMailboxAdmission } from './codexMailboxOwner';

@@ -85,9 +85,9 @@ async function main(){
     await Promise.all(connections.map(connection=>connection.close()));connections.length=0;
     const context=path.join(config.root,'native-operator-context.json');
     fs.writeFileSync(context,JSON.stringify({fixtureOnly:true,fixtureRoot:config.root,sdkGrant:grant,
-      installedSdk:path.join(config.install,'node_modules/@sudocode/acp'), mailboxV3:config.nativeMailboxV3===true,
+      installedSdk:path.join(config.install,'node_modules/@sudocode/acp'),
       recipient:config.actors[1].name,inboundSenderProfile:a.configFile}));
-    for(const scenario of config.nativeMailboxV3 ? ['idle'] : ['idle','cancelled-resume','completed-resume']){
+    for(const scenario of ['idle','cancelled-resume','completed-resume']){
       const args=[path.join(__dirname,'nativeCodexLifecycle.cjs'),'--codex',config.nativeCodex,'--output',config.root,
         '--case',scenario,'--autojoin','--operator-context',context,'--temp-root',config.root];
       if(config.nativePackageRoot)args.push('--managed-package-root',config.nativePackageRoot);
@@ -105,7 +105,6 @@ async function main(){
         assert.equal(actual.coldHistoryResume.socketAbsentBeforeResume,true);
         assert.equal(actual.coldHistoryResume.originalOwnerExitedBeforeStop,true);
         assert.equal(actual.coldHistoryResume.originalAcpSidRetained,true);
-        assert.equal(actual.coldHistoryResume.peerReception.nativeRequestsAdded,1);
         assert(!actual.notProven.includes('existing-history resume after native backend stop'));
       }
       if(config.nativeCrossWorkspace){

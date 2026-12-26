@@ -23,7 +23,7 @@ TCP binding elects it; a private random token and the exact config hash prevent
 an entry from adopting another configuration on that port. Each entry forwards
 the standard MCP stream; it has no Agent receiver. The owner reuses
 `connectCodex`, `connectScode`, `registerScodeMcpTools`, the direct A2A helpers and
-the existing callback implementation. There is one native observer and one
+the mailbox owner. There is one native observer and one
 scode connection per Agent. No Nexus daemon, CA or credential issuer is added.
 
 Inventory is read through the existing native proxy. A qualifying thread has
@@ -90,7 +90,7 @@ actor audit, command policy and retirement implementation.
 
 Windows acceptance must exercise actual registration, cold task launch,
 first-frontend close with the second frontend still open, the surviving native
-send/original SID and distinct inbound callback, then normal owner retirement
+send/original SID and distinct inbound wake, then normal owner retirement
 and removal of only the private test task. Source or scheduler command success
 does not satisfy that installed-native acceptance. Registration and XML plans
 are private machine state; upgrade/rollback waits for the selected owner to
@@ -144,11 +144,14 @@ Peer reception defaults to the configured exact-name allowlist, including when
 the list is empty. For an explicitly selected network-wide installation,
 `--init-codex --peer-policy node-namespace` admits untrusted peer data from that
 verified Node namespace. It applies only after the actual owned session's
-actor/SID/namespace audit succeeds, retains the same SID filter, bounded lane,
-provenance wrapper and no-replay behavior, and does not grant send/tool authority.
+actor/SID/namespace audit succeeds. Under it the session negotiates no sender
+list, so scode offers the unread frames of every sender in that namespace. An
+offer stays bound to the owned session and its thread, keeps the same byte
+bound, and is committed only by the model's ACK token. The policy does not
+grant send/tool authority.
 Other authenticated Agents in that namespace can then supply peer context;
-this is not a claim that they share an owner or are online. Fixed-session
-callbacks and existing configs keep their exact-name allowlists. Directory
+this is not a claim that they share an owner or are online. Existing
+configs keep their exact-name allowlists. Directory
 visibility alone never enables the wider policy.
 
 Legacy responses retain the equal-cwd requirement. A trusted operator can now
@@ -293,8 +296,9 @@ A restarted owner turns an interrupted provisioning record into
 `recovery_required`. A failed ready profile keeps its actor/profile and reports
 disconnected. Refresh, unload/reload and restart do not replay sends. Logs and
 status distinguish attachment from directory visibility; an unavailable native
-inventory prevents tool admission. Callback errors remain pending/Unknown and
-are not automatically replayed.
+inventory prevents tool admission. A wake error is reported as
+`delivery_blocked`; its frames stay unread in scode's mailbox and a submitted
+wake ID is never sent again.
 
 Operators can sample an already listening owner with
 `scode-acp-bridge --observe-codex-owner --config FILE`. The command authenticates
@@ -329,6 +333,11 @@ native nor ACP sessions, performs no enrollment, and returns
 `prepared:true, startedAgent:false`. Its exclusive endpoint is the same one
 used by the runtime, so it cannot prepare against a running global owner.
 
+The profile may be the fixed-session entry's own config file. Of that file the
+bridge takes the scode launch options (`scodeArgv`, `workspace`, `env`,
+`acpSessionId`, `startupTimeoutMs`, `closeTimeoutMs`, `protocolLog`,
+`stderrLog`); its other keys belong to the fixed-session entry.
+
 An explicit existing mapping can retain deliberately different native and ACP
 workspaces. Both canonical paths and the original ACP SID are frozen separately;
 new enrollments still require their claimed native and ACP workspace to match.
@@ -343,29 +352,33 @@ naturally before the global owner loads its profile. The normal authenticated
 available. Merely installing the global entry does not retire a private
 launch-time override or old receiver.
 
-## Programmatic mailbox reception
+## Mailbox reception
 
-The SDK's explicit `CodexAutojoinConfig.mailbox` path negotiates scode
-`peerInput` v3. scode retains unread frames and accepts only model ACK tokens;
+Each owned scode session negotiates scode
+`peerInput` version 3. scode retains unread frames and accepts only model ACK tokens;
 the SDK forwards its bounded presentation unchanged through `scode_inbox`.
 The elected owner journals each wake slot before one ordinary native
 `thread/queue/add` request. Complete queue/history observations, the unresolved
 delay and the three-slot limit bound resubmission. It never starts an interrupted
 queue. On unload or owner exit, it drains an ACK already in flight before
-closing its ACP child. Legacy v2 inboxes remain immutable, with cutover outcomes
-in a separate hash-only ledger after the old owner has exited.
+closing its ACP child.
 
-The initializer writes `peerInputVersion: 3` in new configurations. The default
+The initializer writes `peerInputVersion: 3`, the marker of a mailbox profile.
+Every entry that serves, observes, installs or changes the bridge refuses a
+runtime file without that marker and prints how to replace the file. The
+launcher of the ordinary Codex command reads only the native command and starts
+from any runtime file of valid shape. The
+[SDK instructions](../../sdk/typescript/README.md#global-native-codex-attachment)
+give the message and the recovery. The default
 peer policy admits the names in `--peers`. The SDK checks that scode confirmed
 those names before opening the session. An empty list leaves every conversation
-pending. Existing configurations without a version and configurations created
-with `--peer-input-version 2` use the durable callback.
+pending.
 
-For version 3 the owner admits each thread with `codexMailboxAdmission`, with one 8192-byte bound for MCP results and queue
+The owner admits each thread with `codexMailboxAdmission`, with one 8192-byte bound for MCP results and queue
 submissions, and a check that the thread's actual server answers its mailbox
 methods, as [Native admission](peer-mailbox-delivery.md#native-admission)
 describes. This path uses the stock app-server queue, so its installer
-preflight connects to the server without requiring durableQueueAddOnce and
+preflight connects to the server and
 reports `checkedAt: "attach"`.
 
 The [native mailbox fixture](../../sdk/typescript/README.md#native-mailbox-presentation-fixture)

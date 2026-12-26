@@ -322,6 +322,10 @@ impl SessionEngine {
         Ok(Some(value))
     }
 
+    pub fn cron_store(&self) -> Result<runtime::session_cron::SessionCron, String> {
+        self.lock_session().runtime.session().cron_store()
+    }
+
     pub(crate) fn session_cwd(&self) -> PathBuf {
         self.lock_session().cwd.clone()
     }

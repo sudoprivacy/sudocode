@@ -55,7 +55,7 @@ async function main() {
   try {
     listener.listen(0, '127.0.0.1'); await once(listener, 'listening');
     fs.writeFileSync(config, JSON.stringify({ version: 1, mode: 'codex-autojoin', native: { codexArgv: [process.execPath] },
-      stateDirectory: dir, auditLog: path.join(dir, 'audit'), peers: [], enrollmentArgv: [process.execPath],
+      stateDirectory: dir, auditLog: path.join(dir, 'audit'), peers: [], peerInputVersion: 3, enrollmentArgv: [process.execPath],
       endpoint: { port: listener.address().port, token } }), { mode: 0o600 });
     digest = createHash('sha256').update(fs.readFileSync(config)).digest('hex');
     frontend = spawn(process.execPath, [path.resolve(__dirname, '../dist/server.cjs'), '--codex', '--config', config,

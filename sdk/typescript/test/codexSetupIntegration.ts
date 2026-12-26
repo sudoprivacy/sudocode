@@ -23,7 +23,6 @@ async function main():Promise<void>{
   const nativeServer=new WebSocketServer({host:'127.0.0.1',port:0});
   await once(nativeServer,'listening');
   const address=nativeServer.address();assert(address&&typeof address!=='string');
-  let capability:unknown=1;
   const nativeMethods:string[]=[];
   let changeDuringHandshake:string|undefined;
   let handshakeEdits=0;
@@ -35,12 +34,11 @@ async function main():Promise<void>{
         config.peers=[`independent-native-handshake-edit-${++handshakeEdits}`];
         fs.writeFileSync(changeDuringHandshake,JSON.stringify(config));
       }
-      socket.send(JSON.stringify({id:call.id,result:{userAgent:'native-setup-process-fixture',
-        ...(capability===undefined?{}:{serverCapabilities:{durableQueueAddOnce:capability}})}}));
+      socket.send(JSON.stringify({id:call.id,result:{userAgent:'native-setup-process-fixture'}}));
     }else assert.equal(call.method,'initialized','Preflight must not discover threads or submit input');
   }));
   const tasks:Array<{taskName:string;config:string}>=[];
-  const fixture=(name:string,extra:Record<string,string>={},initArgs:string[]=[])=>{
+  const fixture=(name:string,extra:Record<string,string>={})=>{
     const work=path.join(dir,name);fs.mkdirSync(work,{mode:0o700});
     const home=path.join(work,'home');fs.mkdirSync(home,{mode:0o700});
     const target=path.join(work,windows?'codex.ps1':'codex');
@@ -53,11 +51,10 @@ async function main():Promise<void>{
     const prepared=JSON.parse(execFileSync(process.execPath,[server,'--init-codex','--config',config,
       '--native-argv',JSON.stringify([fs.realpathSync.native(process.execPath),native]),
       '--native-env-file',envFile,'--enrollment',JSON.stringify([process.execPath,'never-enroll-in-this-install-test']),
-      '--peers','[]','--command-entry',target,...initArgs],{encoding:'utf8',windowsHide:true}));
+      '--peers','[]','--command-entry',target],{encoding:'utf8',windowsHide:true}));
     assert.deepEqual(prepared.installationArgv,[process.execPath,server,'--install-codex','--config',config,'--command-entry',target]);
     const runtime=JSON.parse(fs.readFileSync(config,'utf8'));
     runtime.native.socket='fixture-setup.sock';
-    runtime.native.requireDurableQueue=false; // Operator config cannot disable installation admission.
     fs.writeFileSync(config,JSON.stringify(runtime));
     const calls=()=>fs.existsSync(path.join(work,'calls.jsonl'))
       ? fs.readFileSync(path.join(work,'calls.jsonl'),'utf8').trim().split('\n').filter(Boolean).map(x=>JSON.parse(x)) as string[][]:[];
@@ -97,38 +94,59 @@ async function main():Promise<void>{
     assert.equal(good.calls().filter(c=>c[0]==='mcp'&&c[1]==='add').length,writes,'No replay of a completed setup');
 
     const check=fixture('check-only');
-    const oldConfig=JSON.parse(fs.readFileSync(check.config,'utf8'));
-    delete oldConfig.peerInputVersion;
-    fs.writeFileSync(check.config,JSON.stringify(oldConfig));
     const checkEntry=fs.readFileSync(check.target),checkConfig=fs.readFileSync(check.config);
     const checked=await check.preflight();assert.equal(checked.code,0,checked.stderr);
-    assert.deepEqual(JSON.parse(checked.stdout),{checked:true,peerInputVersion:2,requiredCapability:'durableQueueAddOnce',checkedAt:'preflight',version:1,a2aJourneyVerified:false});
+    assert.deepEqual(JSON.parse(checked.stdout),{checked:true,peerInputVersion:3,requiredCapability:'mailboxInventory',checkedAt:'attach',version:1,a2aJourneyVerified:false});
     assert.deepEqual(check.calls(),[['app-server','proxy','--sock','fixture-setup.sock']]);
     assert(fs.readFileSync(check.target).equals(checkEntry));assert(fs.readFileSync(check.config).equals(checkConfig));
     assert(!fs.existsSync(check.config+'.installation.json'));
     assert(!fs.existsSync(path.join(check.home,'.sudocode-a2a-installation.json')));
     assert(!fs.existsSync(path.join(check.work,'registration.json')));
 
-    for(const [label,value] of [['missing',undefined],['wrong-version','1']] as const){
-      capability=value;
-      const unsupported=fixture('capability-'+label,{},['--peer-input-version','2']);
-      const entry=fs.readFileSync(unsupported.target),runtime=fs.readFileSync(unsupported.config);
-      const checked=await unsupported.preflight();assert.equal(checked.code,1);
-      assert.match(checked.stderr,/did not negotiate durable/);
-      assert(!fs.existsSync(unsupported.config+'.installation.json'));
-      const stopped=await unsupported.install();assert.equal(stopped.code,1);
-      const attempt=JSON.parse(fs.readFileSync(unsupported.config+'.installation.json','utf8'));
-      assert.equal(attempt.inFlight,'nativeReceiverPreflight');assert.equal(attempt.phase,'stopped');
-      assert.match(attempt.error,/did not negotiate durable/);assert.equal(attempt.ownerTask,undefined);
-      assert(fs.readFileSync(unsupported.target).equals(entry));assert(fs.readFileSync(unsupported.config).equals(runtime));
-      assert(!fs.existsSync(path.join(unsupported.work,'registration.json')));
-      assert.equal(unsupported.calls().filter(c=>c[0]==='mcp'&&c[1]==='add').length,0);
-      // The v3 mailbox does not use the durable callback; its admission reads
-      // each thread's mailbox inventory instead.
-      const mailbox=fixture('mailbox-'+label,{},['--peer-policy','node-namespace','--peer-input-version','3']);
-      assert.equal(JSON.parse(fs.readFileSync(mailbox.config,'utf8')).peerInputVersion,3);
-      const admitted=await mailbox.preflight();assert.equal(admitted.code,0,admitted.stderr);
-      assert.deepEqual(JSON.parse(admitted.stdout),{checked:true,peerInputVersion:3,requiredCapability:'mailboxInventory',checkedAt:'attach',version:1,a2aJourneyVerified:false});
+    // A bridge config that is not a mailbox profile is refused where it is
+    // parsed: every entry that serves, observes, installs or changes the bridge
+    // stops before it starts, reaches or writes anything, and says how to
+    // replace the file.
+    for(const [found,marker] of [['absent',undefined],['2',2]] as const){
+      const stale=fixture('profile-'+found);
+      fs.writeFileSync(stale.config,JSON.stringify({...JSON.parse(fs.readFileSync(stale.config,'utf8')),peerInputVersion:marker}));
+      const entry=fs.readFileSync(stale.target),runtime=fs.readFileSync(stale.config);
+      const stateDirectory=(JSON.parse(runtime.toString('utf8')) as {stateDirectory:string}).stateDirectory;
+      const reached=nativeMethods.length;
+      const thread='0a1b2c3d-0000-4000-8000-00000000000a';
+      const mapping=path.join(stale.work,'mapping.json');
+      fs.writeFileSync(mapping,JSON.stringify({threadId:thread,workspace:stale.work,actor:'codex-existing',
+        configFile:path.join(stale.work,'acp-profile.json'),acpSessionId:'existing-session'}),{mode:0o600});
+      const refusal=`Error: Codex bridge config ${stale.config} is not a mailbox profile: "peerInputVersion" must be 3 and is ${found}. `
+        +`Nothing is started from this file. Before the file is replaced, look in ${stateDirectory} for folders named `
+        +'<thread id>.callback.jsonl.inbox. An entry in one of them that contains "state":"pending" is a peer message that was accepted and has '
+        +'not been presented. This package does not present it; the bridge of the package that ran before does, when that thread is resumed '
+        +'in Codex. So resume that thread first and wait until the entry contains "state":"done". Once the file is replaced nothing presents it. '
+        +'To replace the file, close every Codex session and wait until the bridge started from this file '
+        +'has stopped, move the file aside, and write it again with the command that wrote it: --init-codex with the same arguments, '
+        +'or "scode a2a setup codex" for a file in its config root. '
+        +'The codex-agents folder beside the file is kept, so every conversation keeps its agent name.';
+      for(const mode of [['--check-codex-native'],['--codex'],['--codex-owner'],['--observe-codex-owner'],
+        ['--prepare-codex-owner'],['--install-codex','--command-entry',stale.target],
+        ['--bind-codex','--binding',mapping],['--recover-codex-binding',thread]]){
+        const refused=await run([process.execPath,server,...mode,'--config',stale.config]);
+        assert.equal(refused.code,1,mode[0]);assert.equal(refused.stdout,'',mode[0]);
+        assert(refused.stderr.includes(refusal),mode[0]+': '+refused.stderr);
+      }
+      assert.equal(nativeMethods.length,reached,'a refused profile reaches no native server');
+      assert.deepEqual(stale.calls(),[],'a refused profile runs no native command');
+      // The launcher starts the ordinary Codex command and reads only the
+      // native command of the file, so it starts from this file as well.
+      const launched=await run([process.execPath,server,'--launch-codex','--config',stale.config,'--',...args]);
+      assert.equal(launched.code,17,launched.stderr);
+      assert.deepEqual(JSON.parse(launched.stdout).foregroundArgs,args);
+      assert.deepEqual(stale.calls(),[args],'the launcher runs the native command with the given arguments and nothing else');
+      assert.equal(nativeMethods.length,reached,'the launcher reaches no native server for these arguments');
+      assert(fs.readFileSync(stale.target).equals(entry));assert(fs.readFileSync(stale.config).equals(runtime));
+      assert(!fs.existsSync(stale.config+'.installation.json'));
+      assert(!fs.existsSync(path.join(stale.home,'.sudocode-a2a-installation.json')));
+      assert(!fs.existsSync(path.join(stale.work,'codex-agents'))&&!fs.existsSync(path.join(stale.work,'codex-network.jsonl')),
+        'a refused profile starts no owner');
     }
     const allowlistMailbox=path.join(dir,'mailbox-allowlist.json');
     const allowlistSetup=await run([process.execPath,server,'--init-codex','--config',allowlistMailbox,
@@ -137,7 +155,6 @@ async function main():Promise<void>{
     assert.equal(allowlistSetup.code,0,allowlistSetup.stderr);
     const scoped=JSON.parse(fs.readFileSync(allowlistMailbox,'utf8'));
     assert.equal(scoped.peerPolicy,'allowlist');assert.deepEqual(scoped.peers,[]);assert.equal(scoped.peerInputVersion,3);
-    capability=1;
     const unreachable=fixture('native-connection-refused',{SCODE_SETUP_PROXY_REFUSAL:'1'});
     const unreachableEntry=fs.readFileSync(unreachable.target);
     assert.equal((await unreachable.install()).code,1);
@@ -202,7 +219,7 @@ async function main():Promise<void>{
     assert.equal((await partial.install()).code,1);assert.equal(partial.calls().filter(c=>c[1]==='add').length,count);
     assert(nativeMethods.includes('initialize'));
     assert(nativeMethods.every(method=>method==='initialize'||method==='initialized'));
-    console.log('Codex setup process integration PASS: actual proxy negotiation precedes global writes; missing/wrong capability and transport refusal preserve config/entry with no owner Task; read-only preflight and handshake edit refusal; canonical MCP/delegate, running readback, conflicts and uncertain setup retained');
+    console.log('Codex setup process integration PASS: actual proxy negotiation precedes global writes; a config that is not a mailbox profile is refused by every entry that requires one before anything starts, and the launcher starts Codex from it; transport refusal preserves config/entry with no owner Task; read-only preflight and handshake edit refusal; canonical MCP/delegate, running readback, conflicts and uncertain setup retained');
   }finally{
     for(const socket of nativeServer.clients)socket.terminate();
     await new Promise<void>((resolve,reject)=>nativeServer.close(error=>error?reject(error):resolve()));

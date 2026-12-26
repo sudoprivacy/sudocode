@@ -4,7 +4,7 @@ import { closeSync, createReadStream, fsyncSync, linkSync, mkdirSync, openSync, 
 import { rename } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import * as path from 'node:path';
-import type { ScodeAcpConfig } from './scodeAcp';
+import { SCODE_PROFILE_OPTIONS, type ScodeAcpConfig } from './scodeAcp';
 
 export interface CodexAgentClaim {
   version: 1;
@@ -57,12 +57,17 @@ export function assertWorkspace(binding: CodexBinding, workspace: unknown): void
   }
 }
 
+/** The profile a file holds. The file may be the config file of a
+ * fixed-session entry: the profile is the options a profile file holds, and
+ * the file's other keys are that entry's. */
 export function readProfile(file: string, expectedSha256?: string): ScodeAcpConfig {
   const bytes = readFileSync(file);
   if (expectedSha256 !== undefined && createHash('sha256').update(bytes).digest('hex') !== expectedSha256) {
     throw new Error('Existing ACP profile differs from the selected mailbox upgrade');
   }
-  return JSON.parse(bytes.toString('utf8')) as ScodeAcpConfig;
+  const content = Object(JSON.parse(bytes.toString('utf8'))) as Record<string, unknown>;
+  return Object.fromEntries(SCODE_PROFILE_OPTIONS.filter(name => name in content)
+    .map(name => [name, content[name]])) as unknown as ScodeAcpConfig;
 }
 
 /** Freeze the original ACP context before connecting; imports may have a

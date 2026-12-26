@@ -7,8 +7,8 @@ transports use the same request handler and agent engine.
 ## TypeScript client and MCP bridge
 
 The [shared TypeScript package](../sdk/typescript/README.md) provides the ACP
-connection, direct A2A helpers, a standalone stdio MCP bridge and an optional
-Codex callback adapter. It can be installed independently of Hydra and uses
+connection, direct A2A helpers, a standalone stdio MCP bridge and the Codex
+and Claude Code attachments. It can be installed independently of Hydra and uses
 the full scode executable. The package guide owns installation, config,
 source/checksum receipts and existing-thread handoff limits.
 
@@ -443,16 +443,14 @@ an invalid response leaves the original envelope unread for receiver retry.
 The ten-second request timeout bounds each handoff; it does not expire the
 message. A receipt means custody transfer, not a completed model turn.
 
-The SDK's Codex callback uses a private disk inbox, stable downstream IDs and
-`thread/queue/addOnce`; lost responses can be retried without duplicate enqueue.
-A full or unwritable inbox refuses acceptance so the server retains the message.
+A client that cannot store the message refuses the request, so the server
+retains it.
 No scode model turn runs for client-owned peer input. Sender policy remains in
 force, and the envelope is peer data rather than user authority.
 
 Version 1 remains available to notification-only clients: its cursor advances
 when the notification is written to the transport, with no durable downstream
-acceptance guarantee. The Codex bridge requires v2 and does not silently fall
-back. Hosted sessions do not offer client-owned peer input.
+acceptance guarantee. Hosted sessions do not offer client-owned peer input.
 
 Version 3 has the client read the mailbox itself. scode sends
 `_sudocode/session/peer_unread` with the session's unread count whenever it
@@ -462,8 +460,9 @@ reads, rendered by scode within the request's `maxBytes` of JSON-encoded
 text (echoed as `peerInput.textBytes: "json"`), with each conversation's
 unread frames in windows cut on character boundaries and a token bound to each
 frame's exact content. A frame stays unread until its token comes back, and a
-large frame is read in further windows. The Claude Code bridge requires version
-3. [Peer reception](design/peer-mailbox-delivery.md#scode-peerinput-version-3)
+large frame is read in further windows. The SDK's Codex and Claude Code bridges
+require version 3 and refuse a scode without it.
+[Peer reception](design/peer-mailbox-delivery.md#scode-peerinput-version-3)
 is the contract.
 
 ### Direct A2A requests
@@ -569,7 +568,7 @@ and absence from model history. `e2e/nexus-a2a/run.sh` also runs
 opaque TCP traffic is held while pause cancels a request, and a post-execution
 hook withholds a reply while the node already holds the message. Their model
 endpoint refuses every inference request and must record zero calls. This is
-not a cross-host idle callback or production deployment acceptance.
+not a cross-host idle wake or production deployment acceptance.
 
 ### Runtime status (extension v1)
 
@@ -1440,6 +1439,67 @@ mismatch returns `-32602` with `context_mismatch`. Transcript edits/compaction t
 invalidate the recorded digest cannot be presented as exact recovery. Hosted
 factories do not advertise this extension until they implement its storage contract.
 
+
+## Registered session scheduling v1
+
+Offer `clientCapabilities._meta.sudocode.sessionCron.version = 1` and require
+`initialize.result._meta.sudocode.sessionCron.version = 1`. The controller
+authenticates the owner, validates placement, loads the authorized session,
+and supplies its own stable registration UUID. The UUID binds a store to a
+registration. It is not an access credential. A negotiated connection cannot
+call machine-wide `_sudocode/cron/*` methods.
+
+Before the first registered creation, call `_sudocode/session/cron` with
+`sessionId`, `bindingId` and `operation: {"op":"provision"}` under the exclusive
+registration lease. The response includes those IDs and `journalId`. On a native
+filesystem the journal ID is null and the session owns a bounded sidecar snapshot.
+On Nexus the engine creates a fresh durable WAL and returns its UUID. Persist
+this opaque locator with the registration **before** issuing the first mutation.
+Include it as `journalId` on every subsequent request and as
+`_meta.sudocode.cronJournalId` alongside the binding on a foreground prompt.
+Never accept a locator from the browser. An unprovisioned managed list is empty.
+A missing published journal fails closed. Only the first committed successor of
+each revision applies, including after concurrent attempts or a lost response.
+
+Example params for `_sudocode/session/cron` on a loaded native session
+
+```json
+{
+  "sessionId": "the-loaded-session",
+  "bindingId": "1b8b6028-05a8-46c0-a0bf-b17c39199588",
+  "operation": {
+    "op": "create",
+    "request_id": "3ef46737-bab6-4094-ae26-29adad72a19e",
+    "cron": {
+      "name": "Standup",
+      "kind": "cron",
+      "schedule": "0 9 * * MON-FRI",
+      "tz": "Asia/Tokyo",
+      "delivery": "queue",
+      "prompt": "Summarize the outstanding reviews."
+    }
+  }
+}
+```
+
+`list` reads a snapshot. `update` takes `cron_id` and `changes` including
+`enabled`. `remove` takes `cron_id`. `trigger` takes `cron_id` and a stable
+`request_id` UUID. `pause_all` supports authorized transfer. The controller
+sends `tick` at or after `snapshot.next_run_at`. Each tick claims at most
+one occurrence. Use the returned deadline for the next wake, including when
+several jobs are due. `every` uses integer seconds. `at` and deadlines use Unix
+seconds. The only target is this session. Cwd and permission overrides are rejected.
+
+Responses include `sessionId`, `bindingId`, `snapshot.crons`,
+`snapshot.next_run_at` and `run`. A non-null run carries its ID, cron ID,
+prompt and outcome. A claim is persisted before submitting a scheduled message
+to the normal input queue. A crash before confirmation leaves the result
+`unknown`. Refresh before retrying and reuse the same request ID. The most
+recent 256 creation and trigger keys are retained.
+
+Include `_meta.sudocode.cronBindingId` on a foreground `session/prompt` to
+admit a due `steer` message at a safe boundary. Ordinary `queue` messages wait
+for the next idle wake. Unattended controllers must deny approval requests.
 
 ## Session interactions (experimental v1)
 

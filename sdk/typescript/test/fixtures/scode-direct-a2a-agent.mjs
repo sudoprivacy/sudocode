@@ -16,7 +16,8 @@ const log = entry => appendFileSync(journal, JSON.stringify({ pid: process.pid, 
 let sessionId;
 let peerOwned = 0;
 let returnedInitialListFailure = false;
-let mailboxRetired = false, mailboxOffered = false;
+// Only the `mailbox` scenario holds an unread peer frame.
+let mailboxRetired = scenario !== 'mailbox', mailboxOffered = false;
 const frame = (hash, value) => {
   const bytes = Buffer.from(value), length = Buffer.alloc(8);
   length.writeBigUInt64BE(BigInt(bytes.length)); hash.update(length).update(bytes);
@@ -55,10 +56,10 @@ const app = acp.agent({ name: 'hydra-direct-fixture', version: '1' })
       log({ method: 'initialize-offline' });
       process.exit(18);
     }
-    // Like scode, every advertising fixture echoes peer input a client declares.
-    peerOwned = scenario === 'legacy' ? 0
-      : Math.min(scenario === 'mailbox' ? 3 : 2, ctx.params.clientCapabilities?._meta?.sudocode?.peerInput?.version ?? 0);
-    const peers = ctx.params.clientCapabilities?._meta?.sudocode?.peerInput?.peers;
+    // Like scode, every advertising fixture echoes the peer input a mailbox client declares.
+    const declared = ctx.params.clientCapabilities?._meta?.sudocode?.peerInput;
+    peerOwned = scenario !== 'legacy' && declared?.version === 3 ? 3 : 0;
+    const peers = declared?.peers;
     log({ method: 'initialize', peerOwned, peers, attachment: JSON.parse(process.env.SUDOCODE_CODEX_PEER_ATTACHMENT ?? 'null') });
     const revision = scenario === 'loss' ? readFileSync(`${journal}.revision`, 'utf8') : 'abc123def';
     return { protocolVersion: 1, agentCapabilities: { loadSession: true },
@@ -66,29 +67,19 @@ const app = acp.agent({ name: 'hydra-direct-fixture', version: '1' })
         ...(scenario === 'legacy-delivery' ? {} : { _meta: { sudocode: { gitSha: revision, privateField: 'omit' } } }) } }),
       ...(scenario === 'legacy' ? {} : { _meta: { sudocode: { directA2a: {
         version: 1, hostAudit: 1, ...(scenario === 'legacy-delivery' ? {} : { delivery: 1 }), ...(scenario === 'unadvertised-refusal' ? {} : { errorOutcomes: 1 }),
-      }, ...(peerOwned ? { peerInput: { version: peerOwned, ...(peerOwned === 3 ? { textBytes: 'json' } : {}),
-        ...(peerOwned === 3 && peers !== undefined ? {peers} : {}) } } : {}) } } }),
+      }, ...(peerOwned ? { peerInput: { version: peerOwned, textBytes: 'json',
+        ...(peers !== undefined ? {peers} : {}) } } : {}) } } }),
     };
   })
   .onRequest(acp.methods.agent.session.new, () => {
     sessionId=`session-${randomUUID()}`;log({method:'session/new',sessionId});return {sessionId};
-  })
-  .onRequest('_fixture/peer', value=>value, async ctx=>{
-    const target=ctx.params.wrongSession?'another-session':sessionId, from=ctx.params.from;
-    if(peerOwned)await ctx.client.request('_sudocode/session/peer_message',{sessionId:target, deliveryId:'a'.repeat(64),
-      text:`<mailbox-message from="${from}">\n${ctx.params.text}\n</mailbox-message>`,body:ctx.params.text,
-      sudocode:{a2a:{from,kind:'message'}}});
-    else await ctx.client.notify(acp.methods.client.session.update,{sessionId:target,
-      update:{sessionUpdate:'user_message_chunk',content:{type:'text',text:ctx.params.text}},
-      _meta:{sudocode:{a2a:{from,kind:'message'}}}});
-    return {};
   })
   .onRequest('_fixture/input-state', value=>value, async ctx=>{
     await ctx.client.notify('_sudocode/session/input_update',{sessionId,update:ctx.params.update});
     return {};
   })
   .onRequest('_sudocode/session/peer_offer', value=>value, async ctx=>{
-    if (scenario !== 'mailbox' || peerOwned !== 3 || ctx.params.sessionId !== sessionId) {
+    if (!peerOwned || ctx.params.sessionId !== sessionId) {
       throw acp.RequestError.methodNotFound('_sudocode/session/peer_offer');
     }
     log({ method: 'peer_offer', params: ctx.params });
@@ -105,15 +96,8 @@ const app = acp.agent({ name: 'hydra-direct-fixture', version: '1' })
       commits.push({ conversation: 'conversation', from: 0, to: 100, status: mailboxRetired ? 'already' : 'committed' });
       mailboxRetired = true;
     }
-    for (const entry of ctx.params.legacy ?? []) if (ctx.params.ack?.includes(`legacy-ack:${entry.eventId}`)) {
-      commits.push({ legacyEventId: entry.eventId, status: 'committed' });
-    }
-    // Emulate scode's bounded ordering: only the first legacy entry fits.
-    // Legacy presentation is deliberately absent from response.frames.
-    const firstLegacy = ctx.params.legacy?.find(entry => !ctx.params.ack?.includes(`legacy-ack:${entry.eventId}`));
-    const response = { text: firstLegacy ? firstLegacy.message.text + `\n⟦ack legacy-ack:${firstLegacy.eventId}⟧`
-      : mailboxRetired ? 'No unread mailbox frames' : 'Peer body 🧪\n⟦ack fixture-ack⟧', commits,
-      frames: mailboxRetired || firstLegacy ? [] : [{ frameId:'conversation:0-100',conversation:'conversation',deliveryIds:['delivery-one'],
+    const response = { text: mailboxRetired ? 'No unread mailbox frames' : 'Peer body 🧪\n⟦ack fixture-ack⟧', commits,
+      frames: mailboxRetired ? [] : [{ frameId:'conversation:0-100',conversation:'conversation',deliveryIds:['delivery-one'],
         bytes:100,window:null,complete:true,redelivery:mailboxOffered }], unread:mailboxRetired ? 0 : 1 };
     log({ method: 'peer_offer_result', response });
     mailboxOffered = true; return response;
@@ -124,7 +108,7 @@ const app = acp.agent({ name: 'hydra-direct-fixture', version: '1' })
     // file, as scode does when a peer frame arrives. An appended `0` reports a
     // momentary zero while the frame stays unread, as scode's polled count can.
     const unreadTrigger = process.env.SCODE_DIRECT_FIXTURE_UNREAD;
-    if (scenario === 'mailbox' && peerOwned === 3 && unreadTrigger) {
+    if (peerOwned && unreadTrigger) {
       let seen;
       setInterval(() => {
         const size = existsSync(unreadTrigger) ? statSync(unreadTrigger).size : 0;

@@ -58,7 +58,7 @@ async function main(): Promise<void> {
     'init-codex': {type:'boolean'}, 'native-codex': {type:'string'}, 'native-argv': {type:'string'},
     'native-env-file': {type:'string'},
     enrollment: {type:'string'}, peers: {type:'string'}, port: {type:'string'},
-    'peer-policy': {type:'string'}, 'peer-input-version': {type:'string'},
+    'peer-policy': {type:'string'},
     'bind-codex': {type:'boolean'}, binding: {type:'string'},
     'recover-codex-binding': {type:'string'}, 'original-grant': {type:'string'},
     'enroll-codex': {type:'boolean'}, 'refresh-codex-profiles': {type:'boolean'},
@@ -96,7 +96,7 @@ async function main(): Promise<void> {
       + '  Use --native-argv JSON_ARGV instead of --native-codex to preserve an official wrapper command.\n'
       + '  --native-env-file PRIVATE_JSON pins the complete native environment, including CODEX_HOME.\n'
       + '  --peer-policy node-namespace explicitly accepts peer DATA from the verified Node namespace; default: allowlist.\n'
-      + '  --peer-input-version 3 reads admitted peer frames through scode_inbox and wakes an idle root; default for new configs: 3.\n'
+      + '  The profile reads admitted peer frames through scode_inbox and wakes an idle root.\n'
       + 'scode-acp-bridge --bind-codex --config FILE --binding EXISTING_MAPPING_FILE  (prepare only, while bridge is stopped)\n'
       + 'scode-acp-bridge --recover-codex-binding THREAD_ID --config FILE [--original-grant FILE]  (verify a completed enrollment or finish SDK setup from an issued receipt while the owner is stopped)\n'
       + 'scode-acp-bridge --codex --config FILE  (global Codex MCP entry)\n'
@@ -106,7 +106,7 @@ async function main(): Promise<void> {
       + 'scode-acp-bridge --claude-deliver --config FILE  (Claude Code FileChanged asyncRewake hook: exit 2 with new deliveries)\n'
       + 'scode-acp-bridge --launch-codex --config FILE -- NATIVE_ARGS  (ordinary foreground launch; preserves configured user review)\n'
       + 'scode-acp-bridge --install-codex --config FILE --command-entry PUBLIC_CODEX  (one-time installation of a prepared authorized machine)\n'
-      + 'scode-acp-bridge --check-codex-native --config FILE  (read-only receiver capability check on the existing native daemon)\n'
+      + 'scode-acp-bridge --check-codex-native --config FILE  (read-only check that the runtime reaches its existing native daemon)\n'
       + 'scode-acp-bridge --prepare-codex-owner --config FILE  (prepare Windows current-user task; does not register/start it)\n'
       + 'scode-acp-bridge --enroll-codex --config OWNER_GRANT  (operator adapter, public JSON stdin)\n'
       + 'scode-acp-bridge --refresh-codex-profiles --config OWNER_GRANT  (republish enrolled actors\' profiles under the current launch policy)\n'
@@ -234,7 +234,7 @@ async function main(): Promise<void> {
   }
   if(values['bind-codex']){
     if(values.init||values['init-codex']||values.codex||values['codex-owner']||values.scode||values.workspace
-      ||values['session-id']||values['native-codex']||values['native-argv']||values['native-env-file']||values.enrollment||values.peers||values.port||values['peer-policy']||values['peer-input-version'])throw new Error('Select one preparation mode');
+      ||values['session-id']||values['native-codex']||values['native-argv']||values['native-env-file']||values.enrollment||values.peers||values.port||values['peer-policy'])throw new Error('Select one preparation mode');
     if(!values.binding||!path.isAbsolute(values.binding))throw new Error('--binding must be an absolute private mapping file');
     console.log(JSON.stringify(await prepareExistingCodexBinding(values.config,JSON.parse(fs.readFileSync(values.binding,'utf8')))));
     return;
@@ -248,11 +248,10 @@ async function main(): Promise<void> {
     console.log(JSON.stringify(prepareCodexMcp(values.config,values['native-env-file']
       ? {codexArgv:nativeArgv,env:JSON.parse(fs.readFileSync(values['native-env-file'],'utf8'))} : nativeArgv,JSON.parse(values.enrollment??'null'),
       JSON.parse(values.peers??'null'),__filename,values.port===undefined?undefined:Number(values.port),
-      values['peer-policy'] as 'allowlist'|'node-namespace'|undefined,values['command-entry'],
-      values['peer-input-version']===undefined?undefined:Number(values['peer-input-version']) as 2|3)));
+      values['peer-policy'] as 'allowlist'|'node-namespace'|undefined,values['command-entry'])));
     return;
   }
-  if(values['native-codex']||values['native-argv']||values['native-env-file']||values.enrollment||values.peers||values.port||values['peer-policy']||values['peer-input-version'])throw new Error('Codex initializer fields require --init-codex');
+  if(values['native-codex']||values['native-argv']||values['native-env-file']||values.enrollment||values.peers||values.port||values['peer-policy'])throw new Error('Codex initializer fields require --init-codex');
   if (values.init) {
     const executable = values.scode;
     const workspace = values.workspace;
@@ -271,8 +270,8 @@ async function main(): Promise<void> {
     return;
   }
   if (values.scode || values.workspace || values['session-id']) throw new Error('init fields require --init');
-  // The standalone package changes only the launch surface. Ownership, policy,
-  // wire handling and callback behavior stay in the existing shared host.
+  // The standalone package changes only the launch surface. Ownership, policy
+  // and wire handling stay in the existing shared host.
   installCommandShutdownSignals();
   if(values.codex && values['codex-owner'])throw new Error('Select one Codex entry mode');
   if(values['codex-owner'])await runCodexMcpOwner(values.config);

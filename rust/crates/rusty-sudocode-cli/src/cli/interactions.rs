@@ -198,7 +198,6 @@ impl Questions {
                 self.session_id = Some(session_id);
                 self.snapshot = None;
                 self.dismiss(ui);
-                ui.set_reviews(None);
             }
             self.send(InteractionAction::Snapshot, commands);
         }
@@ -239,15 +238,17 @@ impl Questions {
             return;
         }
         self.session_id = Some(snapshot.session_id.clone());
-        ui.set_reviews(Some(&snapshot));
-        if self.focused.as_ref().is_some_and(|focused| {
+        let retired = self.focused.as_ref().is_some_and(|focused| {
             !snapshot.pending_requests().any(|r| {
                 r.id == focused.interaction.id && r.revision == focused.interaction.revision
             })
-        }) {
-            self.dismiss(ui);
-        }
+        });
         self.snapshot = Some(snapshot);
+        if retired {
+            self.dismiss(ui);
+        } else {
+            self.update_preview(ui);
+        }
         if let Some(review) = self.pending_review.take() {
             self.open_loaded(&review, ui, output);
         }
@@ -318,7 +319,15 @@ impl Questions {
             index: 0,
             answers: vec![None; request.fields.len()],
         });
+        self.update_preview(ui);
         self.show(ui);
+    }
+
+    fn update_preview(&self, ui: &UiCommandSender) {
+        ui.set_reviews(
+            self.snapshot.as_ref(),
+            self.focused.as_ref().map(|q| &q.interaction),
+        );
     }
 
     fn show(&self, ui: &UiCommandSender) {
@@ -343,6 +352,7 @@ impl Questions {
     pub(crate) fn dismiss(&mut self, ui: &UiCommandSender) {
         self.pending_review = None;
         self.focused = None;
+        self.update_preview(ui);
         ui.close_interaction();
     }
 

@@ -9,7 +9,7 @@ import { createServer } from 'node:net';
 import { WebSocketServer } from 'ws';
 import type { CodexAgentClaim } from '../src/codexAutojoin';
 const sdk=path.resolve(__dirname,'../..');
-const {connectCodexAutojoin,enrollCodexAgent,refreshCodexProfiles,sendScodeMessage}=require(path.join(sdk,'dist/index.cjs')) as typeof import('../src/index');
+const {codexMailboxAdmission,connectCodexAutojoin,enrollCodexAgent,refreshCodexProfiles,sendScodeMessage}=require(path.join(sdk,'dist/index.cjs')) as typeof import('../src/index');
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'codex-operator-'));
 const workspace=path.join(root,'project');fs.mkdirSync(workspace);
 fs.mkdirSync(path.join(workspace,'.nexus/sudocode'),{recursive:true});
@@ -30,20 +30,22 @@ const server=new WebSocketServer({host:'127.0.0.1',port:0});
 server.on('connection',socket=>socket.on('message',bytes=>{
   const call=JSON.parse(bytes.toString());calls.push(call.method);
   if(call.id===undefined)return;
-  const result=call.method==='initialize'?{serverCapabilities:{durableQueueAddOnce:1}}:call.method==='thread/loaded/list'?{data:loaded,nextCursor:null}
+  const result=call.method==='initialize'?{userAgent:'fixture'}:call.method==='thread/loaded/list'?{data:loaded,nextCursor:null}
     :call.method==='thread/read'?{thread:{id:call.params.threadId,cwd:workspace,status:{type:'idle'},
-      parentThreadId:null,threadSource:'user',ephemeral:false,canAcceptDirectInput:true}}
-    :call.method==='thread/queue/addOnce'?{queuedSubmission:{id:randomUUID(),
-      clientUserMessageId:call.params.clientUserMessageId,input:call.params.input}}:{};
+      parentThreadId:null,threadSource:'user',ephemeral:false,canAcceptDirectInput:true,turns:[]}}
+    :['thread/queue/list','thread/turns/list'].includes(call.method)?{data:[],nextCursor:null}:{};
   socket.send(JSON.stringify({id:call.id,result}));
 }));
 const mintRows=()=>fs.readFileSync(path.join(root,'mint.jsonl'),'utf8').trim().split('\n').map(line=>JSON.parse(line));
+// The initialize of every scode whose peer input an owner took over.
+const handovers=()=>fs.readFileSync(journal,'utf8').trim().split('\n').map(line=>JSON.parse(line))
+  .filter(row=>row.method==='initialize'&&row.peerOwned);
 const claim=(): CodexAgentClaim=>({version:1,actor:'codex-'+randomUUID().replaceAll('-',''),operationId:randomUUID(),threadId:randomUUID(),workspace});
 async function main(){
   await once(server,'listening');const address=server.address();assert.ok(address&&typeof address!=='string');
   const config={native:{codexArgv:[process.execPath,path.join(sdk,'test/fixtures/codex-stdio-proxy.mjs'),String(address.port),'normal'],
     socket:'fixture-native.sock',env:{...Object.fromEntries(Object.entries(process.env).filter(([key,value])=>key!=='CODEX_THREAD_ID'&&value!==undefined)),SCODE_NATIVE_ENV_SENTINEL:'owned-proxy'},
-    closeTimeoutMs:600},stateDirectory:path.join(root,'bindings'),peers:[],pollIntervalMs:100000,
+    closeTimeoutMs:600},stateDirectory:path.join(root,'bindings'),peers:[],pollIntervalMs:100000,mailbox:codexMailboxAdmission(),
     resolveAgent:async(input: CodexAgentClaim)=>{
       const result=await enrollCodexAgent(grantFile,input);
       if(input.threadId===gatedId){
@@ -68,23 +70,20 @@ async function main(){
     }
     loaded=[];await network.refresh();loaded=[...ids];await network.refresh();
     assert.equal(network.connectionFor(ids[0]).sessionId,sid);
-    await network.connectionFor(ids[0]).request('_fixture/peer',{from:'new-network-peer',text:'fixed allowlist must refuse'});
     await network.close();
-    assert.equal(calls.filter(method=>method==='thread/queue/addOnce').length,0,'default reception remains the explicit allowlist');
+    const allowlisted=handovers();
+    assert.equal(allowlisted.length,4);
+    assert.ok(allowlisted.every(row=>row.peerOwned===3&&Array.isArray(row.peers)&&row.peers.length===0),
+      'default reception remains the explicit allowlist');
     network=await connectCodexAutojoin({...config,peerPolicy:'node-namespace'});
     assert.equal(network.connectionFor(ids[0]).sessionId,sid);
     assert.equal(mintRows().length,2,'unload, resume and owner restart never mint or create another ACP session');
-    await assert.rejects(network.connectionFor(ids[0]).request('_fixture/peer',
-      {from:'new-network-peer',text:'wrong session must refuse',wrongSession:true}));
-    await network.connectionFor(ids[0]).request('_fixture/peer',{from:'new-network-peer',text:'new Node peer data'});
-    const deliveryDeadline=Date.now()+3000;
-    while(!calls.includes('thread/queue/addOnce')) {
-      assert.ok(Date.now()<deliveryDeadline, 'durable callback did not enqueue the accepted Node message');
-      await new Promise(resolve=>setTimeout(resolve,10));
-    }
     await network.close();
-    assert.equal(calls.filter(method=>method==='thread/queue/addOnce').length,1,'explicit Node reception admits the new peer once, with original SID filtering');
-    assert.ok(!calls.some(method=>['turn/start','turn/steer','thread/queue/add'].includes(method)));
+    const namespace=handovers().slice(allowlisted.length);
+    assert.equal(namespace.length,2);
+    assert.ok(namespace.every(row=>row.peerOwned===3&&row.peers===undefined),
+      'explicit Node reception leaves admission to the verified Node namespace');
+    assert.ok(!calls.some(method=>['turn/start','turn/steer','thread/queue/add'].includes(method)),'an empty mailbox wakes no thread');
     network=await connectCodexAutojoin(config);
     assert.deepEqual(fs.readFileSync(projectConfig),original);
     const replay=mintRows()[0];const ready=await enrollCodexAgent(grantFile,{...replay});
@@ -228,7 +227,7 @@ async function main(){
     await new Promise<void>(resolve=>listener.listen(0,'127.0.0.1',resolve));
     const port=listener.address(); assert.ok(port && typeof port!=='string');
     fs.writeFileSync(runtime,JSON.stringify({version:1,mode:'codex-autojoin',native:config.native,
-      stateDirectory:recoveryDirectory,peers:[],auditLog:path.join(root,'recovery.jsonl'),
+      stateDirectory:recoveryDirectory,peers:[],peerInputVersion:3,auditLog:path.join(root,'recovery.jsonl'),
       endpoint:{port:port.port,token:'0'.repeat(64)},enrollmentArgv:[process.execPath,entry,'--enroll-codex','--config',grantFile]}));
     const recover=(...options: string[])=>JSON.parse(execFileSync(process.execPath,[entry,'--recover-codex-binding',selected.threadId,'--config',runtime,...options],
       {encoding:'utf8',stdio:['ignore','pipe','pipe']}));

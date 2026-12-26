@@ -7,6 +7,7 @@ import path from 'node:path';
 import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { WebSocketServer } from 'ws';
+import { readBindings } from '../src/codexBindings';
 
 const root = path.resolve(__dirname, '../..');
 const server = path.join(root, 'dist/server.cjs');
@@ -498,6 +499,92 @@ async function main(): Promise<void> {
       assert.equal(calls(gone).length, before);
       assert.equal(fs.existsSync(gone.codexHome), kind !== 'uninstalled');
     }
+
+    // A bridge config that is not a mailbox profile: an update and setup refuse it before anything
+    // moves and name the way to a current one, and the bridge starts nothing from it.
+    const stale = await home('stale-profile');
+    assert.equal((await setup(stale, ['--issuer', 'https://founder.example:2126'])).state, 'installed');
+    // One conversation with a ready binding, prepared by the bridge's own command and read back through the SDK.
+    const keptThread = '6f1d2c3b-4a59-4e68-8f70-123456789abc';
+    const keptWorkspace = path.join(stale.home, 'kept project');
+    fs.mkdirSync(keptWorkspace);
+    const keptProfile = path.join(stale.home, 'kept-acp-profile.json');
+    fs.writeFileSync(keptProfile, JSON.stringify({ scodeArgv: [process.execPath], workspace: keptWorkspace, acpSessionId: 'kept-session' }), { mode: 0o600 });
+    const keptMapping = path.join(stale.home, 'kept-mapping.json');
+    fs.writeFileSync(keptMapping, JSON.stringify({ threadId: keptThread, workspace: keptWorkspace, actor: 'codex-kept',
+      configFile: keptProfile, acpSessionId: 'kept-session' }), { mode: 0o600 });
+    assert.deepEqual(JSON.parse(execFileSync(process.execPath, [server, '--bind-codex', '--config', stale.config, '--binding', keptMapping],
+      { env: stale.env, encoding: 'utf8', windowsHide: true, timeout: 30000 })),
+    { prepared: true, startedAgent: false, threadId: keptThread, actor: 'codex-kept', acpSessionId: 'kept-session' });
+    const keptBinding = readBindings(path.join(stale.configRoot, 'codex', 'codex-agents')).get(keptThread);
+    assert(keptBinding?.state === 'ready' && keptBinding.actor === 'codex-kept', JSON.stringify(keptBinding));
+    const mailboxProfile = JSON.parse(fs.readFileSync(stale.config, 'utf8')) as Record<string, unknown>;
+    assert.equal(mailboxProfile.peerInputVersion, 3);
+    for (const [found, marker] of [['absent', undefined], ['2', 2]] as const) {
+      fs.writeFileSync(stale.config, JSON.stringify({ ...mailboxProfile, peerInputVersion: marker }));
+      const bytes = fs.readFileSync(stale.config), entryText = toml(stale), callCount = calls(stale).length;
+      const defect = `Codex bridge config ${stale.config} is not a mailbox profile: "peerInputVersion" must be 3 and is ${found}.`;
+      // The refusal says whether the port of the file is held, so the first step can be checked.
+      const portFree = `Port ${stale.port} of this file is free now: no bridge started from this file is running, so step 2 is finished.`;
+      const portHeld = `Port ${stale.port} of this file is in use now: a bridge started from this file is still running, so step 2 is not finished.`;
+      const notMoved = await update(stale, { entry: newerServer });
+      assert.equal(notMoved.state, 'needs_action', JSON.stringify(notMoved));
+      assert.equal(notMoved.instructions[0], 'Codex: ' + defect, 'an update says what is wrong first');
+      for (const refused of [notMoved.frontends[0], await setup(stale, [], { entry: newerServer, port: false }), await setup(stale)]) {
+        assert.equal(refused.state, 'refused', JSON.stringify(refused));
+        assert.equal(refused.error, 'The Codex bridge config in the config root is not a mailbox profile');
+        assert.equal(refused.changedAnything, false);
+        assert.equal(refused.instructions[0], defect);
+        // The first step names the state directory of the file, where an accepted message that was not presented would be.
+        assert(refused.instructions.includes(`1. Before the file is replaced, look in ${String(mailboxProfile.stateDirectory)} for folders named `
+          + '<thread id>.callback.jsonl.inbox. An entry in one of them that contains "state":"pending" is a peer message that was accepted and has '
+          + 'not been presented. This package does not present it; the bridge of the package that ran before does, when that thread is resumed '
+          + 'in Codex. So resume that thread first and wait until the entry contains "state":"done". '
+          + 'Once the file is replaced nothing presents it.'), JSON.stringify(refused.instructions));
+        assert(refused.instructions.includes(`3. Move ${stale.config} aside.`)
+          && refused.instructions.includes('4. Run "scode a2a setup codex". Every conversation keeps its agent name.'), JSON.stringify(refused.instructions));
+        assert(refused.instructions.includes(portFree) && !refused.instructions.includes(portHeld), JSON.stringify(refused.instructions));
+      }
+      const running = await occupy(stale.port);
+      const whileRunning = await setup(stale);
+      await release(running);
+      assert.equal(whileRunning.state, 'refused', JSON.stringify(whileRunning));
+      assert(whileRunning.instructions.includes(portHeld) && !whileRunning.instructions.includes(portFree), JSON.stringify(whileRunning.instructions));
+      assert(fs.readFileSync(stale.config).equals(bytes), 'the file is left as it is');
+      assert.equal(toml(stale), entryText, 'the entry Codex reads is not moved');
+      assert.equal(calls(stale).length, callCount, 'nothing is started and the server is asked nothing');
+      // What Codex starts for a session refuses the same file in the same words.
+      const startedBridge = spawnSync(process.execPath, [server, '--codex', '--config', stale.config],
+        { env: stale.env, encoding: 'utf8', windowsHide: true, timeout: 30000 });
+      assert.equal(startedBridge.status, 1, startedBridge.stderr);
+      assert(startedBridge.stderr.includes(`${defect} Nothing is started from this file. Before the file is replaced, look in ${String(mailboxProfile.stateDirectory)} for folders named`)
+        && startedBridge.stderr.includes('Once the file is replaced nothing presents it. To replace the file, close every Codex session')
+        && startedBridge.stderr.includes('or "scode a2a setup codex" for a file in its config root. '
+          + 'The codex-agents folder beside the file is kept, so every conversation keeps its agent name.'), startedBridge.stderr);
+    }
+    // The way out it names: with the file moved aside, setup writes a current profile and every identity stays.
+    fs.renameSync(stale.config, stale.config + '.aside');
+    // While the port of the moved file is held, setup creates no file: a new file carries a new token.
+    const portHolder = await occupy(stale.port);
+    const notCreated = await setup(stale);
+    await release(portHolder);
+    assert.equal(notCreated.state, 'refused', JSON.stringify(notCreated));
+    assert.equal(notCreated.error, `Port ${stale.port} on this machine is in use and the bridge config is absent`);
+    assert.equal(notCreated.changedAnything, false);
+    assert.match(notCreated.instructions.join(' '), /Close every Codex session and wait about two minutes: the bridge stops by itself\. Then run this command again\./);
+    // What it offers is the same command again, on the same port.
+    assert.equal(notCreated.next.length, 1, JSON.stringify(notCreated.next));
+    assert.equal(notCreated.next[0].why, 'Run again once the port is free');
+    assert.deepEqual(notCreated.next[0].argv.slice(-2), ['--port', String(stale.port)]);
+    assert(!fs.existsSync(stale.config), 'no bridge config is created while the port is held');
+    const rewritten = await setup(stale);
+    assert.equal(rewritten.state, 'installed', JSON.stringify(rewritten));
+    const writtenProfile = JSON.parse(fs.readFileSync(stale.config, 'utf8')) as { peerInputVersion?: unknown; stateDirectory: string };
+    assert.equal(writtenProfile.peerInputVersion, 3);
+    // The written profile names the state directory, and the binding the SDK reads from it is the one prepared above.
+    assert.deepEqual(readBindings(writtenProfile.stateDirectory).get(keptThread), keptBinding);
+    assertRegistered(stale, server);
+    assert.equal((await setup(stale)).state, 'already_installed');
 
     if (!windows) {
       // A launcher is written only where the caller names it, and moves with the package.

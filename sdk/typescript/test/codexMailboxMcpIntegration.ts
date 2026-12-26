@@ -12,9 +12,9 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { CODEX_MAILBOX_DELIVERY_PROVENANCE } from '../src/codexMailboxWake';
 import { CODEX_MAILBOX_PRESENTATION_BYTES } from '../src/codexMailboxAdmission';
 
-// The production v3 path end to end: runtime JSON `peerInputVersion: 3`, the
+// The production path end to end: runtime JSON `peerInputVersion: 3`, the
 // global `--codex` MCP entry and its owner process, a stock-shaped native
-// server without durableQueueAddOnce, and a peerInput v3 scode.
+// server and a peerInput v3 scode.
 const root = path.resolve(__dirname, '../..');
 const entry = path.join(root, 'dist/server.cjs');
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-mailbox-mcp-'));
@@ -82,7 +82,7 @@ async function main(): Promise<void> {
   await mcp.connect(new StdioClientTransport({ command: process.execPath, args: [entry, '--codex', '--config', config], stderr: 'inherit' }));
   const status = async () => JSON.parse(text(await mcp!.callTool({ name: 'scode_status', arguments: {} })));
   await until(async () => (await status()).state === 'observing', 10000, 'MCP owner did not attach its native observer');
-  assert.ok((await mcp.listTools()).tools.some(tool => tool.name === 'scode_inbox'), 'v3 presents scode_inbox');
+  assert.ok((await mcp.listTools()).tools.some(tool => tool.name === 'scode_inbox'), 'the bridge presents scode_inbox');
 
   // An idle root with an unread frame is woken by one ordinary queued turn.
   await until(() => calls.some(call => call.method === 'thread/queue/add'), 10000, 'idle root was not woken');
@@ -105,7 +105,7 @@ async function main(): Promise<void> {
   assert.ok(Buffer.byteLength(JSON.stringify(offered)) <= CODEX_MAILBOX_PRESENTATION_BYTES);
   const acked = await mcp.callTool({ name: 'scode_inbox', arguments: { ack: ['fixture-ack'] }, _meta: { threadId } });
   assert.equal(text(acked), 'No unread mailbox frames');
-  assert.ok(!calls.some(call => ['thread/queue/addOnce', 'thread/queue/start', 'turn/start', 'turn/steer'].includes(call.method)),
+  assert.ok(!calls.some(call => ['thread/queue/start', 'turn/start', 'turn/steer'].includes(call.method)),
     'the mailbox path queues ordinary input only');
 
   const ownerPid = (await status()).ownerPid as number;
@@ -114,7 +114,7 @@ async function main(): Promise<void> {
   await until(() => { try { process.kill(ownerPid, 0); return false; } catch { return true; } }, 15000,
     'owner did not retire after its root unloaded');
   assert.equal(failure, undefined);
-  console.log('PASS Codex v3 production path: runtime JSON admission, scode_inbox presentation, one queued wake and an explicit ACK on a server without durableQueueAddOnce');
+  console.log('PASS Codex production path: runtime JSON admission, scode_inbox presentation, one queued wake and an explicit ACK on a stock-shaped server');
 }
 
 void main().catch(error => { console.error(error); process.exitCode = 1; }).finally(async () => {

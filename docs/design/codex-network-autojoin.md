@@ -14,27 +14,28 @@ status and remaining rollout gates. The shared adapter and prepared-machine
 installer now exist; their presence does not qualify a particular installation
 or the live six-peer deployment. See the reviewed-source status below.
 
-The first code slice extracts that callback's native connection into the shared
-`connectCodex` API. Inventory and notification consumers can use the same
+The shared `connectCodex` API is the native connection. Inventory and
+notification consumers use the same
 transport implementation. Process integrations cover the real stdio proxy
-boundary, installed-package exports, existing callback routing and response
+boundary, installed-package exports and response
 loss. This connection helper supplies no enrollment or automatic discovery;
 the admission and lifecycle gates below still apply.
 
 ## Reuse the existing layers
 
 - `sdk/typescript` owns the portable ACP client, direct send/list, MCP host,
-  external-command audit and optional Codex callback. Applications import that
+  external-command audit and the Codex mailbox owner. Applications import that
   implementation. The autojoin adapter must use these same operations.
 - Codex user-level MCP configuration starts the adapter in every workspace.
   Project configuration and retained thread overrides have higher precedence;
   installation must inspect conflicting entries rather than assume a global
   entry replaced them. No Codex executable wrapper is required for MCP startup.
-- The existing callback attaches to an already-loaded native app-server thread.
-  Durable peer input goes through `thread/queue/addOnce`, with an inbox retained
-  across proxy/owned-receiver recovery. It never resumes, forks or creates a
+- The mailbox owner attaches to an already-loaded native app-server thread.
+  Unread peer frames stay in scode's mailbox across proxy/owned-receiver
+  recovery, and an idle root is woken with one ordinary `thread/queue/add`.
+  It never resumes, forks or creates a
   shadow thread; interrupted targets remain interrupted. See the
-  [delivery contract](codex-native-queue-callback.md).
+  [delivery contract](peer-mailbox-delivery.md).
 - Nexus preparation belongs to scode's existing shared-service owner. The
   [setup/recovery slice](https://github.com/sudoprivacy/sudocode/pull/1071) selects
   an existing Box and can recover explicitly registered local ownership. ACP and
@@ -65,8 +66,7 @@ Source inspection at local Codex commit
 
 The historical Mac observations in this investigation used CLI `0.163.0`; they
 do not identify the currently installed version or prove its bytes equal the
-inspected checkout. Its earlier source-bound native protocol receipt establishes
-the namespaced callback shape within that qualification. Later lifecycle or
+inspected checkout. Later lifecycle or
 installation claims require their own actual binary and source receipts.
 
 Use native MCP startup for process launch and the existing app-server adapter
@@ -136,12 +136,12 @@ reference. A genuinely distinct Agent gets a distinct identity; it cannot adopt
 another Agent's credential because they share a workspace. Losing a reference
 or encountering an unknown owner requires explicit recovery, not silent minting.
 
-The fixed-session MCP mode requires an `acpSessionId`, and its callback requires
-a fixed `threadId`. Copying that file into global Codex configuration would make
-unrelated sessions contend for the same native writer/receiver. The adapter must
+The fixed-session MCP mode requires an `acpSessionId`. Copying that file into
+global Codex configuration would make
+unrelated sessions contend for the same receiver. The adapter must
 instead compose each actual native context with its own authorized connection,
 as the shared global adapter now does, while retaining one implementation of
-send/list/prompt/audit/callback behavior. Missing
+send/list/prompt/audit behavior. Missing
 or ambiguous context is an explicit refusal, not a fallback to another session.
 
 ## Preparation and admission
@@ -184,7 +184,7 @@ Qualification must include:
 2. Two simultaneous roots, including the same workspace, with distinct owned
    bindings; no arbitrary caller-selected sender or cross-thread result routing.
 3. Actual authorized Node append, incoming delivery and original-thread native
-   callback. Count direct-operation inference separately from a recipient's
+   wake. Count direct-operation inference separately from a recipient's
    later ordinary reply. Directory visibility is not online or delivery proof.
 4. Node absent/offline, missing credential, refused enrollment and response-loss
    cases: ordinary Codex still works, status is accurate, and no uncertain send
@@ -209,7 +209,7 @@ enrollment, installation or live migration.
 | --- | --- |
 | Native transport | `codexConnection.ts::connectCodex` supplies the shared proxy connection. The actual selected native package and endpoint still need source-bound qualification. |
 | Root discovery and binding | `codexAutojoin.ts::connectCodexAutojoin` reads loaded inventory, qualifies user roots and preserves durable actor/ACP bindings. Missing classification fields refuse attachment; inventory errors block tools. |
-| MCP ownership and direct tools | `codexMcp.ts` owns one authenticated local bridge and routes host-supplied thread context through the shared tools and callbacks. A workspace or model-selected argument does not select the sender. |
+| MCP ownership and direct tools | `codexMcp.ts` owns one authenticated local bridge and routes host-supplied thread context through the shared tools and mailbox. A workspace or model-selected argument does not select the sender. |
 | Enrollment | `codexEnrollment.ts` invokes the existing operator client under an explicit private grant. An uncertain operation remains recovery-required; it does not mint a replacement identity or install a Node. |
 | Prepared-machine installation | `codexSetup.ts::installCodexMcp` performs the selected native preparation, MCP readback and launcher installation with a create-only journal. It preserves a backup and reports `a2aJourneyVerified=false`; installation is not end-to-end acceptance. |
 | Native user entry | `codexLaunch.ts::runCodexUserEntry` preserves the selected native argv and review policy. It implements neither a native package manager nor a Nexus owner. |
@@ -220,7 +220,7 @@ The
 [attachment contract](https://github.com/sudoprivacy/sudocode/blob/main/docs/design/codex-a2a-autojoin.md)
 owns binding, enrollment, loaded-runtime lifetime and recovery details. Keep
 commands and those rules there rather than copying another installer or
-callback specification into this investigation.
+delivery specification into this investigation.
 
 The official [App Server guide](https://learn.chatgpt.com/docs/app-server)
 documents loaded-thread inventory, reads without resuming, runtime-status
@@ -240,7 +240,7 @@ Acceptance remains per composed artifact and deployment. The SDK's existing
 fixtures cover ordinary startup/resume, human-review entry and isolated
 prepared-machine installation; their presence is not a new execution result.
 Record actual native/scode/operator/package identities, original Agent and SID,
-request counts, direct Node operations and original-thread callbacks. Retain
+request counts, direct Node operations and original-thread wakes. Retain
 failure, offline, unknown-enrollment and rollback evidence. Historical Mac and
 Windows `0.163.0` lifecycle receipts do not certify a newer source or install.
 

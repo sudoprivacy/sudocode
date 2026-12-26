@@ -5,16 +5,14 @@ import { Readable, Writable } from 'node:stream';
 const scenario = process.argv[2] ?? 'normal';
 let sessionId = 'fixture-native-session';
 let cancelled = false;
-let peerOwned = 0;
 const hang = () => new Promise(() => {});
 const app = acp.agent({ name: 'hydra-acp-fixture', version: '1' })
   .onRequest(acp.methods.agent.initialize, async ctx => {
     if (scenario === 'startup-hang') return hang();
     // An older scode ignores the request and keeps answering peers itself.
-    peerOwned = scenario === 'no-peer-input' ? 0
-      : Math.min(2, ctx.params.clientCapabilities?._meta?.sudocode?.peerInput?.version ?? 0);
+    const peerInput = scenario === 'no-peer-input' ? undefined : ctx.params.clientCapabilities?._meta?.sudocode?.peerInput;
     return { protocolVersion: 1, agentCapabilities: { loadSession: scenario !== 'no-load' },
-      ...(peerOwned ? { _meta: { sudocode: { peerInput: { version: peerOwned } } } } : {}) };
+      ...(peerInput ? { _meta: { sudocode: { peerInput: { version: peerInput.version } } } } : {}) };
   })
   .onRequest(acp.methods.agent.session.new, () => ({ sessionId }))
   .onRequest('_fixture/input-state', value=>value, async ctx=>{
@@ -59,14 +57,6 @@ const app = acp.agent({ name: 'hydra-acp-fixture', version: '1' })
             { label: 'Revise', value: 'revise', recommended: false },
           ] }],
       });
-    }
-    if (text === 'peer-message' && peerOwned) {
-      for (const from of ['fixture-peer', 'stranger']) {
-        await ctx.client.request('_sudocode/session/peer_message', {
-          sessionId, deliveryId: from==='fixture-peer'?'a'.repeat(64):'b'.repeat(64), text: `<mailbox-message from="${from}">\nhello from ${from}\n</mailbox-message>`,
-          body: `hello from ${from}`, sudocode: { a2a: { from, kind: 'message', summary: 'greeting' } },
-        });
-      }
     }
     await ctx.client.notify(acp.methods.client.session.update, {
       sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Foreground result' } },

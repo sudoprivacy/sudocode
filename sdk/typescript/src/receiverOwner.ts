@@ -4,7 +4,7 @@ import { createServer } from 'node:net';
 import * as path from 'node:path';
 import { windowsProcessOwnerSource } from './windowsProcessOwnerSource';
 
-/** Stored once in the same private MCP config as the existing SID/callback.
+/** Stored once in the same private MCP config as the existing session ID.
  * FILETIME is a decimal string: JS numbers cannot represent every 100ns tick.
  * This is process lifetime identity, not an approval or message-delivery grant.
  */

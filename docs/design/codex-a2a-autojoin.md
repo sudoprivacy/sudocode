@@ -333,6 +333,11 @@ native nor ACP sessions, performs no enrollment, and returns
 `prepared:true, startedAgent:false`. Its exclusive endpoint is the same one
 used by the runtime, so it cannot prepare against a running global owner.
 
+The profile may be the fixed-session entry's own config file. Of that file the
+bridge takes the scode launch options (`scodeArgv`, `workspace`, `env`,
+`acpSessionId`, `startupTimeoutMs`, `closeTimeoutMs`, `protocolLog`,
+`stderrLog`); its other keys belong to the fixed-session entry.
+
 An explicit existing mapping can retain deliberately different native and ACP
 workspaces. Both canonical paths and the original ACP SID are frozen separately;
 new enrollments still require their claimed native and ACP workspace to match.

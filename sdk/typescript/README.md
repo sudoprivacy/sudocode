@@ -580,6 +580,10 @@ try {
 }
 ```
 
+`connectScode` refuses a config that has an option name it does not accept,
+with an error that names the option, before it starts scode.
+`SCODE_PROFILE_OPTIONS` lists the options a JSON profile file holds.
+
 Exports are `@sudocode/acp`, `/scodeAcp`, `/scodeA2a` and `/mcp`.
 `runScodeMcp(configFile, { registerShutdown })` lets an upper
 application reuse its existing lifecycle owner. Omitting that hook uses the

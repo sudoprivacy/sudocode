@@ -22,10 +22,19 @@ pub(super) fn row_text(
     content: std::sync::Arc<StyledText>,
     rows: usize,
 ) -> Option<Element<'static, View>> {
+    row_text_on(key, content, rows, None)
+}
+
+pub(super) fn row_text_on(
+    key: &'static str,
+    content: std::sync::Arc<StyledText>,
+    rows: usize,
+    background_color: Option<Color>,
+) -> Option<Element<'static, View>> {
     (rows > 0).then(|| {
         element! {
             View(key, height: u32::try_from(rows).expect("allocated rows fit terminal geometry"),
-                flex_shrink: 0.0, overflow: Overflow::Hidden) {
+                flex_shrink: 0.0, overflow: Overflow::Hidden, background_color) {
                 RichText(content)
             }
         }

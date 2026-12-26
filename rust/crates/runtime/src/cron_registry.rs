@@ -102,7 +102,7 @@ pub struct CronEntry {
     /// Next fire time (unix secs), computed by the scheduler.
     #[serde(default)]
     pub next_run_at: Option<u64>,
-    /// Outcome of the most recent fire: `ok` | `error` | `skipped` | `missed`.
+    /// Latest outcome, including `unknown` after an interrupted claim.
     #[serde(default)]
     pub last_status: Option<String>,
     #[serde(default)]
@@ -118,6 +118,9 @@ pub struct CronEntry {
     pub delivery: crate::turn_input::InputDelivery,
     #[serde(default)]
     pub created_by: CronCreator,
+    /// Last claimed occurrence, including an uncertain delivery after a crash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_fire_id: Option<String>,
 }
 
 /// Parameters for a full-fidelity create (CLI / scheduler path). The
@@ -151,27 +154,31 @@ struct CronInner {
 }
 
 impl CronInner {
-    /// Replace the in-memory entries with the store's current contents. A
-    /// missing file is an empty store; an unreadable one keeps what is held
-    /// (logged by the caller) rather than dropping every job.
-    fn reload(&mut self) {
+    /// A missing store is empty. On malformed input keep the last readable
+    /// view and refuse mutations so a transient read failure cannot lose jobs.
+    fn reload(&mut self) -> Result<(), String> {
         let Some(path) = &self.store_path else {
-            return;
+            return Ok(());
         };
         let doc = match std::fs::read_to_string(path) {
-            Ok(raw) => match serde_json::from_str::<CronStoreDoc>(&raw) {
-                Ok(doc) => doc,
-                Err(_) => return,
-            },
+            Ok(raw) => serde_json::from_str::<CronStoreDoc>(&raw)
+                .map_err(|e| format!("read crons.json: {e}"))?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => CronStoreDoc::default(),
-            Err(_) => return,
+            Err(e) => return Err(format!("read crons.json: {e}")),
         };
+        if doc.version > 2 {
+            return Err("Unsupported cron store version".into());
+        }
         self.entries.clear();
         self.counter = doc.counter;
-        for entry in doc.crons {
+        for mut entry in doc.crons {
+            if doc.version < 2 && entry.kind == CronKind::Cron {
+                crate::cron_schedule::preserve_native_weekdays(&mut entry.schedule);
+            }
             self.counter = self.counter.max(entry_counter_hint(&entry));
             self.entries.insert(entry.cron_id.clone(), entry);
         }
+        Ok(())
     }
 
     /// Exclusive cross-process lock for a read-modify-write of the store.
@@ -205,7 +212,7 @@ impl CronInner {
                 .then(a.cron_id.cmp(&b.cron_id))
         });
         let doc = CronStoreDoc {
-            version: 1,
+            version: 2,
             counter: self.counter,
             crons: entries.into_iter().cloned().collect(),
         };
@@ -251,7 +258,7 @@ impl CronRegistry {
             store_path: Some(path.into()),
             ..CronInner::default()
         };
-        inner.reload();
+        let _ = inner.reload();
         Self {
             inner: Arc::new(Mutex::new(inner)),
         }
@@ -270,11 +277,23 @@ impl CronRegistry {
 
     /// Full-fidelity create (CLI / scheduler path).
     pub fn create_full(&self, params: CronCreateParams) -> CronEntry {
+        self.try_create(params, None)
+            .expect("failed to persist cron")
+    }
+
+    pub(crate) fn try_create(
+        &self,
+        params: CronCreateParams,
+        stable_id: Option<String>,
+    ) -> Result<CronEntry, String> {
         self.mutate(|inner| {
+            if let Some(existing) = stable_id.as_ref().and_then(|id| inner.entries.get(id)) {
+                return Ok(existing.clone());
+            }
             inner.counter += 1;
             let ts = now_secs();
-            let cron_id = format!("cron_{:08x}_{}", ts, inner.counter);
-            let entry = CronEntry {
+            let cron_id = stable_id.unwrap_or_else(|| format!("cron_{:08x}_{}", ts, inner.counter));
+            let mut entry = CronEntry {
                 cron_id: cron_id.clone(),
                 schedule: params.schedule,
                 prompt: params.prompt,
@@ -296,11 +315,12 @@ impl CronRegistry {
                 target: params.target,
                 delivery: params.delivery.unwrap_or_else(default_delivery),
                 created_by: params.created_by,
+                last_fire_id: None,
             };
+            entry.next_run_at = crate::cron_schedule::first_run_at(&entry, ts);
             inner.entries.insert(cron_id, entry.clone());
             Ok(entry)
         })
-        .expect("create cannot fail")
     }
 
     pub fn get(&self, cron_id: &str) -> Option<CronEntry> {
@@ -426,24 +446,57 @@ impl CronRegistry {
         })
     }
 
+    pub(crate) fn edit<T>(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut CronEntry) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.mutate(|inner| {
+            let entry = inner
+                .entries
+                .get_mut(id)
+                .ok_or_else(|| format!("cron not found: {id}"))?;
+            change(entry)
+        })
+    }
+
+    pub(crate) fn from_snapshot(counter: u64, entries: Vec<CronEntry>) -> Self {
+        let entries = entries
+            .into_iter()
+            .map(|entry| (entry.cron_id.clone(), entry))
+            .collect();
+        Self {
+            inner: Arc::new(Mutex::new(CronInner {
+                entries,
+                counter,
+                store_path: None,
+            })),
+        }
+    }
+
+    pub(crate) fn counter(&self) -> u64 {
+        self.read(|inner| inner.counter)
+    }
+
     fn read<T>(&self, read: impl FnOnce(&CronInner) -> T) -> T {
         let mut inner = self.inner.lock().expect("cron registry lock poisoned");
-        inner.reload();
+        let _ = inner.reload();
         read(&inner)
     }
 
-    /// Read-modify-write under the store lock. A failed write is not
-    /// returned: callers report the change, and the next reload shows what
-    /// actually persisted.
+    /// A claim must reach durable storage before any delivery can be attempted.
     fn mutate<T>(
         &self,
         change: impl FnOnce(&mut CronInner) -> Result<T, String>,
     ) -> Result<T, String> {
         let mut inner = self.inner.lock().expect("cron registry lock poisoned");
-        let _store = inner.lock_store();
-        inner.reload();
+        let store_lock = inner.lock_store();
+        if inner.store_path.is_some() && store_lock.is_none() {
+            return Err("cannot lock cron store".into());
+        }
+        inner.reload()?;
         let out = change(&mut inner)?;
-        let _ = inner.persist();
+        inner.persist()?;
         Ok(out)
     }
 }
@@ -714,9 +767,8 @@ mod tests {
         std::fs::write(&path, "{ not valid json").unwrap();
         let reg = CronRegistry::open(&path);
         assert!(reg.is_empty());
-        // still usable — create works and overwrites the bad file.
-        reg.create("* * * * *", "ok now", None);
-        assert_eq!(reg.len(), 1);
+        assert!(reg.try_create(CronCreateParams::default(), None).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not valid json");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

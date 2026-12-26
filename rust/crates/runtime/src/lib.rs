@@ -245,7 +245,7 @@ pub use prompt::{
     SystemPrompt, SystemPromptBuilder, SystemPromptOverrides, NEXUS_FILESYSTEM_PLATFORM,
     SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
 };
-pub use prompt_privacy::model_tool_text;
+pub use prompt_privacy::model_context_text;
 pub use recovery_recipes::{
     attempt_recovery, recipe_for, EscalationPolicy, FailureScenario, RecoveryContext,
     RecoveryEvent, RecoveryRecipe, RecoveryResult, RecoveryStep,

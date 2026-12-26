@@ -335,7 +335,7 @@ fn convert_history(messages: &[ConversationMessage], keep_unsigned: bool) -> Vec
                     // describes, and keeping the text is what lets the model see
                     // what a keyword search actually matched.
                     let content: Vec<ToolResultContentBlock> = vec![ToolResultContentBlock::Text {
-                        text: runtime::model_tool_text(output).into_owned(),
+                        text: runtime::model_context_text(output).into_owned(),
                     }];
                     Some(InputContentBlock::ToolResult {
                         tool_use_id: tool_use_id.clone(),

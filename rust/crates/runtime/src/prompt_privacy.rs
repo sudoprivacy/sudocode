@@ -8,9 +8,9 @@ use std::sync::LazyLock;
 // standard layouts as well as redirected home directories on this host.
 static PROFILE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r#"(?P<boundary>^|[\s"'=:(\[{])"#,
-        r#"(?i:(?:[a-z]:[\\/]+users[\\/]+|/(?:users|home)/))"#,
-        r#"[^\\/\s"'<>:,;)}\]]+(?:(?: [^\\/\s"'<>:,;)}\]]+){0,3}(?P<slash>[\\/]+))?"#,
+        r#"(?P<boundary>^|[\s"'\x60=:(\[{])"#,
+        r#"(?i:(?:[a-z]:[\\/]+users[\\/]+|/(?:[a-z]/)?users/|/home/))"#,
+        r#"[^\\/\s"'\x60<>:,;)}\]]+(?:(?: [^\\/\s"'\x60<>:,;)}\]]+){0,3}(?P<slash>[\\/]+))?"#,
     ))
     .expect("valid profile pattern")
 });
@@ -75,11 +75,11 @@ static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid sensitive output pattern")
 });
 
-/// Prepare tool documentation or result text for the provider. Retain originals
+/// Prepare tool documentation, result text or auto-memory for the provider. Retain originals
 /// for the operator, replay and undo. This is deliberately not general PII
 /// recognition: names and ambiguous digit sequences require more context.
 #[must_use]
-pub fn model_tool_text(output: &str) -> std::borrow::Cow<'_, str> {
+pub fn model_context_text(output: &str) -> std::borrow::Cow<'_, str> {
     let text = mask_profiles(output);
     let filtered = SENSITIVE.replace_all(&text, |m: &Captures<'_>| {
         if m.name("email").is_some() {

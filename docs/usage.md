@@ -405,12 +405,14 @@ machine running your tools. A resumed prompt can retain its previous snapshot.
 
 When constructing a provider request, SudoCode masks common personal directory
 prefixes, email addresses, international phone numbers and recognizable tokens
-in text tool results, tool descriptions and schema titles and descriptions.
+in text tool results, tool descriptions, schema titles and descriptions, and
+the rendered auto-memory index, names, descriptions and entry bodies. Memory
+files on disk remain intact. This does not rewrite instructions in AGENTS.md.
 This also affects tasks that need literal values from those results. The local
 session still contains the original results. File access and permissions use
 the original paths.
 
-Check instructions, memory contents, messages, tool names and arguments,
+Check instructions, memory filenames, messages, tool names and arguments,
 schema examples and attachments before sharing. These are outside the filter.
 Personal names, project identifiers and credentials without a recognizable
 format can still appear.

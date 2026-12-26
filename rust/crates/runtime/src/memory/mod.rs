@@ -26,6 +26,7 @@ pub mod provider;
 #[cfg(test)]
 pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+use crate::prompt_privacy::model_context_text;
 use std::path::{Path, PathBuf};
 
 pub use entry::{MemoryEntry, MemoryParseError, MemoryType};
@@ -166,7 +167,8 @@ impl MemoryIndex {
                 let remaining = RENDERED_CHAR_CAP.saturating_sub(out.len() + heading.len() + 160);
                 if remaining > 0 {
                     out.push_str(&heading);
-                    out.push_str(&truncate_bytes(index.raw.trim_end(), remaining));
+                    let projected = model_context_text(index.raw.trim_end());
+                    out.push_str(&truncate_bytes(&projected, remaining));
                     out.push_str("\n\n");
                 }
             }
@@ -291,13 +293,15 @@ fn truncate_bytes(text: &str, cap: usize) -> String {
 }
 
 fn render_entry_block(entry: &MemoryEntry, source: &Path) -> String {
-    let body = truncate_body(&entry.body, ENTRY_BODY_CHAR_CAP);
+    // Project before truncating, so a cap cannot cut an email or token in
+    // half and leave its identifying prefix in a new session's prompt.
+    let body = truncate_body(&model_context_text(&entry.body), ENTRY_BODY_CHAR_CAP);
     format!(
         "- name: {name}  type: {ty}  description: {desc}\n  source: {path}\n  body: {body}\n",
-        name = entry.name,
+        name = model_context_text(&entry.name),
         path = source.display(),
         ty = entry.memory_type,
-        desc = entry.description,
+        desc = model_context_text(&entry.description),
         body = body.replace('\n', "\n        "),
     )
 }

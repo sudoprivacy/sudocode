@@ -568,6 +568,11 @@ fn provider_copy_minimizes_generated_paths_and_tool_results_without_rewriting_hi
     let env = TestEnv::new_mock("private-prompt-context");
     let capture = Capture::new();
     let path = fixture(&env, &capture);
+    let memory = env.config_home().join("memory");
+    let fact = "---\nname: safe-fact\ndescription: Contact author@example.test\ntype: feedback\n---\nUse \x60C:\\Users\\ProfileFixture\\src\x60 or /c/Users/OtherFixture/src.";
+    std::fs::create_dir_all(&memory).unwrap();
+    std::fs::write(memory.join("fixture.md"), fact).unwrap();
+    std::fs::write(memory.join("MEMORY.md"), "INDEX_NOTE owner@example.test").unwrap();
     let mut session = Session::load_from_path(&path).unwrap();
     session.push_user_text("Inspect the fixture.").unwrap();
     session
@@ -610,6 +615,14 @@ fn provider_copy_minimizes_generated_paths_and_tool_results_without_rewriting_hi
         .lines()
         .any(|line| line.ends_with("Working directory: .")));
     assert!(system.contains("PREFIX_ORIGINAL"));
+    assert!(system.contains("INDEX_NOTE [redacted-email]"));
+    assert!(system.contains("description: Contact [redacted-email]"));
+    assert!(system.contains("[redacted-home]/src"));
+    assert!(!system.contains("ProfileFixture") && !system.contains("OtherFixture"));
+    assert_eq!(
+        std::fs::read_to_string(memory.join("fixture.md")).unwrap(),
+        fact
+    );
     assert!(!system.contains(home));
     let history = requests[0]["messages"].to_string();
     for private in [

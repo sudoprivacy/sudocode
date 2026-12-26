@@ -4,7 +4,7 @@ use crate::ToolDefinition;
 use serde_json::Value;
 
 fn minimize_text(text: &mut String) {
-    if let std::borrow::Cow::Owned(filtered) = runtime::model_tool_text(text) {
+    if let std::borrow::Cow::Owned(filtered) = runtime::model_context_text(text) {
         *text = filtered;
     }
 }

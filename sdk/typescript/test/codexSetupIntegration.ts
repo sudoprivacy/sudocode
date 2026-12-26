@@ -111,13 +111,18 @@ async function main():Promise<void>{
       const stale=fixture('profile-'+found);
       fs.writeFileSync(stale.config,JSON.stringify({...JSON.parse(fs.readFileSync(stale.config,'utf8')),peerInputVersion:marker}));
       const entry=fs.readFileSync(stale.target),runtime=fs.readFileSync(stale.config);
+      const stateDirectory=(JSON.parse(runtime.toString('utf8')) as {stateDirectory:string}).stateDirectory;
       const reached=nativeMethods.length;
       const thread='0a1b2c3d-0000-4000-8000-00000000000a';
       const mapping=path.join(stale.work,'mapping.json');
       fs.writeFileSync(mapping,JSON.stringify({threadId:thread,workspace:stale.work,actor:'codex-existing',
         configFile:path.join(stale.work,'acp-profile.json'),acpSessionId:'existing-session'}),{mode:0o600});
       const refusal=`Error: Codex bridge config ${stale.config} is not a mailbox profile: "peerInputVersion" must be 3 and is ${found}. `
-        +'Nothing is started from this file. To replace it, close every Codex session and wait until the bridge started from this file '
+        +`Nothing is started from this file. Before the file is replaced, look in ${stateDirectory} for folders named `
+        +'<thread id>.callback.jsonl.inbox. A file in one of them that contains "state":"pending" is a peer message that was accepted and has '
+        +'not been presented. This package does not present it; the bridge of the package that ran before does, when that thread is resumed '
+        +'in Codex. Once the file is replaced nothing presents it. '
+        +'To replace the file, close every Codex session and wait until the bridge started from this file '
         +'has stopped, move the file aside, and write it again with the command that wrote it: --init-codex with the same arguments, '
         +'or "scode a2a setup codex" for a file in its config root. '
         +'The codex-agents folder beside the file is kept, so every conversation keeps its agent name.';

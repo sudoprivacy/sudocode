@@ -210,12 +210,27 @@ export function mailboxProfileDefect(file: string, config: {peerInputVersion?: u
   return `Codex bridge config ${file} is not a mailbox profile: "peerInputVersion" must be ${PEER_INPUT_VERSION} and is ${found}.`;
 }
 
-/** How to replace a file that is not a mailbox profile. Every step depends
- * only on the file, so it holds wherever the file was written. */
-const MAILBOX_PROFILE_RECOVERY = 'Nothing is started from this file. To replace it, close every Codex session and wait until '
-  + 'the bridge started from this file has stopped, move the file aside, and write it again with the command that wrote it: '
-  + '--init-codex with the same arguments, or "scode a2a setup codex" for a file in its config root. '
-  + 'The codex-agents folder beside the file is kept, so every conversation keeps its agent name.';
+/** What an operator checks in `folder`, the state directory of a file that is
+ * not a mailbox profile, before the file is replaced: a peer message its
+ * bridge accepted and did not present stays there and is read by nothing in
+ * this package. */
+export function unpresentedPeerMessageCheck(folder: string): string {
+  return `Before the file is replaced, look in ${folder} for folders named <thread id>.callback.jsonl.inbox. `
+    + 'A file in one of them that contains "state":"pending" is a peer message that was accepted and has not been presented. '
+    + 'This package does not present it; the bridge of the package that ran before does, when that thread is resumed in Codex. '
+    + 'Once the file is replaced nothing presents it.';
+}
+
+/** How to replace a file that is not a mailbox profile and keeps its state
+ * in `stateDirectory`. Every step depends only on the file, so it holds
+ * wherever the file was written. */
+function mailboxProfileRecovery(stateDirectory: string): string {
+  return `Nothing is started from this file. ${unpresentedPeerMessageCheck(stateDirectory)} `
+    + 'To replace the file, close every Codex session and wait until '
+    + 'the bridge started from this file has stopped, move the file aside, and write it again with the command that wrote it: '
+    + '--init-codex with the same arguments, or "scode a2a setup codex" for a file in its config root. '
+    + 'The codex-agents folder beside the file is kept, so every conversation keeps its agent name.';
+}
 
 /** A runtime file of valid shape. It is a mailbox profile when its
  * `peerInputVersion` is the marker. */
@@ -236,7 +251,7 @@ function validateRuntimeShape(config: CodexRuntimeFile): void {
 
 function requireMailboxProfile(config: CodexRuntimeFile, file: string): asserts config is CodexMcpConfig {
   const defect = mailboxProfileDefect(file, config);
-  if (defect) throw new Error(`${defect} ${MAILBOX_PROFILE_RECOVERY}`);
+  if (defect) throw new Error(`${defect} ${mailboxProfileRecovery(config.stateDirectory)}`);
 }
 
 /** Read a runtime file and check its shape. The launcher reads the file this

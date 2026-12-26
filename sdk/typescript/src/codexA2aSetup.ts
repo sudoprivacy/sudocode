@@ -8,7 +8,8 @@ import { atomicWrite, attachment, attachmentEnvironment, findWindowsCommand, jou
   samePath, setupConfigRoot, setupFailure, SetupStop, shellWord, splitShellWords, windowsCommandArgv, windowsCommandStop,
   type SetupOptions, type SetupResult, type SetupStep } from './a2aSetup';
 import { readBindings } from './codexBindings';
-import { codexMcpInstallationCommands, mailboxProfileDefect, observeCodexOwner, prepareCodexMcp, type CodexMcpConfig } from './codexMcp';
+import { codexMcpInstallationCommands, mailboxProfileDefect, observeCodexOwner, prepareCodexMcp, unpresentedPeerMessageCheck,
+  type CodexMcpConfig } from './codexMcp';
 import { checkCodexNative } from './codexSetup';
 import { prepareWindowsOwnerTask, registerWindowsOwnerTask, systemExecutable, windowsOwnerAction, windowsOwnerTaskName,
   windowsOwnerTaskStanding } from './windowsCodexOwner';
@@ -310,19 +311,20 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
     // The bridge starts nothing from a config that is not a mailbox profile, and this command rewrites none.
     const defect = existing && mailboxProfileDefect(configFile, existing);
     if (existing && defect) {
-      // Step 1 below is finished once the bridge started from this file has stopped. Its port shows whether it has.
+      // Step 2 below is finished once the bridge started from this file has stopped. Its port shows whether it has.
       const filePort = existing.endpoint?.port;
       const held = Number.isInteger(filePort) && filePort >= 1024 && filePort <= 65535 ? await portInUse(filePort) : undefined;
       throw new SetupStop('refused', 'The Codex bridge config in the config root is not a mailbox profile', [
         defect,
         'The bridge delivers peer messages through the mailbox only and starts nothing from this file. This command does not rewrite it.',
         'To write a current profile, do these things in order:',
-        '1. Close every Codex session and wait about two minutes, until a bridge that was started from this file has stopped by itself.',
+        `1. ${unpresentedPeerMessageCheck(existing.stateDirectory)}`,
+        '2. Close every Codex session and wait about two minutes, until a bridge that was started from this file has stopped by itself.',
         ...(held === undefined ? [] : [held
-          ? `Port ${filePort} of this file is in use now: a bridge started from this file is still running, so step 1 is not finished.`
-          : `Port ${filePort} of this file is free now: no bridge started from this file is running, so step 1 is finished.`]),
-        `2. Move ${configFile} aside.`,
-        '3. Run "scode a2a setup codex". Every conversation keeps its agent name.']);
+          ? `Port ${filePort} of this file is in use now: a bridge started from this file is still running, so step 2 is not finished.`
+          : `Port ${filePort} of this file is free now: no bridge started from this file is running, so step 2 is finished.`]),
+        `3. Move ${configFile} aside.`,
+        '4. Run "scode a2a setup codex". Every conversation keeps its agent name.']);
     }
     if (existing && options.port !== undefined && options.port !== existing.endpoint.port) {
       throw new SetupStop('refused', '--port differs from the existing bridge config', [

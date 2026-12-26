@@ -525,8 +525,8 @@ async function main(): Promise<void> {
       const bytes = fs.readFileSync(stale.config), entryText = toml(stale), callCount = calls(stale).length;
       const defect = `Codex bridge config ${stale.config} is not a mailbox profile: "peerInputVersion" must be 3 and is ${found}.`;
       // The refusal says whether the port of the file is held, so the first step can be checked.
-      const portFree = `Port ${stale.port} of this file is free now: no bridge started from this file is running, so step 1 is finished.`;
-      const portHeld = `Port ${stale.port} of this file is in use now: a bridge started from this file is still running, so step 1 is not finished.`;
+      const portFree = `Port ${stale.port} of this file is free now: no bridge started from this file is running, so step 2 is finished.`;
+      const portHeld = `Port ${stale.port} of this file is in use now: a bridge started from this file is still running, so step 2 is not finished.`;
       const notMoved = await update(stale, { entry: newerServer });
       assert.equal(notMoved.state, 'needs_action', JSON.stringify(notMoved));
       assert.equal(notMoved.instructions[0], 'Codex: ' + defect, 'an update says what is wrong first');
@@ -535,8 +535,13 @@ async function main(): Promise<void> {
         assert.equal(refused.error, 'The Codex bridge config in the config root is not a mailbox profile');
         assert.equal(refused.changedAnything, false);
         assert.equal(refused.instructions[0], defect);
-        assert(refused.instructions.includes(`2. Move ${stale.config} aside.`)
-          && refused.instructions.includes('3. Run "scode a2a setup codex". Every conversation keeps its agent name.'), JSON.stringify(refused.instructions));
+        // The first step names the state directory of the file, where an accepted message that was not presented would be.
+        assert(refused.instructions.includes(`1. Before the file is replaced, look in ${String(mailboxProfile.stateDirectory)} for folders named `
+          + '<thread id>.callback.jsonl.inbox. A file in one of them that contains "state":"pending" is a peer message that was accepted and has '
+          + 'not been presented. This package does not present it; the bridge of the package that ran before does, when that thread is resumed '
+          + 'in Codex. Once the file is replaced nothing presents it.'), JSON.stringify(refused.instructions));
+        assert(refused.instructions.includes(`3. Move ${stale.config} aside.`)
+          && refused.instructions.includes('4. Run "scode a2a setup codex". Every conversation keeps its agent name.'), JSON.stringify(refused.instructions));
         assert(refused.instructions.includes(portFree) && !refused.instructions.includes(portHeld), JSON.stringify(refused.instructions));
       }
       const running = await occupy(stale.port);
@@ -551,7 +556,8 @@ async function main(): Promise<void> {
       const startedBridge = spawnSync(process.execPath, [server, '--codex', '--config', stale.config],
         { env: stale.env, encoding: 'utf8', windowsHide: true, timeout: 30000 });
       assert.equal(startedBridge.status, 1, startedBridge.stderr);
-      assert(startedBridge.stderr.includes(defect + ' Nothing is started from this file. To replace it, close every Codex session')
+      assert(startedBridge.stderr.includes(`${defect} Nothing is started from this file. Before the file is replaced, look in ${String(mailboxProfile.stateDirectory)} for folders named`)
+        && startedBridge.stderr.includes('Once the file is replaced nothing presents it. To replace the file, close every Codex session')
         && startedBridge.stderr.includes('or "scode a2a setup codex" for a file in its config root. '
           + 'The codex-agents folder beside the file is kept, so every conversation keeps its agent name.'), startedBridge.stderr);
     }

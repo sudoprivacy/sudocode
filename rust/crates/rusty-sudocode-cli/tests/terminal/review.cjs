@@ -72,7 +72,10 @@ async function review(host, config) {
     : line.startsWith('1/2  First review decision'));
   const hasStreamTail = () => host.snapshot().split('\n').some(line =>
     /^\s*(?:•\s*)?ReviewStreamPulse:/.test(line));
-  await host.frame(() => host.viewport().includes('❯'));
+  // The replayed history also shows a `❯`, before scode reads input. Windows
+  // drops the paste markers until scode asks for them, so wait for that request.
+  await host.frame(() => host.terminal.modes.bracketedPasteMode
+    && host.viewport().includes('❯'));
   host.child.write(`\x1b[200~${config.prompt}\x1b[201~`);
   await host.frame(() => host.viewport().includes('Pasted'));
   host.child.write('\r');

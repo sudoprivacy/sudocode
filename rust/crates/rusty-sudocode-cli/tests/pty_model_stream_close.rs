@@ -648,7 +648,7 @@ fn raw_stream_capture_rearms_after_idle_batches() {
             .find(|path| path.extension().is_some_and(|ext| ext == "gz"))
             .unwrap();
         previous = std::fs::metadata(body).unwrap().len();
-        // The server withholds all further bytes beyond the 20 ms batch interval.
+        // The server withholds all further bytes beyond the 100 ms batch interval.
         thread::sleep(Duration::from_millis(150));
         provider.capture_release.store(part + 1, Ordering::SeqCst);
     }

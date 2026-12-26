@@ -31,7 +31,7 @@ or resuming a session preserves existing recording files unchanged.
 
 The HTTP reader copies bytes into a bounded background queue. The existing
 blocking pool performs archive setup, gzip compression and filesystem writes,
-batching small chunks over 20 ms. Between batches, a response retains its
+batching small chunks over 100 ms; the end of a response is written at once. Between batches, a response retains its
 recorder without parking a blocking thread while the network is idle. A queue
 lock makes the handoff atomic: new bytes or completion either reach the running
 worker or schedule the next worker, with at most one worker using that recorder.

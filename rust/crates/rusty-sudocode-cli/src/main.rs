@@ -3419,8 +3419,13 @@ fn run_repl_iocraft_dispatch(
                     exit_forwarded.store(true, std::sync::atomic::Ordering::Release);
                 }
                 if coord_tx_input.send(CoordinatorEvent::Human(evt)).is_err() {
-                    break;
+                    return;
                 }
+            }
+            // The UI has ended. If the user did not ask for that, it failed,
+            // and nobody can see or type anything: close the session.
+            if !exit_forwarded.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                let _ = coord_tx_input.send(CoordinatorEvent::Human(repl_ui::InputEvent::Exit));
             }
         })
         .expect("spawn input bridge");
@@ -4168,7 +4173,8 @@ fn run_repl_iocraft_dispatch(
     // restores raw mode, bracketed paste, cursor visibility, and mouse mode.
     // On Windows PTYs that do not exit promptly, the join closure abandons
     // the thread after a bounded wait and process exit remains the fallback.
-    (repl_join)();
+    let ui_ended = (repl_join)()
+        .map_err(|error| format!("The session ended because its screen stopped: {error}"));
     if unstarted_inputs > 0 {
         let inputs = if unstarted_inputs == 1 {
             "input"
@@ -4182,6 +4188,7 @@ fn run_repl_iocraft_dispatch(
     // still holds a clone, force-exit — session is already persisted.
     let Ok(cli) = Arc::try_unwrap(cli_shared) else {
         persisted?;
+        ui_ended?;
         std::process::exit(0)
     };
     let cli = cli
@@ -4215,6 +4222,7 @@ fn run_repl_iocraft_dispatch(
     // An unsaved session exits through main's error report and status; its
     // process exit also ends the render loop thread.
     persisted?;
+    ui_ended?;
     stopped?;
     // The iocraft render loop thread may still be alive (it blocks on
     // terminal events). Persistent state and engine teardown are complete.

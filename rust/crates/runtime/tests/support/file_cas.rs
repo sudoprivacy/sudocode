@@ -34,7 +34,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use runtime::fs_backend::{
-    FsBackend, FsDirEntry, FsLock, FsMetadata, StdFsBackend, VersionToken, WriteOutcome,
+    FsBackend, FsDirEntry, FsLock, FsMetadata, ManagedRoot, RecordLog, StdFsBackend, VersionToken,
+    WriteOutcome,
 };
 
 /// No fault armed.
@@ -49,7 +50,8 @@ pub struct FileCasBackend {
     record_logs: std::sync::Mutex<std::collections::BTreeSet<String>>,
     conditional_writes: bool,
     gate: Option<PathBuf>,
-    unknown: AtomicU8,
+    unknown: Arc<AtomicU8>,
+    managed: Option<PathBuf>,
 }
 
 impl FileCasBackend {
@@ -61,7 +63,8 @@ impl FileCasBackend {
             record_logs: std::sync::Mutex::default(),
             conditional_writes: true,
             gate: None,
-            unknown: AtomicU8::new(UNKNOWN_OFF),
+            unknown: Arc::new(AtomicU8::new(UNKNOWN_OFF)),
+            managed: None,
         }
     }
 
@@ -71,6 +74,14 @@ impl FileCasBackend {
         Self {
             conditional_writes: false,
             ..Self::new()
+        }
+    }
+
+    #[must_use]
+    pub fn managed_logs(root: &Path) -> Self {
+        Self {
+            managed: Some(root.to_owned()),
+            ..Self::without_conditional_writes()
         }
     }
 
@@ -291,6 +302,38 @@ fn token(generation: u64) -> VersionToken {
     VersionToken(generation.to_string().into_bytes())
 }
 
+/// Inject a lost reply at the durable append boundary, independently of
+/// transcript writes. A gate can park the first contender after its read.
+struct SidecarLog {
+    inner: Arc<dyn RecordLog>,
+    unknown: Arc<AtomicU8>,
+    gate: Option<PathBuf>,
+}
+
+impl RecordLog for SidecarLog {
+    fn append(&self, record: &[u8]) -> io::Result<u64> {
+        if let Some(gate) = &self.gate {
+            let hold = gate.join("hold");
+            if hold.exists() && File::create_new(gate.join("entered")).is_ok() {
+                wait_while_held(&hold);
+            }
+        }
+        let fault = self.unknown.swap(UNKNOWN_OFF, Ordering::SeqCst);
+        if fault == UNKNOWN_WITHOUT_COMMIT {
+            return Err(io::Error::other("lost before durable append"));
+        }
+        let cursor = self.inner.append(record)?;
+        if fault == UNKNOWN_AFTER_COMMIT {
+            return Err(io::Error::other("lost acknowledgement"));
+        }
+        Ok(cursor)
+    }
+
+    fn read(&self, cursor: u64) -> io::Result<(Vec<u8>, u64)> {
+        self.inner.read(cursor)
+    }
+}
+
 impl FsBackend for FileCasBackend {
     // Keep real append-record semantics for session history while exercising
     // conditional (non-fenced) sidecar commits and lost acknowledgements.
@@ -301,7 +344,26 @@ impl FsBackend for FileCasBackend {
     ) -> io::Result<Arc<dyn runtime::fs_backend::RecordLog>> {
         let log = self.inner.record_log(path, mode)?;
         self.record_logs.lock().unwrap().insert(path.to_owned());
+        if self.managed.is_some()
+            && (path.ends_with(".tasks.json") || path.ends_with(".interactions.json"))
+        {
+            return Ok(Arc::new(SidecarLog {
+                inner: log,
+                unknown: Arc::clone(&self.unknown),
+                gate: self.gate.clone(),
+            }));
+        }
         Ok(log)
+    }
+
+    fn managed_root(&self, concern: ManagedRoot) -> Option<String> {
+        if matches!(concern, ManagedRoot::Sessions) {
+            return self
+                .managed
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned());
+        }
+        None
     }
 
     fn fenced_locks(&self) -> bool {

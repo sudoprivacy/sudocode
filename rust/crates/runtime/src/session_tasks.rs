@@ -1,5 +1,5 @@
 //! Session-scoped task state. Short commits share the transcript writer and
-//! native fencing / remote conditional writes with the interaction journal.
+//! use native fencing, conditional replacement, or a managed record log.
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::fs_backend::FsBackend;
 use crate::session_snapshot as snapshot;
 use crate::session_writer::{ExecutionOwner, ExecutionOwnerState, SessionWriter};
 use crate::{Session, Todo, TodoStatus, TodoStore, TurnSummary};
@@ -118,15 +117,14 @@ impl State {
 /// Read-only view of one transcript's tasks, independent of its writer lease.
 #[derive(Clone)]
 pub struct TaskReader {
-    fs: Arc<dyn FsBackend>,
-    path: String,
+    storage: Arc<snapshot::Snapshot>,
     sid: String,
 }
 
 #[derive(Clone)]
 pub struct TaskStore {
     reader: TaskReader,
-    interactions: String,
+    interactions: Arc<snapshot::Snapshot>,
     writer: Arc<SessionWriter>,
 }
 
@@ -141,32 +139,25 @@ impl std::fmt::Debug for TaskStore {
 impl Session {
     #[must_use]
     pub fn task_reader(&self) -> Option<TaskReader> {
-        self.persistence_path()
-            .map(|path| TaskReader::new(self.fs_handle(), path, &self.session_id))
+        Some(TaskReader::new(self.sidecars()?, &self.session_id))
     }
 
     pub fn task_store(&self) -> Result<TaskStore, String> {
-        let path = self
-            .persistence_path()
+        let sidecars = self
+            .sidecars()
             .ok_or("Goals require a persistent session")?;
         Ok(TaskStore {
-            reader: TaskReader::new(self.fs_handle(), path, &self.session_id),
-            interactions: crate::session_interactions::storage_path(path)
-                .to_string_lossy()
-                .into_owned(),
+            reader: TaskReader::new(sidecars, &self.session_id),
+            interactions: Arc::clone(&sidecars.interactions),
             writer: self.persisted_writer()?,
         })
     }
 
     pub fn task_store_if_present(&self) -> Result<Option<TaskStore>, String> {
-        let Some(path) = self.persistence_path() else {
+        let Some(sidecars) = self.sidecars() else {
             return Ok(None);
         };
-        if !self
-            .fs_handle()
-            .exists(&storage_path(path).to_string_lossy())
-            .map_err(|e| e.to_string())?
-        {
+        if !sidecars.tasks.exists()? {
             return Ok(None);
         }
         self.task_store().map(Some)
@@ -197,10 +188,9 @@ fn todo_override() -> bool {
 }
 
 impl TaskReader {
-    pub(crate) fn new(fs: Arc<dyn FsBackend>, transcript: &Path, sid: &str) -> Self {
+    pub(crate) fn new(sidecars: &snapshot::Sidecars, sid: &str) -> Self {
         Self {
-            fs,
-            path: storage_path(transcript).to_string_lossy().into_owned(),
+            storage: Arc::clone(&sidecars.tasks),
             sid: sid.to_owned(),
         }
     }
@@ -208,15 +198,10 @@ impl TaskReader {
     fn read(&self) -> Result<State, String> {
         // Some backends have no conditional write support. Ordinary turns
         // with no task state must remain usable on those backends.
-        if !self.fs.fenced_locks() && !self.fs.exists(&self.path).map_err(|e| e.to_string())? {
+        if !self.storage.fs.fenced_locks() && !self.storage.exists()? {
             return State::decode(None, &self.sid);
         }
-        State::decode(
-            snapshot::inspect(self.fs.as_ref(), &self.path)?
-                .0
-                .as_deref(),
-            &self.sid,
-        )
+        State::decode(self.storage.inspect()?.0.as_deref(), &self.sid)
     }
 
     /// One validated revision for the host. Never expose claims, outcomes or
@@ -238,7 +223,7 @@ impl TaskReader {
 impl TaskStore {
     fn change<T>(&self, apply: impl FnOnce(&mut State) -> Result<T, String>) -> Result<T, String> {
         let guard = self.writer.write()?;
-        let (bytes, version) = snapshot::read(self.reader.fs.as_ref(), &self.reader.path, &guard)?;
+        let (bytes, version) = self.reader.storage.read(&guard)?;
         let mut state = State::decode(bytes.as_deref(), &self.reader.sid)?;
         let value = apply(&mut state)?;
         state.tasks.validate()?;
@@ -250,13 +235,7 @@ impl TaskStore {
         if bytes.len() > snapshot::MAX_BYTES {
             return Err("Session tasks exceed the storage limit".into());
         }
-        snapshot::write(
-            self.reader.fs.as_ref(),
-            &self.reader.path,
-            &version,
-            &bytes,
-            &guard,
-        )?;
+        self.reader.storage.write(&version, &bytes, &guard)?;
         Ok(value)
     }
 
@@ -335,7 +314,7 @@ impl TaskStore {
                 }
                 return Ok(None);
             }
-            if crate::session_interactions::needs_attention(self.reader.fs.as_ref(), &self.interactions, &self.reader.sid)? {
+            if crate::session_interactions::needs_attention(&self.interactions, &self.reader.sid)? {
                 return Ok(None);
             }
             let goal = state.tasks.goal.as_ref().ok_or("Missing goal")?;
@@ -517,7 +496,7 @@ impl TaskTurn {
                 }
             }
             if todo_override() {
-                let _ = TodoStore::open(&self.store.reader.fs).set(items);
+                let _ = TodoStore::open(&self.store.reader.storage.fs).set(items);
             } else {
                 progress.items = items;
             }

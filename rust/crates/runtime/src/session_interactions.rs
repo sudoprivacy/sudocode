@@ -12,7 +12,6 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::fs_backend::FsBackend;
 use crate::session_writer::{ExecutionOwner, ExecutionOwnerState, SessionWriter};
 use crate::{PermissionRequest, QuestionPromptAnswer, QuestionPromptRequest, Session};
 
@@ -171,8 +170,7 @@ struct State {
 /// checks fence independently loaded contexts of the same session.
 pub struct InteractionJournal {
     tasks: crate::session_tasks::TaskStore,
-    fs: Arc<dyn FsBackend>,
-    path: String,
+    storage: Arc<storage::Snapshot>,
     writer: Arc<SessionWriter>,
     result_root: PathBuf,
     state: Mutex<State>,
@@ -180,8 +178,8 @@ pub struct InteractionJournal {
 
 /// Admission consults the persisted journal, including replies from another
 /// context that have not yet reached the conversation.
-pub(crate) fn needs_attention(fs: &dyn FsBackend, path: &str, sid: &str) -> Result<bool, String> {
-    let Some(bytes) = storage::inspect(fs, path)?.0 else {
+pub(crate) fn needs_attention(snapshot: &storage::Snapshot, sid: &str) -> Result<bool, String> {
+    let Some(bytes) = snapshot.inspect()?.0 else {
         return Ok(false);
     };
     let journal: Journal = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
@@ -242,12 +240,13 @@ impl InteractionJournal {
         let path = self
             .result_root
             .join(format!("interaction-result-{id}-{sha256}"));
-        let bytes = match self.fs.read(&path.to_string_lossy()) {
+        let bytes = match self.storage.fs.read(&path.to_string_lossy()) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 // Preserve results written by the initial experimental format.
                 // Both formats must match the digest selected by the journal.
-                self.fs
+                self.storage
+                    .fs
                     .read(
                         &self
                             .result_root
@@ -547,17 +546,16 @@ impl InteractionJournal {
     }
 
     pub fn open(session: &Session, workspace_root: &Path) -> Result<Arc<Self>, String> {
-        let path = session
-            .persistence_path()
-            .map(storage_path)
-            .ok_or("interactions require a persistent session")?
-            .to_string_lossy()
-            .into_owned();
-        let fs = session.fs_handle();
+        let storage = Arc::clone(
+            &session
+                .sidecars()
+                .ok_or("interactions require a persistent session")?
+                .interactions,
+        );
         let writer = session.persisted_writer()?;
         let (journal, version) = {
             let write = writer.write()?;
-            let (previous, version) = storage::read(fs.as_ref(), &path, &write)?;
+            let (previous, version) = storage.read(&write)?;
             let journal = match previous {
                 Some(bytes) => {
                     let journal: Journal =
@@ -580,8 +578,7 @@ impl InteractionJournal {
         };
         let interaction = Arc::new(Self {
             tasks: session.task_store()?,
-            fs,
-            path,
+            storage,
             writer,
             result_root: session
                 .tool_results_dir()
@@ -888,9 +885,9 @@ impl InteractionJournal {
                 .ok_or("Missing reviewed plan")?;
             self.tasks.plan_spec(doc.as_str(), *revision)?;
         }
-        let current_path = crate::plan_store::plan_file_path(&self.fs)?;
+        let current_path = crate::plan_store::plan_file_path(&self.storage.fs)?;
         if current_path.to_string_lossy() != plan_file.as_str()
-            || crate::plan_store::read_plan(&self.fs).as_deref()
+            || crate::plan_store::read_plan(&self.storage.fs).as_deref()
                 != request.description.as_ref().map(crate::PromptText::as_str)
         {
             return Err("the plan changed; present its current revision for approval".into());
@@ -909,7 +906,7 @@ impl InteractionJournal {
         if state.unavailable {
             return Err("interaction storage must be reopened before use".into());
         }
-        let (bytes, version) = storage::read(self.fs.as_ref(), &self.path, write)?;
+        let (bytes, version) = self.storage.read(write)?;
         if version == state.version {
             return Ok(());
         }
@@ -992,7 +989,7 @@ impl InteractionJournal {
         if bytes.len() > MAX_BYTES {
             return Err("interaction journal exceeds its storage limit".into());
         }
-        match storage::write(self.fs.as_ref(), &self.path, &state.version, &bytes, &write) {
+        match self.storage.write(&state.version, &bytes, &write) {
             Ok(version) => {
                 state.version = version;
                 state.journal = next;

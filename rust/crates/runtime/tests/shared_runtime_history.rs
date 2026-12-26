@@ -1018,7 +1018,7 @@ fn managed_goal_session() -> (Fixture, Arc<file_cas::FileCasBackend>, Session) {
 }
 
 fn reopen_managed_goal(root: &Path, fs: &Arc<file_cas::FileCasBackend>) -> Session {
-    let mut loaded = Session::load_from_path_with(fs.as_ref(), &root.join("session.jsonl"))
+    let mut loaded = Session::load_from_path_with(fs.as_ref(), root.join("session.jsonl"))
         .unwrap()
         .with_fs_backend(fs.clone());
     loaded.activate_persistence().unwrap();

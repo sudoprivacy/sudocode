@@ -848,8 +848,8 @@ impl Session {
     }
 
     /// Sidecars share the transcript's writer lifetime and commit barrier.
-    /// Stream-backed sidecars must additionally use their backend's conditional
-    /// writes; a local mutex does not exclude writers on another host.
+    /// Remote writers must also confirm the revision by conditional write
+    /// or by replaying the durable log before acting on a decision.
     pub(crate) fn persisted_writer(
         &self,
     ) -> Result<Arc<crate::session_writer::SessionWriter>, String> {

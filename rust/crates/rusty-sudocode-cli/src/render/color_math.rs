@@ -130,7 +130,7 @@ fn ratio(a: Rgb, b: Rgb) -> f64 {
 
 // Preserve Codex's truncation to 8-bit channels; alpha is in [0, 1].
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn blend(fg: (u8, u8, u8), bg: (u8, u8, u8), alpha: f32) -> (u8, u8, u8) {
+pub(super) fn blend(fg: (u8, u8, u8), bg: (u8, u8, u8), alpha: f32) -> (u8, u8, u8) {
     let r = (f32::from(fg.0) * alpha + f32::from(bg.0) * (1.0 - alpha)) as u8;
     let g = (f32::from(fg.1) * alpha + f32::from(bg.1) * (1.0 - alpha)) as u8;
     let b = (f32::from(fg.2) * alpha + f32::from(bg.2) * (1.0 - alpha)) as u8;

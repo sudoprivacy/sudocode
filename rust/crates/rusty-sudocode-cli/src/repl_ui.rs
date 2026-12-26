@@ -666,8 +666,14 @@ impl UiCommandSender {
         self.send(UiCommand::CloseInteraction);
     }
 
-    pub(crate) fn set_reviews(&self, snapshot: Option<&engine_events::InteractionSnapshot>) {
-        self.send(UiCommand::SetReviews(AttentionSlot::select(snapshot)));
+    pub(crate) fn set_reviews(
+        &self,
+        snapshot: Option<&engine_events::InteractionSnapshot>,
+        focused: Option<&engine_events::Interaction>,
+    ) {
+        self.send(UiCommand::SetReviews(AttentionSlot::select(
+            snapshot, focused,
+        )));
     }
 
     pub(crate) fn set_turn_result(&self, text: &crate::render::StyledLine, turn: u32) {
@@ -1288,11 +1294,14 @@ pub enum InputEvent {
     Exit,
 }
 
-fn review_shortcut(code: KeyCode, modifiers: KeyModifiers, slot: AttentionSlot) -> bool {
+fn review_shortcut(code: KeyCode, modifiers: KeyModifiers, slot: &AttentionSlot) -> bool {
     (code == KeyCode::Char('q') && modifiers == KeyModifiers::ALT)
         || (code == KeyCode::Left
             && modifiers == KeyModifiers::SHIFT
-            && matches!(slot, AttentionSlot::Reviews { .. }))
+            && matches!(
+                slot,
+                AttentionSlot::Preview { .. } | AttentionSlot::Reviewing { .. }
+            ))
 }
 
 /// The footer's keys while a turn runs.
@@ -1697,7 +1706,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 record_input(input_trace::ObservedInput::Key(code), frame_current);
                 let current_slot = input_slot.read().clone();
                 let interaction = focused_interaction.read().clone();
-                if review_shortcut(code, modifiers, reviews.get())
+                if review_shortcut(code, modifiers, &reviews.read())
                     && (matches!(current_slot, InputSlot::TextInput) || interaction.is_some())
                     && tasks_for_events.lock().unwrap_or_else(std::sync::PoisonError::into_inner).focus == TaskFocus::Input {
                     // Cycling must never silently discard an unfinished answer.
@@ -2784,23 +2793,21 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let task_focus = browser.focus;
     drop(browser);
 
-    // The host sends only a bounded summary when the journal changes.
+    // The host sends a bounded summary on journal or review focus changes.
     // Neither keystrokes nor animation frames need to revisit its requests.
-    let reviewing = focused_interaction.read().is_some();
-    let attention = if task_panel.is_some() || (question.is_some() && !reviewing) {
-        AttentionSlot::Empty
-    } else {
-        reviews.get()
+    let (attention_slot, attention_background) = {
+        let reviews = reviews.read();
+        // A hidden slot has one stable cache entry, even across resizes.
+        let visible = w >= ChromeLayout::MIN_WIDTH
+            && !matches!(*reviews, AttentionSlot::Empty)
+            && task_panel.is_none()
+            && (question.is_none() || focused_interaction.read().is_some());
+        let preview = visible.then_some((&*reviews, w));
+        hooks.use_memo(
+            || preview.map_or_else(Default::default, |(slot, width)| slot.render(width)),
+            preview,
+        )
     };
-    let attention_line = hooks.use_memo(
-        || attention.render(w, reviewing),
-        (
-            attention,
-            w,
-            reviewing,
-            crate::render::ColorSupport::detect(),
-        ),
-    );
 
     let todos = if task_panel.is_some() {
         Vec::new()
@@ -2941,11 +2948,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     w.saturating_sub(crate::render::GUTTER_COLS),
                 ))),
             },
-            Slot {
-                minimum_full_rows: 0,
-                full: attention_line.clone(),
-                summary: attention_line,
-            },
+            attention_slot,
             Slot {
                 minimum_full_rows: 0,
                 full: footer_text,
@@ -3071,7 +3074,8 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             // TodoSlot owns semantic spans; separator grey is not its
             // fallback for terminal-foreground counts or descriptions.
             #(row_text("todo", layout.todo.content, layout.todo.rows))
-            #(row_text("attention", layout.attention.content, layout.attention.rows))
+            #(ansi_text::row_text_on("attention", layout.attention.content, layout.attention.rows,
+                attention_background.and_then(ansi_text::ui_color)))
             #((layout.separators > 0).then(|| element! {
                 View(height: row_height(layout.separators), flex_shrink: 0.0, background_color: input_background) {
                     #(input_background.is_none().then(|| element! { Text(content: sep.clone(), color: chrome_border, wrap: TextWrap::NoWrap) }))
@@ -3114,7 +3118,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         browser.close();
                     }
                     if matches!(event, TerminalEvent::Key(KeyEvent {code, modifiers, ..})
-                        if review_shortcut(*code, *modifiers, reviews.get()))
+                        if review_shortcut(*code, *modifiers, &reviews.read()))
                         || !reviewable || browser.focus != TaskFocus::Input
                         || !matches!(*input_slot.read(), InputSlot::TextInput) {
                         return Some(TextInputEdit { value: input_value.read().clone(), cursor_offset: cursor });

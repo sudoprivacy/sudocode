@@ -612,10 +612,13 @@ filter text when no option matches and custom input is allowed.
 The experimental `nonblockingInteractions` setting lets questions, plan reviews,
 and model tool permissions return pending requests while the agent continues
 independent work. It is off by default and still undergoing acceptance.
-One row above the input shows pending plan approvals, questions, and tool
-permissions, including while the agent is working. Press **Shift+Left** or
-**Alt+Q** to open the first request. Press either shortcut again to cycle
-through pending requests. Finish an answer before switching requests or
+A highlighted preview above the input shows the next pending request even
+while the agent is working. It shows the plan objective or heading, the first
+question, or the tool name for a permission request. It uses up to three rows,
+shrinks in small terminals, and disappears when nothing needs review.
+Press **Shift+Left** or **Alt+Q** to open the full request before deciding.
+Press either shortcut again to cycle through pending requests.
+Finish an answer before switching requests or
 press **Esc** to discard unfinished answers and return to the chat draft.
 Use `/questions` to see request IDs and open the first request,
 `/questions <id>` to review a specific one, or `/questions cancel <id>`

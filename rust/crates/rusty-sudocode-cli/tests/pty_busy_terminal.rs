@@ -13,7 +13,7 @@ use std::time::Duration;
 /// buffer then meets a write that would block.
 #[test]
 fn a_non_blocking_terminal_keeps_drawing_turns() {
-    let env = common::TestEnv::new("busy-terminal");
+    let env = common::TestEnv::new_mock("busy-terminal");
     let launcher = env.workspace_root().join("launch-non-blocking");
     fs::write(
         &launcher,
@@ -29,18 +29,35 @@ fn a_non_blocking_terminal_keeps_drawing_turns() {
     let mut args: Vec<&str> = backend.iter().map(String::as_str).collect();
     args.extend(["--permission-mode", "read-only"]);
     let mut session = env.spawn_binary_with_env(&launcher, &args, &[]);
-    let budget = if env.is_live() {
-        common::LIVE_TURN_BUDGET
-    } else {
-        env.timeout()
-    };
-    let prompt = env.prompt(
-        "Write a table and a list about three programming languages.",
-        "markdown_rendering_showcase",
+    // Far more than any terminal buffers, and enough lines to become history.
+    let document: String = (0..5000)
+        .map(|row| format!("row {row:04} of a reply longer than the terminal holds\n"))
+        .collect();
+    let prompt = common::terminal_host::prose_prompt(
+        &env,
+        &document,
+        serde_json::json!({
+            "chunk_chars": 1024, "delay_ms": 5, "ready": null, "release": null,
+        }),
     );
-    for turn in ["first turn", "second turn"] {
-        common::run_turn(&mut session, &prompt, budget, turn);
-    }
+    common::expect_input_line_cleared(&session, env.timeout(), "input ready");
+    session.send(&prompt).unwrap();
+    common::expect_screen_rows_settled(
+        &session,
+        |screen| screen.contains("PROSE_CONTROL"),
+        env.timeout(),
+        "prompt typed",
+    );
+    let marker = common::turn_status_marker(&session);
+    session.send("\r").unwrap();
+    // The reader needs the screen that this holds, so the terminal fills up.
+    session.render(|_| std::thread::sleep(Duration::from_secs(3)));
+    common::expect_turn_complete_after(
+        &session,
+        &marker,
+        env.timeout() + Duration::from_secs(30),
+        "the reply finishes once the terminal is read again",
+    );
     session.send("/exit\r").unwrap();
     session.set_default_timeout(Duration::from_secs(15));
     assert_eq!(session.expect_eof().expect("the session exits"), 0);

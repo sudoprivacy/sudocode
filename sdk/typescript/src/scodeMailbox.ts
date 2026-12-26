@@ -1,6 +1,6 @@
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
-import type { ScodeConnection, ScodePeerMessage } from './scodeAcp';
+import { PEER_INPUT_VERSION, type ScodeConnection } from './scodeAcp';
 
 const nonempty = z.string().min(1).refine(value => !value.includes('\0'));
 const offset = z.number().int().nonnegative().safe();
@@ -20,20 +20,11 @@ export const scodeInboxInput = z.object({
 });
 export type ScodeInboxInput = z.infer<typeof scodeInboxInput>;
 
-export interface ScodeLegacyOffer {
-  eventId: string;
-  message: ScodePeerMessage;
-  possiblyDelivered: boolean;
-}
-
 const committed = z.enum(['committed', 'already', 'refused']);
 const reason = z.enum(['lease_lost', 'position_moved', 'token_invalid']).optional();
-const commit = z.union([
-  z.object({ conversation: nonempty, from: offset, to: offset, status: committed, reason }),
-  z.object({ legacyEventId: nonempty, status: committed, reason }),
-]).superRefine((entry, ctx) => {
-  if ((entry.status === 'refused') !== (entry.reason !== undefined)
-      || ('from' in entry && entry.to < entry.from)) {
+const commit = z.object({ conversation: nonempty, from: offset, to: offset, status: committed, reason,
+}).superRefine((entry, ctx) => {
+  if ((entry.status === 'refused') !== (entry.reason !== undefined) || entry.to < entry.from) {
     ctx.addIssue({ code: 'custom', message: 'Invalid mailbox commit outcome' });
   }
 });
@@ -52,12 +43,7 @@ const offer = z.object({
   })),
   unread: offset,
 });
-export type ScodeMailboxOffer = z.infer<typeof offer> & {
-  /** Host metadata from this no-ACK request's first legacy entry. scode renders
-   * legacy entries first, but excludes them from response.frames. Never infer
-   * that every pending legacy entry fitted in this bounded presentation. */
-  legacyHead?: { eventId: string; deliveryId: string };
-};
+export type ScodeMailboxOffer = z.infer<typeof offer>;
 
 /** A conversation's first unread frame: the peer, the frame's start offset and
  * its first record's `deliveryId`. Budget keys are made of heads. */
@@ -112,19 +98,16 @@ export interface ScodeMailbox {
   close(): Promise<void>;
 }
 
-/** Explicit v3 transport; no native queue operation, implicit acknowledgement,
- * reconnect, private message spool, or fallback to peerInput v2. The caller
- * owns one mailbox per binding and qualifies its native presentation budget. */
+/** The explicit mailbox transport: no native queue operation, implicit
+ * acknowledgement, reconnect or private message spool. The caller owns one
+ * mailbox per binding and qualifies its native presentation budget. */
 export function openScodeMailbox(connection: ScodeConnection, threadId: string, encodedResultBytes: number,
-  legacy?: {
-    pending(): readonly ScodeLegacyOffer[];
-    committed(commits: ScodeMailboxOffer['commits']): void;
-  }, maxTextBytes = mailboxTextBudget(encodedResultBytes)): ScodeMailbox {
+  maxTextBytes = mailboxTextBudget(encodedResultBytes)): ScodeMailbox {
   nonempty.parse(threadId);
   const capability = (connection.initialized._meta?.sudocode as
-    { peerInput?: { version?: number; peers?: unknown; textBytes?: unknown } } | undefined)?.peerInput;
-  if (capability?.version !== 3 || connection.receiveHealth.inputOwner !== 'client') {
-    throw new Error('Mailbox reception requires negotiated client-owned peerInput v3');
+    { peerInput?: { version?: number; textBytes?: unknown } } | undefined)?.peerInput;
+  if (capability?.version !== PEER_INPUT_VERSION || connection.receiveHealth.inputOwner !== 'client') {
+    throw new Error(`Mailbox reception requires negotiated client-owned peerInput version ${PEER_INPUT_VERSION}`);
   }
   if (capability.textBytes !== 'json') {
     throw new Error('Mailbox reception requires a scode that bounds offer text by its JSON-encoded size; update scode');
@@ -133,7 +116,6 @@ export function openScodeMailbox(connection: ScodeConnection, threadId: string, 
     throw new Error('Mailbox text budget exceeds its qualified tool-result budget');
   }
   const maxBytes = maxTextBytes;
-  const allowed = capability.peers === undefined ? undefined : new Set(z.array(nonempty).parse(capability.peers));
   let chain: Promise<unknown> = Promise.resolve();
   let closed = false;
   let blocked: ScodeMailboxError | undefined;
@@ -145,29 +127,17 @@ export function openScodeMailbox(connection: ScodeConnection, threadId: string, 
     const task = chain.then(async () => {
       if (closed || connection.closed) throw new Error('Mailbox owner is closed');
       if (blocked) throw blocked;
-      const entries = legacy?.pending();
-      const pending = allowed ? entries?.filter(({message}) => message.sessionId === connection.sessionId
-        && allowed.has(message.sudocode.a2a.from)) : entries;
       const request = connection.request('_sudocode/session/peer_offer', {
         sessionId: connection.sessionId, threadId, maxBytes,
         ...(validated.ack ? { ack: validated.ack } : {}),
         ...(validated.read ? { read: { frameId: validated.read, window: validated.window ?? 0,
           ...(validated.after ? { after: validated.after } : {}) } } : {}),
-        ...(pending?.length ? { legacy: pending } : {}),
       });
       const hasAck = Boolean(validated.ack?.length);
       const verified = request.then(raw => {
-        // A closed owner cannot write to its migration ledger. A late plain read
-        // has no receipt to consume and only needs to finish on the transport.
-        if (blocked && (closed || connection.closed || !hasAck)) throw blocked;
         const response = offer.parse(raw);
         if (encodedTextBytes(response.text) > maxBytes) throw new Error('scode mailbox text exceeded its requested budget');
-        // Only scode's verified commit result may close a legacy ledger row.
-        legacy?.committed(response.commits);
-        const first = !validated.read && !validated.ack?.length ? pending?.[0] : undefined;
-        return { ...response, ...(first ? { legacyHead: {
-          eventId: first.eventId, deliveryId: first.message.deliveryId ?? first.eventId,
-        } } : {}) };
+        return response;
       }, error => {
         const remote = error as { code?: unknown; data?: unknown } | null;
         throw new ScodeMailboxError(String(error), typeof remote?.code === 'number'
@@ -182,8 +152,8 @@ export function openScodeMailbox(connection: ScodeConnection, threadId: string, 
         }, 15000);
         verified.then(response => {
           clearTimeout(timer);
-          // The original RPC finished and its commit reports have been consumed.
-          // A later call reads current state. The timed-out caller keeps its error.
+          // The original RPC finished with a verified result, so a later call
+          // reads current state. The timed-out caller keeps its error.
           blocked = undefined;
           resolve(response);
         }, error => {

@@ -33,17 +33,8 @@ export interface ScodeQuestionResponse {
   answers: Array<{ id: string; value: string; label?: string | null }>;
 }
 
-/** A peer message delivered to a client that owns peer input. */
-export interface ScodePeerMessage {
-  sessionId: string;
-  /** Stable mailbox delivery identity, retained on every upstream retry. */
-  deliveryId?: string;
-  /** The `<mailbox-message>` wrapper a session model would have read. */
-  text: string;
-  body: string;
-  /** `verified` is scode's fact: the reading mailbox authenticated the sender. */
-  sudocode: { a2a: { from: string; kind?: string; summary?: string; verified?: boolean; sendId?: string | null } };
-}
+/** The scode `peerInput` protocol of a client that owns its peer mailbox. */
+export const PEER_INPUT_VERSION = 3;
 
 export interface ScodePeerUnread {
   sessionId: string;
@@ -57,16 +48,6 @@ function parsePeerUnread(value: unknown): ScodePeerUnread {
     throw new Error('Invalid _sudocode/session/peer_unread notification');
   }
   return event as ScodePeerUnread;
-}
-
-function parsePeerMessage(value: unknown): ScodePeerMessage {
-  const message = value as Partial<ScodePeerMessage> | null;
-  const from = message?.sudocode?.a2a?.from;
-  if (!message || typeof message.sessionId !== 'string' || typeof message.text !== 'string'
-      || typeof message.body !== 'string' || typeof from !== 'string' || !from) {
-    throw new Error('Invalid _sudocode/session/peer_message notification');
-  }
-  return message as ScodePeerMessage;
 }
 
 export function validateScodePermissionResponse(request: acp.RequestPermissionRequest, response: acp.RequestPermissionResponse): void {
@@ -113,18 +94,33 @@ export interface ScodeAcpConfig {
   onError?: (error: unknown) => void;
   onPermission?: (request: acp.RequestPermissionRequest, signal: AbortSignal) => Promise<acp.RequestPermissionResponse>;
   onQuestion?: (request: ScodeQuestionRequest, signal: AbortSignal) => Promise<ScodeQuestionResponse>;
-  /** This client is the agent its peers address: their messages arrive here
-   * and never start a turn of the scode session. Requires a scode that echoes
-   * `peerInput`; an older one would answer every peer itself, so it is refused. */
-  onPeerMessage?: (message: ScodePeerMessage) => void | Promise<void>;
-  /** v2 requires durable acceptance before resolving onPeerMessage. */
-  peerInputVersion?: 2 | 3;
-  /** Restrict v3 offers and unread notifications to these senders. An empty list admits none. */
-  peerInputPeers?: readonly string[];
-  /** Opt in to mailbox offers. v3 reports only unread counts; the client must
-   * obtain text and forward model acknowledgements with peer_offer. */
+  /** This client is the agent its peers address: it owns the session's peer
+   * mailbox, so peer messages never start a turn of the scode session. scode
+   * reports only unread counts here; the client obtains the text and forwards
+   * its model's acknowledgements with `_sudocode/session/peer_offer`. Requires
+   * a scode that echoes `peerInput` version 3; any other would answer every
+   * peer itself, so it is refused. */
   onPeerUnread?: (event: ScodePeerUnread) => void | Promise<void>;
+  /** Restrict offers and unread notifications to these senders. An empty list
+   * admits none. Requires `onPeerUnread`. */
+  peerInputPeers?: readonly string[];
 }
+
+/** The option names `connectScode` accepts, and for each whether a profile
+ * file holds it or the connecting program supplies it. The record type keeps
+ * this list equal to the interface: a name missing from either one does not
+ * compile. */
+const SCODE_ACP_OPTIONS: Record<keyof ScodeAcpConfig, 'profile' | 'program'> = {
+  scodeArgv: 'profile', workspace: 'profile', env: 'profile', acpSessionId: 'profile',
+  startupTimeoutMs: 'profile', closeTimeoutMs: 'profile', protocolLog: 'profile', stderrLog: 'profile',
+  signal: 'program', onProtocol: 'program', onError: 'program', onPermission: 'program',
+  onQuestion: 'program', onPeerUnread: 'program', peerInputPeers: 'program',
+};
+
+/** The options a profile file holds: how scode is launched and which session
+ * it loads. */
+export const SCODE_PROFILE_OPTIONS: readonly (keyof ScodeAcpConfig)[] = (Object.keys(SCODE_ACP_OPTIONS) as (keyof ScodeAcpConfig)[])
+  .filter(name => SCODE_ACP_OPTIONS[name] === 'profile');
 
 export interface ScodeConnection {
   readonly pid: number;
@@ -207,6 +203,11 @@ export async function connectScode(
   config: ScodeAcpConfig,
   onNotification: (notification: acp.SessionNotification) => void = () => {},
 ): Promise<ScodeConnection> {
+  // A config with an option this function does not accept is refused by that
+  // name before a child exists: connecting without it would not be what the
+  // caller configured.
+  const unaccepted = Object.keys(config).find(name => !Object.hasOwn(SCODE_ACP_OPTIONS, name));
+  if (unaccepted !== undefined) throw new Error(`connectScode does not accept the option ${JSON.stringify(unaccepted)}`);
   if (!Array.isArray(config.scodeArgv) || !config.scodeArgv.length || !config.scodeArgv[0]
       || config.scodeArgv.some(arg => typeof arg !== 'string' || arg.includes('\0'))
       || typeof config.workspace !== 'string' || config.workspace.includes('\0') || !path.isAbsolute(config.workspace)) {
@@ -219,19 +220,14 @@ export async function connectScode(
       || (config.onQuestion !== undefined && typeof config.onQuestion !== 'function')) {
     throw new Error('ACP input handlers must be functions');
   }
-  if ((config.onPeerMessage !== undefined && typeof config.onPeerMessage !== 'function')
-      || (config.onPeerUnread !== undefined && typeof config.onPeerUnread !== 'function')
-      || (config.peerInputVersion !== undefined && ![2, 3].includes(config.peerInputVersion))
-      || (config.onPeerUnread && (config.onPeerMessage || config.peerInputVersion !== 3))
-      || (config.peerInputVersion === 3 && !config.onPeerUnread)
-      || (config.peerInputVersion !== undefined && !config.onPeerMessage && !config.onPeerUnread)) {
-    throw new Error('peerInput v3 requires onPeerUnread without onPeerMessage; v2 requires onPeerMessage');
+  if (config.onPeerUnread !== undefined && typeof config.onPeerUnread !== 'function') {
+    throw new Error('onPeerUnread must be a function');
   }
-  const peerOwned = !!(config.onPeerMessage || config.onPeerUnread);
+  const peerOwned = !!config.onPeerUnread;
   const peers = config.peerInputPeers;
-  if (peers !== undefined && (config.peerInputVersion !== 3 || !Array.isArray(peers)
+  if (peers !== undefined && (!peerOwned || !Array.isArray(peers)
       || peers.some(name => typeof name !== 'string' || !name || name.includes('\0')))) {
-    throw new Error('peerInputPeers requires v3 and a list of nonempty peer names');
+    throw new Error('peerInputPeers requires onPeerUnread and a list of nonempty peer names');
   }
   const requestedPeers = peers === undefined ? undefined : [...new Set(peers)].sort();
   const startupMs = duration(config.startupTimeoutMs, 30000);
@@ -329,16 +325,6 @@ export async function connectScode(
     .onNotification(acp.methods.client.session.update, ctx => {
       try { onNotification(ctx.params); } catch (error) { report(error); }
     });
-  if (config.onPeerMessage) {
-    app.onRequest('_sudocode/session/peer_message', parsePeerMessage, async ctx => {
-      if ((config.peerInputVersion ?? 2) !== 2 || !/^[a-f0-9]{64}$/.test(ctx.params.deliveryId ?? '')) {
-        throw new Error('A durable peer delivery identity is required');
-      }
-      if (!sessionId || ctx.params.sessionId !== sessionId) throw new Error('Peer delivery is not for the loaded ACP session');
-      await abortable(async () => { await config.onPeerMessage!(ctx.params); }, [ctx.signal, closing.signal]);
-      return { accepted: true, sessionId: ctx.params.sessionId, deliveryId: ctx.params.deliveryId };
-    });
-  }
   if (config.onPeerUnread) {
     app.onNotification('_sudocode/session/peer_unread', parsePeerUnread, async ctx => {
       try {
@@ -400,13 +386,14 @@ export async function connectScode(
     const initialized = await timeout(request<acp.InitializeResponse>(acp.methods.agent.initialize, {
       protocolVersion: 1,
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false,
-        ...(peerOwned ? { _meta: { sudocode: { peerInput: { version: config.peerInputVersion ?? 2,
+        ...(peerOwned ? { _meta: { sudocode: { peerInput: { version: PEER_INPUT_VERSION,
           ...(requestedPeers === undefined ? {} : {peers: requestedPeers}) } } } } : {}) },
     }), startupMs, 'ACP initialize');
     const peerInput = (initialized._meta?.sudocode as { peerInput?: { version?: number; peers?: unknown } } | undefined)?.peerInput;
-    if (peerOwned && !(typeof peerInput?.version === 'number'
-        && (config.peerInputVersion === 3 ? peerInput.version === 3 : peerInput.version >= (config.peerInputVersion ?? 2)))) {
-      throw new Error('This scode does not support client-owned peer input; refusing a connection whose peers would be answered twice');
+    if (peerOwned && peerInput?.version !== PEER_INPUT_VERSION) {
+      // With any other answer the session would answer its peers itself as well.
+      const answered = peerInput?.version === undefined ? 'no version' : `version ${JSON.stringify(peerInput.version)}`;
+      throw new Error(`Client-owned peer input requires peerInput version ${PEER_INPUT_VERSION} and this scode answered ${answered}; update scode`);
     }
     if (requestedPeers !== undefined && (!Array.isArray(peerInput?.peers)
         || peerInput.peers.length !== requestedPeers.length

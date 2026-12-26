@@ -51,7 +51,7 @@ export interface CodexMailboxSnapshot {
   finished: ReadonlySet<string>;
 }
 
-export async function readCodexMailboxThread(native: CodexConnection, threadId: string, includeTurns: boolean) {
+async function readCodexMailboxThread(native: CodexConnection, threadId: string, includeTurns: boolean) {
   const { thread } = z.object({ thread: z.object({ id: nonempty,
     historyMode: z.enum(['legacy', 'paginated']).optional(),
     status: z.object({ type: z.enum(['idle', 'active', 'notLoaded', 'systemError']) }), turns: z.array(turn) }),

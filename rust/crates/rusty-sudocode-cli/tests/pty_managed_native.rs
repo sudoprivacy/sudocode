@@ -1104,7 +1104,26 @@ fn assert_native_teardown(env: &TestEnv, ending: &str) {
 }
 
 fn assert_native_transcript_changes(env: &TestEnv, terminal: &mut pty_expect::PtySession) {
-    wait_file(&env.workspace_root().join("native-history-revision-ready"));
+    let marker = common::turn_status_marker(terminal);
+    terminal
+        .send("PARITY_SCENARIO:todo_write_roundtrip\r")
+        .unwrap();
+    common::expect_turn_complete_after(
+        terminal,
+        &marker,
+        common::DEFAULT_TIMEOUT,
+        "terminal persisted its todos",
+    );
+    publish_fixture(env.workspace_root().join("native-tasks-written"), "ready");
+    let ready = env.workspace_root().join("native-history-revision-ready");
+    wait_file(&ready);
+    let tasks: Value = serde_json::from_slice(&std::fs::read(ready).unwrap()).unwrap();
+    assert_eq!(
+        tasks["result"]["snapshot"]["todos"][0]["content"],
+        "Write parser",
+        "{tasks}\n{}",
+        terminal.render(common::screen_contents)
+    );
     let original =
         std::fs::read_to_string(env.workspace_root().join("native-control-ready")).unwrap();
     for (index, command, expected) in [
@@ -1134,6 +1153,22 @@ fn assert_native_transcript_changes(env: &TestEnv, terminal: &mut pty_expect::Pt
             .join(format!("native-identity-{index}.json"));
         wait_file(&answer);
         let status: Value = serde_json::from_slice(&std::fs::read(answer).unwrap()).unwrap();
+        let reply = &status["tasks"];
+        assert_eq!(reply["result"]["sessionId"], original, "{reply}");
+        let todos = reply["result"]["snapshot"]
+            .get("todos")
+            .expect("task observation must report todos");
+        if index == 1 {
+            assert_eq!(
+                todos, &tasks["result"]["snapshot"]["todos"],
+                "resume must restore the original todos"
+            );
+        } else {
+            assert!(
+                todos.is_null(),
+                "new and forked sessions must not show previous todos: {todos}"
+            );
+        }
         let durable = status["durableSessionId"]
             .as_str()
             .expect("active durable session ID");
@@ -1258,7 +1293,7 @@ fn native_host_fixture() {
         .build()
         .unwrap()
         .block_on(async {
-            let mode = if ending.starts_with("permissions") {
+            let mode = if ending.starts_with("permissions") || ending == "switch" {
                 "workspace-write"
             } else {
                 "read-only"
@@ -1375,12 +1410,25 @@ async fn observe_busy(client: &NexusVfsClient, started: &Value, cwd: &Path) {
     std::fs::write(cwd.join("native-busy-observed"), "observed").unwrap();
 }
 
+async fn observed_tasks(writer: &ControlWriter, lines: &mut Lines, sid: &str, id: u64) -> Value {
+    request(
+        writer,
+        lines,
+        id,
+        "_sudocode/session/tasks",
+        json!({"sessionId":sid}),
+    )
+    .await
+}
+
 async fn observe_transcript_switches(
     cwd: &Path,
     sid: &str,
     writer: &ControlWriter,
     lines: &mut Lines,
 ) {
+    wait_client_file(&cwd.join("native-tasks-written")).await;
+    let original = observed_tasks(writer, lines, sid, 60).await;
     let initial = request(
         writer,
         lines,
@@ -1391,7 +1439,10 @@ async fn observe_transcript_switches(
     .await;
     let mut revision = initial["result"]["history"]["revision"].clone();
     assert!(revision.is_string(), "{initial}");
-    std::fs::write(cwd.join("native-history-revision-ready"), "ready").unwrap();
+    publish_fixture(
+        cwd.join("native-history-revision-ready"),
+        serde_json::to_vec(&original).unwrap(),
+    );
     for index in 0..3 {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         while !cwd.join(format!("native-identity-{index}")).exists() {
@@ -1439,9 +1490,12 @@ async fn observe_transcript_switches(
         );
         revision = recovery["result"]["history"]["revision"].clone();
         assert!(revision.is_string());
+        let tasks = observed_tasks(writer, lines, sid, 61 + index).await;
+        let mut status = snapshot["result"].clone();
+        status["tasks"] = tasks;
         publish_fixture(
             cwd.join(format!("native-identity-{index}.json")),
-            serde_json::to_vec(&snapshot["result"]).unwrap(),
+            serde_json::to_vec(&status).unwrap(),
         );
     }
 }
@@ -1468,7 +1522,7 @@ async fn native_control_client(
     let mut states = vec![started["state"].as_str().unwrap().to_uppercase()];
     await_late_initialization(cwd, ending).await;
     let sid = writer.session_id().to_string();
-    native_control_handshake(cwd, &sid, &writer, &mut lines).await;
+    native_control_handshake(cwd, &sid, &writer, &mut lines, ending == "switch").await;
     if matches!(
         ending,
         "close" | "disconnect" | "cancel" | "disconnect-active" | "switch"
@@ -1563,15 +1617,27 @@ async fn native_control_handshake(
     sid: &str,
     writer: &ControlWriter,
     lines: &mut Lines,
+    observe_tasks: bool,
 ) {
+    let capabilities = if observe_tasks {
+        json!({"_meta":{"sudocode":{"tasks":{"version":1}}}})
+    } else {
+        json!({})
+    };
     let init = request(
         writer,
         lines,
         1,
         "initialize",
-        json!({"protocolVersion":1,"clientCapabilities":{}}),
+        json!({"protocolVersion":1,"clientCapabilities":capabilities}),
     )
     .await;
+    let meta = &init["result"]["_meta"]["sudocode"];
+    assert_eq!(
+        meta["tasks"]["version"].as_u64(),
+        observe_tasks.then_some(1)
+    );
+    assert_eq!(meta["sessionRecovery"]["version"], 1);
     assert_eq!(
         init["result"]["_meta"]["sudocode"]["nativeTerminalControl"]["inputOwner"],
         "shared"

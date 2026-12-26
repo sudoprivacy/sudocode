@@ -2550,7 +2550,6 @@ pub trait HostedSessionFactory: Send + Sync {
 }
 
 struct SessionEntry {
-    tasks: Option<runtime::session_tasks::TaskReader>,
     /// The single-session engine this ACP session wraps — `Arc` so a turn in
     /// flight keeps it alive across a concurrent `session/close`.
     engine: Arc<SessionEngine>,
@@ -2582,7 +2581,6 @@ impl SessionEntry {
         Self {
             agent: engine.agent_name(),
             abort: engine.abort_signal(),
-            tasks: engine.task_reader(),
             engine,
             driver,
             cwd,
@@ -3373,9 +3371,15 @@ pub(crate) fn answer_permission(
     .boxed()
 }
 
-/// The session, tool and tool input a direct A2A request asks for.
-/// Observe one engine through its command lane without acquiring a turn
-/// listener or the session lock, including while input or tools are pending.
+#[inline]
+fn is_session_observation(method: &str) -> bool {
+    matches!(
+        method,
+        RUNTIME_STATUS_METHOD | crate::attention_control::METHOD | TASKS_METHOD
+    )
+}
+
+/// Observe one engine without acquiring a turn listener or the session lock.
 async fn read_session_observation(
     registry: Arc<SessionRegistry>,
     params: serde_json::Value,
@@ -3384,17 +3388,14 @@ async fn read_session_observation(
     let request: SessionObservationRequest = serde_json::from_value(params)
         .map_err(|error| Error::invalid_params().data(error.to_string()))?;
     if method == TASKS_METHOD {
-        let reader = registry
-            .lock_sessions()
-            .get(&request.session_id)
-            .ok_or_else(|| Error::invalid_params().data("Unknown session"))?
-            .tasks
-            .clone()
-            .ok_or_else(|| Error::invalid_params().data("Session is not persistent"))?;
-        let snapshot = tokio::task::spawn_blocking(move || reader.snapshot())
+        let engine = registry
+            .engine(&request.session_id)
+            .ok_or_else(|| Error::invalid_params().data("Unknown session"))?;
+        let snapshot = tokio::task::spawn_blocking(move || engine.task_snapshot())
             .await
             .map_err(|_| Error::internal_error())?
-            .map_err(|_| Error::internal_error().data("Could not read session tasks"))?;
+            .map_err(|_| Error::internal_error().data("Could not read session tasks"))?
+            .ok_or_else(|| Error::invalid_params().data("Session is not persistent"))?;
         return Ok(json!({"sessionId":request.session_id,"snapshot":snapshot}));
     }
     let command: fn(u64) -> engine_core::EngineCommand =
@@ -3641,8 +3642,8 @@ pub(crate) async fn run_acp_on_transport(
                 let allowed = match &dispatch {
                     Dispatch::Request(message, _) | Dispatch::Notification(message) => matches!(
                         message.method(),
-                        "initialize" | "session/list" | "session/cancel" | "session/close" | "session/prompt" | "_sudocode/session/input" | RUNTIME_STATUS_METHOD | crate::recovery::METHOD | crate::attention_control::METHOD
-                    ),
+                        "initialize" | "session/list" | "session/cancel" | "session/close" | "session/prompt" | "_sudocode/session/input" | crate::recovery::METHOD
+                    ) || is_session_observation(message.method()),
                     Dispatch::Response(..) => true,
                 };
                 if native_control && !allowed {
@@ -4788,11 +4789,8 @@ pub(crate) async fn run_acp_on_transport(
                         Ok(Handled::Yes)
                     }
                     Dispatch::Request(message, responder)
-                        if matches!(
-                            message.method(),
-                            RUNTIME_STATUS_METHOD | crate::attention_control::METHOD
-                        ) || (message.method() == TASKS_METHOD
-                            && task_observations.load(Ordering::SeqCst)) =>
+                        if is_session_observation(message.method())
+                            && (message.method() != TASKS_METHOD || task_observations.load(Ordering::SeqCst)) =>
                     {
                         let registry = Arc::clone(&registry);
                         let (method, params) = message.into_parts();

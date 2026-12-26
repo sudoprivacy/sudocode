@@ -282,10 +282,44 @@ impl SessionEngine {
         self
     }
 
-    /// Capture once during host registration, before the turn lock is held.
-    #[must_use]
-    pub fn task_reader(&self) -> Option<runtime::session_tasks::TaskReader> {
-        self.lock_session().runtime.session().task_reader()
+    /// A native terminal can replace the transcript behind a stable ACP address.
+    pub fn task_snapshot(&self) -> Result<Option<Value>, String> {
+        self.read_snapshot(None, runtime::SessionSnapshotReader::task_snapshot)
+    }
+
+    /// Read outside both the turn and identity locks. A session switch during
+    /// storage I/O invalidates the result, even if the old ID was resumed.
+    fn read_snapshot(
+        &self,
+        expected_id: Option<&str>,
+        read: impl FnOnce(&runtime::SessionSnapshotReader) -> Result<Value, String>,
+    ) -> Result<Option<Value>, String> {
+        let reader = {
+            let source = self
+                .runtime_identity
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if expected_id.is_some() && source.identity.session_id.as_deref() != expected_id {
+                return Err("session changed before history recovery".into());
+            }
+            let Some(reader) = source.reader.as_ref() else {
+                return Ok(None);
+            };
+            Arc::clone(reader)
+        };
+        let value = read(&reader)?;
+        let source = self
+            .runtime_identity
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !source
+            .reader
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &reader))
+        {
+            return Err("session changed during snapshot read".into());
+        }
+        Ok(Some(value))
     }
 
     pub(crate) fn session_cwd(&self) -> PathBuf {
@@ -1195,32 +1229,8 @@ impl engine_core::EngineDelegate for SessionEngine {
         offset: usize,
         revision: Option<&str>,
     ) -> Result<serde_json::Value, String> {
-        let reader = {
-            let source = self
-                .runtime_identity
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if source.identity.session_id.as_deref() != Some(session_id) {
-                return Err("session changed before history recovery".into());
-            }
-            source
-                .reader
-                .clone()
-                .ok_or("session has no persisted history")?
-        };
-        let page = reader.page(offset, revision)?;
-        let source = self
-            .runtime_identity
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !source
-            .reader
-            .as_ref()
-            .is_some_and(|current| std::sync::Arc::ptr_eq(current, &reader))
-        {
-            return Err("session changed during history recovery".into());
-        }
-        Ok(page)
+        self.read_snapshot(Some(session_id), |reader| reader.page(offset, revision))?
+            .ok_or_else(|| "session has no persisted history".into())
     }
 
     fn model_name(&self) -> Option<String> {

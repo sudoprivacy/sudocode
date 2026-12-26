@@ -115,8 +115,7 @@ impl State {
     }
 }
 
-/// Read-only handle captured before the session starts processing turns.
-/// It retains neither the writer lease nor the conversation lock.
+/// Read-only view of one transcript's tasks, independent of its writer lease.
 #[derive(Clone)]
 pub struct TaskReader {
     fs: Arc<dyn FsBackend>,
@@ -143,15 +142,7 @@ impl Session {
     #[must_use]
     pub fn task_reader(&self) -> Option<TaskReader> {
         self.persistence_path()
-            .map(|path| self.task_reader_at(path))
-    }
-
-    fn task_reader_at(&self, path: &Path) -> TaskReader {
-        TaskReader {
-            fs: self.fs_handle(),
-            path: storage_path(path).to_string_lossy().into_owned(),
-            sid: self.session_id.clone(),
-        }
+            .map(|path| TaskReader::new(self.fs_handle(), path, &self.session_id))
     }
 
     pub fn task_store(&self) -> Result<TaskStore, String> {
@@ -159,7 +150,7 @@ impl Session {
             .persistence_path()
             .ok_or("Goals require a persistent session")?;
         Ok(TaskStore {
-            reader: self.task_reader_at(path),
+            reader: TaskReader::new(self.fs_handle(), path, &self.session_id),
             interactions: crate::session_interactions::storage_path(path)
                 .to_string_lossy()
                 .into_owned(),
@@ -206,6 +197,14 @@ fn todo_override() -> bool {
 }
 
 impl TaskReader {
+    pub(crate) fn new(fs: Arc<dyn FsBackend>, transcript: &Path, sid: &str) -> Self {
+        Self {
+            fs,
+            path: storage_path(transcript).to_string_lossy().into_owned(),
+            sid: sid.to_owned(),
+        }
+    }
+
     fn read(&self) -> Result<State, String> {
         // Some backends have no conditional write support. Ordinary turns
         // with no task state must remain usable on those backends.

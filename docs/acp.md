@@ -1624,6 +1624,9 @@ Without negotiation the method returns `-32601`. Send
 `_sudocode/session/tasks` with only `{ "sessionId": "…" }`. The response
 contains the same `sessionId` and one `snapshot` of the native task store.
 The request does not load a session, start a turn, or change any approvals.
+In a managed terminal the ACP address stays stable across clear, resume and
+fork. Each query reads the current transcript's tasks. If the transcript
+changes during the read, discard the old view and query again.
 An unknown session or an unreadable store returns an error. Clients should
 distinguish these errors and an absent capability from an empty snapshot.
 

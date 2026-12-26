@@ -227,14 +227,21 @@ file of valid shape without the field, or with another value in it, each of
 them starts nothing, exits 1 and prints:
 
 ```text
-Error: Codex bridge config FILE is not a mailbox profile: "peerInputVersion" must be 3 and is absent. Nothing is started from this file. To replace it, close every Codex session and wait until the bridge started from this file has stopped, move the file aside, and write it again with the command that wrote it: --init-codex with the same arguments, or "scode a2a setup codex" for a file in its config root. The codex-agents folder beside the file is kept, so every conversation keeps its agent name.
+Error: Codex bridge config FILE is not a mailbox profile: "peerInputVersion" must be 3 and is absent. Nothing is started from this file. Before the file is replaced, look in STATE for folders named <thread id>.callback.jsonl.inbox. A file in one of them that contains "state":"pending" is a peer message that was accepted and has not been presented. This package does not present it; the bridge of the package that ran before does, when that thread is resumed in Codex. Once the file is replaced nothing presents it. To replace the file, close every Codex session and wait until the bridge started from this file has stopped, move the file aside, and write it again with the command that wrote it: --init-codex with the same arguments, or "scode a2a setup codex" for a file in its config root. The codex-agents folder beside the file is kept, so every conversation keeps its agent name.
 ```
 
 `--launch-codex` starts the ordinary Codex command and reads only the native
 command of the file. It requires a file of valid shape and starts Codex from
 one with or without the marker.
 
-The printed steps are the recovery for any such file, wherever it was written.
+The printed steps are the recovery for any such file, wherever it was written;
+`STATE` is the `stateDirectory` the file names.
+The check comes first because it cannot be made afterwards. A bridge that ran
+before the mailbox kept each peer message it accepted as a file under
+`<thread id>.callback.jsonl.inbox/` in its state directory, and marked the file
+`"state":"pending"` until the message was presented. The sender was told the
+message arrived, so such a file is its only copy, and this package reads none
+of those folders.
 The command that writes the file again sets its state directory to the
 `codex-agents` folder beside it, so every conversation keeps its agent name.
 `scode a2a setup codex` and `scode a2a update` report the same defect for the
@@ -558,7 +565,9 @@ The file's top-level keys are `version`, `acpSessionId`, `auditLog`,
 `receiverOwner`, `scodeArgv`, `workspace`, `env`, `startupTimeoutMs`,
 `closeTimeoutMs`, `protocolLog` and `stderrLog`; a file with any other top-level
 key is refused with an error that names the file and the key, and nothing is
-started from it.
+started from it. This entry does nothing a key outside that list asks for, so
+remove the key to start from the file. Peer messages reach a Codex conversation
+through the [global native Codex attachment](#global-native-codex-attachment).
 
 Launch the MCP server with `node .../dist/server.cjs --config /absolute/private/runtime.json`.
 Configure that command/args in the frontend's supported stdio MCP configuration.

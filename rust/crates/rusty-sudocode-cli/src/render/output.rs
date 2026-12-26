@@ -114,12 +114,73 @@ pub(crate) fn split_lines(
     }
 }
 
+/// Stdout that waits while the terminal is busy.
+///
+/// The terminal's non-blocking flag belongs to everyone who holds it, so any
+/// program that shares it can set the flag. A write to a full terminal then
+/// fails at once, and a renderer that takes it for an error stops for good.
+pub(crate) struct WaitingStdout<W = io::Stdout>(W);
+
+impl WaitingStdout {
+    pub(crate) fn new() -> Self {
+        Self(io::stdout())
+    }
+}
+
+impl<W: Write> WaitingStdout<W> {
+    /// `WouldBlock` from std's stdout means that it took none of the new
+    /// bytes and kept its own, so the same call can be made again.
+    fn retry<T>(&mut self, mut operation: impl FnMut(&mut W) -> io::Result<T>) -> io::Result<T> {
+        loop {
+            match operation(&mut self.0) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => wait_until_writable(),
+                result => return result,
+            }
+        }
+    }
+}
+
+impl<W: Write> Write for WaitingStdout<W> {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.retry(|inner| inner.write(bytes))
+    }
+
+    #[inline]
+    fn flush(&mut self) -> io::Result<()> {
+        self.retry(Write::flush)
+    }
+}
+
+/// Returns when stdout may take more bytes. It can return early; the caller
+/// writes again and learns of a closed terminal from that write.
+fn wait_until_writable() {
+    const RECHECK: std::time::Duration = std::time::Duration::from_millis(5);
+    #[cfg(unix)]
+    {
+        use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+        use std::os::fd::AsFd;
+        let stdout = io::stdout();
+        let mut watched = [PollFd::new(stdout.as_fd(), PollFlags::POLLOUT)];
+        let ready = poll(&mut watched, PollTimeout::from(100_u8));
+        let is_writable = watched[0]
+            .revents()
+            .is_some_and(|events| events.contains(PollFlags::POLLOUT));
+        if matches!(ready, Ok(0)) || is_writable {
+            return;
+        }
+    }
+    std::thread::sleep(RECHECK);
+}
+
 /// Frame terminal lines explicitly, including when the cancellation monitor
 /// changes termios without going through crossterm. A carriage return is also
 /// safe in cooked mode; redirected output retains its original line endings.
 pub(crate) fn write_stdout(text: &str) -> io::Result<()> {
-    let mut stdout = io::stdout().lock();
-    if stdout.is_terminal() {
+    let stdout = io::stdout().lock();
+    let is_terminal = stdout.is_terminal();
+    let mut stdout = WaitingStdout(stdout);
+    if is_terminal {
         let mut result = Ok(());
         split_lines(text, false, super::query_terminal_width(), |op| {
             if result.is_ok() {

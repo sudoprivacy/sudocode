@@ -690,6 +690,7 @@ fn resolve_permission(
 pub struct PermissionPolicy {
     active_mode: PermissionMode,
     tool_requirements: BTreeMap<String, PermissionMode>,
+    executor_review: Option<String>,
     allow_rules: Vec<PermissionRule>,
     memory_allow_rules: Vec<PermissionRule>,
     deny_rules: Vec<PermissionRule>,
@@ -702,6 +703,7 @@ impl PermissionPolicy {
         Self {
             active_mode,
             tool_requirements: BTreeMap::new(),
+            executor_review: None,
             allow_rules: Vec::new(),
             memory_allow_rules: Vec::new(),
             deny_rules: Vec::new(),
@@ -717,6 +719,14 @@ impl PermissionPolicy {
     ) -> Self {
         self.tool_requirements
             .insert(tool_name.into(), required_mode);
+        self
+    }
+
+    /// The trusted executor will present its canonical, signed preview. Keep
+    /// explicit deny/ask rules, hooks, plan restrictions and read-only mode.
+    #[must_use]
+    pub fn with_executor_review(mut self, name: &str) -> Self {
+        self.executor_review = Some(name.to_owned());
         self
     }
 
@@ -900,6 +910,12 @@ impl PermissionPolicy {
 
         let current_mode = self.active_mode();
         let required_mode = self.required_mode_for(tool_name);
+        let executor_review = self.executor_review.as_deref() == Some(tool_name);
+        if executor_review && current_mode == PermissionMode::ReadOnly {
+            return PermissionEvaluation::Deny {
+                reason: format!("{tool_name} requires write access"),
+            };
+        }
         let ask_rule = Self::find_matching_rule(&self.ask_rules, tool_name, input);
         let allow_rule =
             Self::find_matching_rule(&self.allow_rules, tool_name, input).or_else(|| {
@@ -975,6 +991,15 @@ impl PermissionPolicy {
         if allow_rule.is_some()
             || current_mode == PermissionMode::Allow
             || (current_mode != PermissionMode::Prompt && current_mode >= required_mode)
+        {
+            return PermissionEvaluation::Allow;
+        }
+
+        if executor_review
+            && matches!(
+                current_mode,
+                PermissionMode::Prompt | PermissionMode::WorkspaceWrite
+            )
         {
             return PermissionEvaluation::Allow;
         }

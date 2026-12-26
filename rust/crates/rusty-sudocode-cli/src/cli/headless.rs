@@ -400,7 +400,7 @@ pub(crate) fn run(options: HeadlessOptions) -> Result<(), Error> {
                             "input":serde_json::from_str::<Value>(&input).unwrap_or(Value::Null), "reason":reason,
                         }));
                     }
-                    EngineEvent::HostContextRequest { id } => {
+                    EngineEvent::HostContextRequest { id, .. } => {
                         cli.engine_handle
                             .commands
                             .send(EngineCommand::HostContextAnswer {

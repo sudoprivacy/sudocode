@@ -6,6 +6,9 @@
 //! same cut the in-process REPL renderer follows. `AcpError` lives here (its
 //! only consumer is the CLI's ACP wiring, which names it through this crate).
 
+// Optimized builds compute the layout of the ACP SDK's nested handler chain.
+#![recursion_limit = "256"]
+
 pub mod acp_sdk_server;
 pub mod acp_stdio_server;
 #[cfg(feature = "websocket")]

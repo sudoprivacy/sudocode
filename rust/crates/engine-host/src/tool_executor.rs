@@ -49,6 +49,9 @@ pub(crate) struct GetMcpPromptRequest {
 }
 
 pub struct CliToolExecutor {
+    #[cfg(unix)]
+    vault: Option<(std::path::PathBuf, String)>,
+    pub(crate) host_services: Option<Arc<dyn engine_core::HostServices>>,
     pub(crate) managed_mcp: runtime::managed_tools::Slot,
     runtime_observation: Option<Arc<dyn runtime::runtime_status::RuntimeObservationHost>>,
     allowed_tools: Option<AllowedToolSet>,
@@ -115,6 +118,9 @@ impl CliToolExecutor {
             allowed_tools,
             tool_registry,
             mcp_state,
+            host_services: None,
+            #[cfg(unix)]
+            vault: None,
             question_prompter: Mutex::new(None),
             abort_signal: None,
             mailbox: None,
@@ -381,6 +387,51 @@ impl ToolExecutor for CliToolExecutor {
 }
 
 impl CliToolExecutor {
+    #[cfg(unix)]
+    pub(crate) fn bind_vault(&mut self, session_id: &str) {
+        self.vault = crate::vault::socket().map(|path| (path, session_id.to_owned()));
+    }
+
+    async fn execute_host_tool(
+        &self,
+        name: &str,
+        input: &serde_json::Value,
+        ctx: &runtime::ToolDispatchContext,
+    ) -> Result<Option<ToolOutput>, ToolError> {
+        let interactive_host = || {
+            self.host_services
+                .as_deref()
+                .filter(|_| ctx.external_a2a.is_none() && ctx.parent_assistant_message.is_some())
+                .ok_or_else(|| ToolError::new("This tool requires an interactive host"))
+        };
+        #[cfg(unix)]
+        if let Some((path, session)) = self
+            .vault
+            .as_ref()
+            .filter(|_| matches!(name, "vault_list" | "vault_use"))
+        {
+            let output = crate::vault::invoke(path, session, name, input, interactive_host()?)
+                .await
+                .ok_or_else(|| {
+                    ToolError::new(
+                        "Vault operation unavailable or denied. Check the target before retrying.",
+                    )
+                })?;
+            return Ok(Some(ToolOutput::text(output)));
+        }
+        if name == "Skill" {
+            if let Some(skill) = tools::host_skill_name(input) {
+                let body = interactive_host()?
+                    .load_skill(skill.to_owned())
+                    .await
+                    .map_err(ToolError::new)?;
+                let output = tools::render_host_skill(input, body).map_err(ToolError::new)?;
+                return Ok(Some(ToolOutput::text(output)));
+            }
+        }
+        Ok(None)
+    }
+
     async fn execute_registered(
         &self,
         tool_name: &str,
@@ -409,6 +460,9 @@ impl CliToolExecutor {
 
         self.check_external_tool_dispatch(&tool_name, &value, ctx)?;
 
+        if let Some(result) = self.execute_host_tool(&tool_name, &value, ctx).await? {
+            return Ok(result);
+        }
         if tool_name == "AskUserQuestion"
             && self
                 .question_prompter
@@ -840,6 +894,11 @@ pub fn permission_policy(
     memory: runtime::memory::MemoryMode,
 ) -> Result<PermissionPolicy, String> {
     let base = PermissionPolicy::new(mode).with_permission_rules(feature_config.permission_rules());
+    let base = if crate::vault_available() && tool_registry.has_runtime_tool("vault_use") {
+        base.with_executor_review("vault_use")
+    } else {
+        base
+    };
     let base = if memory.is_enabled() {
         let context = runtime::memory::MemoryContext::resolve(
             None,

@@ -170,8 +170,9 @@ pub fn prepare_managed_agent(
     // host has to explain: where its shell runs.
     let mut system_prompt = SystemPrompt::default();
     system_prompt.append_dynamic_section(a2a_prompt_section(&desc.name));
+    let root = host.fs.working_root().map_err(|error| error.to_string())?;
     if let Some(section) = cohost_shell_prompt_section(
-        &host.fs.working_root().map_err(|error| error.to_string())?,
+        runtime::fs_backend::prompt_workspace(host.fs.as_ref(), &root),
         &host.shell_root,
     ) {
         system_prompt.append_dynamic_section(section);

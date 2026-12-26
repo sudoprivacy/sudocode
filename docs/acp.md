@@ -750,6 +750,47 @@ complementary native CI acceptance. `e2e/compiler-context/run.py` runs the same
 check locally with engine and evidence-directory arguments; an optional existing
 source checkout must match that clean pinned revision. It does not rebuild Rust.
 
+### On-demand host skills
+
+The engine advertises `_meta.sudocode.hostSkills.version = 1` at initialization.
+A host using `hostContext` may include exact `host:<name>` handles in its current
+directory. The native Skill tool sends `_sudocode/session/skill` with `sessionId`
+and `name` (without `host:`). The host must check both the current offer and
+publication state before returning `{"content":"..."}`. Missing, stale and withdrawn
+names fail closed. The response carries instructions only. Do not put credentials
+or executable payloads in these documents. Local skills retain their native lookup.
+
+### Managing native memory
+
+Offer `_meta.sudocode.memoryManagement = {"version":1}` at initialization and
+verify the matching response before making management requests. On an idle,
+loaded session, send `_sudocode/session/memory` with `sessionId` and `operation`.
+The operation is one of `{"op":"list"}`, `{"op":"read","id":"topic.md"}`,
+`{"op":"replace","id":"topic.md","revision":"...","content":"..."}` or
+`{"op":"delete","id":"topic.md","revision":"..."}`. Inspect `result.kind` for
+`list`, `document`, `deleted`, `conflict`, `missing` or `unavailable`.
+Read-only sessions cannot modify documents. Use the revision from the last document read. On conflict, reload and reconcile.
+The engine resolves the primary memory root. Operations accept existing Markdown
+files up to 256 KiB and never accept a caller-supplied directory. Writers share
+an advisory lease. Conditional writes protect replacements on versioned mounts.
+Writers that ignore the lease can race a delete or an unversioned save. Management invokes no model.
+
+### Local Vault approval
+
+Configure a trusted local executor socket through `SCODE_VAULT_SOCKET` on the
+engine host. Use separate service and agent identities. The controller offers
+`_meta.sudocode.vaultApproval.version = 1` at initialization and checks the
+matching response. Only hosts with an absolute Unix socket path advertise
+this extension. Use a session with `hostContext` enabled. The executor exposes
+`vault_list` and `vault_use`. Leave the standalone Vault plugin disabled on that
+host to avoid a duplicate tool name. Each use carries a signed challenge in `toolCall._meta.sudocode.vaultApproval` on
+`session/request_permission`. Verify the executor and bound subject, render the
+signed details and offer only a single approval or rejection. For `allow_once`,
+return a signed receipt in `_meta.sudocode.vaultApproval.receipt` on the
+permission response. A selected option alone cannot authorize use. The agent
+relays the proof on the original local socket and receives the operation result.
+The executor owns policy and secrets. Do not persist live proofs in transcripts.
+
 ### Per-session system prompt (`_meta.sudocode.*`)
 
 `session/new` and `session/load` accept two optional, orthogonal keys under

@@ -170,6 +170,7 @@ struct SessionPersistence {
     writer: Arc<std::sync::Mutex<SessionWriterState>>,
     committed_messages: Arc<std::sync::Mutex<BTreeSet<String>>>,
     checkpoint: Arc<std::sync::Mutex<Option<CheckpointReceipt>>>,
+    sidecars: Arc<std::sync::OnceLock<crate::session_snapshot::Sidecars>>,
 }
 
 #[derive(Default)]
@@ -626,6 +627,7 @@ impl Session {
             writer: Arc::default(),
             committed_messages: Arc::default(),
             checkpoint: Arc::default(),
+            sidecars: Arc::default(),
         });
         self
     }
@@ -634,6 +636,15 @@ impl Session {
     pub fn with_mode(mut self, mode: SessionMode) -> Self {
         self.mode = mode;
         self
+    }
+
+    pub(crate) fn sidecars(&self) -> Option<&crate::session_snapshot::Sidecars> {
+        let binding = self.persistence.as_ref()?;
+        Some(
+            binding
+                .sidecars
+                .get_or_init(|| crate::session_snapshot::Sidecars::new(&binding.fs, &binding.path)),
+        )
     }
 
     /// Attach a custom filesystem backend to the session's persistence
@@ -659,6 +670,7 @@ impl Session {
         }
         binding.committed_messages = Arc::default();
         binding.checkpoint = Arc::default();
+        binding.sidecars = Arc::default();
         binding.fs = fs;
         self
     }
@@ -836,8 +848,8 @@ impl Session {
     }
 
     /// Sidecars share the transcript's writer lifetime and commit barrier.
-    /// Stream-backed sidecars must additionally use their backend's conditional
-    /// writes; a local mutex does not exclude writers on another host.
+    /// Remote writers must also confirm the revision by conditional write
+    /// or by replaying the durable log before acting on a decision.
     pub(crate) fn persisted_writer(
         &self,
     ) -> Result<Arc<crate::session_writer::SessionWriter>, String> {

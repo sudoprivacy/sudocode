@@ -218,7 +218,8 @@ same commands without starting a separate scheduler.
 
 ### What two contexts share
 
-The session owns a bounded `*.tasks.json` snapshot beside its transcript.
+The session owns its task state beside the transcript at `*.tasks.json`.
+Each task snapshot is limited to 2 MiB.
 Task definitions have immutable revisions. Goal and Plan reference them.
 The latest successful whole-list Todo write wins for the same goal. A tool
 from a replaced goal cannot overwrite the next goal's progress. An explicit
@@ -230,9 +231,22 @@ With shared session history enabled, two processes resuming the same SID have
 separate model contexts. They share task facts and bounded reports of completed
 work. Reports are evidence to check, and never grant permission to run a tool.
 A fork receives a new SID and no automatic execution ticket. A continuation
-requires a successful short commit using the session's native writer lock or
-a conditional backend write. The lock is released before inference. If the
-previous owner's retirement cannot be established, the claim stays fenced.
+requires a confirmed commit. The session releases its writer lock before
+inference. If the previous owner's retirement cannot be established, the
+claim stays fenced.
+
+Task state and pending interactions use the same storage rules. Native
+sessions update snapshots under an OS lock. Remote files use conditional
+writes. When a managed sessions mount reports that conditional access is
+unsupported, a fresh path can use its durable append log. Existing files
+stay in their original format. The first committed successor of a revision
+wins. A writer must observe its own accepted record before dispatching work
+or acknowledging a decision. If the result is uncertain, reopen the session
+to read the committed state before deciding what to do next.
+
+Back up the transcript, tasks and interactions together. A managed log
+retains earlier revisions and can exceed the size of a single snapshot.
+Restoring the session requires a runtime that can replay that format.
 
 ## Global and project directories
 

@@ -56,9 +56,9 @@ pub(super) struct Journal {
 
 impl SessionCron {
     fn journal(&self, id: Uuid, mode: RecordLogMode) -> io::Result<Journal> {
-        let path = format!("{}.{id}.wal", self.path);
+        let path = format!("{}.{id}.wal", self.storage.path);
         Ok(Journal {
-            log: self.fs.record_log(&path, mode)?,
+            log: self.storage.fs.record_log(&path, mode)?,
             cursor: 0,
             head: None,
             jobs: Jobs::new(),
@@ -69,7 +69,7 @@ impl SessionCron {
     /// Never initialize at a known path or reopen a missing log as an empty one.
     pub fn provision(&self, binding: Uuid) -> Result<Option<Uuid>, String> {
         let _guard = self.writer.write()?;
-        if self.fs.fenced_locks() {
+        if self.storage.fs.fenced_locks() {
             return Ok(None);
         }
         let id = Uuid::new_v4();

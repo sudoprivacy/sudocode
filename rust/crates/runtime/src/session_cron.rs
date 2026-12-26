@@ -16,7 +16,6 @@ use crate::{
     cron_registry::{CronCreateParams, CronEntry, CronKind, CronRegistry, CronTarget},
     cron_schedule, cron_scheduler,
     cron_service::{self, CronUpdate},
-    fs_backend::FsBackend,
     session_snapshot as snapshot,
     session_writer::SessionWriter,
     Session,
@@ -30,21 +29,19 @@ pub(crate) fn storage_path(path: &Path) -> PathBuf {
 pub struct SessionCron {
     journal: Option<Uuid>,
     writer: Arc<SessionWriter>,
-    fs: Arc<dyn FsBackend>,
-    path: String,
+    storage: Arc<snapshot::Snapshot>,
     sid: String,
 }
 
 impl Session {
     pub fn cron_store(&self) -> Result<SessionCron, String> {
-        let path = self
-            .persistence_path()
+        let sidecars = self
+            .sidecars()
             .ok_or("Cron requires a persistent session")?;
         Ok(SessionCron {
             journal: None,
             writer: self.persisted_writer()?,
-            fs: self.fs_handle(),
-            path: storage_path(path).to_string_lossy().into_owned(),
+            storage: Arc::clone(&sidecars.cron),
             sid: self.session_id.clone(),
         })
     }
@@ -315,13 +312,13 @@ impl SessionCron {
         };
         let mut native = None;
         let mut journal = None;
-        if self.fs.fenced_locks() {
+        if self.storage.fs.fenced_locks() {
             if self.journal.is_some() {
                 return Err(Failure::Storage(
                     "Unexpected journal on native session".into(),
                 ));
             }
-            let (bytes, version) = snapshot::read(self.fs.as_ref(), &self.path, &guard)?;
+            let (bytes, version) = self.storage.read(&guard)?;
             if let Some(data) = &bytes {
                 state = serde_json::from_slice(data).map_err(|e| e.to_string())?;
             }
@@ -346,7 +343,7 @@ impl SessionCron {
             if (bytes.is_some() || !state.jobs.is_empty())
                 && bytes.as_deref() != Some(data.as_slice())
             {
-                snapshot::write(self.fs.as_ref(), &self.path, &version, &data, &guard)?;
+                self.storage.write(&version, &data, &guard)?;
             }
         } else if let Some(mut log) = journal {
             log.commit(&state, previous).map_err(|e| e.to_string())?;
@@ -359,7 +356,10 @@ impl SessionCron {
     }
 
     pub fn apply(&self, binding: Uuid, action: Operation) -> Result<Outcome, Failure> {
-        if !self.fs.fenced_locks() && self.journal.is_none() && !matches!(action, Operation::List) {
+        if !self.storage.fs.fenced_locks()
+            && self.journal.is_none()
+            && !matches!(action, Operation::List)
+        {
             return Err(Failure::Storage(
                 "Managed schedule requires a journal".into(),
             ));

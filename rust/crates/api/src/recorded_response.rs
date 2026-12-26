@@ -8,7 +8,9 @@ use bytes::Bytes;
 use telemetry::{ResponseCaptureEnd, ResponseCaptureMetadata, ResponseRecorder, SessionTracer};
 
 const MAX_PENDING_BYTES: usize = 1024 * 1024;
-const FLUSH_INTERVAL: Duration = Duration::from_millis(20);
+/// Each flush ends a gzip block and checks the archive's storage again, which
+/// costs far more than the text itself. The end of a response does not wait.
+const FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 
 #[inline]
 fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {

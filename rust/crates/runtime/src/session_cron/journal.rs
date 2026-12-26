@@ -77,7 +77,7 @@ impl SessionCron {
             .journal(id, RecordLogMode::CreateNew)
             .map_err(|e| e.to_string())?;
         journal
-            .append(Revision {
+            .append(&Revision {
                 version: 1,
                 id,
                 parent: None,
@@ -140,8 +140,8 @@ impl Journal {
         Ok(Some(serde_json::from_slice(&frame)?))
     }
 
-    fn append(&mut self, revision: Revision) -> io::Result<()> {
-        let mut frame = serde_json::to_vec(&revision)?;
+    fn append(&mut self, revision: &Revision) -> io::Result<()> {
+        let mut frame = serde_json::to_vec(revision)?;
         frame.push(b'\n');
         self.log.append(&frame)?;
         // Observe the ordered prefix through our own record. An unknown
@@ -181,7 +181,7 @@ impl Journal {
         if updates.is_empty() && removed.is_empty() && request.is_none() {
             return Ok(());
         }
-        self.append(Revision {
+        self.append(&Revision {
             version: 1,
             id: Uuid::new_v4(),
             parent: self.head,

@@ -72,6 +72,7 @@ pub(super) fn ansi_with_style(
     ))
 }
 
+#[derive(Clone, Default)]
 pub(super) struct Slot {
     pub minimum_full_rows: usize,
     pub full: Arc<StyledText>,
@@ -130,6 +131,8 @@ impl InputLayout {
 }
 
 impl ChromeLayout {
+    pub(super) const MIN_WIDTH: usize = 16;
+
     pub fn allocate(
         width: usize,
         height: usize,
@@ -145,7 +148,7 @@ impl ChromeLayout {
             .map(|s| measurements.rows(&s.full).max(s.minimum_full_rows))
             .sum();
         let desired_input = desired_input.max(1);
-        let full = width >= 16 && full_rows + desired_input + 2 <= available;
+        let full = width >= Self::MIN_WIDTH && full_rows + desired_input + 2 <= available;
         let [pending, status, todo, attention, footer] = slots.map(|slot| {
             let mut placed =
                 Placement::measured(if full { slot.full } else { slot.summary }, measurements);
@@ -172,7 +175,7 @@ impl ChromeLayout {
             + layout.attention.rows
             + layout.footer.rows
             + 2;
-        if overhead < available && width >= 16 {
+        if overhead < available && width >= Self::MIN_WIDTH {
             // The gap gives way before any draft row, and prose after it.
             layout.gap = usize::from(overhead + desired_input < available);
             let overhead = overhead + layout.gap;
@@ -194,7 +197,7 @@ impl ChromeLayout {
             layout.pending = Placement::measured(std::sync::Arc::default(), measurements);
         }
         let summaries = layout.pending.rows + layout.attention.rows;
-        if width >= 16 && summaries < available {
+        if width >= Self::MIN_WIDTH && summaries < available {
             layout.input_rows = desired_input.min(available - summaries);
         } else {
             layout.pending = Placement::measured(std::sync::Arc::default(), measurements);

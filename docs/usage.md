@@ -612,10 +612,13 @@ filter text when no option matches and custom input is allowed.
 The experimental `nonblockingInteractions` setting lets questions, plan reviews,
 and model tool permissions return pending requests while the agent continues
 independent work. It is off by default and still undergoing acceptance.
-One row above the input shows pending plan approvals, questions, and tool
-permissions, including while the agent is working. Press **Shift+Left** or
-**Alt+Q** to open the first request. Press either shortcut again to cycle
-through pending requests. Finish an answer before switching requests or
+A highlighted preview above the input shows the next pending request even
+while the agent is working. It shows the plan objective or heading, the first
+question, or the tool name for a permission request. It uses up to three rows,
+shrinks in small terminals, and disappears when nothing needs review.
+Press **Shift+Left** or **Alt+Q** to open the full request before deciding.
+Press either shortcut again to cycle through pending requests.
+Finish an answer before switching requests or
 press **Esc** to discard unfinished answers and return to the chat draft.
 Use `/questions` to see request IDs and open the first request,
 `/questions <id>` to review a specific one, or `/questions cancel <id>`
@@ -1071,9 +1074,14 @@ A job addressed to an agent (`--agent`) arrives as a peer message marked
 waits until a running turn ends; `--delivery steer` inserts it into the
 running turn at its next safe point, like a message sent with **Enter**. An
 agent that is not running receives it when it next starts. A job without
-`--agent` starts a fresh headless session in its `--cwd`.
+`--agent` starts a fresh read-only headless session in its `--cwd`.
 
-Jobs live in the config home's `crons.json`, shared by every scode process.
+Five-field schedules use Unix weekdays. Sunday is 0 or 7 and Monday is 1.
+Names such as `MON-FRI` work too. Existing jobs keep their original firing
+days. An explicit seconds field selects the native six-field syntax with
+Sunday numbered 1.
+
+CLI jobs live in the config home's `crons.json`, shared by every scode process.
 The interactive REPL, the ACP server and `scode cron daemon` each run the
 scheduler, and a lock ensures one of them fires each run. A run more than ten
 minutes late, for example after sleep, is recorded as missed instead of
@@ -1085,7 +1093,9 @@ then use **←/→** to select Scheduled. **↑/↓** selects a job, **Enter** s
 enables or disables it, **r** runs it now, and **d** deletes it after you
 confirm with **y**. **←/→** switches browser tabs. The footer shows how
 many jobs are enabled. Desktop hosts manage the same jobs through the ACP
-`_sudocode/cron/*` methods.
+`_sudocode/cron/*` methods. Registered hosts can negotiate
+[session scheduling](acp.md#registered-session-scheduling-v1) for jobs that
+belong to a specific conversation.
 
 ## One-shot prompt
 

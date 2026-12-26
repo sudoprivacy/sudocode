@@ -1329,14 +1329,15 @@ shared_with_loop! {
         pub ui: UiCommandSender,
         pub input_rx: Receiver<InputEvent>,
         pub spinner: ActivityState,
-        ui_thread: Option<std::thread::JoinHandle<()>>,
+        ui_thread: Option<std::thread::JoinHandle<std::io::Result<()>>>,
     }
 }
 
 impl ReplHandle {
     /// Decompose into parts for the coordinator event channel bridge.
     /// The returned join closure replaces `self.join()` — call it after
-    /// the coordinator loop exits.
+    /// the coordinator loop exits. It returns why the UI stopped by itself,
+    /// if it did.
     #[allow(clippy::type_complexity)]
     pub fn split(
         self,
@@ -1345,7 +1346,7 @@ impl ReplHandle {
         UiCommandSender,
         Receiver<InputEvent>,
         ActivityState,
-        Box<dyn FnOnce()>,
+        Box<dyn FnOnce() -> std::io::Result<()>>,
     ) {
         let join_fn = {
             let ui_thread = self.ui_thread;
@@ -1355,13 +1356,21 @@ impl ReplHandle {
                         std::time::Instant::now() + std::time::Duration::from_millis(300);
                     while !h.is_finished() {
                         if std::time::Instant::now() >= deadline {
-                            return;
+                            return Ok(());
                         }
                         std::thread::sleep(std::time::Duration::from_millis(10));
                     }
-                    let _ = h.join();
+                    return h.join().unwrap_or_else(|panic| {
+                        let reason = panic
+                            .downcast_ref::<String>()
+                            .map(String::as_str)
+                            .or_else(|| panic.downcast_ref::<&str>().copied())
+                            .unwrap_or("unknown panic");
+                        Err(std::io::Error::other(reason.to_string()))
+                    });
                 }
-            })
+                Ok(())
+            }) as Box<dyn FnOnce() -> std::io::Result<()>>
         };
         (self.output, self.ui, self.input_rx, self.spinner, join_fn)
     }
@@ -3363,8 +3372,14 @@ pub fn spawn_repl_ui(
                     ReplApp
                 }
             };
-            smol::block_on(app.render_loop().enable_bracketed_paste().ignore_ctrl_c())
-                .expect("iocraft render_loop failed");
+            // An error ends the session: see the input bridge, which asks for
+            // the exit, and the shutdown, which reports the error.
+            smol::block_on(
+                app.render_loop()
+                    .stdout(crate::render::output::WaitingStdout::new())
+                    .enable_bracketed_paste()
+                    .ignore_ctrl_c(),
+            )
         })
         .expect("spawn repl-ui thread");
     // Small delay to let the render loop enter raw mode before the

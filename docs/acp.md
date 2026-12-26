@@ -1334,7 +1334,19 @@ and supplies its own stable registration UUID. The UUID binds a store to a
 registration. It is not an access credential. A negotiated connection cannot
 call machine-wide `_sudocode/cron/*` methods.
 
-Example params for `_sudocode/session/cron` on a loaded session
+Before the first registered creation, call `_sudocode/session/cron` with
+`sessionId`, `bindingId` and `operation: {"op":"provision"}` under the exclusive
+registration lease. The response includes those IDs and `journalId`. On a native
+filesystem the journal ID is null and the session owns a bounded sidecar snapshot.
+On Nexus the engine creates a fresh durable WAL and returns its UUID. Persist
+this opaque locator with the registration **before** issuing the first mutation.
+Include it as `journalId` on every subsequent request and as
+`_meta.sudocode.cronJournalId` alongside the binding on a foreground prompt.
+Never accept a locator from the browser. An unprovisioned managed list is empty.
+A missing published journal fails closed. Only the first committed successor of
+each revision applies, including after concurrent attempts or a lost response.
+
+Example params for `_sudocode/session/cron` on a loaded native session
 
 ```json
 {

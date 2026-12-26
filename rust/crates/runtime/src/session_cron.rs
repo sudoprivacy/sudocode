@@ -1,5 +1,7 @@
 //! A registered host wakes a durable session at its next deadline. A wake is
 //! only a hint. The session commit barrier decides whether a run can fire.
+mod journal;
+
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
@@ -26,6 +28,7 @@ pub(crate) fn storage_path(path: &Path) -> PathBuf {
 
 #[derive(Clone)]
 pub struct SessionCron {
+    journal: Option<Uuid>,
     writer: Arc<SessionWriter>,
     fs: Arc<dyn FsBackend>,
     path: String,
@@ -38,6 +41,7 @@ impl Session {
             .persistence_path()
             .ok_or("Cron requires a persistent session")?;
         Ok(SessionCron {
+            journal: None,
             writer: self.persisted_writer()?,
             fs: self.fs_handle(),
             path: storage_path(path).to_string_lossy().into_owned(),
@@ -60,6 +64,7 @@ struct Snapshot {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
     List,
+    Provision,
     Create {
         request_id: Uuid,
         cron: Box<CronUpdate>,
@@ -100,6 +105,7 @@ impl Snapshot {
         let mut claimed = None;
         match action {
             Operation::List => (),
+            Operation::Provision => return Err("Use the registered provision operation".into()),
             Operation::PauseAll => {
                 for entry in registry.list(true) {
                     registry.disable(&entry.cron_id)?;
@@ -274,49 +280,96 @@ fn legacy_seconds(mut text: &str) -> Result<u64, String> {
     Ok(seconds)
 }
 
+#[derive(Debug)]
+pub enum Failure {
+    Invalid(String),
+    Storage(String),
+}
+
+impl From<String> for Failure {
+    fn from(error: String) -> Self {
+        Self::Storage(error)
+    }
+}
+
 impl SessionCron {
+    #[must_use]
+    pub fn with_journal(mut self, journal: Option<Uuid>) -> Self {
+        self.journal = journal;
+        self
+    }
+
     fn change<T>(
         &self,
         binding: Uuid,
         change: impl FnOnce(&mut Snapshot) -> Result<T, String>,
-    ) -> Result<T, String> {
+    ) -> Result<T, Failure> {
         let guard = self.writer.write()?;
-        let (bytes, version) = snapshot::read(self.fs.as_ref(), &self.path, &guard)?;
-        let mut state: Snapshot = match &bytes {
-            Some(data) => serde_json::from_slice(data).map_err(|e| e.to_string())?,
-            None => Snapshot {
-                version: 1,
-                sid: self.sid.clone(),
-                binding,
-                counter: 0,
-                jobs: Vec::new(),
-                requests: VecDeque::new(),
-            },
+        let mut state = Snapshot {
+            version: 1,
+            sid: self.sid.clone(),
+            binding,
+            counter: 0,
+            jobs: Vec::new(),
+            requests: VecDeque::new(),
         };
+        let mut native = None;
+        let mut journal = None;
+        if self.fs.fenced_locks() {
+            if self.journal.is_some() {
+                return Err(Failure::Storage(
+                    "Unexpected journal on native session".into(),
+                ));
+            }
+            let (bytes, version) = snapshot::read(self.fs.as_ref(), &self.path, &guard)?;
+            if let Some(data) = &bytes {
+                state = serde_json::from_slice(data).map_err(|e| e.to_string())?;
+            }
+            native = Some((bytes, version));
+        } else if let Some(id) = self.journal {
+            journal = Some(self.reopen(id, &mut state).map_err(|e| e.to_string())?);
+        }
         if state.version != 1 || state.sid != self.sid || state.binding != binding {
-            return Err("Scheduled message identity mismatch".into());
+            return Err(Failure::Invalid(
+                "Scheduled message identity mismatch".into(),
+            ));
         }
-        let out = change(&mut state)?;
-        if bytes.is_none() && state.jobs.is_empty() {
-            return Ok(out);
-        }
+        let previous = state.requests.back().copied();
+        let out = change(&mut state).map_err(Failure::Invalid)?;
         let data = serde_json::to_vec(&state).map_err(|e| e.to_string())?;
         if data.len() > snapshot::MAX_BYTES {
-            return Err("Scheduled messages exceed session storage limit".into());
+            return Err(Failure::Invalid(
+                "Scheduled messages exceed session storage limit".into(),
+            ));
         }
-        if bytes.as_deref() != Some(data.as_slice()) {
-            snapshot::write(self.fs.as_ref(), &self.path, &version, &data, &guard)?;
+        if let Some((bytes, version)) = native {
+            if (bytes.is_some() || !state.jobs.is_empty())
+                && bytes.as_deref() != Some(data.as_slice())
+            {
+                snapshot::write(self.fs.as_ref(), &self.path, &version, &data, &guard)?;
+            }
+        } else if let Some(mut log) = journal {
+            log.commit(&state, previous).map_err(|e| e.to_string())?;
+        } else if !state.jobs.is_empty() {
+            return Err(Failure::Storage(
+                "Managed schedule requires a journal".into(),
+            ));
         }
         Ok(out)
     }
 
-    pub fn apply(&self, binding: Uuid, action: Operation) -> Result<Outcome, String> {
+    pub fn apply(&self, binding: Uuid, action: Operation) -> Result<Outcome, Failure> {
+        if !self.fs.fenced_locks() && self.journal.is_none() && !matches!(action, Operation::List) {
+            return Err(Failure::Storage(
+                "Managed schedule requires a journal".into(),
+            ));
+        }
         self.change(binding, |state| {
             state.apply(action, cron_service::now_secs())
         })
     }
 
-    pub fn finish(&self, binding: Uuid, job: &CronEntry, status: &str) -> Result<View, String> {
+    pub fn finish(&self, binding: Uuid, job: &CronEntry, status: &str) -> Result<View, Failure> {
         self.change(binding, |state| {
             let registry =
                 CronRegistry::from_snapshot(state.counter, std::mem::take(&mut state.jobs));

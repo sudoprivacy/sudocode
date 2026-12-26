@@ -7,7 +7,7 @@ use super::{
 use engine_core::engine_events::{InputAction, InputSource, TurnInput};
 use engine_core::EngineDelegate;
 use runtime::cron_registry::CronEntry;
-use runtime::session_cron::{BindingId, Operation, Outcome, SessionCron, View};
+use runtime::session_cron::{BindingId, Failure, Operation, Outcome, SessionCron, View};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -18,6 +18,7 @@ pub(super) const METHOD: &str = "_sudocode/session/cron";
 struct Request {
     session_id: String,
     binding_id: BindingId,
+    journal_id: Option<BindingId>,
     operation: Operation,
     #[serde(rename = "_meta", default)]
     _meta: Option<serde::de::IgnoredAny>,
@@ -30,22 +31,29 @@ struct Bound {
 }
 
 impl Bound {
-    async fn open(engine: &Arc<SessionEngine>, binding: BindingId) -> Result<Self, String> {
+    async fn open(
+        engine: &Arc<SessionEngine>,
+        binding: BindingId,
+        journal: Option<BindingId>,
+    ) -> Result<Self, String> {
         let engine = Arc::clone(engine);
         let store = tokio::task::spawn_blocking(move || engine.cron_store())
             .await
             .map_err(|e| e.to_string())??;
-        Ok(Self { binding, store })
+        Ok(Self {
+            binding,
+            store: store.with_journal(journal),
+        })
     }
 
-    async fn apply(&self, action: Operation) -> Result<Outcome, String> {
+    async fn apply(&self, action: Operation) -> Result<Outcome, Failure> {
         let this = self.clone();
         tokio::task::spawn_blocking(move || this.store.apply(this.binding, action))
             .await
             .map_err(|e| e.to_string())?
     }
 
-    async fn finish(self, job: CronEntry, status: &'static str) -> Result<View, String> {
+    async fn finish(self, job: CronEntry, status: &'static str) -> Result<View, Failure> {
         tokio::task::spawn_blocking(move || self.store.finish(self.binding, &job, status))
             .await
             .map_err(|e| e.to_string())?
@@ -100,13 +108,23 @@ pub(super) async fn serve(
     if exec && engine.tool_control().1 {
         return Err(Error::invalid_request());
     }
-    let bound = Bound::open(&engine, req.binding_id)
+    let bound = Bound::open(&engine, req.binding_id, req.journal_id)
         .await
         .map_err(|_| Error::internal_error())?;
-    let Outcome { mut view, claimed } = bound
-        .apply(req.operation)
-        .await
-        .map_err(|e| Error::invalid_params().data(e))?;
+    if matches!(req.operation, Operation::Provision) {
+        if req.journal_id.is_some() {
+            return Err(Error::invalid_params());
+        }
+        let journal = tokio::task::spawn_blocking(move || bound.store.provision(bound.binding))
+            .await
+            .map_err(|_| Error::internal_error())?
+            .map_err(|_| Error::internal_error())?;
+        return Ok(json!({"sessionId":sid,"bindingId":req.binding_id,"journalId":journal}));
+    }
+    let Outcome { mut view, claimed } = bound.apply(req.operation).await.map_err(|e| match e {
+        Failure::Invalid(message) => Error::invalid_params().data(message),
+        Failure::Storage(_) => Error::internal_error(),
+    })?;
     let mut run = Value::Null;
     if let Some(job) = claimed {
         let mut result = "missed";
@@ -167,13 +185,20 @@ impl Watch {
         let binding = id
             .parse()
             .map_err(|_| AcpError::invalid_params("invalid cron binding"))?;
-        let bound = Bound::open(engine, binding)
+        let journal = req
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("sudocode")?.get("cronJournalId"))
+            .map(|value| serde_json::from_value(value.clone()))
+            .transpose()
+            .map_err(|_| AcpError::invalid_params("invalid cron journal"))?;
+        let bound = Bound::open(engine, binding, journal)
             .await
             .map_err(AcpError::internal)?;
         let view = bound
             .apply(Operation::List)
             .await
-            .map_err(AcpError::internal)?
+            .map_err(|_| AcpError::internal("schedule storage unavailable"))?
             .view;
         // Offer each task at most once per foreground turn. This bounds
         // steering even if the requested interval is shorter than a turn.
@@ -252,7 +277,7 @@ impl Watch {
                 .clone()
                 .finish(job, status(progress))
                 .await
-                .map_err(AcpError::internal)?;
+                .map_err(|_| AcpError::internal("schedule completion unavailable"))?;
         }
         Ok(())
     }

@@ -4,6 +4,7 @@
 
 mod common;
 
+use std::fmt::Write;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
@@ -30,9 +31,14 @@ fn a_non_blocking_terminal_keeps_drawing_turns() {
     args.extend(["--permission-mode", "read-only"]);
     let mut session = env.spawn_binary_with_env(&launcher, &args, &[]);
     // Far more than any terminal buffers, and enough lines to become history.
-    let document: String = (0..5000)
-        .map(|row| format!("row {row:04} of a reply longer than the terminal holds\n"))
-        .collect();
+    let mut document = String::new();
+    for row in 0..5000 {
+        writeln!(
+            document,
+            "row {row:04} of a reply longer than the terminal holds"
+        )
+        .unwrap();
+    }
     let prompt = common::terminal_host::prose_prompt(
         &env,
         &document,

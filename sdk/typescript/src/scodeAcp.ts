@@ -106,13 +106,21 @@ export interface ScodeAcpConfig {
   peerInputPeers?: readonly string[];
 }
 
-/** The option names `connectScode` accepts. The record type keeps this list
- * equal to the interface: a name missing from either one does not compile. */
-const SCODE_ACP_OPTIONS: Record<keyof ScodeAcpConfig, true> = {
-  scodeArgv: true, workspace: true, env: true, acpSessionId: true, startupTimeoutMs: true, closeTimeoutMs: true,
-  signal: true, protocolLog: true, stderrLog: true, onProtocol: true, onError: true, onPermission: true,
-  onQuestion: true, onPeerUnread: true, peerInputPeers: true,
+/** The option names `connectScode` accepts, and for each whether a profile
+ * file holds it or the connecting program supplies it. The record type keeps
+ * this list equal to the interface: a name missing from either one does not
+ * compile. */
+const SCODE_ACP_OPTIONS: Record<keyof ScodeAcpConfig, 'profile' | 'program'> = {
+  scodeArgv: 'profile', workspace: 'profile', env: 'profile', acpSessionId: 'profile',
+  startupTimeoutMs: 'profile', closeTimeoutMs: 'profile', protocolLog: 'profile', stderrLog: 'profile',
+  signal: 'program', onProtocol: 'program', onError: 'program', onPermission: 'program',
+  onQuestion: 'program', onPeerUnread: 'program', peerInputPeers: 'program',
 };
+
+/** The options a profile file holds: how scode is launched and which session
+ * it loads. */
+export const SCODE_PROFILE_OPTIONS: readonly (keyof ScodeAcpConfig)[] = (Object.keys(SCODE_ACP_OPTIONS) as (keyof ScodeAcpConfig)[])
+  .filter(name => SCODE_ACP_OPTIONS[name] === 'profile');
 
 export interface ScodeConnection {
   readonly pid: number;

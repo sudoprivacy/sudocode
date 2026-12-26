@@ -3,7 +3,8 @@ import * as path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { connectedScodeBuild, connectScode, ScodeCleanupUnknownError, type ScodeAcpConfig, type ScodeConnection, type ScodePeerUnread } from './scodeAcp';
+import { connectedScodeBuild, connectScode, ScodeCleanupUnknownError, SCODE_PROFILE_OPTIONS,
+  type ScodeAcpConfig, type ScodeConnection, type ScodePeerUnread } from './scodeAcp';
 import type { ScodeMailbox } from './scodeMailbox';
 import { listScodeAgents, requireScodeNodeIdentity, ScodeA2aError } from './scodeA2a';
 import { registerScodeMcpTools } from './mcpTools';
@@ -20,9 +21,8 @@ export interface ScodeMcpConfig extends ScodeAcpConfig {
 }
 
 /** Every top-level key a fixed-session config file may carry: the three this
- * entry reads itself and the scode launch options a JSON file can express. */
-const CONFIG_FILE_KEYS: readonly (keyof ScodeMcpConfig)[] = ['version', 'auditLog', 'receiverOwner',
-  'scodeArgv', 'workspace', 'env', 'acpSessionId', 'startupTimeoutMs', 'closeTimeoutMs', 'protocolLog', 'stderrLog'];
+ * entry reads itself and the options a profile file holds. */
+const CONFIG_FILE_KEYS: readonly (keyof ScodeMcpConfig)[] = ['version', 'auditLog', 'receiverOwner', ...SCODE_PROFILE_OPTIONS];
 
 function readConfig(file: string): ScodeMcpConfig {
   const resolved = path.resolve(file);

@@ -11762,7 +11762,7 @@ async fn acp_cron_registered_delivery_uses_a_scoped_native_turn() {
     let method = "_sudocode/session/cron";
     let mut args = json!({"sessionId":sid,"bindingId":"a2354690-4ffc-4108-a5bd-d3cf918ce365","operation":{
         "op":"create","request_id":"ee3b6674-b41e-4d31-b804-2e6da26c87f9","cron":{
-            "name":"scheduled test","kind":"every","schedule":"600","prompt":"Say scheduled hello","delivery":"queue"}}});
+            "name":"scheduled test","kind":"every","schedule":"600","prompt":format!("{SCENARIO_PREFIX}single_turn_text"),"delivery":"queue"}}});
     let (_, saved) = client.send_request(method, args.clone()).await;
     let id = &saved["result"]["snapshot"]["crons"][0]["cron_id"];
     assert!(id.is_string(), "{saved}");
@@ -11776,6 +11776,9 @@ async fn acp_cron_registered_delivery_uses_a_scoped_native_turn() {
         dedup["result"]["snapshot"]["crons"][0]["run_count"], 1,
         "{dedup}"
     );
+    let requests = server.captured_requests().await;
+    assert_eq!(requests.len(), 1, "a replay must not call the model");
+    assert_eq!(requests[0].scenario, "single_turn_text");
     args["bindingId"] = json!("ed3b6674-b41e-4d31-b804-2e6da26c87f9");
     args["operation"] = json!({"op":"list"});
     let (_, wrong) = client.send_request(method, args).await;

@@ -82,6 +82,7 @@ enum ResponseKind {
 #[derive(Clone, Copy, Debug)]
 enum StreamRateLimit {
     AfterHeartbeats,
+    AfterHistoryRestore,
     AfterMessageStart,
     WithRetryAfter,
     WithoutRetry,
@@ -381,6 +382,17 @@ fn stream_rate_limit_response(case: StreamRateLimit, index: usize) -> Option<Str
             .to_owned()
     };
     let message = "Capacity unavailable for this stream";
+    if matches!(case, StreamRateLimit::AfterHistoryRestore) {
+        for (phase, completed) in [("replaying", 325), ("history_restored", 326)] {
+            mock_anthropic_service::append_sse(
+                &mut body,
+                "ping",
+                json!({"type":"ping","sudoapi_history":{
+                    "phase":phase,"completed_turns":completed,"total_turns":326
+                }}),
+            );
+        }
+    }
     let error = match case {
         StreamRateLimit::WithRetryAfter => json!({"type":"rate_limit_error","message":message}),
         StreamRateLimit::WithFrameDelay | StreamRateLimit::AfterOutput => {
@@ -1704,6 +1716,11 @@ fn anthropic_terminal_rate_limit_replays_same_request_after_heartbeats() {
 }
 
 #[test]
+fn anthropic_terminal_rate_limit_replays_same_request_after_history_restore() {
+    check_terminal_rate_limit(StreamRateLimit::AfterHistoryRestore, 2, true);
+}
+
+#[test]
 fn anthropic_terminal_rate_limit_preserves_usage_before_output() {
     check_terminal_rate_limit(StreamRateLimit::AfterMessageStart, 2, true);
 }
@@ -1789,6 +1806,18 @@ fn check_terminal_rate_limit(case: StreamRateLimit, attempts: usize, completes: 
         );
     } else if attempts == 2 {
         assert_eq!(requests[0], requests[1], "replay the same turn and session");
+    }
+    if matches!(case, StreamRateLimit::AfterHistoryRestore) {
+        let log = std::fs::read_to_string(log_path).unwrap();
+        let attempts: Vec<_> = log
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|row| {
+                row["event"] == "request_started" && row["attributes"]["path"] == "/v1/messages"
+            })
+            .map(|row| row["attributes"]["attempt"].as_u64().unwrap())
+            .collect();
+        assert_eq!(attempts, [1, 2], "retry inside the original request budget");
     }
     if matches!(case, StreamRateLimit::AfterMessageStart) {
         common::expect_screen(

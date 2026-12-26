@@ -144,10 +144,12 @@ socket reads and normalized provider events. SSE comments and heartbeats
 do not count as model progress. The event timer runs only while waiting
 for the next event; executing a tool does not consume that idle interval.
 
-A stalled or disconnected stream can be replayed once before any provider
-event has been delivered. The same applies when an Anthropic stream carries
-a capacity-related 429 after heartbeats. Replay uses the original request,
-shares the HTTP retry budget and honors the provider's retry guidance.
-After an event has been delivered, scode keeps its output, usage and tool
-results. It can continue from that saved state up to three times per turn,
-also honoring any retry delay. Compaction keeps its own retry and usage budget.
+A stalled or disconnected stream can be replayed once before the first
+model event is delivered. The same applies to a capacity-related 429 in an
+Anthropic stream while it is waiting for model events. Heartbeats and
+conversation history restoration progress leave this replay available.
+Replay uses the original request, shares the HTTP retry budget and honors
+the provider's retry guidance. After a model event is delivered, scode keeps
+its output, usage and tool results. It can continue from that saved state
+up to three times per turn, also honoring any retry delay. Compaction keeps
+its own retry and usage budget.

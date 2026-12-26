@@ -209,6 +209,34 @@ fn add_then_list_and_persist() {
 }
 
 #[test]
+fn legacy_weekdays_keep_their_firing_days_on_first_edit() {
+    let env = CronEnv::new("legacy-weekdays");
+    env.cron(&[
+        "add",
+        "--schedule",
+        "0 9 * * 1-5",
+        "--prompt",
+        "weekday report",
+    ])
+    .expect("created")
+    .unwrap();
+    let mut doc: serde_json::Value = serde_json::from_str(&env.crons_json()).unwrap();
+    assert_eq!(doc["version"], 2);
+    doc["version"] = serde_json::json!(1);
+    fs::write(
+        env.config_home.join("crons.json"),
+        serde_json::to_vec_pretty(&doc).unwrap(),
+    )
+    .unwrap();
+    let id = only_id(&env);
+    env.cron(&["disable", &id]).expect("disabled").unwrap();
+    env.cron(&["enable", &id]).expect("enabled").unwrap();
+    let saved: serde_json::Value = serde_json::from_str(&env.crons_json()).unwrap();
+    assert_eq!(saved["version"], 2);
+    assert_eq!(saved["crons"][0]["schedule"], "0 0 9 * * 1-5");
+}
+
+#[test]
 fn add_to_an_agent_with_a_delivery_mode() {
     let env = CronEnv::new("agent-delivery");
     env.cron(&[

@@ -141,12 +141,7 @@ fn start_headless_session(entry: &CronEntry) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("locate scode: {e}"))?;
     let mut command = std::process::Command::new(exe);
     command
-        .args([
-            "-p",
-            &entry.prompt,
-            "--permission-mode",
-            "danger-full-access",
-        ])
+        .args(["-p", &entry.prompt, "--permission-mode", "read-only"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -165,69 +160,107 @@ fn start_headless_session(entry: &CronEntry) -> Result<(), String> {
     Ok(())
 }
 
-/// Advance `entry` past this run before firing it, so a process that dies
-/// after the send cannot fire the same run twice. One-shot jobs disable.
-fn claim(entry: &CronEntry, now: u64) -> Option<u64> {
-    let registry = cron_service::registry();
-    let next = if cron_schedule::is_one_shot(entry) {
-        None
-    } else {
-        cron_schedule::next_run_after(entry, now)
-    };
-    let _ = registry.set_next_run(&entry.cron_id, next);
-    if cron_schedule::is_one_shot(entry) {
-        let _ = registry.disable(&entry.cron_id);
-    }
-    next
-}
-
-fn record(entry: &CronEntry, outcome: Result<(), String>, next: Option<u64>) -> String {
-    let registry = cron_service::registry();
-    match outcome {
-        Ok(()) => {
-            let _ = registry.record_result(&entry.cron_id, "ok", None, next);
-            "ok".to_string()
+/// Claim under the same mutation that advances the deadline. An interrupted
+/// delivery stays unknown, never silently retried as the same occurrence.
+pub(crate) fn claim(
+    registry: &crate::cron_registry::CronRegistry,
+    id: &str,
+    now: u64,
+    manual: Option<&str>,
+) -> Result<Option<CronEntry>, String> {
+    registry.edit(id, |entry| {
+        if manual.is_none() && !cron_schedule::is_due(entry, now) {
+            return Ok(None);
         }
-        Err(error) => {
-            let _ = registry.record_result(&entry.cron_id, "error", Some(&error), next);
-            format!("error: {error}")
+        let due = entry.next_run_at.unwrap_or(now);
+        let key = manual.map_or_else(
+            || format!("due:{id}:{due}"),
+            |request| format!("run:{id}:{request}"),
+        );
+        if entry.last_fire_id.as_deref() == Some(&key) {
+            return Ok(None);
         }
-    }
-}
-
-/// Fire one job now, whatever its schedule, and record the outcome.
-pub fn trigger(cron_id: &str, firing: &Firing) -> Result<String, String> {
-    let entry = cron_service::get(cron_id).ok_or_else(|| format!("cron not found: {cron_id}"))?;
-    let next = if cron_schedule::is_one_shot(&entry) {
-        None
-    } else {
-        entry.next_run_at
-    };
-    Ok(record(&entry, firing.fire(&entry), next))
-}
-
-/// One pass over the store at `now`: every due job is claimed, then fired, or
-/// recorded as missed when it is more than the grace period late. Returns
-/// `(cron_id, status)` for each job it handled.
-#[must_use = "the statuses report what fired"]
-pub fn tick(now: u64, firing: &Firing) -> Vec<(String, String)> {
-    let due: Vec<CronEntry> = cron_service::list()
-        .into_iter()
-        .filter(|entry| cron_schedule::is_due(entry, now))
-        .collect();
-    let mut handled = Vec::with_capacity(due.len());
-    for entry in due {
-        let late = now.saturating_sub(entry.next_run_at.unwrap_or(now));
-        let next = claim(&entry, now);
-        let status = if late > MISSED_GRACE_SECS {
-            let _ = cron_service::registry().record_result(&entry.cron_id, "missed", None, next);
-            "missed".to_string()
+        entry.last_fire_id = Some(key);
+        entry.updated_at = now;
+        if cron_schedule::is_one_shot(entry) {
+            entry.enabled = false;
+            entry.next_run_at = None;
+        } else if manual.is_none() {
+            entry.next_run_at = cron_schedule::next_run_after(entry, now);
+        }
+        entry.last_error = None;
+        if manual.is_none() && now.saturating_sub(due) > MISSED_GRACE_SECS {
+            entry.last_status = Some("missed".to_string());
         } else {
-            record(&entry, firing.fire(&entry), next)
-        };
-        handled.push((entry.cron_id, status));
+            entry.run_count += 1;
+            entry.last_run_at = Some(now);
+            entry.last_status = Some("unknown".into());
+            entry.retry_count = 0;
+        }
+        Ok(Some(entry.clone()))
+    })
+}
+
+pub(crate) fn finish(
+    registry: &crate::cron_registry::CronRegistry,
+    claim: &CronEntry,
+    status: &str,
+    error: Option<&str>,
+) -> Result<(), String> {
+    registry.edit(&claim.cron_id, |entry| {
+        if entry.last_fire_id == claim.last_fire_id {
+            entry.last_status = Some(status.into());
+            entry.last_error = error.map(str::to_owned);
+        }
+        Ok(())
+    })
+}
+
+fn deliver(entry: &CronEntry, firing: &Firing) -> Result<String, String> {
+    if entry.last_status.as_deref() == Some("missed") {
+        return Ok("missed".into());
     }
-    handled
+    let result = firing.fire(entry);
+    let status = if result.is_ok() { "ok" } else { "error" };
+    finish(
+        &cron_service::registry(),
+        entry,
+        status,
+        result.as_ref().err().map(String::as_str),
+    )?;
+    Ok(result.map_or_else(|error| format!("error: {error}"), |()| status.into()))
+}
+
+pub fn trigger(cron_id: &str, firing: &Firing) -> Result<String, String> {
+    let request = uuid::Uuid::new_v4().to_string();
+    let entry = claim(
+        &cron_service::registry(),
+        cron_id,
+        now_secs(),
+        Some(&request),
+    )?
+    .ok_or("already triggered")?;
+    deliver(&entry, firing)
+}
+
+/// One pass over all due jobs. A failed claim must never dispatch.
+#[must_use]
+pub fn tick(now: u64, firing: &Firing) -> Vec<(String, String)> {
+    let registry = cron_service::registry();
+    registry
+        .list(true)
+        .into_iter()
+        .filter(|e| cron_schedule::is_due(e, now))
+        .filter_map(|entry| {
+            let id = entry.cron_id;
+            let outcome = match claim(&registry, &id, now, None) {
+                Ok(None) => return None,
+                Ok(Some(job)) => deliver(&job, firing),
+                Err(e) => Err(e),
+            };
+            Some((id, outcome.unwrap_or_else(|e| format!("error: {e}"))))
+        })
+        .collect()
 }
 
 /// Start this process's scheduler unless one is already running. A process

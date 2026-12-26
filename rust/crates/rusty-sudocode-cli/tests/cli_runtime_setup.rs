@@ -414,7 +414,6 @@ fn first_interactive_launch_offers_setup_before_a_session_is_started() {
         &[
             ("SCODE_GLOBAL_CONFIG_DIR", &config.to_string_lossy()),
             ("SCODE_SERVICE_ROOT", &services.to_string_lossy()),
-            ("SCODE_CHECK_UPDATES", "0"),
         ],
     );
     child.expect("Choose how to run scode").unwrap();
@@ -449,7 +448,6 @@ fn interactive_resume_keeps_an_unavailable_box_and_reports_the_actual_session_er
         &[
             ("HOME", &home.to_string_lossy()),
             ("USERPROFILE", &home.to_string_lossy()),
-            ("SCODE_CHECK_UPDATES", "0"),
             ("SCODE_LOG_BODIES", "1"),
             ("SCODE_LOG_PATH", &log.to_string_lossy()),
         ],
@@ -476,7 +474,6 @@ fn first_interactive_resume_offers_setup_before_its_session_error() {
         &[
             ("SCODE_GLOBAL_CONFIG_DIR", &config.to_string_lossy()),
             ("SCODE_SERVICE_ROOT", &services.to_string_lossy()),
-            ("SCODE_CHECK_UPDATES", "0"),
         ],
     );
     child.expect("Choose how to run scode").unwrap();
@@ -511,7 +508,6 @@ fn first_interactive_resume_multi_agent_choice_reuses_the_configured_box() {
             ("SCODE_SERVICE_ROOT", &services.to_string_lossy()),
             ("HOME", &home.to_string_lossy()),
             ("USERPROFILE", &home.to_string_lossy()),
-            ("SCODE_CHECK_UPDATES", "0"),
         ],
     );
     child.expect("Choose how to run scode").unwrap();
@@ -538,10 +534,7 @@ fn existing_configuration_without_a_choice_preserves_resume_behavior() {
     assert!(!env.config_home().join("runtime-profile.json").exists());
     let mut child = env.spawn_with_env(
         &["--resume"],
-        &[
-            ("SCODE_SERVICE_ROOT", &services.to_string_lossy()),
-            ("SCODE_CHECK_UPDATES", "0"),
-        ],
+        &[("SCODE_SERVICE_ROOT", &services.to_string_lossy())],
     );
     child.expect("no managed sessions found").unwrap();
     assert_ne!(child.expect_eof().unwrap(), 0);

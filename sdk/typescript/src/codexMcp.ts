@@ -216,8 +216,9 @@ export function mailboxProfileDefect(file: string, config: {peerInputVersion?: u
  * this package. */
 export function unpresentedPeerMessageCheck(folder: string): string {
   return `Before the file is replaced, look in ${folder} for folders named <thread id>.callback.jsonl.inbox. `
-    + 'A file in one of them that contains "state":"pending" is a peer message that was accepted and has not been presented. '
+    + 'An entry in one of them that contains "state":"pending" is a peer message that was accepted and has not been presented. '
     + 'This package does not present it; the bridge of the package that ran before does, when that thread is resumed in Codex. '
+    + 'So resume that thread first and wait until the entry contains "state":"done". '
     + 'Once the file is replaced nothing presents it.';
 }
 

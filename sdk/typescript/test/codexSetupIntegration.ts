@@ -119,9 +119,9 @@ async function main():Promise<void>{
         configFile:path.join(stale.work,'acp-profile.json'),acpSessionId:'existing-session'}),{mode:0o600});
       const refusal=`Error: Codex bridge config ${stale.config} is not a mailbox profile: "peerInputVersion" must be 3 and is ${found}. `
         +`Nothing is started from this file. Before the file is replaced, look in ${stateDirectory} for folders named `
-        +'<thread id>.callback.jsonl.inbox. A file in one of them that contains "state":"pending" is a peer message that was accepted and has '
+        +'<thread id>.callback.jsonl.inbox. An entry in one of them that contains "state":"pending" is a peer message that was accepted and has '
         +'not been presented. This package does not present it; the bridge of the package that ran before does, when that thread is resumed '
-        +'in Codex. Once the file is replaced nothing presents it. '
+        +'in Codex. So resume that thread first and wait until the entry contains "state":"done". Once the file is replaced nothing presents it. '
         +'To replace the file, close every Codex session and wait until the bridge started from this file '
         +'has stopped, move the file aside, and write it again with the command that wrote it: --init-codex with the same arguments, '
         +'or "scode a2a setup codex" for a file in its config root. '

@@ -537,9 +537,10 @@ async function main(): Promise<void> {
         assert.equal(refused.instructions[0], defect);
         // The first step names the state directory of the file, where an accepted message that was not presented would be.
         assert(refused.instructions.includes(`1. Before the file is replaced, look in ${String(mailboxProfile.stateDirectory)} for folders named `
-          + '<thread id>.callback.jsonl.inbox. A file in one of them that contains "state":"pending" is a peer message that was accepted and has '
+          + '<thread id>.callback.jsonl.inbox. An entry in one of them that contains "state":"pending" is a peer message that was accepted and has '
           + 'not been presented. This package does not present it; the bridge of the package that ran before does, when that thread is resumed '
-          + 'in Codex. Once the file is replaced nothing presents it.'), JSON.stringify(refused.instructions));
+          + 'in Codex. So resume that thread first and wait until the entry contains "state":"done". '
+          + 'Once the file is replaced nothing presents it.'), JSON.stringify(refused.instructions));
         assert(refused.instructions.includes(`3. Move ${stale.config} aside.`)
           && refused.instructions.includes('4. Run "scode a2a setup codex". Every conversation keeps its agent name.'), JSON.stringify(refused.instructions));
         assert(refused.instructions.includes(portFree) && !refused.instructions.includes(portHeld), JSON.stringify(refused.instructions));

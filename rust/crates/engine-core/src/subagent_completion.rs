@@ -351,24 +351,18 @@ impl EventSink {
                 .send(EngineEvent::State(state))
                 .map_err(|_| std::sync::mpsc::SendError(()));
         }
-        if matches!(
-            event,
-            EngineEvent::TurnStarted { .. }
-                | EngineEvent::TurnComplete(_)
-                | EngineEvent::TurnFailed { .. }
-                | EngineEvent::PromptRejected { .. }
-                | EngineEvent::InputCommitted(_)
-                | EngineEvent::InputDeferred(_)
-                | EngineEvent::InteractionDeliveryReturned(_)
-                | EngineEvent::BackgroundTask(_)
-                | EngineEvent::ToolResult { .. }
-        ) || matches!(&event, EngineEvent::Subagent(event) if matches!(event.update, SubagentUpdate::Lifecycle(_)))
+        if crate::session_inputs::SessionInputs::observes(&event)
+            || matches!(event, EngineEvent::ToolResult { .. })
+            || matches!(&event, EngineEvent::Subagent(event) if matches!(event.update, SubagentUpdate::Lifecycle(_)))
         {
             let _order = self
                 .order
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let events = if matches!(event, EngineEvent::BackgroundTask(_)) {
+            let events = if matches!(
+                event,
+                EngineEvent::BackgroundTask(_) | EngineEvent::Compaction(_)
+            ) {
                 vec![event]
             } else {
                 self.completions.observe(event)

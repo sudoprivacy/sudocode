@@ -4,6 +4,8 @@ mod acp_pty;
 mod common;
 #[path = "support/node_home.rs"]
 mod node_home;
+#[path = "support/queued_compaction.rs"]
+mod queued_compaction;
 #[path = "support/request_evidence.rs"]
 mod request_evidence;
 
@@ -1804,18 +1806,10 @@ fn question_reply_and_later_chat_survive_a_refused_queued_compaction() {
         common::LIVE_TURN_BUDGET,
         "explicit resume delivers the chat retained after compaction refusal",
     );
-    let screen = common::expect_screen(
+    queued_compaction::expect_chat_after_report(
         &terminal,
-        |view| view.contains("Estimated tokens") && !view.contains("queued: "),
+        "ChatAfterQuestionCompaction",
         env.timeout(),
-        "the preserved queue drains after explicit resume",
-    );
-    let report = screen.find("Estimated tokens").unwrap();
-    assert!(
-        screen
-            .find("ChatAfterQuestionCompaction")
-            .is_some_and(|message| message > report),
-        "later chat must run after the compaction report:\n{screen}"
     );
     let bodies = env.captured_message_bodies();
     assert!(bodies.iter().all(|body| !body.contains("/compact")));

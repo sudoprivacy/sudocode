@@ -26,7 +26,7 @@ const TOOL_ANSWER: &str = "the test tool ran and has nothing to return";
 
 struct SlowStorage {
     journal: Arc<InteractionJournal>,
-    /// The next binding stays open until the test ends it.
+    /// Hold the next binding or manual compaction until the test releases it.
     hold: AtomicBool,
     entered: mpsc::Sender<()>,
     end: Mutex<mpsc::Receiver<Result<(), String>>>,
@@ -34,15 +34,21 @@ struct SlowStorage {
     abort: HookAbortSignal,
 }
 
+impl SlowStorage {
+    fn wait_for_release(&self) -> Result<(), String> {
+        self.entered.send(()).unwrap();
+        self.end
+            .lock()
+            .unwrap()
+            .recv_timeout(PATIENCE)
+            .map_err(|error| format!("the test never released storage: {error}"))?
+    }
+}
+
 impl EngineDelegate for SlowStorage {
     fn interaction_journal(&self) -> Result<Option<Arc<InteractionJournal>>, String> {
         if self.hold.swap(false, Ordering::SeqCst) {
-            self.entered.send(()).unwrap();
-            self.end
-                .lock()
-                .unwrap()
-                .recv_timeout(PATIENCE)
-                .map_err(|error| format!("the test never ended the binding: {error}"))??;
+            self.wait_for_release()?;
         }
         Ok(Some(self.journal.clone()))
     }
@@ -50,9 +56,10 @@ impl EngineDelegate for SlowStorage {
     fn run_turn(
         &self,
         blocks: Vec<ContentBlock>,
-        _observer: &mut dyn RuntimeObserver,
+        observer: &mut dyn RuntimeObserver,
         _prompter: &mut dyn PermissionPrompter,
     ) -> Result<TurnComplete, RuntimeError> {
+        observer.on_prompt_committed();
         let text = blocks
             .iter()
             .filter_map(|block| match block {
@@ -75,9 +82,16 @@ impl EngineDelegate for SlowStorage {
         &self,
         line: &str,
         _build: &ManagementContext,
-        _observer: &mut dyn RuntimeObserver,
+        observer: &mut dyn RuntimeObserver,
     ) -> Result<bool, RuntimeError> {
         self.ran.lock().unwrap().push(line.to_owned());
+        if line == "/compact" && self.hold.swap(false, Ordering::SeqCst) {
+            let mut report = runtime::CompactionProgress::started("manual", 576);
+            report.status = runtime::CompactionStatus::Failed;
+            observer.on_compaction(&report);
+            self.wait_for_release().map_err(RuntimeError::new)?;
+            return Err(RuntimeError::new("protected history"));
+        }
         Ok(false)
     }
 
@@ -172,13 +186,28 @@ impl Binding {
         self.engine.commands.send(command).unwrap();
     }
 
-    /// Send a command whose binding stays in storage until the test ends it.
+    fn queue_compact(&self) {
+        self.send(EngineCommand::Input {
+            id: 2,
+            action: InputAction::QueueCommand {
+                client_id: "compact".into(),
+                command: engine_events::QueuedCommand {
+                    text: "/compact".into(),
+                    display: "/compact".into(),
+                    pasted: Vec::new(),
+                },
+                delivery: engine_events::InputDelivery::Queue,
+            },
+        });
+    }
+
+    /// Send a command that stays in storage until the test releases it.
     fn hold(&self, command: EngineCommand) {
         self.host.hold.store(true, Ordering::SeqCst);
         self.send(command);
         self.entered
             .recv_timeout(PATIENCE)
-            .expect("the binding never reached storage");
+            .expect("the command never reached storage");
     }
 
     /// End the first binding: the session is enabled and idle.
@@ -388,6 +417,65 @@ fn a_management_command_sent_during_a_binding_waits_and_runs() {
     });
     assert_eq!(rejections(&after), Vec::<&str>::new(), "{after:#?}");
     assert_eq!(session.stop(), ["/compact"]);
+}
+
+#[test]
+fn a_queued_compact_waits_for_the_reply_scan_after_rebinding() {
+    let session = Binding::start("queued-management").enabled();
+    session.hold(configure(5));
+    session.queue_compact();
+    session.events_until(|event| answers(event, 2));
+    session.end.send(Ok(())).unwrap();
+    let after = session.events_until(|event| {
+        turn_complete(event) || matches!(event, EngineEvent::PromptRejected { .. })
+    });
+    assert_eq!(rejections(&after), Vec::<&str>::new(), "{after:#?}");
+    assert_eq!(session.stop(), ["/compact"]);
+}
+
+#[test]
+fn escape_after_a_compaction_report_survives_the_terminal_failure() {
+    let session = Binding::start("compact-resume");
+    // The binding keeps both inputs queued until the command pump has
+    // accepted them in the same order as the terminal.
+    session.queue_compact();
+    session.send(EngineCommand::Input {
+        id: 3,
+        action: InputAction::Submit {
+            client_id: "later".into(),
+            draft: None,
+            input: engine_core::input_queue::QueuedInput::<()>::human("later", "later").input,
+            delivery: engine_events::InputDelivery::Queue,
+            context: None,
+        },
+    });
+    session.events_until(|event| answers(event, 3));
+    session.host.hold.store(true, Ordering::SeqCst);
+    session.end.send(Ok(())).unwrap();
+    // Resume after the visible failure report while the worker is still
+    // finalizing. Waiting for the command receipt fixes the event order.
+    session.events_until(|event| matches!(event, EngineEvent::Compaction(_)));
+    session.send(EngineCommand::Input {
+        id: 4,
+        action: InputAction::Escape,
+    });
+    let resumed = session.events_until(|event| answers(event, 4));
+    session.end.send(Ok(())).unwrap();
+    assert!(
+        resumed.iter().any(|event| matches!(event,
+            EngineEvent::InputState(state) if !state.paused && state.running
+        )),
+        "{resumed:#?}"
+    );
+    session.events_until(|event| matches!(event, EngineEvent::TurnFailed { .. }));
+    let finished = session.events_until(|event| matches!(event, EngineEvent::InputState(_)));
+    assert!(
+        matches!(finished.last(), Some(EngineEvent::InputState(state))
+        if !state.paused && state.pending.len() == 1),
+        "{finished:#?}"
+    );
+    session.events_until(turn_complete);
+    assert_eq!(session.stop(), ["/compact", "later"]);
 }
 
 #[test]

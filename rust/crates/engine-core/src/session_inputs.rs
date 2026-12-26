@@ -29,6 +29,12 @@ impl Receipt {
     }
 }
 
+impl QueuedInput<Receipt> {
+    fn is_host_command(&self) -> bool {
+        self.is_command && self.input.text.trim() != "/compact"
+    }
+}
+
 struct State {
     queue: TurnInputCoordinator<Receipt>,
     accepted: HashMap<String, u64>,
@@ -204,14 +210,12 @@ impl State {
             return None;
         }
         let mut entries = self.queue.entries();
-        let host_command =
-            |item: &QueuedInput<Receipt>| item.is_command && item.input.text.trim() != "/compact";
         if self.queue.is_paused() {
             entries.position(|(item, _)| {
-                host_command(item) && item.receipt.as_ref().is_some_and(|r| r.after_cancel)
+                item.is_host_command() && item.receipt.as_ref().is_some_and(|r| r.after_cancel)
             })
         } else {
-            host_command(entries.next()?.0).then_some(0)
+            entries.next()?.0.is_host_command().then_some(0)
         }
     }
 
@@ -663,8 +667,10 @@ impl SessionInputs {
         state.enabled.then(|| state.snapshot())
     }
 
-    pub(crate) fn observe(&self, event: &EngineEvent) -> Option<InputState> {
-        if !matches!(
+    /// The sink orders these events before exposing them to either frontend.
+    #[inline]
+    pub(crate) fn observes(event: &EngineEvent) -> bool {
+        matches!(
             event,
             EngineEvent::TurnStarted { .. }
                 | EngineEvent::TurnComplete(_)
@@ -675,7 +681,12 @@ impl SessionInputs {
                 | EngineEvent::InteractionDeliveryReturned(_)
                 | EngineEvent::BackgroundTask(_)
                 | EngineEvent::SubagentCompletionReady(_)
-        ) {
+        ) || matches!(event, EngineEvent::Compaction(progress)
+            if progress.trigger == "manual" && progress.status == engine_events::CompactionStatus::Failed)
+    }
+
+    pub(crate) fn observe(&self, event: &EngineEvent) -> Option<InputState> {
+        if !Self::observes(event) {
             return None;
         }
         let mut state = self.lock();
@@ -691,6 +702,14 @@ impl SessionInputs {
         }
         match event {
             EngineEvent::BackgroundTask(_) | EngineEvent::SubagentCompletionReady(_) => {}
+            EngineEvent::Compaction(_) => {
+                // The failure report precedes TurnFailed. An explicit resume
+                // between them must survive the worker's finalization.
+                if !state.queue.is_running() {
+                    return None;
+                }
+                state.queue.turn_failing();
+            }
             EngineEvent::TurnStarted { inputs, .. } => {
                 state.active_turn_id = inputs.first().copied();
                 if state.queue.can_start() {
@@ -741,18 +760,11 @@ impl SessionInputs {
         {
             return None;
         }
-        if state
-            .queue
-            .entries()
-            .next()
-            .is_some_and(|(item, _)| item.is_command)
-        {
-            if state
-                .queue
-                .entries()
-                .next()
-                .is_none_or(|(item, _)| item.input.text.trim() != "/compact")
-            {
+        let (first, _) = state.queue.entries().next()?;
+        if first.is_command {
+            // Management cannot overlap a reply scan. Leave the command in
+            // the FIFO until the last control lease wakes the pump.
+            if first.is_host_command() || state.interaction_controls != 0 {
                 return None;
             }
             let queued = state.queue.take_command().expect("checked command");
@@ -774,17 +786,12 @@ impl SessionInputs {
                 state.snapshot(),
             ));
         }
-        let mut context = state
-            .queue
-            .entries()
-            .next()
-            .and_then(|(item, _)| item.receipt.as_ref())
-            .map_or_default(|receipt| {
-                receipt.context.clone().unwrap_or_else(|| PromptContext {
-                    trace_id: receipt.client_id.clone(),
-                    ..PromptContext::default()
-                })
-            });
+        let mut context = first.receipt.as_ref().map_or_default(|receipt| {
+            receipt.context.clone().unwrap_or_else(|| PromptContext {
+                trace_id: receipt.client_id.clone(),
+                ..PromptContext::default()
+            })
+        });
         let inputs = state.queue.drain_matching(|item| {
             let next = item
                 .receipt

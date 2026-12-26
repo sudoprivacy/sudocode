@@ -175,6 +175,13 @@ struct SessionPersistence {
     sidecars: Arc<std::sync::OnceLock<crate::session_snapshot::Sidecars>>,
 }
 
+impl SessionPersistence {
+    fn sidecars(&self) -> &crate::session_snapshot::Sidecars {
+        self.sidecars
+            .get_or_init(|| crate::session_snapshot::Sidecars::new(&self.fs, &self.path))
+    }
+}
+
 #[derive(Default)]
 enum SessionWriterState {
     #[default]
@@ -641,12 +648,7 @@ impl Session {
     }
 
     pub(crate) fn sidecars(&self) -> Option<&crate::session_snapshot::Sidecars> {
-        let binding = self.persistence.as_ref()?;
-        Some(
-            binding
-                .sidecars
-                .get_or_init(|| crate::session_snapshot::Sidecars::new(&binding.fs, &binding.path)),
-        )
+        self.persistence.as_ref().map(SessionPersistence::sidecars)
     }
 
     /// Attach a custom filesystem backend to the session's persistence

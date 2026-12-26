@@ -17,12 +17,8 @@ pub struct SessionSnapshotReader {
 impl SessionSnapshotReader {
     /// Read the task sidecar on demand, without loading the conversation.
     pub fn task_snapshot(&self) -> Result<serde_json::Value, String> {
-        crate::session_tasks::TaskReader::new(
-            Arc::clone(&self.persistence.fs),
-            &self.persistence.path,
-            &self.session_id,
-        )
-        .snapshot()
+        crate::session_tasks::TaskReader::new(self.persistence.sidecars(), &self.session_id)
+            .snapshot()
     }
 
     /// Lossless UTF-8 pages of conversation JSONL. Revision checks prevent a

@@ -2795,23 +2795,17 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
 
     // The host sends a bounded summary on journal or review focus changes.
     // Neither keystrokes nor animation frames need to revisit its requests.
-    let reviewing = focused_interaction.read().is_some();
     let (attention_slot, attention_background) = {
         let reviews = reviews.read();
-        let attention = if task_panel.is_some() || (question.is_some() && !reviewing) {
-            &AttentionSlot::Empty
-        } else {
-            &*reviews
-        };
-        let support = crate::render::ColorSupport::detect();
+        // A hidden slot has one stable cache entry, even across resizes.
+        let visible = w >= ChromeLayout::MIN_WIDTH
+            && !matches!(*reviews, AttentionSlot::Empty)
+            && task_panel.is_none()
+            && (question.is_none() || focused_interaction.read().is_some());
+        let preview = visible.then_some((&*reviews, w));
         hooks.use_memo(
-            || attention.render(w, support),
-            (
-                attention,
-                w,
-                support,
-                crate::render::theme().light_background,
-            ),
+            || preview.map_or_else(Default::default, |(slot, width)| slot.render(width)),
+            preview,
         )
     };
 

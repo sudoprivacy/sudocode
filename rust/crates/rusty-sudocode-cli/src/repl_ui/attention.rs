@@ -25,6 +25,7 @@ pub enum AttentionSlot {
 }
 
 impl AttentionSlot {
+    #[cold]
     pub(super) fn select(
         snapshot: Option<&InteractionSnapshot>,
         focused: Option<&Interaction>,
@@ -82,11 +83,11 @@ impl AttentionSlot {
         }
     }
 
-    pub(super) fn render(&self, width: usize, support: ColorSupport) -> (Slot, Option<Color>) {
-        if width < 16 || matches!(self, Self::Empty) {
-            return (Slot::default(), None);
-        }
-        let (body, accent) = theme().review_styles(support);
+    // Only called on a cache miss for a visible review. Keep formatting
+    // out of the composer's per-frame code.
+    #[cold]
+    pub(super) fn render(&self, width: usize) -> (Slot, Option<Color>) {
+        let (body, accent) = theme().review_styles(ColorSupport::detect());
         let mut text = StyledText::default();
         let (full, summary) = match self {
             Self::Empty => unreachable!(),

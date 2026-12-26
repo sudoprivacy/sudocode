@@ -109,7 +109,16 @@ impl Workspace {
                         message["role"] == role && message["content"].to_string().contains(text)
                     })
                 };
-                contains("assistant", previous_answer) && contains("user", current_prompt)
+                if !contains("user", current_prompt) {
+                    return false;
+                }
+                assert!(
+                    body["tools"]
+                        .as_array()
+                        .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "read_file")),
+                    "the resumed provider request did not offer read_file"
+                );
+                contains("assistant", previous_answer)
             });
         assert!(
             restored,
@@ -180,12 +189,26 @@ fn start(
     let pid = i32::try_from(started["os_pid"].as_u64().expect("real child OS PID")).unwrap();
     assert_ne!(pid, i32::try_from(std::process::id()).unwrap());
     assert!(running(pid), "reported child PID is not running: {started}");
+    assert!(
+        started.get("durable_session_id").is_none(),
+        "the managed transcript must bind only after ACP session establishment: {started}"
+    );
     assert_eq!(
         contracts::agent_pid::decode_agent_pid(started["session_id"].as_str().unwrap()),
         (Some(i64::from(pid)), None),
         "registry identity must name the actual subprocess"
     );
     (started, pid)
+}
+
+fn assert_bound_session(operator: &NexusVfsClient, started: &Value, sid: &str) {
+    let current = cohost_rpc(
+        operator,
+        "managed_agent.get_session_v1",
+        &json!({"session_id":started["session_id"]}),
+    )
+    .unwrap();
+    assert_eq!(current["durable_session_id"], sid, "{current}");
 }
 
 fn stop(operator: &NexusVfsClient, started: &Value, controller: Controller, pid: i32) {
@@ -224,8 +247,7 @@ fn prompt(controller: &Controller, natural: &str, scenario: &str) -> String {
     } else {
         format!("{natural} PARITY_SCENARIO:{scenario}")
     };
-    let result = controller.request(
-        "session/prompt",
+    let result = controller.model_prompt(
         json!({"sessionId":controller.session_id(),"prompt":[{"type":"text","text":text}]}),
     );
     assert!(result.get("error").is_none(), "{result}");
@@ -260,6 +282,7 @@ fn managed_scode_reads_cancels_exits_and_resumes_in_a_new_process() {
     let controller = Controller::attach_session(&operator, &first, "", cwd.to_str().unwrap(), None);
     let sid = controller.session_id().to_string();
     assert_ne!(first["session_id"], sid);
+    assert_bound_session(&operator, &first, &sid);
     let text = prompt(
         &controller,
         "Read fixture.txt and report its exact contents.",
@@ -280,14 +303,21 @@ fn managed_scode_reads_cancels_exits_and_resumes_in_a_new_process() {
         "session/prompt",
         json!({"sessionId":sid,"prompt":[{"type":"text","text":task}]}),
     );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !cwd.join("cancel-ready").exists() {
-        assert!(
-            Instant::now() < deadline,
-            "managed child's actual shell did not start"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let ready = cwd.join("cancel-ready");
+    controller.wait_for_model("managed shell start", |interval| {
+        let deadline = Instant::now() + interval;
+        while !ready.exists() {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            assert!(
+                matches!(turn.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+                "managed turn ended before starting the shell"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Some(())
+    });
     let status = controller.request("_sudocode/session/status", json!({"sessionId":sid}));
     assert_eq!(
         status["result"]["foreground"]["state"], "running",
@@ -315,15 +345,16 @@ fn managed_scode_reads_cancels_exits_and_resumes_in_a_new_process() {
     let controller =
         Controller::attach_session(&operator, &second, "", cwd.to_str().unwrap(), Some(&sid));
     assert_eq!(controller.session_id(), sid);
+    assert_bound_session(&operator, &second, &sid);
     let updated = format!("MANAGED_UPDATED_{}", fresh());
     std::fs::write(cwd.join("fixture.txt"), &updated).unwrap();
-    let followup = "The file changed. Read fixture.txt again and report its current contents.";
+    let followup = "The cancelled shell command is over. The file changed. Call read_file on fixture.txt now and reply with only its new contents.";
     let text = prompt(&controller, followup, "read_file_roundtrip");
+    workspace.assert_restored_request(&nonce, followup);
     assert!(
         text.contains(&updated),
         "restored process did not read changed contents: {text}"
     );
-    workspace.assert_restored_request(&nonce, followup);
     stop(&operator, &second, controller, new_pid);
     println!(
         "MANAGED SCODE PROCESS OK: old_pid={pid}, new_pid={new_pid}, restored ACP session={sid}"

@@ -31,6 +31,7 @@ const DIAGNOSTIC_SSE: usize = 1;
 const DIAGNOSTIC_JSON: usize = 2;
 const RESTARTED_MESSAGE: usize = 3;
 const INTERRUPTED_MESSAGE: usize = 4;
+const CANCELLED_MESSAGE: usize = 5;
 const DIAGNOSTIC_BETA: &str = "cache-diagnosis-2026-04-07";
 
 #[inline]
@@ -368,11 +369,14 @@ impl CaptureState {
         if block_index > 0 {
             events.splice(1..1, thinking_stream_events(number));
         }
+        if shape == CANCELLED_MESSAGE {
+            events.truncate(3);
+        }
         let body = encode_capture_events(events, shape);
-        if shape == DIAGNOSTIC_SSE {
-            respond_fragmented(socket, "text/event-stream", &body);
-        } else {
-            respond(socket, "200 OK", "text/event-stream", &body);
+        match shape {
+            DIAGNOSTIC_SSE => respond_fragmented(socket, "text/event-stream", &body),
+            CANCELLED_MESSAGE => respond_until_cancelled(socket, &body),
+            _ => respond(socket, "200 OK", "text/event-stream", &body),
         }
     }
 }
@@ -417,6 +421,26 @@ fn thinking_stream_events(number: usize) -> Vec<(&'static str, Value)> {
         ));
     }
     prefix
+}
+
+fn respond_until_cancelled(socket: &mut TcpStream, body: &str) {
+    socket.set_nodelay(true).unwrap();
+    socket.set_read_timeout(Some(WAIT)).unwrap();
+    write!(
+        socket,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
+    )
+    .unwrap();
+    socket.flush().unwrap();
+    match socket.read(&mut [0; 1]) {
+        Ok(0) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+            ) => {}
+        other => panic!("cancel must close the response: {other:?}"),
+    }
 }
 
 fn respond_fragmented(socket: &mut TcpStream, mime: &str, body: &str) {
@@ -2302,6 +2326,103 @@ fn ttl_advisor_records_wire_timing_and_decides_once_after_compact() {
         resumed, after,
         "resume must preserve the decision and its training cutoff"
     );
+}
+
+/// Interrupted usage is observable without rewriting the completed prefix.
+#[test]
+fn cancelled_usage_does_not_rewrite_the_completed_prefix() {
+    cancelled_prefix_persistence(false);
+}
+
+/// A prior write failure must stay pending even when the next stream cancels.
+#[test]
+fn cancelled_usage_retries_a_failed_completed_prefix_write() {
+    cancelled_prefix_persistence(true);
+}
+
+fn cancelled_prefix_persistence(retry_failed_write: bool) {
+    let env = TestEnv::new_mock("cancel-prefix-persistence");
+    let capture = Capture::new();
+    let path = fixture(&env, &capture);
+    let id = Session::load_from_path(&path).unwrap().session_id;
+    let directory = env.config_home().join("cache/prompt-cache").join(id);
+    let state_path = directory.join("session-state.json");
+    let mut cli = spawn_with_env(&env, &path, &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")]);
+    turn(&mut cli, "Warm the completed prefix.");
+    let first_prefix = std::fs::read(&state_path).unwrap();
+    if retry_failed_write {
+        let backup = directory.join("completed-prefix.backup");
+        std::fs::rename(&state_path, &backup).unwrap();
+        std::fs::create_dir(&state_path).unwrap();
+        turn(
+            &mut cli,
+            "Complete a request while prefix persistence is unavailable.",
+        );
+        assert!(state_path.is_dir(), "the real write must have failed");
+        std::fs::remove_dir(&state_path).unwrap();
+        std::fs::rename(backup, &state_path).unwrap();
+    }
+    let completed_index = capture.bodies().len() - 1;
+    let stamp = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    std::fs::File::options()
+        .write(true)
+        .open(&state_path)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(stamp))
+        .unwrap();
+    let saved_stamp = std::fs::metadata(&state_path).unwrap().modified().unwrap();
+    capture
+        .diagnostic_shape
+        .store(CANCELLED_MESSAGE, Ordering::Relaxed);
+    cli.send("Observe usage before cancelling this response.\r")
+        .unwrap();
+    // Rendered text proves the parser consumed message_start and its usage.
+    cli.expect(&format!("PREFIX_REPLY_{}", completed_index + 2))
+        .unwrap();
+    cli.send("\x1b").unwrap();
+    common::expect_screen(
+        &cli,
+        |screen| screen.contains("Cancelled"),
+        WAIT,
+        "cancelled response",
+    );
+    common::expect_input_line_cleared(&cli, WAIT, "ready after cancellation");
+    let rows = cache_rows(&directory);
+    assert_eq!(rows.len(), completed_index + 2);
+    let partial = rows.last().unwrap();
+    assert_eq!(partial["observation"]["completed"], false);
+    assert_eq!(partial["input_tokens"], 2_000);
+    let after = std::fs::read(&state_path).unwrap();
+    if retry_failed_write {
+        assert_ne!(after, first_prefix, "retry persists the completed request");
+    } else {
+        assert_eq!(after, first_prefix);
+        assert_eq!(
+            std::fs::metadata(&state_path).unwrap().modified().unwrap(),
+            saved_stamp,
+            "an unchanged completed prefix must not be rewritten on cancellation"
+        );
+    }
+    let persisted: Value = serde_json::from_slice(&after).unwrap();
+    assert_eq!(
+        persisted["message_hashes"].as_array().unwrap().len(),
+        capture.bodies()[completed_index]["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        "only the last completed request advances persisted prefix history"
+    );
+    capture.diagnostic_shape.store(0, Ordering::Relaxed);
+    turn(
+        &mut cli,
+        "Complete another response after the cancellation.",
+    );
+    assert_ne!(
+        std::fs::read(&state_path).unwrap(),
+        after,
+        "the next completed response still persists its new prefix"
+    );
+    exit(&mut cli);
 }
 
 #[test]

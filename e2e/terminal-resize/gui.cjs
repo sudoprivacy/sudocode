@@ -5,12 +5,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
 const { performance } = require('node:perf_hooks');
-const { resources: processResource, createBrowserSampler } = require('./resources.cjs');
+const { createApplicationSampler, createBrowserSampler, incrementalApplication } = require('./resources.cjs');
 const { createHash } = require('node:crypto');
 const { chromium } = require('playwright');
 const { launchBrowser } = require('./browser.cjs');
 const { WebSocketServer } = require('ws');
-const { launch } = require('./host.cjs');
+const { launch, waitForControl } = require('./host.cjs');
 const { terminalPainter } = require('./paint.cjs');
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -25,6 +25,7 @@ const inputDelaysMs = sampling.input_delays_ms;
 async function run(config) {
   fs.mkdirSync(config.logRoot, { recursive: true });
   const report = { version: 1, status: 'running', metrics: {}, samples: {}, resources: [], clicks: [], input: [], input_timing: {}, wire_events: [],
+    hosting: config.hosting || 'direct',
     measurement: 'Frame latency: browser input dispatch to completed PNG capture after xterm render and two animation frames, including automation/readback. Parsed latency: an independent burst without screenshots, from browser keydown to onWriteParsed containing the expected draft, on the same browser clock. Neither measures physical display scanout.',
     resource_scope: 'scode process separately; summed RSS and CPU of dedicated Chromium process tree (shared RSS may be counted more than once); observer Node process excluded.' };
   const routes = {
@@ -45,6 +46,7 @@ async function run(config) {
   const wire = [];
   websocket.on('connection', socket => {
     child = launch({ ...config, env: { TERM_PROGRAM: 'vscode', TMUX: '', STY: '', ...config.env } }, { cols: config.cols, rows: config.rows });
+    report.peers_before_launch = child.peersBeforeLaunch;
     child.onData(data => {
       const bytes = Buffer.byteLength(data);
       report.wire_events.push({ at: performance.now(), offset: wireBytes, bytes });
@@ -87,15 +89,20 @@ async function run(config) {
     report.environment.pngReadback = painter.environment;
     report.paint_observations = painter.observations;
     const progress = label => fs.writeFileSync(path.join(config.logRoot, 'progress.txt'), label);
+    const sampleApplication = createApplicationSampler(child.pid, config);
+    if (config.resourceScope === 'tree') report.resource_scope = 'sampled launcher/descendant tree plus daemon CPU and positive RSS growth from pre-launch; absolute daemon values retained; shared pages may be counted twice; dedicated Chromium separately; observer Node excluded';
     const resources = async label => {
       progress(label);
       const sampled = await sampleBrowser(label);
       const terminal = sampled.processes;
-      const scode = processResource(child.pid);
-      const value = { label, scode, terminal, terminal_cpu_ms: sampled.cpu_ms,
+      const application = sampleApplication();
+      const value = { label, scode: incrementalApplication(application, child.peersBeforeLaunch),
+        application_only: application.host, host_processes: application.host_processes,
+        peers: application.peers, terminal, terminal_cpu_ms: sampled.cpu_ms,
         terminal_rss_mib: sampled.rss_mib, exited_processes: sampled.exited_processes };
       report.resources.push(value); return value;
     };
+    await waitForControl(config);
     const baseline = await resources('ready');
     const idleBytes = wireBytes;
     await sleep(1000);

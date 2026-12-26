@@ -41,7 +41,11 @@ fn finish(sess: &mut PtySession) {
 }
 
 fn rows(sess: &PtySession) -> Vec<String> {
-    sess.render(|screen| screen.raw().rows(0, screen.raw().size().1).collect())
+    sess.render(raw_rows)
+}
+
+fn raw_rows(screen: &pty_expect::Screen<'_>) -> Vec<String> {
+    screen.raw().rows(0, screen.raw().size().1).collect()
 }
 
 fn position(rows: &[String], needle: &str) -> usize {
@@ -505,12 +509,6 @@ fn blank_rows_above(rows: &[String], first_live_row: usize) -> usize {
         .count()
 }
 
-fn last_row(rows: &[String], needle: &str) -> usize {
-    rows.iter()
-        .rposition(|row| row.contains(needle))
-        .unwrap_or_else(|| panic!("missing {needle}: {rows:#?}"))
-}
-
 #[test]
 fn live_area_sits_one_blank_row_below_history() {
     let env = TestEnv::new_mock("live-area-edge");
@@ -528,7 +526,7 @@ fn live_area_sits_one_blank_row_below_history() {
     // Without colour the input box is drawn between two rules; the upper
     // rule is the live area's first row.
     let fresh = rows(&sess);
-    let banner_end = last_row(&fresh, "╰");
+    let banner_end = position(&fresh, "╰");
     let upper_rule = banner_end
         + 1
         + fresh[banner_end + 1..]
@@ -547,26 +545,26 @@ fn live_area_sits_one_blank_row_below_history() {
     );
 
     let marker = common::turn_status_marker(&sess);
-    sess.send(&format!(
-        "{}\r",
-        env.prompt("Spin for a while", "spinner_activity")
-    ))
-    .unwrap();
-    common::expect_screen(
+    let prompt = "Spin for a while +中文 +🚀";
+    sess.send(&format!("{}\r", env.prompt(prompt, "spinner_activity")))
+        .unwrap();
+    // Running can paint the spinner before InputCommitted appends the echo.
+    // Inspect both in one frame while the spinner is still animated.
+    let (_, running) = common::expect_screen_rows_snapshot(
         &sess,
-        |screen| screen.contains("Working"),
+        |screen| screen.contains(prompt) && screen.contains("Working"),
         common::DEFAULT_TIMEOUT,
-        "spinner shown",
+        "submitted prompt and spinner shown together",
+        raw_rows,
     );
-    let running = rows(&sess);
-    let spinner = last_row(&running, "Working");
+    let spinner = position(&running, "Working");
     assert_eq!(
         blank_rows_above(&running, spinner),
         1,
         "mid-turn: {running:#?}"
     );
     assert!(
-        running[spinner - 2].contains("Spin for a while"),
+        running[spinner - 2].contains(prompt),
         "mid-turn: {running:#?}"
     );
     common::expect_turn_complete_after(
@@ -576,7 +574,7 @@ fn live_area_sits_one_blank_row_below_history() {
         "spinner turn completed",
     );
     let done = rows(&sess);
-    let status = last_row(&done, "turn 1 ·");
+    let status = position(&done, "turn 1 ·");
     assert_eq!(
         blank_rows_above(&done, status),
         1,

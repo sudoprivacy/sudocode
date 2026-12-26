@@ -35,6 +35,7 @@ rustyline = "=19.0.0"
 runtime = { path = "../runtime" }
 # ACP renderer (server + stdio/ws transports) moved out of `runtime`.
 engine-acp = { path = "../engine-acp" }
+a2a.workspace = true
 # Owner-bound credential checks for the builtin vault tools, from the same
 # definitions the nexus runtime uses (transport primitives, X.509 parsing).
 lib = { workspace = true, features = ["transport"] }
@@ -45,6 +46,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 telemetry = { path = "../telemetry" }
 serde = { version = "1", features = ["derive"] }
 smol = "2"
+subprocess.workspace = true
 shell-words = "1"
 serde_json.workspace = true
 service-host = { path = "../service-host" }
@@ -69,6 +71,7 @@ rcgen = "0.14"
 workspace = true
 
 [dev-dependencies]
+contracts.workspace = true
 kernel = { workspace = true }
 managed-agent = { workspace = true }
 scode-test-support.workspace = true

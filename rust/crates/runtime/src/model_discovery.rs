@@ -29,6 +29,22 @@ pub struct DiscoverySource {
 #[derive(Clone)]
 pub struct ModelCatalog(Arc<CatalogInner>);
 
+// A catalog is a shared provider-scoped handle. Equality compares its source
+// identity; Debug must never expose the credential-bearing discovery source.
+impl PartialEq for ModelCatalog {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for ModelCatalog {}
+impl std::fmt::Debug for ModelCatalog {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ModelCatalog")
+            .finish_non_exhaustive()
+    }
+}
+
 struct CatalogInner {
     source: DiscoverySource,
     path: PathBuf,

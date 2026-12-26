@@ -267,6 +267,7 @@ impl PromptCache {
                 paths,
                 stats,
                 previous,
+                previous_dirty: false,
                 context_segment: 0,
             })),
         }
@@ -295,7 +296,7 @@ impl PromptCache {
             let mut inner = self.lock();
             inner.stats.completion_cache_misses += 1;
             inner.stats.last_completion_cache_key = Some(request_hash);
-            persist_state(&inner);
+            persist_state(&mut inner);
             return None;
         };
 
@@ -304,7 +305,7 @@ impl PromptCache {
             inner.stats.completion_cache_misses += 1;
             inner.stats.last_completion_cache_key = Some(request_hash.clone());
             let _ = fs::remove_file(entry_path);
-            persist_state(&inner);
+            persist_state(&mut inner);
             return None;
         }
 
@@ -314,7 +315,7 @@ impl PromptCache {
         if expired {
             inner.stats.completion_cache_misses += 1;
             let _ = fs::remove_file(entry_path);
-            persist_state(&inner);
+            persist_state(&mut inner);
             return None;
         }
 
@@ -322,7 +323,7 @@ impl PromptCache {
         // A local replay sends no provider request and cannot refresh its
         // prompt cache. Keep the last real usage and timestamp intact.
         inner.stats.last_cache_source = Some("completion-cache".to_owned());
-        persist_state(&inner);
+        persist_state(&mut inner);
         Some(entry.response)
     }
 
@@ -435,6 +436,7 @@ impl PromptCache {
 
         if complete {
             inner.previous = Some(current);
+            inner.previous_dirty = true;
         }
         append_request_row(
             &inner.paths,
@@ -455,7 +457,7 @@ impl PromptCache {
             write_completion_entry(&inner.paths, &request_hash, response);
             inner.stats.completion_cache_writes += 1;
         }
-        persist_state(&inner);
+        persist_state(&mut inner);
 
         PromptCacheRecord {
             cache_break,
@@ -477,6 +479,7 @@ struct PromptCacheInner {
     paths: PromptCachePaths,
     stats: PromptCacheStats,
     previous: Option<TrackedPromptState>,
+    previous_dirty: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -658,11 +661,18 @@ fn apply_usage_to_stats(
     stats.last_cache_source = Some(source.to_string());
 }
 
-fn persist_state(inner: &PromptCacheInner) {
+fn persist_state(inner: &mut PromptCacheInner) {
     let _ = ensure_cache_dirs(&inner.paths);
     let _ = write_json(&inner.paths.stats_path, &inner.stats);
-    if let Some(previous) = &inner.previous {
-        let _ = write_json(&inner.paths.session_state_path, previous);
+    // Cancelled streams and local cache lookups do not change the last
+    // completed prefix. Retry a failed write, but never rewrite a clean one.
+    if inner.previous_dirty
+        && inner
+            .previous
+            .as_ref()
+            .is_some_and(|previous| write_json(&inner.paths.session_state_path, previous).is_ok())
+    {
+        inner.previous_dirty = false;
     }
 }
 

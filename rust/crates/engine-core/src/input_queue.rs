@@ -2,13 +2,11 @@
 //!
 //! Explicitly queued inputs wait for a turn boundary. Steering transfers them
 //! to engine-core, retaining receipts until a durable consumption event arrives.
-//! Esc flushes queued messages; a queued slash command waits for the turn to
-//! end and runs as a command. Cancellation is a separate engine command.
-//! [`TurnInputCoordinator::escape`] is the one place that decides what Esc
-//! does.
+//! `TurnInputCoordinator::escape` decides whether Esc flushes queued messages,
+//! interrupts for held input, or cancels. A queued slash command stays a command.
 
 pub use engine_events::InputSource as QueuedKind;
-use engine_events::{EngineCommand, InputView, TurnInput};
+use engine_events::{EngineCommand, EscapeAction, InputView, TurnInput};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Whether the REPL queues inputs that land while a turn is running.
@@ -23,7 +21,6 @@ impl QueueMode {
     /// Default is `Queue` — message queue ON, matching Claude Code parity.
     /// Enter steers independently of the queue setting; `off` starts the REPL
     /// with the queue disabled, as `/config set queue off` does.
-    /// Esc flushes pending input;
     /// Ctrl+C always cancels through the engine control channel.
     #[must_use]
     pub fn from_env() -> Self {
@@ -153,17 +150,6 @@ pub struct NextTurn {
 }
 
 impl NextTurn {
-    /// Internal work is admitted only after the real queue is empty. Carry
-    /// origin metadata into history without enqueueing a visible message.
-    #[must_use]
-    pub fn goal(input: TurnInput) -> Self {
-        Self {
-            echoes: vec![input.view()],
-            inputs: vec![input],
-            consumed: 0,
-        }
-    }
-
     #[must_use]
     pub fn prompt(&self) -> String {
         self.inputs
@@ -205,22 +191,6 @@ enum Phase {
         resume_requested: bool,
     },
     Paused,
-}
-
-/// What Esc leaves for the host to do. The coordinator has already changed
-/// its own state.
-#[derive(Debug)]
-pub enum Escape {
-    /// Nothing is pending: cancel what is running.
-    Cancel,
-    /// A message already sent is held behind the running turn's tools and no
-    /// queued message is left to offer. The turn is now cancelling, and its
-    /// end starts the next turn with that message: send `Cancel`.
-    Interrupt,
-    /// These queued messages now steer the running turn.
-    Flush(Vec<TurnInput>),
-    /// No turn is running: the held queue may start.
-    Resume,
 }
 
 #[derive(Debug, Default)]
@@ -360,60 +330,41 @@ impl<R> TurnInputCoordinator<R> {
     /// Esc: steer queued messages into the running turn. Queued commands are
     /// not model input, so they stay queued in their order.
     pub fn flush(&mut self) -> Vec<TurnInput> {
-        let (commands, messages): (VecDeque<_>, VecDeque<_>) =
-            self.queue.drain(..).partition(|item| item.is_command);
-        self.queue = commands;
-        messages
+        self.flush_selected(|item| !item.is_command)
+    }
+
+    /// Explicit steering can cross command barriers; retained commands keep
+    /// their order and are never converted into model input.
+    pub(crate) fn flush_selected(
+        &mut self,
+        mut accepts: impl FnMut(&QueuedInput<R>) -> bool,
+    ) -> Vec<TurnInput> {
+        let (selected, retained): (VecDeque<_>, VecDeque<_>) =
+            self.queue.drain(..).partition(|item| accepts(item));
+        self.queue = retained;
+        selected
             .into_iter()
             .map(|input| self.steer(input))
             .collect()
     }
 
-    /// Whether Esc stops the running turn. Steering never cancels a tool, so
-    /// a sent message waits for every tool already admitted. With no queued
-    /// message left to offer, stopping the turn is all Esc can still do for
-    /// it.
+    /// The initial prompt belongs to the current turn. Only a follow-up
+    /// already sent to a busy turn can interrupt and start a new one.
     #[must_use]
-    pub fn escape_interrupts(&self) -> bool {
-        self.can_deliver()
-            && self.queue.iter().all(|item| item.is_command)
-            && self.steers_followup()
-    }
-
-    /// Esc: flush what is queued, interrupt for a message that is held, or
-    /// cancel.
-    pub fn escape(&mut self) -> Escape {
-        if !self.has_pending_input() {
-            return Escape::Cancel;
-        }
-        if self.escape_interrupts() {
-            self.cancel_turn();
-            self.resume();
-            return Escape::Interrupt;
-        }
-        self.resume();
-        if self.is_running() {
-            Escape::Flush(self.flush())
+    pub(crate) fn escape(&self) -> EscapeAction {
+        let held = self.steering.keys().any(|id| !self.initial.contains(id));
+        if self.queue.is_empty() && !held {
+            EscapeAction::Cancel
+        } else if held && self.can_deliver() && self.queue.iter().all(|item| item.is_command) {
+            EscapeAction::Interrupt
         } else {
-            Escape::Resume
+            EscapeAction::Flush
         }
     }
 
     #[must_use]
     pub fn has_pending_input(&self) -> bool {
         !self.queue.is_empty() || !self.steering.is_empty()
-    }
-
-    /// The initial prompt already belongs to the active turn, even while its
-    /// durable admission is waiting. Only later input can take priority over
-    /// cancellation when the user requests a flush-or-cancel.
-    #[must_use]
-    pub fn has_pending_followup(&self) -> bool {
-        !self.queue.is_empty() || self.steers_followup()
-    }
-
-    fn steers_followup(&self) -> bool {
-        self.steering.keys().any(|id| !self.initial.contains(id))
     }
 
     pub fn committed(&mut self, id: u64) -> Option<R> {
@@ -509,10 +460,13 @@ impl<R> TurnInputCoordinator<R> {
     }
 
     /// Recall preserves the full input payload and never removes machine input.
-    pub(crate) fn recall_human(&mut self) -> Vec<QueuedInput<R>> {
+    pub(crate) fn recall_human(&mut self, text_only: bool) -> Vec<QueuedInput<R>> {
         let (humans, rest) = std::mem::take(&mut self.queue)
             .into_iter()
-            .partition(|item| item.input.source == QueuedKind::Human);
+            .partition(|item| {
+                item.input.source == QueuedKind::Human
+                    && (!text_only || item.input.attachments.is_empty())
+            });
         self.queue = rest;
         humans.into()
     }
@@ -553,22 +507,7 @@ impl<R> TurnInputCoordinator<R> {
     /// Returns `None` when the queue is empty or a command is first; the
     /// caller runs that command through [`Self::take_command`].
     pub fn drain_next(&mut self) -> Option<NextTurn> {
-        if self.queue.front().is_none_or(|item| item.is_command) {
-            return None;
-        }
-        // Keep each durable decision in its own initial admission. If another
-        // context has consumed it, retiring that receipt cannot discard human
-        // text or attachments from the same batch. Ordinary chat still batches.
-        let count = match self.queue.iter().position(|item| {
-            item.is_command || matches!(item.input.source, QueuedKind::Interaction(_))
-        }) {
-            Some(0) => 1,
-            Some(index) => index,
-            None => self.queue.len(),
-        };
-        let queued: Vec<_> = self.queue.drain(..count).collect();
-        let inputs: Vec<_> = queued.into_iter().map(|item| self.steer(item)).collect();
-        self.initial.extend(inputs.iter().map(|input| input.id));
+        let inputs = self.drain_matching(|_| true)?;
         Some(NextTurn {
             echoes: inputs.iter().map(TurnInput::view).collect(),
             consumed: inputs.len(),
@@ -576,11 +515,38 @@ impl<R> TurnInputCoordinator<R> {
         })
     }
 
+    /// Preserve commands and isolate a durable decision from any other
+    /// initial inputs. The caller can further restrict the prompt context.
+    pub(crate) fn drain_matching(
+        &mut self,
+        mut accepts: impl FnMut(&QueuedInput<R>) -> bool,
+    ) -> Option<Vec<TurnInput>> {
+        let mut inputs = Vec::new();
+        while let Some(item) = self.queue.front() {
+            let decision = matches!(item.input.source, QueuedKind::Interaction(_));
+            if item.is_command || (decision && !inputs.is_empty()) || !accepts(item) {
+                break;
+            }
+            let item = self.queue.pop_front().expect("checked front");
+            let input = self.steer(item);
+            self.initial.insert(input.id);
+            inputs.push(input);
+            if decision {
+                break;
+            }
+        }
+        (!inputs.is_empty()).then_some(inputs)
+    }
+
     /// The slash command at the head of the queue, once every message queued
     /// before it has run. `None` while a message comes first.
     pub fn take_command(&mut self) -> Option<QueuedInput<R>> {
-        if self.queue.front()?.is_command {
-            self.queue.pop_front()
+        self.take_command_at(0)
+    }
+
+    pub(crate) fn take_command_at(&mut self, index: usize) -> Option<QueuedInput<R>> {
+        if self.queue.get(index)?.is_command {
+            self.queue.remove(index)
         } else {
             None
         }

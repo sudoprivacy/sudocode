@@ -600,6 +600,54 @@ pub struct QuestionPromptAnswer {
     pub label: Option<String>,
 }
 
+impl QuestionPromptRequest {
+    /// Validate the declared fields before an answer may consume a live request.
+    /// Labels are presentation only; option identity is the declared value.
+    #[must_use]
+    pub fn accepts_answers(&self, answers: &[QuestionPromptAnswer]) -> bool {
+        answers
+            .iter()
+            .all(|answer| self.fields.iter().any(|field| field.id == answer.id))
+            && self.fields.iter().all(|field| {
+                field.accepts_selection(answers.iter().filter(|answer| answer.id == field.id))
+            })
+    }
+}
+
+impl QuestionField {
+    /// Multi-select returns one answer per distinct choice, all bearing this field's ID.
+    pub fn accepts_selection<'a>(
+        &self,
+        answers: impl IntoIterator<Item = &'a QuestionPromptAnswer>,
+    ) -> bool {
+        let mut values = std::collections::HashSet::new();
+        for answer in answers {
+            if (self.kind != QuestionKind::MultiSelect && !values.is_empty())
+                || !self.accepts_value(&answer.value)
+                || !values.insert(answer.value.as_str())
+            {
+                return false;
+            }
+        }
+        !self.required || !values.is_empty()
+    }
+
+    /// The same field contract governs local editing and engine admission.
+    #[must_use]
+    pub fn accepts_value(&self, value: &str) -> bool {
+        if value.trim().is_empty() {
+            return !self.required;
+        }
+        self.allow_custom_input
+            || self.options.is_empty()
+            || !matches!(
+                self.kind,
+                QuestionKind::SingleSelect | QuestionKind::MultiSelect | QuestionKind::Boolean
+            )
+            || self.options.iter().any(|option| option.value == value)
+    }
+}
+
 pub trait QuestionPrompter: Send {
     /// A host with session-owned interactions can publish without borrowing a
     /// turn until the human answers. Legacy and noninteractive hosts return None.

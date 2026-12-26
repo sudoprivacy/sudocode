@@ -1,0 +1,444 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Managed native CLI: startup and ownership</title>
+<style>
+body{font:16px/1.6 system-ui,sans-serif;max-width:1050px;margin:40px auto;padding:0 24px;color:#24292f;background:#fff}
+h1,h2{line-height:1.25}code,pre{font-family:ui-monospace,monospace}code{background:#f3f4f6;padding:2px 4px}
+table{border-collapse:collapse;width:100%;margin:20px 0}th,td{padding:10px;border:1px solid #d0d7de;text-align:left;vertical-align:top}th{background:#f6f8fa}
+.status{border-left:4px solid #bf8700;padding:12px 18px;background:#fff8c5}li{margin:8px 0}
+.diagram{display:block;width:100%;height:auto;margin:24px 0}pre{overflow:auto;padding:16px;background:#f6f8fa}
+</style>
+<h1>Managed native CLI: startup and ownership</h1>
+<p class="status"><strong>Native CLI under ManagedAgentService.</strong>
+Run <code>scode managed --controller-agent-name CONTROLLER</code> from the project
+directory in an existing terminal. The shell owns the CLI process and terminal.
+ManagedAgentService admits that process and gives the authorized controller ACP
+access to the same engine. On reconnect, recent events are replayed from the
+live session. After the replay window expires, the client can recover the
+committed conversation and any approvals still pending in the engine.</p>
+
+<h2>Separate placement, resources and presentation</h2>
+<table>
+<tr><th>Decision</th><th>Owner</th><th>Choices and constraints</th></tr>
+<tr><td>Execution placement</td><td>ManagedAgentService host adapter</td><td>In-process worker, daemon-owned child or terminal-owned process. The actual OS parent owns child reaping. A terminal-owned host has a logical service identity, with no daemon-attested OS PID.</td></tr>
+<tr><td>Session resources</td><td>engine-host / HostContext</td><td>Filesystem, trusted configuration, workspace, model access and peer identity. Choosing a process must not silently choose another resource policy.</td></tr>
+<tr><td>Presentation</td><td>CLI or ACP adapter</td><td>Both consume engine-core. The native terminal keeps local rendering and input handling.</td></tr>
+<tr><td>Interactive control</td><td>One engine session</td><td>Two input surfaces, one engine-owned queue, one turn loop and one persistence owner. Both surfaces attach to the same session.</td></tr>
+</table>
+
+<h2>Development source and shared boundaries</h2>
+<p>The <a href="../../rust/Cargo.toml">Rust workspace</a> selects the published
+Nexus dependency for every host. The service host selects the corresponding
+daemon from its <a href="../../rust/crates/service-host/runtime-artifacts.json">release manifest</a>.
+The generic local host transport landed in
+<a href="https://github.com/nexi-lab/nexus-vfs/pull/512">Nexus PR #512</a>.</p>
+<ul>
+<li><code>SessionEngine::build</code>, <code>open_persisted</code> and
+<code>for_host</code> share engine state initialization. Their remaining runtime
+assembly now uses one private inline helper. New-session persistence and resume policy stay explicit.</li>
+<li><code>SudoCodeSpawnAdapter</code> prepares a cohost, then serves the shared
+ACP handler on a worker. It receives the daemon's kernel and identity.</li>
+<li><code>spawn_spec</code> starts a child whose private stdio carries ACP.
+The service bridges that protocol to the managed session endpoint and reaps
+the child. This is not a terminal stream.</li>
+<li>The current independent ACP child keeps standalone storage and provider
+policy. It does not automatically inherit the cohost's filesystem or model mount.</li>
+<li><code>EngineHandle.events</code> has a single consumer. The optional <code>observe_control</code> handle forwards lifecycle state and command replies by default. Initializing an ACP frontend enables output observation through the same event route; the native renderer retains its direct receiver. It does not attach an ACP completion journal or start a second engine.</li>
+<li><code>SpawnHandle::abort</code> signals an idempotent stop. The cohost
+implementation sets its abort signal and calls <code>SessionRegistry::cancel_all</code>.
+It does not forcibly kill or synchronously join a worker thread. A successful
+session cancellation retires the registry instance; it is not proof that its
+host has exited. The retired two-process prototype additionally owned an independent child's
+kill/wait capability; the current native host does not claim that OS authority.</li>
+</ul>
+
+<h2>Implemented placement: one terminal process</h2>
+<p>The terminal still starts <code>scode managed</code>. That process parses
+native options once, completes ordinary startup preparation, obtains managed
+admission, and continues into the existing CLI entry. It does not spawn another
+scode or replace itself with <code>exec</code>. The service gates creation of
+the managed engine session; the shell remains the OS parent. Calling this
+managed launch must not imply that nexusd performed the OS process creation.</p>
+<svg class="diagram" viewBox="0 0 1000 340" role="img" aria-labelledby="flow-title flow-desc">
+<title id="flow-title">One terminal process, one engine session</title>
+<desc id="flow-desc">The shell starts scode. Its bootstrap obtains a grant from
+ManagedAgentService, then enters the native CLI in the same process. The CLI
+and ACP adapter share engine-core and one session. ACP control connects to the
+service; terminal bytes go directly to the native CLI.</desc>
+<defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#57606a"/></marker></defs>
+<g fill="#f6f8fa" stroke="#8c959f" stroke-width="1.5">
+<rect x="15" y="125" width="150" height="70" rx="8"/>
+<rect x="205" y="25" width="485" height="290" rx="12" fill="#f0f7ff"/>
+<rect x="230" y="75" width="170" height="55" rx="6"/>
+<rect x="230" y="170" width="170" height="55" rx="6"/>
+<rect x="490" y="75" width="175" height="55" rx="6"/>
+<rect x="490" y="170" width="175" height="55" rx="6"/>
+<rect x="745" y="55" width="240" height="110" rx="8" fill="#fff8c5"/>
+</g>
+<g fill="#24292f" font-family="system-ui, sans-serif" font-size="17" text-anchor="middle">
+<text x="90" y="154">Shell / terminal</text><text x="90" y="180" font-size="14">OS parent + direct I/O</text>
+<text x="447" y="52">One scode process</text>
+<text x="315" y="109">Bootstrap</text><text x="315" y="204">Native CLI</text>
+<text x="577" y="109">ACP adapter</text><text x="577" y="204">engine-core</text>
+<text x="865" y="85">ManagedAgentService</text><text x="865" y="114" font-size="15">Admission · identity · registry</text><text x="865" y="140" font-size="15">Shared ACP session endpoint</text>
+<text x="447" y="280" font-size="16">engine-host: one engine, queue and transcript</text>
+</g>
+<g fill="none" stroke="#57606a" stroke-width="2" marker-end="url(#arrow)">
+<path d="M 165 150 H 188 V 102 H 230"/>
+<path d="M 315 130 V 170"/>
+<path d="M 400 102 H 440 V 10 H 720 V 83 H 745"/>
+<path d="M 400 198 H 490" marker-start="url(#arrow)"/>
+<path d="M 577 130 V 170" marker-start="url(#arrow)"/>
+<path d="M 665 110 H 745" marker-start="url(#arrow)"/>
+<path d="M 165 178 H 188 V 198 H 230" marker-start="url(#arrow)"/>
+</g>
+</svg>
+<table>
+<tr><th>Responsibility</th><th>Single owner / reuse</th><th>What changes</th></tr>
+<tr><td>Admission and instance lifecycle</td><td>Existing ManagedAgentService start-session path, AgentRegistry and incarnation-aware state observer</td><td>Accept a one-use local host connection; no second register/attach service or shadow registry.</td></tr>
+<tr><td>Local connection bootstrap</td><td>Generic Nexus host-transport helper and existing managed adapter</td><td>One authenticated offer/grant exchange. Replace the unpublished launcher-specific contract with a local-host contract; remove the parent-to-child bootstrap and control relay.</td></tr>
+<tr><td>CLI startup</td><td>Existing scode argument, setup and interactive dispatch</td><td>Normalize managed options to the same native action plus an optional host. Parse native options once and prepare the runtime once. Keep scode configuration and rendering out of the generic service.</td></tr>
+<tr><td>Session construction and resources</td><td>engine-host / HostContext</td><td>Reuse the common assembly. Native placement keeps its documented local storage/provider policy; placement alone does not grant daemon kernel access.</td></tr>
+<tr><td>Input, approvals and output</td><td>engine-core plus the existing ACP handler and native renderer</td><td>Reuse the prototype's one queue, answer arbitration and optional event observer. No terminal I/O RPC, extra engine or second transcript.</td></tr>
+</table>
+<p>Keep the cohost's typed in-process adapter and the process host's transport
+adapter. They supply different resources to the same service and engine seams;
+forcing the cohost through a loopback RPC would add work without removing a
+second lifecycle owner. Generic hosting logic belongs in Nexus; only native
+argument handling, terminal startup and engine attachment belong in scode.</p>
+
+<h2>Shared startup contract for the revision</h2>
+<ol>
+<li>Authenticate the controller and validate the requested resource policy,
+workspace, model, terminal capability and optional durable session ID.</li>
+<li>Prepare the selected host. A daemon-owned subprocess provides an actual
+child handle; the terminal-owned process provides a short-lived, one-use
+loopback offer. The latter receives a logical instance and starts its engine
+only after admission succeeds. Thread preparation retains in-process resources.
+Live handles and lease guards are never serialized.</li>
+<li>Register the instance once, bind its resources and control endpoint, then
+release bootstrap. Match the start-session response and the one-use connection
+grant to the same instance and endpoint before entering the engine. The offer
+is a temporary connection capability, not a credential or OS-PID authority.
+Failure retires that instance and closes any prepared host.</li>
+<li>Open or restore exactly one session through engine-host. Attach the renderer
+and any ACP control to that session. Model configuration, permission policy,
+history, prompt snapshot and turn cancellation retain their existing owners.</li>
+<li>Report control readiness separately from an opened engine session. Process
+creation alone does not establish either. AgentRegistry remains the state writer.</li>
+<li>On shutdown, stop accepting session commands, cancel the active turn, save
+and close the writer, and restore the terminal. Reap only a child actually owned
+by this host. Turn cancellation does not terminate its host. A retired instance
+cannot update a replacement.</li>
+</ol>
+<p>Finish interactive setup before creating the short-lived offer. The offer
+timeout bounds connection and admission, not a user's thinking time. Any later
+resume selection is a cancellable preparation phase. Management EOF or denial
+must cancel preparation even before engine attachment; do not wait until the
+first prompt to notice revocation. Publish Ready only after the engine and
+native renderer are attached. On ambiguous admission failure, close the
+one-use connection and let the existing instance lifecycle retire it; never
+retry admission blindly or silently continue as an unmanaged session.</p>
+<p>Extend the managed-agent service and its adapters where needed. This work
+does not call for changing kernel syscall ABI. Any dependency update must use
+the repository's published, unified Nexus pin.</p>
+
+<h2>Stop a session versus supervise an OS process</h2>
+<table>
+<tr><th>Host</th><th>Common managed operation</th><th>OS lifecycle authority</th></tr>
+<tr><td>Cohost thread</td><td>Retire the instance, reject further control and request cancellation/close</td><td>No independent thread kill. The worker cooperates with stop and cleanup.</td></tr>
+<tr><td>Daemon-owned ACP subprocess</td><td>Same session operations</td><td>The daemon owns the actual Child handle and can kill/wait it.</td></tr>
+<tr><td>Recommended terminal-owned CLI</td><td>Same session operations, then normal native terminal cleanup</td><td>The shell owns the process and exit status. No daemon-attested PID, kill-by-client-PID or fabricated wait receipt.</td></tr>
+<tr><td>Retired two-process prototype</td><td>Same session operations</td><td>The terminal launcher owns its child, allows a bounded graceful stop and then kills/waits it. This stronger capability costs a resident supervisor.</td></tr>
+</table>
+<p>The local-host protocol distinguishes <em>session closed</em>
+from an observed <em>process exited</em>. Reuse the existing session closure
+contract for terminal-owned hosts; reserve <code>ProcessExit</code> for an
+actual OS wait result. Control EOF means the connection is lost. It cannot
+prove that the engine saved, the terminal was restored or the process exited.
+Registry retirement is authoritative for service access, not OS liveness.</p>
+<table>
+<tr><th>Event</th><th>Required revised behavior</th><th>Limit</th></tr>
+<tr><td>Normal CLI exit or ACP close</td><td>Cancel/finish through the existing engine lifecycle, persist once, restore the terminal and close control; retire the matching instance.</td><td>The shell observes the final OS exit code.</td></tr>
+<tr><td>Management connection lost during startup or a turn</td><td>Cancel pending preparation or close the running session through the same lifecycle. No automatic fallback into an unmanaged agent.</td><td>Cleanup requires the CLI to be scheduled and responsive.</td></tr>
+<tr><td>CLI crash or externally killed process</td><td>Control EOF retires its instance; record lost connection without a successful-exit claim.</td><td>No guaranteed final save or terminal restoration after an uncatchable kill.</td></tr>
+<tr><td>Whole CLI is suspended or deadlocked</td><td>The service can retire its instance and reject later traffic, just as it can revoke a cohost session.</td><td>It cannot guarantee bounded OS termination. A later resume must observe revocation and stop. Independent force-kill supervision is a different requirement.</td></tr>
+<tr><td>Native clear, resume or fork</td><td>Keep the managed control identity; publish the committed durable transcript identity through the existing event seam.</td><td>No replacement engine scheduler or registry.</td></tr>
+</table>
+<p>This recommendation uses the service's existing cooperative session contract.
+If independent forced termination of an unresponsive terminal process is
+required, a real external supervisor remains necessary. A smaller generic
+supervisor could be measured, but is not equivalent to deleting supervision.
+Do not silently weaken that requirement or present it as a free implementation detail.</p>
+
+<h2>Terminal boundary: performance determines the migration</h2>
+<p><strong>Recommended direction: managed admission in the existing terminal
+process.</strong> The user requires performance equivalent to directly running
+scode before migrating. Keep the original terminal input/output path and place
+management outside it. ManagedAgentService owns admission, instance identity
+and management state; the shell creates and reaps the scode process. Terminal
+bootstrap and the running CLI share that process. The two-process implementation
+remains a measured development baseline, not the accepted cost of managed mode.</p>
+<p>Daemon-owned spawn with PTY forwarding concentrates OS process ownership,
+but introduces a terminal data path absent from direct CLI execution. That
+architectural convenience is not evidence of better performance. It is not the
+default implementation direction under the user's performance requirement.</p>
+<p>The agreed first workflow starts inside an existing terminal. A daemon-spawned
+process can receive descriptors for that terminal, but on Unix it cannot join
+the original shell's session and acquire its already-owned controlling terminal.
+TTY reads and writes alone do not prove correct job control, resize delivery or
+external editor behavior. The earlier assumption that descriptor handoff alone
+preserves the complete native CLI experience needs correction.</p>
+<p>Reference: the Linux <a href="https://man7.org/linux/man-pages/man2/TIOCSCTTY.2const.html">controlling-terminal contract</a>
+rejects acquiring another session's terminal without stealing it. Windows has
+its own <a href="https://learn.microsoft.com/en-us/windows/console/attaching-to-a-console">console attachment contract</a>.</p>
+<table>
+<tr><th>Option</th><th>Ownership</th><th>Cost and implication</th></tr>
+<tr><td>Admission in the terminal-owned process (recommended)</td><td>The shell creates the process; the service gates its engine startup and manages its session.</td><td>Direct terminal I/O without a resident parent. Cooperative stop; no independent child reaping.</td></tr>
+<tr><td>Existing terminal's launcher (prototype)</td><td>The service admits the instance; the local launcher spawns and reaps its child.</td><td>Direct terminal I/O plus independent child supervision; measured additional resident process.</td></tr>
+<tr><td>Daemon owns OS spawn</td><td>The child owns a new PTY session; the original terminal's launcher forwards bytes and resize.</td><td>Extra byte copying and bounded buffers. Requires actual performance measurements. Does not require persistent replay or a reconnect service.</td></tr>
+</table>
+<p>These options retain the common engine and managed lifecycle. Platform-specific
+terminal capabilities are supplied by the host adapter; ACP continues to carry
+agent control rather than terminal escape sequences. Windows console and ConPTY
+behavior require native verification, not inference from Unix.</p>
+<p>A local macOS OS-level probe has now confirmed the boundary: both a shell
+child and a detached-session child had TTY stdin; only the shell child could
+open <code>/dev/tty</code>. The detached child received <code>ENXIO</code>,
+and trying to claim the already-owned terminal returned <code>EPERM</code>.
+This is terminal-ownership evidence, not product acceptance or a performance result.</p>
+
+<h2>Native input and managed control</h2>
+<pre>scode managed --controller-agent-name &lt;agent-name&gt; -- [native scode options]</pre>
+<p>The controller credential comes from the existing local node record and must
+be authorized to manage sessions. It must differ from the terminal agent,
+matching the existing session endpoint contract. This entry does not mint a new
+identity or copy administrator credentials. The native host uses the same arguments,
+engine construction, storage, provider configuration and terminal renderer as
+direct scode. Existing-terminal placement currently requires a loopback node endpoint.</p>
+<table>
+<tr><th>Terminal owns</th><th>Both terminal and ACP support</th><th>Engine / service own</th></tr>
+<tr><td>Local key editing, rendering, scrollback and session settings</td><td>Prompt submission, tool approval, questions, cancellation and close</td><td>One input queue, request-ID answer arbitration and transcript in the engine; admission, instance registry, state observation and retirement in the service</td></tr>
+</table>
+<p>The first valid answer wins in the engine pending-request table. The other
+surface closes its matching interaction; a late reply cannot consume a newer
+request. ACP uses the protocol's optional, currently unstable <code>$/cancel_request</code>
+notification with the original JSON-RPC ID. Unsupported clients may display an
+obsolete prompt; server-side identity still rejects its late answer. A malformed
+or failed ACP response abstains and leaves terminal input available.</p>
+<p>The CLI consumes authoritative input-state and turn events. It no longer
+runs a second scheduler. Turn-boundary display snapshots let the footer update
+without taking the next turn's execution lock. Local management operations
+acquire the engine's lifecycle guard before touching idle session state. Terminal
+bytes never enter ACP and no new model tool or system prompt is required.</p>
+<p>The ACP control session ID remains stable for the lifetime of the hosted CLI.
+The current durable transcript ID can change through native clear, resume or fork.
+Those committed changes use the existing engine-core event route, then update the
+service's <code>durable_session_id</code> and the native status response's
+<code>durableSessionId</code>. No polling of a turn-locked session is required.</p>
+<p>The earlier two-process prototype passed five launcher PTYs, the real in-process
+ManagedAgentService admission/retirement and mailbox journeys, and eleven
+native CLI PTYs covering shared input, competing answers, late ACP initialization,
+control EOF, cancellation, transcript switching, terminal restoration and
+unchanged provider prefixes. The authenticated daemon subprocess recovery and
+native terminal/ACP journeys also passed against a real model endpoint using
+the CI release daemon. Prototype Nexus platform CI passed; these results do not qualify the new
+single-process source. Full scode acceptance
+and performance qualification remain pending.</p>
+<h2>Historical two-process measurements</h2>
+<p>The release CLI plus CI release daemon comparison confirms the memory
+regression; it is not explained by a debug daemon. The same short-turn
+completion phase has the following component medians across seven comparison
+pairs. Summed RSS may count shared pages more than once and is not unique
+physical memory. Component medians need not add to the median total.</p>
+<table>
+<tr><th>RSS component</th><th>Direct CLI</th><th>Two-process managed CLI</th></tr>
+<tr><td>Actual CLI</td><td>24.54 MiB</td><td>25.38 MiB</td></tr>
+<tr><td>Resident launcher</td><td>0 MiB</td><td>9.28 MiB</td></tr>
+<tr><td>Daemon increase above the already-running baseline</td><td>0 MiB</td><td>0.06 MiB</td></tr>
+<tr><td>Accounted total</td><td>24.54 MiB</td><td>34.71 MiB</td></tr>
+</table>
+<p>The completed passive core comparison has 36 samples and fails the existing
+RSS gates; the browser comparison also fails its scode RSS gate. Two other
+comparisons are invalidated by A/A resize noise. Observed-frontend stress and
+browser runs fail their controller handshake, so they cannot establish active
+ACP parity. No threshold was relaxed. A separate unique-memory diagnostic was
+denied by macOS and supplies no USS result.</p>
+<p>A real-daemon reproduction has now exposed the controller failure:
+<code>offset 0 trimmed; earliest 1024</code>. The fixture was reading the
+participants' previous attachments from offset zero, and its panic discarded
+the worker error. The correction starts at the committed append offset of this
+fresh attachment's own initialize request. It uses the existing write result;
+sequence-gap checks, deadlines and the kernel ABI stay unchanged. The retained
+conversation test exercises a new native CLI attachment after actual daemon
+trimming. The causal failing run is recorded. Both native CLI journeys and the
+independent ACP recovery journey pass with the corrected controller; strict
+Clippy passes for the affected runtime, CLI and benchmark crates. This repairs
+the measurement prerequisite; the revised single-process implementation still
+needs its own full validation.</p>
+<p>The resident launcher has since been removed. Its historical measurements
+do not qualify the current control thread, runtime and connection. An active
+ACP client still requires event encoding and delivery; the newer measurements
+below retain that cost. The two-process prototype used a development patch.
+The <a href="../../rust/Cargo.toml">workspace manifest</a> selects the
+published Nexus dependency for the single-process implementation.</p>
+
+<h2>Implementation milestones</h2>
+<table>
+<tr><th>Layer</th><th>Implementation</th><th>Validation at the time</th></tr>
+<tr><td>Nexus host transport</td><td>Generic one-use local host offer and registered grant. Child bootstrap, terminal supervisor and synthetic OS exit receipts removed. Daemon-owned children retain real kill/wait.</td><td>Nexus PR #512 merged as 00c92ae13 after all 30 checks passed on its final head dde6bce7b. The v0.8.29-rc.11 release then passed all ten publication jobs; its macOS artifact matches the producer checkout and published checksums. That tag was the first published version used for native-host validation.</td></tr>
+<tr><td>scode entry and interaction</td><td>Normal startup and rendering in one process. One engine queue serves terminal and ACP, with request-ID answer arbitration, queued model changes and truthful joined teardown.</td><td>The integrated real-daemon run passed 20 cases: peer control, subprocess recovery, remote-host resources, private child bootstrap, three native lifecycle/retention cases and thirteen dual-input PTYs. Separate live-provider child workflows passed. Subsequent UI changes passed 40 actual native PTYs; canonical acceptance remains required.</td></tr>
+<tr><td>Peer receiver</td><td>Filtered ACP records stay within the original peer polling deadline. Real peer mail returns immediately; durable acknowledgement and lease semantics are unchanged.</td><td>Real authenticated daemon regression fails on the old implementation and passes with the correction. The same case is part of the managed-subprocess CI harness.</td></tr>
+<tr><td>Measurement fixtures</td><td>Direct and managed cases receive distinct, valid native/controller identities. The ACP observer drains through actual reader EOF after terminal exit.</td><td>Same-binary controls demonstrate the observer corrections. Cross-process prompt, session-ID and JSON payloads are published atomically so file existence cannot expose partial content. Real browser link, drag, input, resize and idle assertions pass in focused probes.</td></tr>
+<tr><td>Performance and release</td><td>Paired passive/active ACP matrices and fixed-baseline budgets retained. Daemon CPU remains included.</td><td>The first integrated matrix passed passive core (36 samples) and browser (12 samples), but same-direct-binary calibration failed in two other groups. An existing 80 ms UI control polling delay was traced and replaced by bounded event-driven control wakeups; streaming/animation keep their cadence. A subsequent same-direct-binary calibration still exceeded the cancellation-noise gate. Ordinary-build stacks identified synchronous cache observation writes during stream teardown; a shared correction now skips unchanged completed-prefix writes while retaining failed-write retries and partial usage. Real PTY old/new comparison proves the redundant write is removed, and prefix/usage regressions pass. Further stage traces showed that the server-only cancellation start marker mixed requests that had and had not consumed usage. Ten ordinary-release diagnostic workloads passed when cancellation before any response and after visible content were measured separately. The shared benchmark now requires 20 samples per phase and independently applies the unchanged cancellation budget; actual native evaluator controls reject either phase's regression, missing samples, substituted summaries and phase omissions. These diagnostics and enforcement controls do not qualify performance. Complete published-dependency matrices, the fixed baseline, signed acceptance, scode CI, merge and installation remain outstanding.</td></tr>
+</table>
+<p>Input notifications follow the connection's explicit extension opt-in.
+Internal prompt completion follows every engine projection; only unchanged
+wire snapshots are omitted through the existing watch state. The native
+renderer consumes the engine projection without reacquiring a turn-held lock.</p>
+
+<h2>Retained earlier release diagnostic, not current qualification</h2>
+<p>This pre-live-transport probe uses the same release executable for direct and managed
+samples, separately minted identities, and an isolated CI release daemon.
+These are individual diagnostic samples, not medians from the required paired
+matrices. CPU includes the CLI and daemon increment. Native idle output was
+zero in every sample; the original browser workload also passed.</p>
+<table>
+<tr><th>Workload</th><th>Launch</th><th>Cancellation</th><th>CPU</th><th>Peak accounted RSS</th></tr>
+<tr><td>Short</td><td>Direct</td><td>82.6 ms</td><td>350 ms</td><td>30.2 MiB</td></tr>
+<tr><td>Short</td><td>Managed, ACP observing</td><td>244.4 ms</td><td>640 ms</td><td>33.4 MiB</td></tr>
+<tr><td>Heavy</td><td>Direct</td><td>162.9 ms</td><td>380 ms</td><td>34.1 MiB</td></tr>
+<tr><td>Heavy</td><td>Managed, ACP observing</td><td>225.3 ms</td><td>690 ms</td><td>34.8 MiB</td></tr>
+</table>
+<p>Both historical managed cancellation samples exceeded the existing 200 ms
+absolute limit. They motivated the transport investigation below and are
+retained rather than replaced by later passing samples. The current candidate
+still needs full paired qualification and the separate fixed rendering baseline.</p>
+
+<h2>ACP transport investigation</h2>
+<pre>Terminal ↔ native renderer ↔ engine-core
+                              ↕ shared ACP handler
+                         local socket / cohost adapter
+                              ↕
+                       SessionMailbox → authenticated sys_write
+                              ↕
+                         Raft-backed conversation log
+                              ↕
+                         external ACP client</pre>
+<p>The local socket already avoids terminal forwarding. The remaining
+<code>SessionMailbox</code> path durably appends each ACP message to the
+participants' ordinary conversation log. Actual sampled stacks show these
+writes reaching Raft and the peer receiver persisting cursors for the same
+log. Keeping filtered records within the existing polling deadline reduced
+that work but did not establish parity for that earlier transport.</p>
+<p>A separate causal experiment used the same frozen executable and original
+short/heavy workloads, with a real authenticated daemon and explicit ACP
+observation. Only the isolated conversation's storage changed: WAL versus an
+8 MiB memory stream, provisioned through the existing RPC. Managed cancellation
+was 206–239 ms with WAL and 162–184 ms with memory. The memory arm still used
+500–510 ms total CPU versus 340 ms for its direct samples; daemon CPU accounted
+for 110–130 ms versus 10–20 ms direct. These individual samples support further
+investigation of per-message calls and duplicate reads. They do not qualify a
+new transport: the memory arm sacrifices durability and cross-node delivery,
+and preallocates capacity before measurement. No product default changed.</p>
+<p>The current development candidate negotiates <code>acp-live/1</code> through
+the existing authenticated service RPC. Both host placements use one transport
+adapter. Controller submissions carry a monotonic sequence; reads return batches
+from a buffer bounded by bytes and frame count. A missing cursor produces an
+explicit recovery requirement. Live frames do not enter the ordinary peer log;
+kernel and Raft write semantics remain unchanged. Existing callers that omit
+protocol selection retain <code>acp-mailbox/1</code>.</p>
+<p>Three real subprocess cases cover short replay, duplicate-input refusal,
+retention loss, private controller authorization and final delivery after host
+retirement. Subsequent authenticated-daemon journeys exercise the same transport
+with native CLI and independent ACP hosts. Functional checks do not establish
+performance parity or approve a migration on their own.</p>
+<table>
+<tr><th>Accepted recovery behavior</th><th>Contract</th><th>Implementation state</th></tr>
+<tr><td>Short disconnect</td><td>Read after the last delivery sequence; no prompt resubmission.</td><td>Bounded transport replay implemented; real subprocess verification passed.</td></tr>
+<tr><td>Replay buffer exceeded</td><td>Restore conversation content and current engine state. A separate recovered section is acceptable; original streaming fragments need not be reproduced.</td><td>Explicit live cut and on-demand history pages implemented. A real-daemon native PTY passes retention loss, complete history, preserved input and Chinese/emoji pagination beyond 128 KiB.</td></tr>
+<tr><td>Pending approval</td><td>Only the still-live engine owns pending request IDs. The first valid answer wins; a prior answer cannot resolve a new request.</td><td>The existing pending table reissues unanswered requests without the turn mutex or a second approval cache. Native dual-input PTYs and the cohost permission journey pass recovery and stale-RPC refusal.</td></tr>
+<tr><td>Engine or daemon restarted</td><td>Restore the persisted conversation through existing session storage; report lost live state and unknown input outcomes honestly.</td><td>No claim that persisted context restores old approvals or proves tool execution.</td></tr>
+</table>
+<p>The shared <code>_sudocode/session/recover</code> handler reads the existing
+session store on demand. UTF-8 JSONL pages carry a conversation-bound revision;
+a changed history or native clear/resume/fork rejects old pages. The frontend
+displays this snapshot separately from subsequent live events. It does not
+invent historical streaming fragments or automatically resubmit uncertain input.
+Current strict compilation, the full thirteen native dual-input journeys and
+cohost approval recovery pass. These are functional development results;
+release performance, canonical acceptance, current CI, merge and installation
+remain outstanding. <code>session/load</code> still restores model context and
+does not by itself replay historical frontend updates.</p>
+
+<h2>Implementation order</h2>
+<ol>
+<li>First expose the controller handshake's real error and preserve its failed
+journey. Reproduce and fix the retention case if confirmed; the same corrected
+observer must be used for old/new comparisons.</li>
+<li>Revise the unpublished local-launch contract into a generic local-host
+offer using the existing service path. Separate session closure from process
+exit. Keep daemon-owned subprocess wait/reap behavior unchanged and remove the
+obsolete resident-launcher path rather than maintaining two native defaults.</li>
+<li>Normalize managed CLI arguments into the normal startup action. Reuse one
+control host through admission and engine attachment; remove child spawn,
+bootstrap environment inheritance, duplicate setup and control forwarding.</li>
+<li>Exercise admission denial, grant-to-ready disconnect, terminal exit,
+external close, cancellation, crash, suspension/resumption, transcript recovery
+and two-frontends/first-valid-answer through real PTYs. Assert one actual scode
+process and truthful lifecycle reporting. Verify native terminal behavior on
+each supported OS; do not port Unix job-control assumptions to Windows.</li>
+<li>Measure the revised binary in passive and active ACP modes, plus the unchanged
+direct path against the protected baseline. Retain the old failures as evidence.</li>
+<li>Complete signed local acceptance and CI, publish the unified dependency,
+and use the merge queue. Build/repoint the user's scode only after completion.</li>
+</ol>
+
+<h2>Acceptance before completion</h2>
+<p><strong>User clarification, 2026-11-09:</strong> additional managed-start
+authentication cost is accepted and must be reported separately. The priority
+is no observable regression in native keyboard input, rendering, scrolling,
+mouse selection and copy, including while an external ACP frontend is active.
+This does not waive existing CPU/RSS gates or turn unmeasured control overhead
+into a zero-cost claim.</p>
+<p><strong>Performance parity is a migration gate.</strong> Passing absolute
+budgets alone is insufficient if the managed path regresses against direct
+launch. Measure paired direct and managed workflows using the same candidate
+binary, configuration, model workload, terminal and host conditions. Also retain
+the existing baseline comparison to catch a regression introduced into both
+paths by the shared refactor. Use the established noise checks and regression
+rules; do not loosen budgets to admit the new architecture.</p>
+<p>Run separate managed comparisons before and after an external ACP frontend
+initializes and consumes output. The connected comparison must observe actual
+model notifications and reach its handshake barrier before timed interaction
+phases. A management-only connection is not evidence of dual-frontend cost.</p>
+<ul>
+<li>Keep key handling, rendering and terminal bytes local. Managed control
+must not add an RPC round trip to a keypress or serialize a second copy of each
+rendered output chunk merely to report liveness.</li>
+<li>Measure first usable prompt, key-to-echo and first output, streaming,
+resize, paste, mouse selection and copy, idle wakeups, CPU and RSS. Include
+launcher/control tasks and the daemon's incremental resource use, not just
+the scode process.</li>
+<li>Report an existing-daemon launch separately from a cold launch that starts
+Nexus. Report both per-session incremental cost and total process-tree cost;
+shared daemon memory is not free or silently excluded.</li>
+<li>Preserve prompt-cache prefixes through the shared refactor, turns and
+resume. OS spawn/admission work may have a cost; it must be measured and
+reported rather than described as zero cost.</li>
+<li>No native managed CLI migration is complete until realistic functionality
+and performance checks pass and the same journeys protect CI. A measured
+regression requires an implementation correction or an explicit user decision.</li>
+</ul>
+<table>
+<tr><th>Journey</th><th>Required evidence</th></tr>
+<tr><td>Start and identity</td><td>Real daemon and one terminal-owned scode process with a logical service instance, expected workspace and actor, usable prompt. Do not claim a daemon-attested OS PID. Refuse wrong owner, stale instance and failed bootstrap without leaving an active engine or registry entry.</td></tr>
+<tr><td>Terminal</td><td>Real PTY/ConPTY typing, Unicode, bracketed paste, resize, scrollback, drag selection, external editor and terminal restoration after normal exit and failure.</td></tr>
+<tr><td>One session</td><td>CLI input and managed control share one transcript and one model turn. Both frontends can answer the same approval; first-valid wins, exact-request dismissal and stale/invalid reply refusal must be proved. Concurrent prompts use one queue; cancellation stops the turn while retaining the session.</td></tr>
+<tr><td>Lifecycle</td><td>Stop and reject the retired handle; observe OS exit from the actual parent, not a session-closed notification. Restore the durable conversation in a new host and read a file changed after the previous host exited. Preserve actual child kill/wait for daemon-owned subprocesses.</td></tr>
+<tr><td>Cache and performance</td><td>Capture final provider requests across turns and resume. Require direct-versus-managed parity and the existing fixed-baseline gate, accounting for all incremental management processes and tasks.</td></tr>
+<tr><td>Regression protection</td><td>Commit the realistic journeys to CI, preserve history, and land through the normal merge queue only after required checks pass.</td></tr>
+</table>
+</html>

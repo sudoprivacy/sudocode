@@ -32,25 +32,44 @@ def github_api_request(url, accept):
     return request
 
 
-def github_asset_download(repository, tag, filename, destination):
-    """Fetch one named release asset through GitHub's public metadata/binary API."""
+def github_asset_download(repository, tag, filename, destination, sha256):
+    """Fetch a release asset. Only a pinned public file can use the anonymous quota fallback."""
+    from urllib.error import HTTPError
+
     endpoint = f'https://api.github.com/repos/{repository}'
-    request = github_api_request(f'{endpoint}/releases/tags/{tag}', 'application/vnd.github+json')
-    with urllib.request.urlopen(request, timeout=30) as response:
-        release = json.load(response)
-    assets = [asset for asset in release['assets'] if asset['name'] == filename]
-    if release['tag_name'] != tag or len(assets) != 1:
-        raise RuntimeError(f'Expected exactly one pinned GitHub release asset: {repository}/{tag}/{filename}')
-    asset_id = assets[0]['id']
-    if not isinstance(asset_id, int) or asset_id <= 0:
-        raise RuntimeError('The pinned GitHub release returned an invalid asset identity')
-    download = f'{endpoint}/releases/assets/{asset_id}'
-    print('GITHUB_ASSET_DOWNLOAD=' + json.dumps({
-        'repository': repository, 'tag': tag, 'filename': filename, 'api': download,
-    }), flush=True)
-    request = github_api_request(download, 'application/octet-stream')
-    with urllib.request.urlopen(request, timeout=30) as response:
-        destination.write_bytes(response.read())
+
+    def from_api():
+        request = github_api_request(f'{endpoint}/releases/tags/{tag}', 'application/vnd.github+json')
+        with urllib.request.urlopen(request, timeout=30) as response:
+            release = json.load(response)
+        assets = [asset for asset in release['assets'] if asset['name'] == filename]
+        if release['tag_name'] != tag or len(assets) != 1:
+            raise RuntimeError(f'Expected exactly one pinned GitHub release asset: {repository}/{tag}/{filename}')
+        asset_id = assets[0]['id']
+        if not isinstance(asset_id, int) or asset_id <= 0:
+            raise RuntimeError('The pinned GitHub release returned an invalid asset identity')
+        download = f'{endpoint}/releases/assets/{asset_id}'
+        print('GITHUB_ASSET_DOWNLOAD=' + json.dumps({
+            'repository': repository, 'tag': tag, 'filename': filename, 'api': download,
+        }), flush=True)
+        request = github_api_request(download, 'application/octet-stream')
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.read()
+
+    try:
+        contents = from_api()
+    except HTTPError as error:
+        if (not sha256 or os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN')
+                or error.code not in (403, 429) or error.headers.get('X-RateLimit-Remaining') != '0'
+                or not error.url.startswith(endpoint + '/releases/')):
+            raise
+        url = f'https://github.com/{repository}/releases/download/{tag}/{filename}'
+        print(f'Anonymous GitHub API quota exhausted. Fetching checksum-pinned asset {url}', flush=True)
+        with urllib.request.urlopen(url, timeout=30) as response:
+            contents = response.read()
+    if sha256 is not None and hashlib.sha256(contents).hexdigest() != sha256:
+        raise RuntimeError(f'GitHub release archive checksum mismatch: {repository}/{tag}/{filename}')
+    destination.write_bytes(contents)
 
 
 def nextest_binary(output):
@@ -85,9 +104,8 @@ def nextest_binary(output):
         with tempfile.NamedTemporaryFile(dir=cache, suffix='.download', delete=False) as temporary:
             temporary_path = Path(temporary.name)
         try:
-            github_asset_download('nextest-rs/nextest', f'cargo-nextest-{version}', filename, temporary_path)
-            if hashlib.sha256(temporary_path.read_bytes()).hexdigest() != hashes[triplet]:
-                raise RuntimeError(f'nextest archive checksum mismatch: {source}')
+            github_asset_download('nextest-rs/nextest', f'cargo-nextest-{version}', filename, temporary_path,
+                                  sha256=hashes[triplet])
             os.replace(temporary_path, archive)
         finally:
             temporary_path.unlink(missing_ok=True)
@@ -133,7 +151,7 @@ def cohost_protoc():
         folder.mkdir(parents=True, exist_ok=True)
         archive = folder / "protoc.zip"
         github_asset_download('protocolbuffers/protobuf', 'v3.20.2',
-                              f'protoc-3.20.2-{archive_name}.zip', archive)
+                              f'protoc-3.20.2-{archive_name}.zip', archive, sha256=None)
         with zipfile.ZipFile(archive) as stream:
             stream.extractall(folder)
         executable.chmod(0o755)
@@ -161,6 +179,11 @@ def nextest_options(output):
           'their complete selection, worker count, retries and deadlines.', flush=True)
     return ['--config-file', str(configuration), '--profile', 'default', '--ignore-default-filter',
             '--test-threads', str(workers), '--retries', '0', '--max-fail', '1:' + termination, '--no-tests', 'fail']
+
+
+def docker_readiness_seconds():
+    """Keep the client and Engine setup bound local to the Docker checks."""
+    return 30
 
 
 def docker_engine_probe_command(timeout):
@@ -688,7 +711,7 @@ def compiler_cache_profiles():
 def prepare_compiler_cache(output):
     """Bind the separate cache implementation before loading or executing it."""
     contents = Path(__file__).with_name("compiler_cache.py").read_bytes().replace(b"\r\n", b"\n")
-    if hashlib.sha256(contents).hexdigest() != "dbc0b69e9a8fa93e3cc369eba5729353f42e9b4bf49cf3e5e0b9dbaafcd860b1":
+    if hashlib.sha256(contents).hexdigest() != "78c9e8d04cc030b325ff20568254627d2f14404cf72c288650efe3f14706028e":
         raise RuntimeError(f"Compiler-cache input {Path(__file__).with_name('compiler_cache.py')} changed: "
                            f"SHA256 {hashlib.sha256(contents).hexdigest()}. Update the reviewed source pin in "
                            "prepare_compiler_cache, then rerun the original supported contract-update command. "
@@ -818,7 +841,7 @@ def validate_before_host_lease(names, root, output):
         validate_guard_before_host_lease(root, output)
     if set(names) & {"guard-contract", "rendering", "browser"}:
         try:
-            subprocess.run(docker_engine_probe_command(30), check=True, capture_output=True,
+            subprocess.run(docker_engine_probe_command(docker_readiness_seconds()), check=True, capture_output=True,
                            text=True, encoding="utf-8", errors="replace")
         except (subprocess.CalledProcessError, OSError) as error:
             detail = error.stderr.strip() if isinstance(error, subprocess.CalledProcessError) and error.stderr else str(error)
@@ -1273,10 +1296,11 @@ def run(name, root, output, base, execute):
             raise RuntimeError("Contract validation requires local Docker. Install/start Docker Desktop, "
                                "then retry this push or the printed acceptance command.")
         try:
-            print("DOCKER_ENGINE_PROBE: require a server version within 30 seconds before starting "
+            timeout = docker_readiness_seconds()
+            print(f"DOCKER_ENGINE_PROBE: require a server version within {timeout} seconds before starting "
                   "container/native validation. Optional CLI plugin discovery is outside this probe.",
                   flush=True)
-            command(*docker_engine_probe_command(30))
+            command(*docker_engine_probe_command(timeout))
         except (RuntimeError, OSError) as error:
             raise RuntimeError("Contract validation cannot reach local Docker. Start Docker Desktop or correct "
                                "this shell's DOCKER_HOST/context, then retry; the daemon error is in the "
@@ -1495,14 +1519,14 @@ def native_guard_files():
         "e2e/shared-services/existing_box.py": "41bfa20050a20b211ccee6ffab26efb7b1ad5d6985ac21d6c02f670ad91fc6b6",
         "e2e/shared-services/grpcurl_process_acceptance.py": "cf981be3f4fe49dd81aa79fea387b3f01f78a91aa66ff9fe40e5f4af2e1e72a2",
         "e2e/shared-services/run.py": "861aedd1b69edfd764929f6631289e79d14debe2aaadae6a63936dded224fb66",
-        "e2e/local-acceptance/compiler_storage_acceptance.py": "98e5f5b223ae900da913ed6d1a3f6306ed509def067f26d226dab6d9e7038a1f",
+        "e2e/local-acceptance/compiler_storage_acceptance.py": "4a4352eb8e3451faf633f9defb3e76b32a7d74472a5d8de2c98defba2f57360e",
         "e2e/local-acceptance/nextest_failure_stop.py": "f93bab9b27af2513fb7a3d0e02e52c321494c047b67d525432d61f0bcbf20c3d",
         "e2e/local-acceptance/compiler-objects.Cargo.toml": "03837bb466ab1efb3445df6c8f320676e5e88230d3b00bbdc62b3e150269da02",
         "e2e/local-acceptance/compiler-objects.Cargo.lock": "c88ac7c8fa05c6a2779bc8a9d3399b903807914ef87bc3172ec3d1e9a39c0755",
         "e2e/local-acceptance/compiler_objects_acceptance.py": "1308faa13a6a40c55d26a30da2d8f3b706550e5e352b5336c4356355575e86d6",
-        ".github/local-acceptance/compiler_cache.py": "dbc0b69e9a8fa93e3cc369eba5729353f42e9b4bf49cf3e5e0b9dbaafcd860b1",
+        ".github/local-acceptance/compiler_cache.py": "78c9e8d04cc030b325ff20568254627d2f14404cf72c288650efe3f14706028e",
         "e2e/nexus-a2a/lib.sh": "44bd7d3f6a857c6397ebdece41a396825c43d6d1b8382a3d8279089ca3d90073",
-        "e2e/local-acceptance/github_asset_credentials.py": "c448a1ddaa1b38890092251ab8a2e6a47b654fae89a12f0fefca174b41f58a4d",
+        "e2e/local-acceptance/github_asset_credentials.py": "ee108ab38bba987d709af10f0d586430e067556bbaf3969cc5bd11e41aae0d72",
         ".github/local-acceptance/prepare_tools.py": "de97e4ded288d9b5f6eb5df668663f9628dcf58f5ab15046ac1146ac2b6ae2fb",
         ".github/actions/rust-toolchain/action.yml": "f4df1878c64a86d2c4258bc2fd572680739f64f5934eea3b703b01ae81cdb73f",
         ".github/actions/rust-toolchain/cache-command.mjs": "f1d47b1b8a55b967b59123ce14f06be652299d9a50a9ac3b4ad12c4d8f12720d",
@@ -1514,8 +1538,8 @@ def native_guard_files():
         ".github/workflows/release.yml": "cab35f221abe2bee92c9f05830005b48dea27121b98baf7f86436f90769ac127",
         "e2e/local-acceptance/release_artifact_acceptance.py": "88aec2bbaaf500d3acdbbd5a6edd28d85ad55a689e66dd1b9646831199b9d4dc",
         "rust/crates/rusty-sudocode-cli/build.rs": "0a9aaa8ba5a8a72c802b8df16f9b8a017f2ff5641167078983517794221f916b",
-        ".github/scripts/ci_input_scope.py": "f2850f193ec827495164121d22b4849b3dd6d50d0d56c987f3d93462c1b516f8",
-        ".github/workflows/rust-ci.yml": "b54027e8b5aee747bbd47c474949176723bcb0d94e4c1d2303162e912c4f8b2b",
+        ".github/scripts/ci_input_scope.py": "62e352f36db819455a438b9eec4e64aae860e7f94dd64c68f0e785245aa03bc2",
+        ".github/workflows/rust-ci.yml": "f6d6102a14ee32b55966eb956ca3a0364ebdbde484395ddb1e6f3003df60bf63",
         "e2e/terminal-resize/setup_windows.py": "f10420a57c46d3c673c8120316a5a5dc4cc1a234cbbac94c96831fb85ee4bf4e",
         ".github/actions/vfs-search-cache/functional.toml": "b18466ab7343e44325977e3eb4cf49e8abb744a758aadd9bd1c91519ad871f42",
         ".github/ci/cohost-plugin-crypto.toml": "50136efa17796f552251774f6b02fadd4b82ebc9add28022def5eab6872d0415",
@@ -1526,8 +1550,8 @@ def native_guard_files():
         ".github/local-acceptance/hosted_profiles.py": "4925d35d94a4340595fd00f69d16eddcc8d36cfcb199094d72dfdbbedab79635",
         ".github/local-acceptance/gate.py": "086a7fda69b1293c96c7ad7bc15187ff8d44dc240e852e7870f9e12bf93ae83e",
         ".github/local-acceptance/native_guard.py": "a84f9d7913496c8f30c1fb74f13ed8d034cfa029b67209818ab27762271ea0b7",
-        "e2e/local-acceptance/parallel_guards_acceptance.py": "82d58151cae51702e0602852233c730acf6dfa87adcddd8f8fb2da47085afbb6",
-        ".github/local-acceptance/parallel_guard.py": "c13f6bcd37333d6f09fe7076530764b5aa668e2ef95bc26fb26fd5adab32c1b2",
+        "e2e/local-acceptance/parallel_guards_acceptance.py": "3826f8a2cb80d9b75a1a31cf41c4bfe5d6fd887232557b696cae8c194605c623",
+        ".github/local-acceptance/parallel_guard.py": "1bdc012368237b4fbf9db9a544f75d5ad3f49e3507ed6cb43e93c5928053f5ea",
         ".github/local-acceptance/nextest_guard.py": "27a0b28c7e09a465f068d1e816fc5cbb5c9f8c9f915dd9065053cf64bdc72c61",
         ".github/local-acceptance/publish.py": "06c651969ec60373c026d82cc44d648964762b33a0f190bf93ebfe59ab8ca92f",
         ".github/scripts/local_acceptance.py": "46c8d14fcdc4f180d4cd7517055f1c9fac5d9095a09ca3395c8cfe739734caa3",
@@ -1540,9 +1564,9 @@ def native_guard_files():
         "e2e/local-acceptance/carryover_acceptance.py": "2845304e382b512b7ab775f50e27a80d765c41eadb240aa7260ed2dfccdb1767",
         "e2e/local-acceptance/cohost_acceptance.py": "39cd3a272fdcc7aab3d1434911238924edd208fd247db80ae7cb90e6abb80dc0",
         "e2e/local-acceptance/contract_reads_acceptance.py": "0334d86aff40b82a03fc7dd1c668b2f15ab5606e252096819a05d72059c8ebf1",
-        "e2e/local-acceptance/deferred_push_acceptance.py": "ddede2e2c02275e0559d9bd2aed5614c92488f3a43c4a636cf74324e908c1b7d",
-        "e2e/local-acceptance/dependency_scope_acceptance.py": "132da73e0a1d37ca4b442f86a8c3efa2ce4f32c841752573f336ed6c629725a9",
-        "e2e/local-acceptance/docker_health_acceptance.py": "2d03be855f74aeeabe04db9fd2aceccaf2b68936eb6e7d5c2e212e100397e99a",
+        "e2e/local-acceptance/deferred_push_acceptance.py": "336686a3ebec10e1dce88c10090dc0192e1d31326e60a072ab7a84dd97975f06",
+        "e2e/local-acceptance/dependency_scope_acceptance.py": "6a0a89918b704116c507facb1f03b7a77b476b01df379e7927f7d77e033cb7eb",
+        "e2e/local-acceptance/docker_health_acceptance.py": "b345936241f10efa0aa44541886f7e41a09284b2925d0e97a74b37ef0e3dde92",
         "e2e/local-acceptance/examples_acceptance.py": "0c681b8cde0f60c773cfb0eee82f6b0262dd3f7f79d437591cca0daaaae7f581",
         "e2e/local-acceptance/fixture_environment.py": "8b6985281d33187318caa091aea0947f8f6b45ac1c66de65f85f7893a8a444a1",
         "e2e/local-acceptance/grouped_targets_acceptance.py": "d28aee206a7538b334ff1143916cf44a1c512f8d7118cfcd9f0c40e55425a385",
@@ -1554,13 +1578,13 @@ def native_guard_files():
         "e2e/local-acceptance/parallel_acceptance.py": "bac9a257cb0daac0bfe91920dd8f23552bfc98567ded9aa2fd6e340de704fd9a",
         "e2e/local-acceptance/policy_guard_acceptance.py": "242045ab62ef54ce11c1d5424e824ddfe94460569133e7c651795aa2e5427b29",
         "e2e/local-acceptance/power_acceptance.py": "47344bcd5a9d4910d091355629f19f3f8263ec40aa806740fba26354b7d1b945",
-        "e2e/local-acceptance/contention_acceptance.py": "210781a636baa4252b156e13bdd18426f74561f8ee5577745a7c9a82c5a002fe",
+        "e2e/local-acceptance/contention_acceptance.py": "f8e37fa7b8f505b2c62c693e59973df15a5e97a0ccc53a5c4a5313d0eedf4c72",
         "e2e/local-acceptance/profile_compat_acceptance.py": "97bbd63bcd0739daa689def0b48f41fb1aba466d40df109b45636df90b839408",
         "e2e/local-acceptance/publication_acceptance.py": "b0fc934faf874ab9ff296422f1bddec962d8d09ccaf532225fa767f837b07b6a",
         "e2e/local-acceptance/release_acceptance.py": "be2826c6e67261e77ccaf7465f9f0e0930de19c84bd069d7ee001f9e7c798d38",
         "e2e/local-acceptance/resource_scheduling_acceptance.py": "5539ff93d2aa9adff6bf7ce93b55cc7f8df440539fcb0cd81e2279bd90c08a1b",
         "e2e/local-acceptance/resume_acceptance.py": "fd8cda7f271679d874c6812c291135d58243aafc37f0a223c46ec5b616aaea43",
-        "e2e/local-acceptance/run.py": "ef574453aa72104babcef103db27f47c9c7f781abab6b0be70a625b5cf7218c5",
+        "e2e/local-acceptance/run.py": "61de8296b8b6a312548a1ff9a36c89289a807f963bde75ca58b71e5fb5442c7b",
         "e2e/local-acceptance/vfs_search_publication_acceptance.py": "dda7c89b497769b50b66e92a2e96fee63477faab67299b19ee49ee9319d1ccd5",
         "e2e/local-acceptance/vfs_search_cache_acceptance.py": "7fb14b1ff24af6ac74aea6b138b4f06675d501179ee1c7b2e6b9345ebf0ff89f",
         "e2e/startup/reference.rs": "327e5a6fadd9dc707d8bbbd6268ecaa8f27df4945029a6cb51c41b9fc8162578",
@@ -1605,7 +1629,7 @@ def stage_profile_executor(root, policy_ref, name, policy_root):
     selection = {key: policy[key] for key in ["version", "repository", "checks"]}
     data = json.dumps(selection, sort_keys=True, separators=(",", ":")).encode()
     actual_scope = hashlib.sha256(data).hexdigest()
-    if actual_scope != "c6c1d5e3a6bd79558005d11d9a6c1f16842021c221963f3c03ef513ad6d002ec":
+    if actual_scope != "8679ddfbda5cb62ae550019d13071d3e91aa7ef155583c23c522031ec46c7e18":
         raise RuntimeError(f"Native grouping scope policy changed: SHA256 {actual_scope}. "
                            "Update the selection digest in .github/local-acceptance/checks.py stage_profile_executor, "
                            "then rerun contract-update through the installed hook. No grouping guard has started.")
@@ -1618,7 +1642,7 @@ def stage_profile_executor(root, policy_ref, name, policy_root):
     helper = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(helper)
     helper.ROOT = root
-    expected = {'native-release': '525b5f6bd41e19fe0216793fc4df9c7310b99596bfec81b7db65b9fdf6044952', 'native-context': '8f2803f9496097d9e2d4cdbe781e29cb47abbd0d9304e9221686684aee4d6f19', 'native-services': '15513c1b9601646f2d7538336b0c28e9dc7d33a73daeeeb798be4a274b23c05f'}
+    expected = {'native-release': '2de4ac0fa266a3925916dcded5ec198d9153da4dac851c071ac1b440e6586fdb', 'native-context': '1320987d7e36a10e5ddf0a29b9d4230ef6b33eb1cb582421b5958e3f8a7e995c', 'native-services': '5394f43d32a01b7db94106a0ac07f3bc03f9c3e65616260af909a2904316aafb'}
     observed = helper.reachable_profile_commands_hashes(policy_ref, list(expected))
     for name, digest in expected.items():
         if observed[name] != digest:
@@ -2292,6 +2316,36 @@ def rendering_profile():
     return profile
 
 
+def run_calibrated(directory, case, measure, record):
+    """Repeat only a failed direct-versus-direct calibration, retaining every attempt."""
+    if directory.exists() and (not directory.is_dir() or any(directory.iterdir())):
+        raise FileExistsError(f"Choose an empty measurement directory: {directory}")
+    attempts = 3
+    for attempt in range(1, attempts + 1):
+        gate = timing_gate_wait(case, attempt)
+        if gate is not None:
+            record("timing_gates", gate)
+        try:
+            measure()
+            return
+        except Exception:
+            # A missing or malformed receipt cannot qualify for a retry.
+            try:
+                report = json.loads((directory / "report.json").read_text(encoding="utf-8"))
+                calibration_only = (report["status"] == "noisy" and bool(report["samples"])
+                                    and all(row["stage"] == "aa" for row in report["samples"]))
+            except (OSError, ValueError, KeyError, TypeError):
+                calibration_only = False
+            if not calibration_only or attempt == attempts:
+                raise
+            aside = directory.with_name(f"{directory.name}.noisy-{attempt}")
+            directory.rename(aside)
+            record("noisy_attempts", {"case": case, "attempt": attempt, "path": aside.name,
+                                      "failures": report.get("failures", [])})
+            print(f"Calibration for {case} was noisy. Retained {aside}. "
+                  f"Starting attempt {attempt + 1} of {attempts}.", flush=True)
+
+
 def rendering_cases(terminal, arguments, output, command, plan):
     """Finish and judge each complete scenario before admitting the next one."""
     policy_path = terminal / "performance-policy.json"
@@ -2330,6 +2384,10 @@ def rendering_cases(terminal, arguments, output, command, plan):
     def save():
         (output / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
+    def record_attempt(key, observation):
+        report.setdefault(key, []).append(observation)
+        save()
+
     for case in cases:
         # Partition the declared scenarios without changing their workloads,
         # paired round policy, interaction samples or budgets.
@@ -2343,41 +2401,14 @@ def rendering_cases(terminal, arguments, output, command, plan):
               f"Paired rounds: {policy.get('case_rounds', {}).get(case, policy['rounds'])}; no unjudged warm-ups. "
               f"Complete paired result: {output / case / 'report.json'}. "
               "A failed scenario stops this matrix and releases the benchmark lease.", flush=True)
-        # A noisy result comes from the base-versus-base calibration alone, so
-        # it says nothing about the candidate: measure again once the host is
-        # quiet, keeping each noisy attempt. Failed and invalid results still
-        # stop at once.
-        attempts = 3
-        for attempt in range(1, attempts + 1):
-            gate = timing_gate_wait(case, attempt)
-            if gate is not None:
-                report.setdefault("timing_gates", []).append(gate)
-                save()
-            succeeded, failure = False, None
-            try:
-                command(*arguments, "--output", str(output / case), "--policy", str(selected_path),
-                        "--profile", profile)
-                succeeded = True
-            except Exception as error:
-                failure = error
-            try:
-                noisy = json.loads((output / case / "report.json").read_text(encoding="utf-8"))["status"] == "noisy"
-            except (OSError, ValueError, KeyError, TypeError):
-                noisy = False
-            if succeeded or not noisy or attempt == attempts:
-                break
-            aside = output / f"{case}.noisy-{attempt}"
-            (output / case).rename(aside)
-            report.setdefault("noisy_attempts", []).append({
-                "case": case, "attempt": attempt, "path": aside.name,
-                "failures": json.loads((aside / "report.json").read_text(encoding="utf-8")).get("failures", [])})
-            save()
-            print(f"Rendering scenario {case}, attempt {attempt}, was noisy: its base-versus-base calibration "
-                  f"varied too much to judge the candidate. Measuring again ({attempt + 1}/{attempts}); "
-                  f"the noisy attempt is kept in {aside}.", flush=True)
+        def measure():
+            command(*arguments, "--output", str(output / case), "--policy", str(selected_path),
+                    "--profile", profile)
+
+        succeeded = False
         try:
-            if failure is not None:
-                raise failure
+            run_calibrated(output / case, case, measure, record_attempt)
+            succeeded = True
         finally:
             child_path = output / case / "report.json"
             try:

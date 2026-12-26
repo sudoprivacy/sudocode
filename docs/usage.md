@@ -264,6 +264,39 @@ this requests a complete JSON response.
 
 ### Standalone sessions and the local Nexus node
 
+To let the local Nexus service manage a native CLI in your current terminal,
+use an existing controller identity authorized to manage sessions:
+
+```bash
+scode managed --controller-agent-name my-controller -- --model sonnet
+scode managed --controller-agent-name my-controller -- --resume
+```
+
+Use the controller’s `agent` name from its `credential.json` in the local node’s
+`agents_dir`. The terminal workspace uses a separate agent name. Arguments after `--` are ordinary
+scode options. This entry requires a local loopback node and a terminal on all
+three standard streams. It does not create a terminal or offer terminal detach/history replay. ACP
+clients can recover bounded live output or a separate persisted conversation
+snapshot through the shared recovery handler described in [ACP](acp.md).
+
+The same scode process completes admission and runs in your existing terminal.
+Your shell retains OS process ownership; no resident launcher is created.
+Typing, rendering and scrollback stay on the native CLI path. The service owns
+admission, instance status and cancellation. Terminal and external ACP clients
+can submit prompts and answer approvals in the same session. The engine owns
+the input queue and pending requests: the first valid answer wins and the other
+surface dismisses its matching prompt. Slash commands and session settings stay
+in the terminal. ACP clients may also list, inspect, cancel and close this session.
+Closing the management connection requests normal CLI shutdown and terminal
+restoration. The service retires the managed instance but does not attest OS
+exit or forcibly kill a suspended host. Direct `scode` remains available without
+managed admission.
+
+Clearing, resuming or forking inside the CLI changes the active transcript while
+retaining its control address. Managed status reports the current durable session
+ID; it is distinct from the service instance ID. See [ACP](acp.md) for the control
+capabilities and identity fields.
+
 Standalone `scode` reads `~/.nexus/run/node.json` when selecting its peer
 namespace. Starting or resuming an ordinary session does not require that node
 to answer or this agent's bundle to be ready. A present but unusable record,

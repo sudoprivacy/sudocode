@@ -9,7 +9,6 @@
     clippy::unnecessary_wraps,
     clippy::unused_self
 )]
-mod background_completion;
 mod bash_mode;
 mod cancel;
 mod cli;
@@ -801,22 +800,35 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
     let (action, prompt_overrides) =
         startup::measure("arguments", || parse_args_with_prompt_overrides(&args))?;
+    let (action, prompt_overrides, managed_controller) = match action {
+        CliAction::Managed(options) => {
+            let (action, overrides, controller) = cli::managed::resolve(options)?;
+            (action, overrides, Some(controller))
+        }
+        action => (action, prompt_overrides, None),
+    };
+    let is_interactive_session = action.is_interactive();
     // Only writer in the process; a second `set` cannot happen.
     set_cli_prompt_overrides(prompt_overrides);
     startup::measure("legacy_config", auto_migrate_legacy_config);
-    let is_interactive_session = matches!(&action, CliAction::Repl { .. })
-        || matches!(&action, CliAction::ResumeSession { commands, output_format: CliOutputFormat::Text, .. } if commands.is_empty());
     if is_interactive_session {
         cli::setup::startup_prompt()?;
         cli::update::startup_prompt()?;
     } else if matches!(&action, CliAction::Acp { .. }) {
         cli::setup::prepare_selected_runtime()?;
     }
+    let native_host = managed_controller
+        .as_deref()
+        .map(cli::managed::NativeHost::prepare)
+        .transpose()?;
     // Informational commands (help, version, config, login, logout) are
     // dispatched immediately and must never block on a credential check.
     // If an ensure_authenticated() call is ever added below this point it
     // MUST be guarded by `if !action.is_informational()`.
     match action {
+        CliAction::Managed(_) => {
+            unreachable!("managed options resolved before native startup")
+        }
         CliAction::Setup {
             mode,
             owner_root,
@@ -902,6 +914,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             permission_mode,
             auth_mode,
             reasoning_effort,
+            native_host,
         )?,
         CliAction::ListSessions { output_format } => {
             list_sessions_cli(output_format)?;
@@ -951,6 +964,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 permission_mode,
                 reasoning_effort,
                 auth_mode,
+                None,
                 None,
             )?;
             // Non-interactive one-shot: SIGINT / Ctrl-C must gracefully cancel
@@ -1102,6 +1116,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             reasoning_effort,
             allow_broad_cwd,
             auth_mode,
+            native_host,
         )?,
         CliAction::HelpTopic {
             topic,
@@ -1605,6 +1620,10 @@ fn list_sessions_cli(output_format: CliOutputFormat) -> Result<(), Box<dyn std::
 ///
 /// This is the CLI dispatch function; `LiveCli::load_session` handles the
 /// data-only operation (no I/O side effects). Display is the caller's job.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Resume retains the existing CLI options and explicitly transfers optional control-host ownership."
+)]
 fn run_resume(
     session_path: &Path,
     commands: &[String],
@@ -1613,6 +1632,7 @@ fn run_resume(
     permission_mode: PermissionMode,
     auth_mode: Option<AuthMode>,
     reasoning_effort: Option<String>,
+    native_host: Option<cli::managed::NativeHost>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let session_reference = session_path.display().to_string();
     let (handle, session) = match load_session_reference(&session_reference) {
@@ -1661,6 +1681,7 @@ fn run_resume(
             reasoning_effort,
             auth_mode,
             Some((handle, session)),
+            native_host,
         ) {
             Ok(c) => c,
             Err(e) => {
@@ -1821,6 +1842,7 @@ fn run_resumed_compaction(
         reasoning_effort,
         auth_mode,
         Some(persisted),
+        None,
     )?;
     // Maintenance runs through the lifecycle port while the turn pump is
     // idle. Keep SIGINT alive until its receipts and final report are saved.
@@ -2320,6 +2342,7 @@ fn run_repl(
     reasoning_effort: Option<String>,
     allow_broad_cwd: bool,
     auth_mode: Option<AuthMode>,
+    native_host: Option<cli::managed::NativeHost>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     enforce_broad_cwd_policy(allow_broad_cwd, CliOutputFormat::Text)?;
     run_stale_base_preflight(base_commit.as_deref());
@@ -2330,6 +2353,7 @@ fn run_repl(
         reasoning_effort,
         auth_mode,
         None,
+        native_host,
     )?;
 
     dispatch_repl(cli)
@@ -2480,8 +2504,12 @@ struct SlashSelectionHandler(Box<SlashSelectionCallback>);
 /// `SubagentCompleted`, and the turn runner produces `TurnComplete`.
 enum CoordinatorEvent {
     Human(repl_ui::InputEvent),
+    /// The existing engine ended, including a managed host's close request.
+    EngineClosed,
+    InputError(String),
+    BackgroundTask(engine_events::BackgroundTaskEvent),
+    BackgroundTaskError(String),
     Interactions(engine_events::InteractionSnapshot),
-    InteractionInput(engine_events::TurnInput),
     InteractionError(String),
     CommandResult {
         id: u64,
@@ -2496,30 +2524,17 @@ enum CoordinatorEvent {
     /// the channel back-pressured rather than a place messages accumulate behind the
     /// cursor. Dropping the sender is a refusal and re-delivers.
     PeerMessage(runtime::agent_mailbox::MailboxEnvelope, mpsc::Sender<()>),
-    SubagentCompleted {
-        prompt: String,
-        display: String,
-    },
-    /// A background shell or monitor the model started has ended.
-    ///
-    /// Uses the same idle wake-up and active-turn intake as sub-agent results.
-    BackgroundTaskCompleted {
-        prompt: String,
-        display: String,
-    },
     InputCommitted(u64),
-    InputDeferred(Vec<engine_events::TurnInput>),
-    InteractionDeliveryReturned(engine_events::InteractionReceipt),
-    PumpQueue,
-    TurnStarted,
-    TurnFailing,
-    TurnComplete(ReplTurnOutcome),
-}
-
-enum ReplTurnOutcome {
-    Completed,
-    Cancelled,
-    Failed,
+    InputState(engine_events::InputState),
+    Display(Box<engine_events::SessionDisplay>),
+    TurnStarted {
+        label: String,
+        model: String,
+        inputs: Vec<u64>,
+    },
+    TurnFinished {
+        handled: bool,
+    },
 }
 
 /// Build a mailbox sink that waits for terminal handling by the coordinator.
@@ -3161,17 +3176,22 @@ fn run_repl_iocraft_dispatch(
     };
     let permission_label = cli.lifecycle.current_permission_mode().as_str().to_string();
     // The TTL panel applies a choice without the LiveCli lock a turn holds.
-    let ttl_lifecycle = Arc::clone(&cli.lifecycle);
+    let picker_context = |cli: &LiveCli| {
+        (
+            cli.lifecycle.display_snapshot(),
+            cli.lifecycle.effort_resolver(),
+        )
+    };
+    let (mut session_display, mut effort_resolver) = picker_context(&cli);
     // On resume, seed the status line with the session's running totals so the
     // ChromeSlot shows the previous result. Fresh-session guidance belongs
     // to the shared footer, leaving the upper status area empty until needed.
     let resume_status = cli.resume_status_line();
 
-    // iocraft owns stdin (raw mode) and delivers Ctrl-C / ESC as key events;
-    // Esc flushes pending input; Ctrl+C always sends Cancel across the seam.
-    // There is no separate raw-mode HookAbortMonitor.
+    // iocraft owns stdin. The engine decides what Esc does with pending input.
+    // Ctrl+C always sends Cancel.
     let commands = cli.engine_handle.commands.clone();
-    let mut questions = cli::interactions::Questions::default();
+    let mut questions = cli::interactions::Questions::new(cli.engine_handle.command_requests());
     if runtime::experiments::is_enabled(runtime::experiments::Experiment::NonblockingInteractions) {
         questions.configure(&commands);
     }
@@ -3195,32 +3215,13 @@ fn run_repl_iocraft_dispatch(
         .map(|entry| entry.text)
         .collect();
     drop(session);
-    // The staging-area queue, shared between this coordinator loop and the UI
-    // thread's `↑` handler: on empty-buffer `↑` the UI pops the newest human
-    // queued message back into the input slot (skipping a2a/peer). Created
-    // before the UI so the dequeue hook can capture it.
-    let coord = Arc::new(Mutex::new(input_queue::TurnInputCoordinator::<
-        mpsc::Sender<()>,
-    >::new()));
-    // UI input, peer messages, sub-agent results and turn completion converge
-    // on this channel so idle delivery needs no polling.
-    let (coord_tx, coord_rx) = mpsc::channel::<CoordinatorEvent>();
+    let inputs = input_queue::InputClient {
+        requests: cli.engine_handle.command_requests(),
+        commands: commands.clone(),
+    };
     let dequeue_hook: repl_ui::UpArrowDequeueHook = {
-        let coord = Arc::clone(&coord);
-        let coord_tx = coord_tx.clone();
-        Arc::new(move || {
-            let mut queue = coord
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let recalled = queue.dequeue_all_human();
-            // Recall can leave only a held message behind, which changes what
-            // Esc does. The loop publishes that; during a turn a pump does
-            // nothing else.
-            if recalled.is_some() && queue.is_running() {
-                let _ = coord_tx.send(CoordinatorEvent::PumpQueue);
-            }
-            recalled
-        })
+        let inputs = inputs.clone();
+        Arc::new(move || inputs.recall())
     };
     let completions = Arc::new(Mutex::new(commands::CompletionContext::default()));
     // Taken before `cli` moves into the shared lock, and used by the local
@@ -3271,14 +3272,18 @@ fn run_repl_iocraft_dispatch(
     // through split_for_iocraft and renders correctly in raw mode.
     cli.iocraft_output = Some(repl_output.clone());
     spawn_a2a_health_tip(session_agent_name.clone(), repl_ui_cmd.clone());
+    // UI input, peer messages, sub-agent results and turn completion converge
+    // on this channel so idle delivery needs no polling.
+    let (coord_tx, coord_rx) = mpsc::channel::<CoordinatorEvent>();
     // Consume the engine's one event stream even while the parent is idle.
     // Completion notifications re-enter through the ordinary input queue;
     // turn events still go to the existing renderer in their original order.
     let (turn_tx, turn_rx) = mpsc::channel();
     let engine_events = std::mem::replace(&mut cli.engine_handle.events, turn_rx);
     let completion_tx = coord_tx.clone();
-    let task_ui = repl_ui_cmd.clone();
+    let requests = inputs.requests.clone();
     let activity = repl_spinner.clone();
+    let event_ui = repl_ui_cmd.clone();
     let mut prompts = SessionPrompts::new(
         repl_ui_cmd.clone(),
         pending_question_answer.clone(),
@@ -3287,25 +3292,23 @@ fn run_repl_iocraft_dispatch(
     thread::Builder::new()
         .name("repl-engine-events".into())
         .spawn(move || {
-            // Upstream dedupes sub-agent completions in the engine now
-            // (`SubagentCompletionReady`); background tasks have no such
-            // pre-deduped event, so that state stays here.
-            let mut background = background_completion::Completions::default();
+            let mut rendering = false;
             while let Ok(event) = engine_events.recv() {
                 if prompts.observe(&event) {
                     continue;
                 }
                 // Background work keeps publishing while the parent is idle.
                 // Its UI uses the same seam as every other engine consumer.
+                if let EngineEvent::CommandResult { id, result } = event {
+                    if let Some(result) = requests.resolve(id, result) {
+                        let _ = completion_tx.send(CoordinatorEvent::CommandResult { id, result });
+                    }
+                    continue;
+                }
                 match &event {
                     EngineEvent::Interactions(snapshot) => {
                         let _ =
                             completion_tx.send(CoordinatorEvent::Interactions(snapshot.clone()));
-                        continue;
-                    }
-                    EngineEvent::InteractionInput(input) => {
-                        let _ =
-                            completion_tx.send(CoordinatorEvent::InteractionInput(input.clone()));
                         continue;
                     }
                     EngineEvent::InteractionError { message } => {
@@ -3313,104 +3316,91 @@ fn run_repl_iocraft_dispatch(
                             completion_tx.send(CoordinatorEvent::InteractionError(message.clone()));
                         continue;
                     }
-                    EngineEvent::CommandResult { id, result } => {
-                        let _ = completion_tx.send(CoordinatorEvent::CommandResult {
-                            id: *id,
-                            result: result.clone(),
-                        });
-                        continue;
-                    }
                     EngineEvent::AgentDirectory(result) => {
-                        task_ui.agent_directory(result.clone());
+                        event_ui.agent_directory(result.clone());
                         continue;
                     }
-                    EngineEvent::State(state) => activity.observe_engine_state(*state),
-                    EngineEvent::Compaction(progress) => {
-                        if progress.trigger == "manual"
-                            && progress.status == engine_events::CompactionStatus::Failed
-                        {
-                            // This report is visible before the terminal error and Idle.
-                            let _ = completion_tx.send(CoordinatorEvent::TurnFailing);
-                        }
-                        activity.observe_compaction(progress);
+                    EngineEvent::Compaction(progress) => activity.observe_compaction(progress),
+                    EngineEvent::PromptRejected { message, .. } if !rendering => {
+                        let _ = completion_tx.send(CoordinatorEvent::InputError(message.clone()));
                     }
-                    EngineEvent::TurnFailed { .. }
-                    | EngineEvent::PromptRejected { .. }
-                    | EngineEvent::Error { .. } => {
-                        let _ = completion_tx.send(CoordinatorEvent::TurnFailing);
+                    EngineEvent::State(state) => {
+                        activity.observe_engine_state(*state);
                     }
-                    EngineEvent::TurnStarted { .. } => {
-                        let _ = completion_tx.send(CoordinatorEvent::TurnStarted);
+                    EngineEvent::TurnStarted {
+                        label,
+                        model,
+                        inputs,
+                    } => {
+                        rendering = true;
+                        let _ = completion_tx.send(CoordinatorEvent::TurnStarted {
+                            label: label.clone(),
+                            model: model.clone().unwrap_or_default(),
+                            inputs: inputs.clone(),
+                        });
                     }
-                    EngineEvent::BackgroundTask(event) => {
-                        task_ui.background_task(event.clone());
-                        // The panel is for the human; the model is a second
-                        // consumer. A background shell or monitor the model
-                        // started must report when it ends, or "end your turn,
-                        // you will be notified" is a promise nothing keeps.
-                        if let Some(finished) = background.observe(event) {
-                            if completion_tx
-                                .send(CoordinatorEvent::BackgroundTaskCompleted {
-                                    prompt: finished.prompt,
-                                    display: finished.display,
-                                })
-                                .is_err()
-                            {
-                                return;
-                            }
-                        }
+                    EngineEvent::TurnComplete(_) | EngineEvent::TurnFailed { .. } => {
+                        let _ = completion_tx.send(CoordinatorEvent::TurnFinished {
+                            handled: matches!(event, EngineEvent::TurnComplete(_)),
+                        });
+                    }
+                    EngineEvent::SessionDisplay(view) => {
+                        let _ = completion_tx.send(CoordinatorEvent::Display(view.clone()));
+                    }
+                    EngineEvent::InputState(state) => {
+                        let _ = completion_tx.send(CoordinatorEvent::InputState(state.clone()));
                         continue;
                     }
-                    EngineEvent::BackgroundTaskError { message, .. } => {
-                        task_ui.background_task_error(message.clone());
+                    EngineEvent::PromptAccepted { text } => {
+                        event_ui.prompt_accepted(text.clone());
                         continue;
                     }
-                    _ => {}
-                }
-                match &event {
+                    EngineEvent::PermissionModeChanged { mode } => {
+                        event_ui.permission_mode(*mode);
+                        continue;
+                    }
                     EngineEvent::InputCommitted(input) => {
                         let _ = completion_tx.send(CoordinatorEvent::InputCommitted(input.id));
                     }
-                    EngineEvent::InputDeferred(inputs) => {
-                        let _ = completion_tx.send(CoordinatorEvent::InputDeferred(inputs.clone()));
+                    EngineEvent::BackgroundTask(event) => {
+                        let _ = completion_tx.send(CoordinatorEvent::BackgroundTask(event.clone()));
                         continue;
                     }
-                    EngineEvent::InteractionDeliveryReturned(receipt) => {
+                    EngineEvent::BackgroundTaskError { message, .. } => {
                         let _ = completion_tx
-                            .send(CoordinatorEvent::InteractionDeliveryReturned(*receipt));
+                            .send(CoordinatorEvent::BackgroundTaskError(message.clone()));
                         continue;
                     }
+                    EngineEvent::SessionChanged { .. }
+                    | EngineEvent::Subagent(_)
+                    | EngineEvent::SubagentCompletionReady(_) => continue,
                     _ => {}
                 }
-                if let EngineEvent::SubagentCompletionReady(finished) = &event {
-                    if let Some(prompt) = finished.completion_notification.clone() {
-                        let display = format!(
-                            "Sub-agent {}: {}",
-                            finished.agent.description,
-                            finished.status.as_deref().unwrap_or("finished")
-                        );
-                        if completion_tx
-                            .send(CoordinatorEvent::SubagentCompleted { prompt, display })
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                }
-                // Child streams belong to their own context. Completion above is
-                // what the parent needs; do not accumulate child deltas while idle.
-                if !matches!(
+                // Keep idle control events out of the per-turn renderer queue.
+                let done = matches!(
                     event,
-                    EngineEvent::Subagent(_) | EngineEvent::SubagentCompletionReady(_)
-                ) && turn_tx.send(event).is_err()
-                {
-                    return;
+                    EngineEvent::TurnComplete(_)
+                        | EngineEvent::TurnFailed { .. }
+                        | EngineEvent::PromptRejected { .. }
+                );
+                if rendering && turn_tx.send(event).is_err() {
+                    break;
+                }
+                if done {
+                    rendering = false;
                 }
             }
+            requests.close();
             activity.observe_engine_state(engine_events::EngineState::Idle);
+            let _ = completion_tx.send(CoordinatorEvent::EngineClosed);
         })
         .expect("spawn REPL engine event bridge");
-    let prompt_outbox = cli.prompt_outbox.clone();
+    // Enable the common input queue before publishing external control. All
+    // startup metadata reads and the native event consumer are ready first.
+    inputs.action(engine_events::InputAction::Snapshot)?;
+    if let Some(host) = &mut cli.native_host {
+        host.start()?;
+    }
     let cli_shared = Arc::new(Mutex::new(cli));
     let session_start = Instant::now();
 
@@ -3469,55 +3459,66 @@ fn run_repl_iocraft_dispatch(
     let mut runner_handle: Option<thread::JoinHandle<()>> = None;
     // Persisting the initial prompt does not finish its peer operation. Keep
     // that receipt until terminal handling; shutdown drops it without an ACK.
-    let mut initial_peer_receipts = Vec::new();
     // Pending interactive slash command state: when a slash command needs
     // user selection (e.g. `/model` without args), we show a question via
     // iocraft's InputSlot and store the callback here. The coordinator
     // loop routes the QuestionAnswer to this closure instead of the
     // tool-question path.
     let mut pending_slash_selection: Option<SlashSelectionHandler> = None;
+    let mut selection_lease: Option<engine_core::LifecycleGuard> = None;
+    let mut input_state = engine_events::InputState::default();
+    let mut peer_receipts = std::collections::HashMap::new();
+    // Initial peer inputs are acknowledged after the engine finishes their
+    // turn. Steering retains its existing durable-insertion acknowledgement.
+    // These are transport receipts, not another execution queue.
+    let mut initial_inputs = Vec::new();
     // A settings picker opened while a turn runs. It answers without the
     // session; the choice waits in `pending_settings` until the turn ends.
     let mut mid_turn_selection: Option<SlashSelectionHandler> = None;
     let pending_settings = cli::turn_settings::SharedPendingSettings::default();
-    // Filled by the runner when each turn starts, while it holds the session.
-    let settings_view = cli::turn_settings::SharedSettingsView::default();
-    cli_shared
-        .lock()
-        .expect("LiveCli mutex poisoned")
-        .turn_settings_view = Some(Arc::clone(&settings_view));
-    // A slash command queued during a turn replays through the Submit path at
-    // the turn boundary, ahead of anything else waiting, so it runs exactly as
-    // it does when typed while idle.
-    let mut replay = std::collections::VecDeque::new();
-    // Typed lines that exit leaves unstarted, reported once the terminal is back.
     let mut unstarted_inputs = 0_usize;
-    // Whether the footer was last told that Esc stops the turn.
-    let mut esc_interrupts = false;
-    let _ = coord_tx.send(CoordinatorEvent::PumpQueue);
+    // The engine reserves the next idle boundary; neither frontend owns a
+    // second scheduling queue or can start work around this reservation.
+    let mut next_turn_lease: Option<engine_core::LifecycleGuard> = None;
+    let mut claimed_command: Option<(engine_core::LifecycleGuard, engine_events::QueuedCommand)> =
+        None;
 
     loop {
-        // Only the coordinator knows when Esc stops the turn for a held
-        // message. The footer announces it.
-        let interrupts = coord.lock().unwrap().escape_interrupts();
-        if interrupts != esc_interrupts {
-            esc_interrupts = interrupts;
-            repl_ui_cmd.esc_interrupts(interrupts);
-        }
-        // A closed channel ends the session as an exit request does.
-        // An Enter command received after cancellation waits for the runner
-        // to release the session. Keep draining control events in the meantime.
-        let deferred = if runner_handle.is_none() {
-            replay.pop_front()
+        let (command_lease, event) = if let Some((lease, command)) = claimed_command.take() {
+            (
+                Some(lease),
+                CoordinatorEvent::Human(repl_ui::InputEvent::Submit {
+                    text: command.text,
+                    display: command.display,
+                    pasted: command.pasted,
+                }),
+            )
         } else {
-            None
-        };
-        let event = deferred.unwrap_or_else(|| {
-            coord_rx
-                .recv()
-                .unwrap_or(CoordinatorEvent::Human(repl_ui::InputEvent::Exit))
-        });
+            let Ok(event) = coord_rx.recv() else {
+                mailbox_abort.abort();
+                let _ = commands.send(EngineCommand::Close);
+                cancel_pending_question_answer(&pending_question_answer);
+                repl_ui_cmd.clear_question();
+                if let Some(h) = runner_handle.take() {
+                    let _ = h.join();
+                }
+                break;
+            };
 
+            (None, event)
+        };
+
+        // Expanded prompts can still contain an exit command. Give both input
+        // forms one teardown path, including background ownership.
+        let event = match event {
+            CoordinatorEvent::EngineClosed => CoordinatorEvent::Human(repl_ui::InputEvent::Exit),
+            CoordinatorEvent::Human(repl_ui::InputEvent::Submit { text, .. })
+                if matches!(text.trim(), "/exit" | "/quit") =>
+            {
+                CoordinatorEvent::Human(repl_ui::InputEvent::Exit)
+            }
+            other => other,
+        };
         // Once exit is requested, input ahead of the request has not started
         // and stays that way. Engine events keep their order.
         if exit_requested.load(std::sync::atomic::Ordering::Acquire) {
@@ -3543,237 +3544,94 @@ fn run_repl_iocraft_dispatch(
             CoordinatorEvent::CommandResult { id, result } => {
                 questions.result(id, result, &repl_output);
             }
-            CoordinatorEvent::TurnStarted => {
-                let command = coord.lock().unwrap().turn_started();
-                if let Some(command) = command {
-                    let _ = commands.send(command);
+            CoordinatorEvent::EngineClosed => unreachable!("normalized to the common exit path"),
+            CoordinatorEvent::TurnStarted {
+                label,
+                model,
+                inputs,
+            } => {
+                initial_inputs = inputs;
+                if let Some(handle) = runner_handle.take() {
+                    let _ = handle.join();
+                }
+                runner_handle = Some(spawn_iocraft_turn(
+                    Arc::clone(&cli_shared),
+                    label,
+                    model,
+                    repl_output.clone(),
+                    repl_ui_cmd.clone(),
+                    repl_spinner.clone(),
+                ));
+            }
+            CoordinatorEvent::TurnFinished { handled } => {
+                for id in initial_inputs.drain(..) {
+                    if let Some(receipt) = peer_receipts.remove(&id) {
+                        if handled {
+                            let _: Result<_, _> = mpsc::Sender::send(&receipt, ());
+                        }
+                    }
                 }
             }
-            CoordinatorEvent::TurnFailing => {
-                let mut queue = coord.lock().unwrap();
-                if queue.is_running() {
-                    queue.turn_failing();
+            CoordinatorEvent::Display(view) => {
+                repl_ui_cmd.permission_mode(view.permission_mode);
+                session_display = *view;
+            }
+            CoordinatorEvent::InputError(error) => repl_output.println(&error),
+            CoordinatorEvent::BackgroundTask(event) => repl_ui_cmd.background_task(event),
+            CoordinatorEvent::BackgroundTaskError(error) => {
+                repl_ui_cmd.background_task_error(error);
+            }
+            CoordinatorEvent::InputState(state) => {
+                // This is only a projection. The engine owns every transition.
+                if state.escape != input_state.escape {
+                    repl_ui_cmd.escape_action(state.escape);
                 }
+                for old in input_state.pending.iter().filter(|input| !input.active) {
+                    if !state
+                        .pending
+                        .iter()
+                        .any(|input| !input.active && input.id == old.id)
+                    {
+                        repl_ui_cmd.pending_input_remove(old.id);
+                    }
+                }
+                for item in state.pending.iter().filter(|input| !input.active) {
+                    if !input_state.pending.iter().any(|old| old == item) {
+                        repl_ui_cmd.pending_input(
+                            engine_events::InputView {
+                                id: item.id,
+                                display: item.display.clone(),
+                                pasted: item.pasted.clone(),
+                                source: item.source,
+                            },
+                            item.delivery,
+                        );
+                    }
+                }
+                input_state = state;
             }
             CoordinatorEvent::InputCommitted(id) => {
-                let mut queue = coord.lock().unwrap();
-                let initial = queue.is_initial(id);
-                if let Some(receipt) = queue.committed(id) {
-                    if initial {
-                        initial_peer_receipts.push(receipt);
-                    } else {
-                        let _ = receipt.send(());
+                if !initial_inputs.contains(&id) {
+                    if let Some(receipt) = peer_receipts.remove(&id) {
+                        let _: Result<_, _> = mpsc::Sender::send(&receipt, ());
                     }
                 }
                 repl_ui_cmd.pending_input_remove(id);
             }
-            CoordinatorEvent::InteractionDeliveryReturned(receipt) => {
-                for (input, _) in coord.lock().unwrap().return_interaction(receipt) {
-                    repl_ui_cmd.pending_input_remove(input.id);
-                }
-            }
-            CoordinatorEvent::InputDeferred(inputs) => {
-                let inputs = {
-                    let mut queue = coord.lock().unwrap();
-                    inputs
-                        .into_iter()
-                        .filter(|input| queue.defer(input.id))
-                        .collect::<Vec<_>>()
-                };
-                for input in inputs {
-                    repl_ui_cmd.pending_input(input.view(), engine_events::InputDelivery::Queue);
-                }
-                if coord.lock().unwrap().can_start() {
-                    let _ = coord_tx.send(CoordinatorEvent::PumpQueue);
-                }
-            }
-            event @ (CoordinatorEvent::TurnComplete(_) | CoordinatorEvent::PumpQueue) => {
-                if matches!(event, CoordinatorEvent::PumpQueue)
-                    && coord.lock().unwrap().is_running()
-                {
-                    continue;
-                }
-                if let CoordinatorEvent::TurnComplete(outcome) = event {
-                    let mut queue = coord.lock().unwrap();
-                    if matches!(outcome, ReplTurnOutcome::Completed) {
-                        queue.finish_turn();
-                    } else {
-                        queue.finish_failed_turn();
-                    }
-                    for receipt in initial_peer_receipts.drain(..) {
-                        if !matches!(outcome, ReplTurnOutcome::Failed) {
-                            let _ = receipt.send(());
-                        }
-                    }
-                }
-                if let Some(h) = runner_handle.take() {
-                    let _ = h.join();
-                }
-                if coord.lock().unwrap().is_paused() {
-                    show_queued_inputs(&coord, &repl_ui_cmd);
-                    continue;
-                }
-                // Between turns: a picker still open holds the queue, so what
-                // follows runs with the settings it chooses; then settings chosen
-                // during the turn apply; then queued messages start a turn.
-                if mid_turn_selection.is_some() || pending_slash_selection.is_some() {
-                    continue;
-                }
-                cli::turn_settings::apply_pending(
-                    &pending_settings,
-                    &cli_shared,
-                    &repl_ui_cmd,
-                    &repl_output,
-                );
-                // A command queued during the turn runs once the messages queued
-                // before it have; then the queue goes on.
-                let command = coord.lock().unwrap().take_command();
-                if let Some(command) = command {
-                    show_queued_inputs(&coord, &repl_ui_cmd);
-                    replay.push_back(CoordinatorEvent::Human(repl_ui::InputEvent::Submit {
-                        text: command.input.text,
-                        display: command.input.display,
-                        pasted: command.input.pasted,
-                    }));
-                    replay.push_back(CoordinatorEvent::PumpQueue);
-                    continue;
-                }
-                let mut next = coord.lock().unwrap().drain_next();
-                if next.is_none()
-                    && replay.is_empty()
-                    && coord.lock().unwrap().can_start_goal()
-                    && !exit_requested.load(std::sync::atomic::Ordering::Acquire)
-                {
-                    let lifecycle =
-                        Arc::clone(&cli_shared.lock().expect("LiveCli mutex poisoned").lifecycle);
-                    match lifecycle.next_goal_input() {
-                        Ok(Some(input)) => {
-                            // Inputs delivered during the commit take priority.
-                            while let Ok(event) = coord_rx.try_recv() {
-                                if !matches!(event, CoordinatorEvent::PumpQueue) {
-                                    replay.push_back(event);
-                                    break;
-                                }
-                            }
-                            if !replay.is_empty() {
-                                lifecycle.return_goal_input(&input);
-                                replay.push_back(CoordinatorEvent::PumpQueue);
-                                continue;
-                            }
-                            next = Some(input_queue::NextTurn::goal(input));
-                        }
-                        Ok(None) => {}
-                        Err(error) => repl_output.println(&format!("Goal: {error}")),
-                    }
-                }
-                if let Some(next) = next {
-                    // Echo the queued items to scrollback now, as they actually
-                    // run — the coordinator deferred these from submit time so a
-                    // queued item never looked sent. Each carries its marker
-                    // kind (`❯` human / message frame for peers). The pending
-                    // overlay keeps only what is still queued behind them.
-                    for echo in &next.echoes {
-                        echo_input(&repl_output, echo);
-                    }
-                    show_queued_inputs(&coord, &repl_ui_cmd);
-                    coord.lock().unwrap().start_turn();
-                    runner_handle = Some(spawn_iocraft_turn(
-                        Arc::clone(&cli_shared),
-                        ReplWork::Prompt(next),
-                        repl_output.clone(),
-                        repl_ui_cmd.clone(),
-                        repl_spinner.clone(),
-                        coord_tx.clone(),
-                    ));
-                }
-            }
-            event @ (CoordinatorEvent::PeerMessage(..)
-            | CoordinatorEvent::SubagentCompleted { .. }
-            | CoordinatorEvent::InteractionInput(_)
-            | CoordinatorEvent::BackgroundTaskCompleted { .. }) => {
-                // Peer messages, sub-agent results and background completions
-                // share human input's scheduling: steer active work or queue the next
-                // turn. Keep their origin distinct in the UI and history.
-                let mut delivery = engine_events::InputDelivery::Steer;
-                let (prompt, display, kind, ack) = match event {
-                    CoordinatorEvent::PeerMessage(msg, ack) => {
-                        delivery = msg.delivery;
-                        // A scheduled job's message arrives through the same
-                        // inbox; only its origin differs.
-                        let kind = if msg.kind == runtime::agent_mailbox::kinds::SCHEDULED {
-                            input_queue::QueuedKind::Scheduled
-                        } else {
-                            input_queue::QueuedKind::Peer
-                        };
-                        let prompt = runtime::agent_mailbox::compose_next_turn_from_envelopes(
-                            &[msg],
-                            peer_verified,
-                        );
-                        (prompt.clone(), prompt, kind, Some(ack))
-                    }
-                    CoordinatorEvent::SubagentCompleted { prompt, display } => {
-                        (prompt, display, input_queue::QueuedKind::Subagent, None)
-                    }
-                    CoordinatorEvent::BackgroundTaskCompleted { prompt, display } => {
-                        (prompt, display, input_queue::QueuedKind::Background, None)
-                    }
-                    CoordinatorEvent::InteractionInput(input) => {
-                        (input.text, input.display, input.source, None)
-                    }
-                    _ => unreachable!(),
-                };
-                if coord.lock().unwrap().can_start() {
-                    // A picker on screen holds the queue: this waits behind it
-                    // and runs with the settings it chooses.
-                    if coord.lock().unwrap().has_idle_queue()
-                        || mid_turn_selection.is_some()
-                        || pending_slash_selection.is_some()
-                    {
-                        stage_turn_input(
-                            &coord,
-                            input_queue::QueuedInput::new(prompt, display.clone(), kind, ack),
-                            engine_events::InputDelivery::Queue,
-                            &commands,
-                            &repl_ui_cmd,
-                        );
-                        let _ = coord_tx.send(CoordinatorEvent::PumpQueue);
-                        continue;
-                    }
-                    let next =
-                        coord
-                            .lock()
-                            .unwrap()
-                            .submit_when_idle(input_queue::QueuedInput::new(
-                                prompt,
-                                display.clone(),
-                                kind,
-                                ack,
-                            ));
-                    for echo in &next.echoes {
-                        echo_input(&repl_output, echo);
-                    }
-                    coord.lock().unwrap().start_turn();
-                    runner_handle = Some(spawn_iocraft_turn(
-                        Arc::clone(&cli_shared),
-                        ReplWork::Prompt(next),
-                        repl_output.clone(),
-                        repl_ui_cmd.clone(),
-                        repl_spinner.clone(),
-                        coord_tx.clone(),
-                    ));
+            CoordinatorEvent::PeerMessage(msg, ack) => {
+                let source = if msg.kind == runtime::agent_mailbox::kinds::SCHEDULED {
+                    engine_events::InputSource::Scheduled
                 } else {
-                    let delivery = if coord.lock().unwrap().can_steer() {
-                        delivery
-                    } else {
-                        engine_events::InputDelivery::Queue
-                    };
-                    stage_turn_input(
-                        &coord,
-                        input_queue::QueuedInput::new(prompt, display.clone(), kind, ack),
-                        delivery,
-                        &commands,
-                        &repl_ui_cmd,
-                    );
+                    engine_events::InputSource::Peer
+                };
+                let delivery = msg.delivery;
+                let text =
+                    runtime::agent_mailbox::compose_next_turn_from_envelopes(&[msg], peer_verified);
+                match inputs.submit(text.clone(), text, Vec::new(), source, delivery) {
+                    Ok(id) => {
+                        peer_receipts.insert(id, ack);
+                    }
+                    Err(error) => repl_output.println(&error),
                 }
             }
             CoordinatorEvent::Human(input_event) => match input_event {
@@ -3796,6 +3654,8 @@ fn run_repl_iocraft_dispatch(
                 }
                 repl_ui::InputEvent::Exit => {
                     mailbox_abort.abort();
+                    drop(pending_slash_selection.take());
+                    selection_lease = None;
                     let _ = commands.send(EngineCommand::Close);
                     cancel_pending_question_answer(&pending_question_answer);
                     repl_ui_cmd.clear_question();
@@ -3810,9 +3670,6 @@ fn run_repl_iocraft_dispatch(
                 repl_ui::InputEvent::Abort if mid_turn_selection.is_some() => {
                     mid_turn_selection = None;
                     repl_ui_cmd.clear_question();
-                    if !coord.lock().unwrap().is_running() {
-                        let _ = coord_tx.send(CoordinatorEvent::PumpQueue);
-                    }
                 }
                 // The turn asked a question, so the picker that was on screen
                 // is gone. Its choice was not made; a queue held for it goes on.
@@ -3820,48 +3677,41 @@ fn run_repl_iocraft_dispatch(
                     if pending_slash_selection.take().is_some()
                         | mid_turn_selection.take().is_some()
                     {
+                        selection_lease = None;
                         repl_output.println(&format!(
                             "{DIM}(picker closed: the turn asked a question){RESET}"
                         ));
-                        if !coord.lock().unwrap().is_running() {
-                            let _ = coord_tx.send(CoordinatorEvent::PumpQueue);
-                        }
                     }
                 }
-                // Ctrl+C always cancels. What Esc does is the coordinator's
-                // decision: flush, interrupt for a held message, or cancel.
-                event @ (repl_ui::InputEvent::Abort | repl_ui::InputEvent::Cancel) => {
-                    let escape = if matches!(event, repl_ui::InputEvent::Abort) {
-                        coord.lock().unwrap().escape()
-                    } else {
-                        input_queue::Escape::Cancel
-                    };
-                    match escape {
-                        input_queue::Escape::Flush(inputs) => {
-                            deliver_steering_inputs(&coord, inputs, &commands, &repl_ui_cmd);
-                        }
-                        input_queue::Escape::Resume => {
-                            let _ = coord_tx.send(CoordinatorEvent::PumpQueue);
-                        }
-                        stop @ (input_queue::Escape::Interrupt | input_queue::Escape::Cancel) => {
+                repl_ui::InputEvent::Abort => {
+                    // A local settings picker holds the lifecycle fence, so
+                    // dismiss it before attempting any engine input action.
+                    // Escape from that picker must not flush queued prompts.
+                    if pending_slash_selection.take().is_some() {
+                        selection_lease = None;
+                        repl_ui_cmd.clear_question();
+                        continue;
+                    }
+                    match inputs.action(engine_events::InputAction::Escape) {
+                        Ok(receipt) if receipt["flushed"] == false => {
                             questions.dismiss(&repl_ui_cmd);
-                            let closed_picker = pending_slash_selection.take().is_some()
-                                | mid_turn_selection.take().is_some();
+                            pending_slash_selection = None;
+                            selection_lease = None;
                             cancel_pending_question_answer(&pending_question_answer);
                             repl_ui_cmd.clear_question();
-                            if runner_handle.is_some() {
-                                // An interrupted turn is already cancelling,
-                                // with its queue set to go on when it ends.
-                                if matches!(stop, input_queue::Escape::Cancel) {
-                                    coord.lock().unwrap().cancel_turn();
-                                }
-                                let _ = commands.send(EngineCommand::Cancel);
-                            } else if closed_picker {
-                                // A queue held for the picker goes on.
-                                let _ = coord_tx.send(CoordinatorEvent::PumpQueue);
-                            }
                         }
+                        Ok(_) => {}
+                        Err(error) => repl_output.println(&error),
                     }
+                }
+                repl_ui::InputEvent::Cancel => {
+                    questions.dismiss(&repl_ui_cmd);
+                    mid_turn_selection = None;
+                    pending_slash_selection = None;
+                    selection_lease = None;
+                    cancel_pending_question_answer(&pending_question_answer);
+                    repl_ui_cmd.clear_question();
+                    let _ = commands.send(EngineCommand::Cancel);
                 }
                 repl_ui::InputEvent::RefreshAgents => {
                     let _ = commands.send(EngineCommand::RefreshAgents);
@@ -3870,10 +3720,15 @@ fn run_repl_iocraft_dispatch(
                     let _ = commands.send(EngineCommand::BackgroundTask { action });
                 }
                 repl_ui::InputEvent::SetCacheTtl { choice, force_now } => {
-                    let session_id = ttl_lifecycle.session_handle().id;
-                    repl_output.println(&apply_cache_ttl(&session_id, choice, force_now));
-                    repl_ui_cmd
-                        .set_cache_tip(cache_tip(&session_id, &ttl_lifecycle.current_model()));
+                    repl_output.println(&apply_cache_ttl(
+                        &session_display.session_id,
+                        choice,
+                        force_now,
+                    ));
+                    repl_ui_cmd.set_cache_tip(cache_tip(
+                        &session_display.session_id,
+                        &session_display.model,
+                    ));
                 }
                 repl_ui::InputEvent::InspectDocument(document) => {
                     // The turn owns LiveCli while awaiting its answer. Pager
@@ -3899,7 +3754,7 @@ fn run_repl_iocraft_dispatch(
                         _ => unreachable!(),
                     };
                     let human = |text: String| {
-                        input_queue::QueuedInput::human(text, display.clone())
+                        input_queue::QueuedInput::<()>::human(text, display.clone())
                             .with_pasted(pasted.clone())
                     };
                     // `!<cmd>` bash mode: run it here, no model turn. The
@@ -3909,11 +3764,16 @@ fn run_repl_iocraft_dispatch(
                     // the coordinator's job (see `echo_input`),
                     // in bash-mode dress, and only when the line actually runs.
                     if let Some(command) = bash_mode::parse_bang_command(&text) {
-                        if coord.lock().unwrap().is_running() {
+                        if input_state.running {
                             repl_output.println(&format!(
                                 "{DIM}(a turn is running; wait for it to finish before running ! commands){RESET}"
                             ));
                         } else {
+                            let Ok(_lease) = inputs.requests.lifecycle(&commands, true) else {
+                                repl_output
+                                    .println("Session is busy; wait for the current operation.");
+                                continue;
+                            };
                             repl_output.println(&bash_mode::render_input_line(command));
                             let mut cli_lock = cli_shared.lock().expect("LiveCli mutex poisoned");
                             cli_lock.run_bash_mode(command);
@@ -3926,25 +3786,14 @@ fn run_repl_iocraft_dispatch(
                     // turn. Keep the input/control dispatcher nonblocking.
                     let trimmed = text.trim();
                     let parsed = SlashCommand::parse(trimmed);
-                    let is_running = coord.lock().unwrap().is_running();
-                    // A command that needs the session waits for the turn to end
-                    // and is echoed when it runs, as a queued message is.
-                    let is_queued_command = is_running
-                        && matches!(&parsed, Ok(Some(command))
-                            if slash_command_turn_policy(command) == TurnPolicy::AfterTurn);
-                    if is_queued_command
-                        && delivery == engine_events::InputDelivery::Steer
-                        && coord.lock().unwrap().is_paused()
-                    {
-                        // The user submitted this command after cancelling. The
-                        // paused queue contains only work held by that cancel.
-                        replay.push_back(CoordinatorEvent::Human(repl_ui::InputEvent::Submit {
-                            text,
-                            display,
-                            pasted,
-                        }));
-                        continue;
-                    }
+                    let during_turn = match &parsed {
+                        Ok(Some(command)) if input_state.running => {
+                            Some((command, slash_command_turn_policy(command)))
+                        }
+                        _ => None,
+                    };
+                    let is_queued_command = matches!(&parsed, Ok(Some(SlashCommand::Compact)))
+                        || matches!(during_turn, Some((_, TurnPolicy::AfterTurn)));
                     // A command's report follows its own `❯` line in
                     // scrollback, as a prompt's turn does. Text that is not a
                     // command (`Ok(None)`) runs as a prompt and is echoed there.
@@ -3991,39 +3840,77 @@ fn run_repl_iocraft_dispatch(
                         repl_ui_cmd.open_tasks();
                         continue;
                     }
-                    if let (true, Ok(Some(command))) = (is_running, &parsed) {
-                        match slash_command_turn_policy(command) {
-                            TurnPolicy::Now => {}
-                            TurnPolicy::NextTurn => {
-                                mid_turn_selection = cli::turn_settings::handle_during_turn(
-                                    command,
-                                    &settings_view
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                        .clone(),
-                                    &pending_settings,
-                                    &repl_ui_cmd,
-                                    &repl_output,
-                                );
-                                continue;
+                    if matches!(&parsed, Ok(Some(SlashCommand::Help))) {
+                        repl_output.println(&render_repl_help());
+                        continue;
+                    }
+                    match &parsed {
+                        Ok(Some(SlashCommand::Unknown(name))) => {
+                            repl_output.println(&format_unknown_slash_command(name));
+                            continue;
+                        }
+                        Err(error) => {
+                            repl_output.println(&format!(
+                                "{}{error}{}",
+                                theme().fg_seq(TextRole::Error),
+                                RESET
+                            ));
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    if is_queued_command {
+                        drop(command_lease);
+                        if let Err(error) = inputs.queue_command(
+                            engine_events::QueuedCommand {
+                                text,
+                                display,
+                                pasted,
+                            },
+                            delivery,
+                        ) {
+                            repl_output.println(&error);
+                        }
+                        continue;
+                    }
+                    if let Some((command, TurnPolicy::NextTurn)) = during_turn {
+                        if next_turn_lease.is_none() {
+                            match inputs.requests.reserve_lifecycle(&commands) {
+                                Ok(lease) => next_turn_lease = Some(lease),
+                                Err(error) => {
+                                    repl_output.println(&error);
+                                    continue;
+                                }
                             }
-                            TurnPolicy::AfterTurn => {
-                                stage_turn_input(
-                                    &coord,
-                                    input_queue::QueuedInput::command(
-                                        text.clone(),
-                                        display.clone(),
-                                    )
-                                    .with_pasted(pasted.clone()),
-                                    engine_events::InputDelivery::Queue,
-                                    &commands,
-                                    &repl_ui_cmd,
-                                );
+                        }
+                        mid_turn_selection = cli::turn_settings::handle_during_turn(
+                            command,
+                            &cli::turn_settings::SettingsView::from_display(
+                                &session_display,
+                                Arc::clone(&effort_resolver),
+                            ),
+                            &pending_settings,
+                            &repl_ui_cmd,
+                            &repl_output,
+                        );
+                        continue;
+                    }
+                    // The engine grants the idle lifecycle lease atomically.
+                    // Keep it through an interactive picker so a remote prompt
+                    // cannot take the session lock underneath its callback.
+                    let lease = if command_lease.is_some() {
+                        command_lease
+                    } else if matches!(&parsed, Ok(Some(_))) {
+                        match inputs.requests.lifecycle(&commands, true) {
+                            Ok(lease) => Some(lease),
+                            Err(error) => {
+                                repl_output.println(&error);
                                 continue;
                             }
                         }
-                    }
-                    // Try slash command dispatch.
+                    } else {
+                        None
+                    };
                     let is_slash = match parsed {
                         Ok(Some(SlashCommand::Memory)) => {
                             pending_slash_selection = cli::memory_ui::select_memory(
@@ -4128,32 +4015,10 @@ fn run_repl_iocraft_dispatch(
                             };
                             true
                         }
-                        Ok(Some(command @ SlashCommand::Goal { .. })) => {
-                            run_session_command(&cli_shared, command, &repl_ui_cmd, &repl_output);
-                            let _ = coord_tx.send(CoordinatorEvent::PumpQueue);
-                            true
-                        }
                         Ok(Some(SlashCommand::Help)) => {
                             // Static text, so it needs no session and also runs
                             // during a turn.
                             repl_output.println(&render_repl_help());
-                            true
-                        }
-                        Ok(Some(SlashCommand::Compact)) => {
-                            coord.lock().unwrap().start_turn();
-                            runner_handle = Some(spawn_iocraft_turn(
-                                Arc::clone(&cli_shared),
-                                ReplWork::Compact,
-                                repl_output.clone(),
-                                repl_ui_cmd.clone(),
-                                repl_spinner.clone(),
-                                coord_tx.clone(),
-                            ));
-                            true
-                        }
-                        Ok(Some(SlashCommand::Unknown(name))) => {
-                            // Reported at once, during a turn too: it never runs.
-                            repl_output.println(&format_unknown_slash_command(&name));
                             true
                         }
                         Ok(Some(command)) => {
@@ -4161,92 +4026,52 @@ fn run_repl_iocraft_dispatch(
                             true
                         }
                         Ok(None) => false,
-                        Err(error) => {
-                            repl_output.println(&format!(
-                                "{}{error}{}",
-                                theme().fg_seq(TextRole::Error),
-                                RESET
-                            ));
-                            true
+                        Err(_) => {
+                            unreachable!("invalid commands were reported before session admission")
                         }
                     };
                     if is_slash {
-                        // /compact may have started a runner since the command
-                        // was parsed. Never wait for its LiveCli lock here.
-                        if !coord.lock().unwrap().is_running() {
-                            let session_id = cli_shared
-                                .lock()
-                                .expect("LiveCli mutex poisoned")
-                                .lifecycle
-                                .session_handle()
-                                .id;
-                            questions.refresh(session_id, &commands, &repl_ui_cmd);
+                        (session_display, effort_resolver) =
+                            picker_context(&cli_shared.lock().expect("LiveCli mutex poisoned"));
+                        questions.refresh(
+                            session_display.session_id.clone(),
+                            &commands,
+                            &repl_ui_cmd,
+                        );
+                        if pending_slash_selection.is_some() {
+                            selection_lease = lease;
                         }
                         continue;
                     }
-
-                    // Route to turn. The coordinator owns the `❯` echo to
-                    // scrollback so a queued input isn't shown as sent: an idle
-                    // submit echoes now and runs; a during-turn submit is held
-                    // in the queue overlay and echoed at the turn boundary when
-                    // it actually flushes (see `drain_next`'s `echoes`).
-                    if coord.lock().unwrap().has_idle_queue() {
-                        prompt_outbox.post(trimmed);
-                        coord.lock().unwrap().resume();
-                        coord
-                            .lock()
-                            .unwrap()
-                            .submit_during_turn(human(text), input_queue::QueueMode::Queue);
-                        let _ = coord_tx.send(CoordinatorEvent::PumpQueue);
-                    } else if !coord.lock().unwrap().is_running() {
-                        prompt_outbox.post(trimmed);
-                        coord.lock().unwrap().resume();
-                        let next = coord.lock().unwrap().submit_when_idle(human(text));
-                        for echo in &next.echoes {
-                            echo_input(&repl_output, echo);
-                        }
-                        coord.lock().unwrap().start_turn();
-                        runner_handle = Some(spawn_iocraft_turn(
-                            Arc::clone(&cli_shared),
-                            ReplWork::Prompt(next),
-                            repl_output.clone(),
-                            repl_ui_cmd.clone(),
-                            repl_spinner.clone(),
-                            coord_tx.clone(),
-                        ));
-                    } else {
-                        if delivery == engine_events::InputDelivery::Queue
-                            && !input_queue::load_queue_mode(&shared_mode).queue_enabled()
-                        {
-                            repl_output.println("Next-turn queue is disabled; use Enter to steer or /config set queue on while idle.");
-                            continue;
-                        }
-                        prompt_outbox.post(trimmed);
-                        let delivery = {
-                            let mut queue = coord.lock().unwrap();
-                            if delivery == engine_events::InputDelivery::Steer && queue.is_paused()
-                            {
-                                // Enter after Ctrl+C is an explicit request to
-                                // resume once the cancelled worker has settled.
-                                queue.resume();
-                                engine_events::InputDelivery::Queue
-                            } else {
-                                delivery
-                            }
-                        };
-                        stage_turn_input(&coord, human(text), delivery, &commands, &repl_ui_cmd);
+                    if input_state.running
+                        && delivery == engine_events::InputDelivery::Queue
+                        && !input_queue::load_queue_mode(&shared_mode).queue_enabled()
+                    {
+                        repl_output.println("Next-turn queue is disabled; use Enter to steer or /config set queue on while idle.");
+                        continue;
+                    }
+                    if let Err(error) = inputs.submit(
+                        text,
+                        display,
+                        pasted,
+                        engine_events::InputSource::Human,
+                        delivery,
+                    ) {
+                        repl_output.println(&error);
                     }
                 }
-                repl_ui::InputEvent::QuestionAnswer(text) => {
-                    // Answers arrive in screen order with `QuestionSuperseded`,
-                    // so a picker still recorded here is the one that was shown.
-                    if let Some(handler) = mid_turn_selection.take() {
-                        // Recorded without the session; applied when the turn ends.
+                repl_ui::InputEvent::QuestionAnswer { question_id, text } => {
+                    if let Some(handler) = question_id
+                        .is_none()
+                        .then(|| mid_turn_selection.take())
+                        .flatten()
+                    {
                         mid_turn_selection = (handler.0)(&text, &cli_shared, &repl_output);
-                        if mid_turn_selection.is_none() && !coord.lock().unwrap().is_running() {
-                            let _ = coord_tx.send(CoordinatorEvent::PumpQueue);
-                        }
-                    } else if let Some(handler) = pending_slash_selection.take() {
+                    } else if let Some(handler) = question_id
+                        .is_none()
+                        .then(|| pending_slash_selection.take())
+                        .flatten()
+                    {
                         let prior = {
                             let cli = cli_shared.lock().expect("LiveCli mutex poisoned");
                             (
@@ -4270,12 +4095,15 @@ fn run_repl_iocraft_dispatch(
                             &commands,
                             &repl_ui_cmd,
                         );
-                        // A queue held for this picker goes on once it closes.
-                        if pending_slash_selection.is_none() && !coord.lock().unwrap().is_running()
-                        {
-                            let _ = coord_tx.send(CoordinatorEvent::PumpQueue);
+                        (session_display, effort_resolver) = picker_context(&cli);
+                        if pending_slash_selection.is_none() {
+                            selection_lease = None;
                         }
-                    } else if !consume_pending_question_answer(&pending_question_answer, text) {
+                    } else if !consume_pending_question_answer(
+                        &pending_question_answer,
+                        question_id,
+                        text,
+                    ) {
                         repl_output.println(&format!(
                             "{DIM}(no question is waiting for an answer){RESET}"
                         ));
@@ -4283,22 +4111,43 @@ fn run_repl_iocraft_dispatch(
                 }
             },
         }
+        if next_turn_lease.is_some() && !input_state.running && mid_turn_selection.is_none() {
+            if let Some(runner) = runner_handle.take() {
+                let _ = runner.join();
+            }
+            cli::turn_settings::apply_pending(
+                &pending_settings,
+                &cli_shared,
+                &repl_ui_cmd,
+                &repl_output,
+            );
+            (session_display, effort_resolver) =
+                picker_context(&cli_shared.lock().expect("LiveCli mutex poisoned"));
+            next_turn_lease = None;
+        }
+        if input_state.native_command_ready
+            && selection_lease.is_none()
+            && next_turn_lease.is_none()
+        {
+            match inputs.requests.take_command(&commands) {
+                Ok(command) => claimed_command = command,
+                Err(error) => repl_output.println(&error),
+            }
+        }
     }
 
     // Refuse inputs that never ran, then finish cursor commits and release
     // receiver seat before process exit. No queued receipt remains in RAM.
     mailbox_abort.abort();
     drop(coord_rx);
-    {
-        let mut queue = coord.lock().unwrap();
-        unstarted_inputs += queue
-            .previews()
-            .iter()
-            .filter(|input| input.source == input_queue::QueuedKind::Human)
-            .count();
-        queue.clear();
-    }
-    drop(initial_peer_receipts);
+    unstarted_inputs += input_state
+        .pending
+        .iter()
+        .filter(|item| !item.active && item.source == engine_events::InputSource::Human)
+        .count();
+    peer_receipts.clear();
+    drop(selection_lease);
+    drop(next_turn_lease);
     let _ = mailbox_receiver.join();
     if let Some(worker) = announcement {
         let _ = worker.join();
@@ -4308,12 +4157,12 @@ fn run_repl_iocraft_dispatch(
     // still be alive and the shared CLI mutex must remain accessible. A failed
     // save is reported after teardown, so the terminal is restored first.
     let persisted = {
-        let mut cli_lock = cli_shared.lock().expect("LiveCli mutex");
-        cli_lock.record_prompt_history();
+        let cli_lock = cli_shared.lock().expect("LiveCli mutex");
         cli_lock.persist_before_shutdown()
     };
-    // Drop coordinator sender so bridge/poller threads see Disconnected,
-    // which drops input_rx and lets the iocraft render loop exit.
+    // Keyboard exit already stops the UI, but engine/control EOF does not.
+    // Tell the same renderer to unwind its terminal guard on every exit path.
+    repl_ui_cmd.shutdown();
     drop(coord_tx);
     // Let iocraft unwind its render loop before exiting. Its terminal guard
     // restores raw mode, bracketed paste, cursor visibility, and mouse mode.
@@ -4328,11 +4177,6 @@ fn run_repl_iocraft_dispatch(
         };
         println!("{unstarted_inputs} {inputs} typed before exit did not run.");
     }
-
-    // The cache panel retains the same lifecycle as the engine delegate.
-    // Release it before engine shutdown can drop the model client and drain
-    // its response recorders, rather than leaving them alive at process exit.
-    drop(ttl_lifecycle);
 
     // Unwrap the Arc and finalize telemetry. If the runner thread
     // still holds a clone, force-exit — session is already persisted.
@@ -4366,45 +4210,15 @@ fn run_repl_iocraft_dispatch(
 
     // Close through the engine seam before process exit so session-owned
     // background processes are killed and reaped, not left running.
-    cli.shutdown();
+    let stopped = cli.shutdown();
 
     // An unsaved session exits through main's error report and status; its
     // process exit also ends the render loop thread.
     persisted?;
+    stopped?;
     // The iocraft render loop thread may still be alive (it blocks on
     // terminal events). Persistent state and engine teardown are complete.
     std::process::exit(0);
-}
-
-/// Show what is still queued in the pending area, after part of it ran.
-fn show_queued_inputs(
-    coord: &Arc<Mutex<input_queue::TurnInputCoordinator<mpsc::Sender<()>>>>,
-    ui: &repl_ui::UiCommandSender,
-) {
-    ui.pending_inputs_clear();
-    let previews = coord.lock().unwrap().previews();
-    for echo in previews {
-        ui.pending_input(echo, engine_events::InputDelivery::Queue);
-    }
-}
-
-fn stage_turn_input(
-    coord: &Arc<Mutex<input_queue::TurnInputCoordinator<mpsc::Sender<()>>>>,
-    input: input_queue::QueuedInput<mpsc::Sender<()>>,
-    delivery: engine_events::InputDelivery,
-    commands: &mpsc::Sender<EngineCommand>,
-    ui: &repl_ui::UiCommandSender,
-) {
-    match delivery {
-        engine_events::InputDelivery::Steer => {
-            let input = coord.lock().unwrap().steer(input);
-            deliver_steering_inputs(coord, vec![input], commands, ui);
-        }
-        engine_events::InputDelivery::Queue => {
-            let view = coord.lock().unwrap().enqueue(input);
-            ui.pending_input(view, engine_events::InputDelivery::Queue);
-        }
-    }
 }
 
 /// Run a slash command against the session, as the REPL does when no turn is
@@ -4449,45 +4263,17 @@ fn run_session_command(
     ui.set_cache_tip(cli_lock.cache_ttl_tip());
 }
 
-fn deliver_steering_inputs(
-    coord: &Arc<Mutex<input_queue::TurnInputCoordinator<mpsc::Sender<()>>>>,
-    inputs: Vec<engine_events::TurnInput>,
-    commands: &mpsc::Sender<EngineCommand>,
-    ui: &repl_ui::UiCommandSender,
-) {
-    // Keep row ids and tool/input ordering while preparation still owns delivery.
-    for input in &inputs {
-        ui.steering_push(input);
-    }
-    if inputs.is_empty() || !coord.lock().unwrap().can_deliver() {
-        return;
-    }
-    if let Err(mpsc::SendError(EngineCommand::Steer { inputs })) =
-        commands.send(EngineCommand::Steer { inputs })
-    {
-        for input in inputs {
-            coord.lock().unwrap().defer(input.id);
-            ui.pending_input(input.view(), engine_events::InputDelivery::Queue);
-        }
-    }
-}
-
-enum ReplWork {
-    Prompt(input_queue::NextTurn),
-    Compact,
-}
-
 /// Spawn a runner thread for the iocraft REPL path. The runner locks
 /// `LiveCli`, calls `run_turn`, and sends the result via the output
 /// channel. The spinner state is wired so the streaming/tool layers
 /// can update it atomically.
 fn spawn_iocraft_turn(
     cli_shared: Arc<Mutex<LiveCli>>,
-    work: ReplWork,
+    label: String,
+    model: String,
     output: repl_ui::OutputSender,
     ui: repl_ui::UiCommandSender,
     spinner: render::activity::ActivityState,
-    done_tx: mpsc::Sender<CoordinatorEvent>,
 ) -> thread::JoinHandle<()> {
     // The engine owns the abort signal (reset at the start of each turn, fired
     // by the pump on EngineCommand::Cancel), so the runner no longer manages it.
@@ -4495,56 +4281,18 @@ fn spawn_iocraft_turn(
         .name("repl-runner".into())
         .spawn(move || {
             let mut cli = cli_shared.lock().expect("LiveCli mutex poisoned");
-            cli.record_prompt_history();
-            // Settings pickers opened during this turn read this; the turn
-            // holds the session until it ends.
-            if let Some(view) = &cli.turn_settings_view {
-                let captured = cli::turn_settings::SettingsView::capture(&cli);
-                *view
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = captured;
-            }
-            let outcome = match cli.run_turn_iocraft(&work, &output, &ui, &spinner) {
-                Ok(outcome) => outcome,
+            match cli.run_turn_iocraft(&label, &model, &output, &ui, &spinner) {
+                Ok(_) => {}
                 Err(error) => {
-                    let _ = done_tx.send(CoordinatorEvent::TurnFailing);
                     output.println(&format!(
                         "{}{error}{}",
                         theme().fg_seq(TextRole::Error),
                         RESET
                     ));
-                    ReplTurnOutcome::Failed
                 }
-            };
-            let _ = done_tx.send(CoordinatorEvent::TurnComplete(outcome));
+            }
         })
         .expect("spawn repl-runner thread")
-}
-
-/// Typed prompts on their way to the session's prompt history, in the order
-/// they were typed. The input dispatcher cannot take the `LiveCli` lock while a
-/// turn holds it, so it posts each line here; `LiveCli` records them whenever
-/// it next holds the lock: before a turn, before a `!` command or `/history`,
-/// and before the final save.
-#[derive(Clone, Default)]
-struct PromptOutbox(Arc<Mutex<Vec<String>>>);
-
-impl PromptOutbox {
-    fn post(&self, prompt: &str) {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(prompt.to_owned());
-    }
-
-    fn take(&self) -> Vec<String> {
-        std::mem::take(
-            &mut *self
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
-    }
 }
 
 /// The composition root above the seam. Holds ONLY the turn handle + the
@@ -4552,6 +4300,7 @@ impl PromptOutbox {
 /// (audit finding B). It physically cannot drive a turn except through
 /// `engine_handle` (no `EngineDelegate`), and cannot reach into the runtime.
 struct LiveCli {
+    native_host: Option<cli::managed::NativeHost>,
     /// The turn seam: `commands.send(Prompt/Cancel/PermissionAnswer/…)`,
     /// `events.recv()`. The ONLY way turns cross.
     engine_handle: EngineHandle,
@@ -4560,9 +4309,6 @@ struct LiveCli {
     /// the renderer's port to it. `Arc<dyn SessionLifecycle>` gives NO access
     /// to `run_turn` — the cut is compiler-enforced.
     lifecycle: Arc<dyn SessionLifecycle>,
-    /// Typed prompts not yet in the session's prompt history. See
-    /// [`PromptOutbox`].
-    prompt_outbox: PromptOutbox,
     /// Tool-use ids already restored by `/undo`. Used to make repeated
     /// `/undo` calls step further back rather than re-undoing the same edit.
     undone_tool_use_ids: std::collections::HashSet<String>,
@@ -4578,9 +4324,6 @@ struct LiveCli {
     iocraft_output: Option<repl_ui::OutputSender>,
     /// What the iocraft REPL's Tab offers for slash-command arguments.
     completions: Option<Arc<Mutex<commands::CompletionContext>>>,
-    /// Where each turn leaves the settings the iocraft REPL's pickers show
-    /// while it runs. `Some` ⇔ the iocraft REPL is active.
-    turn_settings_view: Option<cli::turn_settings::SharedSettingsView>,
 }
 
 fn run_acp_server(
@@ -4645,6 +4388,7 @@ fn parse_on_off(value: &str) -> Option<bool> {
 /// dropped from the seam type).
 #[derive(Default)]
 struct TurnOutcome {
+    display: Option<Box<engine_events::SessionDisplay>>,
     complete: Option<TurnComplete>,
     /// Set when the turn ended in an `EngineEvent::Error`; the non-interactive
     /// paths surface it as an `Err` (the old paths propagated the runtime error).
@@ -4804,27 +4548,22 @@ struct TurnPresentation<'a> {
     is_rendered: bool,
 }
 
-/// A model prompt and context maintenance share the admitted engine driver.
-enum TurnRequest<'a> {
-    Prompt {
-        input: &'a str,
-        shown: &'a [engine_events::InputView],
-        /// Preserve the attachment policy and original identity of queued inputs.
-        inputs: Option<&'a [engine_events::TurnInput]>,
-    },
-    Compact,
-}
-
 impl LiveCli {
     /// Both REPLs await the same engine teardown before the process can exit.
-    fn shutdown(self) {
+    fn shutdown(self) -> Result<(), String> {
         let Self {
             engine_handle,
             lifecycle,
+            native_host,
             ..
         } = self;
         drop(lifecycle);
-        let _ = engine_handle.shutdown(Duration::from_secs(5));
+        let stopped = engine_handle.shutdown(Duration::from_secs(5));
+        drop(native_host);
+        if !stopped {
+            return Err("Engine teardown did not complete".into());
+        }
+        Ok(())
     }
 
     /// True when the interactive REPL is active. Its render thread owns stdin
@@ -4862,6 +4601,7 @@ impl LiveCli {
         reasoning_effort: Option<String>,
         auth_mode: Option<AuthMode>,
         persisted: Option<(SessionHandle, Session)>,
+        native_host: Option<cli::managed::NativeHost>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let system_prompt = startup::measure("system_prompt", build_system_prompt)?;
         let cwd = env::current_dir()?;
@@ -4921,8 +4661,23 @@ impl LiveCli {
             .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?,
         );
         let engine_handle = EngineSession::spawn(engine.clone() as Arc<dyn EngineDelegate>);
+        let native_host = native_host
+            .map(|host| host.attach(Arc::clone(&engine), &engine_handle, cwd.clone()))
+            .transpose()?;
         let lifecycle = engine as Arc<dyn SessionLifecycle>;
+        let mut cli = Self::from_session(engine_handle, lifecycle, &cwd);
+        cli.native_host = native_host;
+        Ok(cli)
+    }
 
+    /// Attach the terminal renderer to a session already started by its host.
+    /// The host owns engine construction; the renderer consumes its one handle.
+    #[inline]
+    fn from_session(
+        engine_handle: EngineHandle,
+        lifecycle: Arc<dyn SessionLifecycle>,
+        cwd: &Path,
+    ) -> Self {
         // Scope the plan file (write_plan's SSOT) to this session so concurrent
         // sessions in one workspace don't clobber each other's plan. One process
         // serves one session, so a process-global env var is the right handle
@@ -4960,17 +4715,16 @@ impl LiveCli {
             );
         }
 
-        Ok(Self {
+        Self {
+            native_host: None,
             engine_handle,
             lifecycle,
-            prompt_outbox: PromptOutbox::default(),
             undone_tool_use_ids: std::collections::HashSet::new(),
             shared_queue_mode: None,
             is_repl: false,
             iocraft_output: None,
             completions: None,
-            turn_settings_view: None,
-        })
+        }
     }
 
     /// A clone of the session tracer, if telemetry is active (owned — the
@@ -5093,7 +4847,7 @@ impl LiveCli {
     /// per path).
     fn drive_turn(
         &self,
-        request: &TurnRequest<'_>,
+        input: Option<&str>,
         presentation: TurnPresentation<'_>,
         permission_prompter: &mut dyn runtime::PermissionPrompter,
         question_prompter: &mut dyn runtime::QuestionPrompter,
@@ -5123,52 +4877,16 @@ impl LiveCli {
         let mut renderer = is_rendered.then(|| {
             EngineEventRenderer::new(spinner_ref.cloned(), output.cloned(), tool_result_view)
         });
-        let command = match request {
-            TurnRequest::Prompt {
-                input,
-                shown,
-                inputs,
-            } => {
-                let blocks = match inputs {
-                    Some(inputs) => inputs
-                        .iter()
-                        .map(|input| {
-                            runtime::image_input::turn_input_blocks(input, &runtime::StdFsBackend)
-                        })
-                        .collect::<Result<Vec<_>, _>>()?
-                        .into_iter()
-                        .flatten()
-                        .collect(),
-                    None => runtime::image_input::prompt_blocks(*input, &runtime::StdFsBackend)?,
-                };
-                EngineCommand::Prompt {
-                    blocks,
-                    context: (!shown.is_empty()
-                        && !matches!(shown[0].source, input_queue::QueuedKind::Goal(_)))
-                    .then(|| engine_events::PromptContext {
-                        input_views: shown.to_vec(),
-                        ..engine_events::PromptContext::default()
-                    }),
-                    shown: shown
-                        .iter()
-                        .filter(|view| matches!(view.source, input_queue::QueuedKind::Goal(_)))
-                        .map(engine_events::InputView::echo)
-                        .collect(),
-                }
-            }
-            TurnRequest::Compact => EngineCommand::Management {
-                line: "/compact".into(),
+        if let Some(input) = input {
+            let blocks = runtime::image_input::prompt_blocks(input, &runtime::StdFsBackend)?;
+            self.engine_handle.commands.send(EngineCommand::Prompt {
+                blocks,
                 context: None,
-                build: engine_events::ManagementContext::default(),
-            },
-        };
-        self.engine_handle.commands.send(command)?;
+                shown: Vec::new(),
+            })?;
+        }
 
         let mut outcome = TurnOutcome::default();
-        let shown = match request {
-            TurnRequest::Prompt { shown, .. } => *shown,
-            TurnRequest::Compact => &[],
-        };
         while let Ok(ev) = self.engine_handle.events.recv() {
             // Collect the JSON-output data from the event stream (the old paths
             // read it off the finished turn; TurnComplete drops the message
@@ -5176,10 +4894,13 @@ impl LiveCli {
             // message only — reset it at each ToolCall (a message boundary), the
             // last-assistant-message semantics the JSON output has always used.
             match &ev {
+                EngineEvent::SessionDisplay(view) => outcome.display = Some(view.clone()),
                 EngineEvent::TurnComplete(tc) => outcome.complete = Some(tc.clone()),
                 EngineEvent::Error { message }
                 | EngineEvent::TurnFailed { message, .. }
-                | EngineEvent::PromptRejected { message } => outcome.error = Some(message.clone()),
+                | EngineEvent::PromptRejected { message, .. } => {
+                    outcome.error = Some(message.clone());
+                }
                 EngineEvent::TextDelta { text, .. } => outcome.final_text.push_str(text),
                 EngineEvent::ToolCall { id, name, input } => {
                     outcome.final_text.clear();
@@ -5288,13 +5009,12 @@ impl LiveCli {
                 }
                 _ => {}
             }
-            // Initial input was drawn when the terminal submitted it. Its
-            // durable receipt still reaches the coordinator, but only newly
-            // consumed steering needs another scrollback row here.
-            if matches!(&ev, EngineEvent::InputCommitted(input) if shown.iter().any(|shown| shown.id == input.id))
-            {
-                continue;
-            }
+            let ended = matches!(
+                &ev,
+                EngineEvent::TurnComplete(_)
+                    | EngineEvent::TurnFailed { .. }
+                    | EngineEvent::PromptRejected { .. }
+            );
             let action = match renderer.as_mut() {
                 Some(r) => r.render(ev),
                 None => match ev {
@@ -5347,6 +5067,7 @@ impl LiveCli {
                         .commands
                         .send(EngineCommand::QuestionAnswer { id, answers })?;
                 }
+                RenderOutcome::Done if input.is_none() && !ended => {}
                 RenderOutcome::Done => break,
             }
         }
@@ -5403,11 +5124,7 @@ impl LiveCli {
         let cancel_monitor = interactive_cancel
             .then(|| ReplTurnCancelMonitor::install(self.engine_handle.commands.clone()));
         let outcome = self.drive_turn(
-            &TurnRequest::Prompt {
-                input,
-                shown: &[],
-                inputs: None,
-            },
+            Some(input),
             TurnPresentation {
                 spinner_ref: Some(&spinner_ref),
                 output: None,
@@ -5459,10 +5176,18 @@ impl LiveCli {
     /// come from what is already known (no discovery refresh); sessions are
     /// listed only when Tab completes a session argument.
     fn refresh_completions(&self) {
+        if self.completions.is_some() {
+            self.refresh_completions_from(
+                self.lifecycle.session_handle().id,
+                self.lifecycle.known_models(),
+            );
+        }
+    }
+
+    fn refresh_completions_from(&self, active: String, models: Vec<String>) {
         let Some(shared) = &self.completions else {
             return;
         };
-        let active = self.lifecycle.session_handle().id;
         // Evaluated on the input thread when Tab is pressed, so it must stay
         // cheap: ids only, never the full listing, which parses every
         // transcript and classifies the workspace with git and tmux.
@@ -5480,7 +5205,7 @@ impl LiveCli {
             ids
         });
         let context = commands::CompletionContext {
-            models: self.lifecycle.known_models(),
+            models,
             sessions: Some(sessions),
             cwd: env::current_dir().unwrap_or_default(),
         };
@@ -5497,11 +5222,23 @@ impl LiveCli {
         output: Option<&repl_ui::OutputSender>,
         ui: Option<&repl_ui::UiCommandSender>,
     ) {
-        let catalog = self.lifecycle.model_catalog();
-        let _scope = catalog
+        let view = self.lifecycle.display_snapshot();
+        self.print_turn_status_snapshot(model, elapsed, output, ui, &view);
+    }
+
+    fn print_turn_status_snapshot(
+        &self,
+        model: &str,
+        elapsed: Duration,
+        output: Option<&repl_ui::OutputSender>,
+        ui: Option<&repl_ui::UiCommandSender>,
+        view: &engine_events::SessionDisplay,
+    ) {
+        let _scope = view
+            .catalog
             .as_ref()
             .map(runtime::model_discovery::ModelCatalog::enter);
-        let usage_tracker = self.lifecycle.usage_snapshot();
+        let usage_tracker = &view.usage;
         // Billing retains every request. The meter separately prefers a valid
         // provider anchor, or estimates the full next request after compaction.
         let usage = usage_tracker.current_turn_total_usage();
@@ -5510,11 +5247,11 @@ impl LiveCli {
             .then(|| Duration::from_millis(usage_tracker.cumulative_duration_ms()));
         let turns = usage_tracker.turns();
         // The current request meter and compaction share the live route's window.
-        let context = self.lifecycle.context_occupancy();
+        let context = view.context;
         // Read once per turn, from the engine's own selector rather than a
         // second copy of the precedence rules. A turn takes seconds; the config
         // read behind this does not register next to it.
-        let account = self.lifecycle.current_billing_account();
+        let account = &view.account;
         let status = TurnStatus {
             model,
             turn: turns,
@@ -5524,7 +5261,7 @@ impl LiveCli {
             context_window: Some(context.window),
             elapsed: Some(elapsed),
             cumulative_duration,
-            account: account.name(),
+            account: account.as_deref(),
         };
         let line = if context.estimated {
             turn_status_line_with_context_estimate(&status, true)
@@ -5532,11 +5269,11 @@ impl LiveCli {
             turn_status_line(&status)
         };
         if let Some(ui) = ui {
-            ui.set_cache_tip(self.cache_ttl_tip());
+            ui.set_cache_tip(cache_tip(&view.session_id, &view.model));
             // A turn can switch branches (its tools run git), so refresh here.
             ui.set_workspace_position(workspace_position());
         }
-        self.refresh_completions();
+        self.refresh_completions_from(view.session_id.clone(), view.known_models.clone());
         match (ui, output) {
             // Show in the ChromeSlot only (visible until the next turn). The
             // status line is deliberately NOT echoed to scrollback: the
@@ -5556,45 +5293,24 @@ impl LiveCli {
     /// instead of indicatif.
     fn run_turn_iocraft(
         &mut self,
-        work: &ReplWork,
+        input: &str,
+        model: &str,
         output: &repl_ui::OutputSender,
         ui: &repl_ui::UiCommandSender,
         spinner_state: &render::activity::ActivityState,
-    ) -> Result<ReplTurnOutcome, Box<dyn std::error::Error>> {
-        let input = match work {
-            ReplWork::Prompt(next) => next
-                .inputs
-                .iter()
-                .map(|input| input.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n\n"),
-            ReplWork::Compact => String::new(),
-        };
+    ) -> Result<bool, Box<dyn std::error::Error>> {
         ui.begin_turn();
         let turn_start = Instant::now();
-        let (request, token_budget) = match work {
-            ReplWork::Prompt(next) => (
-                TurnRequest::Prompt {
-                    input: &input,
-                    shown: &next.echoes,
-                    inputs: Some(&next.inputs),
-                },
-                crate::render::parse_token_budget(&input),
-            ),
-            ReplWork::Compact => (TurnRequest::Compact, None),
-        };
-        let model = self.lifecycle.current_model();
+        let token_budget = crate::render::parse_token_budget(input);
 
-        // Prepare display metadata before submission. Engine events own the
-        // lifecycle; SpinnerRef updates only response progress and phase.
-        spinner_state.prepare_turn(model.as_str(), token_budget);
+        spinner_state.prepare_renderer(model, token_budget);
         let spinner_ref = render::SpinnerRef::from_activity_state(spinner_state);
 
         let mut question_prompter = NoopQuestionPrompter;
         let mut permission_prompter = AutoDenyPermissionPrompter;
 
         let outcome = self.drive_turn(
-            &request,
+            None,
             TurnPresentation {
                 spinner_ref: Some(&spinner_ref),
                 output: Some(output),
@@ -5606,14 +5322,10 @@ impl LiveCli {
             None,
         )?;
 
-        // Explicit cancellation handles the peer input but still pauses any
-        // uncommitted follow-up. Shutdown never consumes this completion event.
-        let handling = match outcome.complete.as_ref() {
-            Some(turn) if turn.cancelled => ReplTurnOutcome::Cancelled,
-            Some(_) => ReplTurnOutcome::Completed,
-            None => ReplTurnOutcome::Failed,
-        };
-        if matches!(work, ReplWork::Compact) {
+        // Explicit cancellation finishes this input. The mailbox sink decides
+        // whether the receiver is still running and can acknowledge delivery.
+        let is_handled = outcome.complete.is_some();
+        if input.trim() == "/compact" {
             // Maintenance does not create a model turn or reset its statistics.
             // The management response owns the full result, including message
             // counts. Failed operations report through Compaction and TurnFailed.
@@ -5622,7 +5334,7 @@ impl LiveCli {
             }
             self.refresh_completions();
             ui.set_cache_tip(self.cache_ttl_tip());
-            return Ok(handling);
+            return Ok(is_handled);
         }
         match outcome.complete {
             Some(tc) if tc.cancelled => {
@@ -5631,17 +5343,33 @@ impl LiveCli {
                     theme().fg_seq(TextRole::Error),
                     RESET
                 ));
-                self.print_turn_status_line(&model, turn_start.elapsed(), Some(output), Some(ui));
+                if let Some(view) = &outcome.display {
+                    self.print_turn_status_snapshot(
+                        model,
+                        turn_start.elapsed(),
+                        Some(output),
+                        Some(ui),
+                        view,
+                    );
+                }
             }
             Some(_) => {
                 // The status line is part of the transcript: printed once, in
                 // order, above the next prompt.
-                self.print_turn_status_line(&model, turn_start.elapsed(), Some(output), Some(ui));
+                if let Some(view) = &outcome.display {
+                    self.print_turn_status_snapshot(
+                        model,
+                        turn_start.elapsed(),
+                        Some(output),
+                        Some(ui),
+                        view,
+                    );
+                }
             }
             // Error already rendered by the EngineEventRenderer (Error event).
             None => {}
         }
-        Ok(handling)
+        Ok(is_handled)
     }
 
     fn run_turn_with_output(
@@ -5673,11 +5401,7 @@ impl LiveCli {
     ) -> Result<TurnOutcome, Box<dyn std::error::Error>> {
         let mut question_prompter = NoopQuestionPrompter;
         let outcome = self.drive_turn(
-            &TurnRequest::Prompt {
-                input,
-                shown: &[],
-                inputs: None,
-            },
+            Some(input),
             TurnPresentation {
                 spinner_ref: None,
                 output: None,
@@ -6084,8 +5808,11 @@ impl LiveCli {
     /// `<bash-stderr>` shape) so the model sees it on the next prompt. No
     /// model turn is started — the human ran the command, not the agent.
     fn run_bash_mode(&mut self, command: &str) {
-        self.prompt_outbox.post(&format!("! {command}"));
-        self.record_prompt_history();
+        self.lifecycle.with_session_mut(&mut |session| {
+            if let Err(error) = session.push_prompt_entry(format!("! {command}")) {
+                eprintln!("warning: failed to persist prompt history: {error}");
+            }
+        });
         let messages = match bash_mode::run(command) {
             Ok(output) => {
                 self.out_println(bash_mode::render_output_block(
@@ -6155,26 +5882,6 @@ impl LiveCli {
         print_with_pager(&report, self.iocraft_output.as_ref())
     }
 
-    /// Record every posted prompt in the session's prompt history, in order.
-    fn record_prompt_history(&mut self) {
-        let prompts = self.prompt_outbox.take();
-        if prompts.is_empty() {
-            return;
-        }
-        let mut push_error = None;
-        self.lifecycle.with_session_mut(&mut |session| {
-            for prompt in &prompts {
-                if let Err(error) = session.push_prompt_entry(prompt.as_str()) {
-                    push_error = Some(error.to_string());
-                    break;
-                }
-            }
-        });
-        if let Some(error) = push_error {
-            eprintln!("warning: failed to persist prompt history: {error}");
-        }
-    }
-
     fn print_prompt_history(&mut self, count: Option<&str>) {
         let limit = match parse_history_count(count) {
             Ok(limit) => limit,
@@ -6183,7 +5890,6 @@ impl LiveCli {
                 return;
             }
         };
-        self.record_prompt_history();
         let entries = collect_session_prompt_history(&self.lifecycle.session_snapshot());
         self.out_println(render_prompt_history_report(&entries, limit));
     }
@@ -7542,10 +7248,11 @@ mod auth_mode_tests {
     #[test]
     fn pending_question_consumes_next_iocraft_question_answer() {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let pending = Arc::new(Mutex::new(Some(tx)));
+        let pending = Arc::new(Mutex::new(Some((1, tx))));
 
         assert!(consume_pending_question_answer(
             &pending,
+            Some(1),
             "answer from ui".to_string()
         ));
         assert_eq!(
@@ -7561,6 +7268,7 @@ mod auth_mode_tests {
 
         assert!(!consume_pending_question_answer(
             &pending,
+            None,
             "normal prompt".to_string()
         ));
     }

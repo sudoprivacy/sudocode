@@ -200,6 +200,20 @@ configured Nexus connection or prepares shared local services. Use `scode setup`
 to change that choice; [shared local services](docs/shared-services.md) explains
 setup and runtime ownership.
 
+To let an external ACP client work in the same native terminal session, start
+from the project directory with a configured local Nexus node:
+
+```sh
+scode managed --controller-agent-name CONTROLLER
+scode managed --controller-agent-name CONTROLLER -- --resume
+```
+
+Replace `CONTROLLER` with the name of an existing Nexus agent authorized to
+manage sessions on that node. Its name must differ from the project's terminal
+agent. You can type and select text in the terminal as usual. Either frontend
+can answer a question or approve a tool. The first valid answer closes the
+request on both. See the [managed CLI design](docs/design/managed-native-cli.html).
+
 Other providers, subscription tokens, proxies, and per-project accounts are
 covered in [authentication](docs/authentication.md) and [models](docs/models.md).
 `scode --account PROFILE --model MODEL` selects a configured account and model

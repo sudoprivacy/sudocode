@@ -36,6 +36,7 @@ struct RequestState {
 struct PendingRequest {
     // Input ownership survives answering until the reply future releases it.
     answer: Option<PendingAnswer>,
+    event: EngineEvent,
     attention: Option<AttentionRequest>,
     origin: Option<runtime::PermissionPromptOrigin>,
     scope: Option<Arc<AtomicBool>>,
@@ -78,6 +79,29 @@ impl RequestState {
 }
 
 impl RequestTable {
+    /// Recover only presented, unanswered interactions from the authoritative table.
+    pub(crate) fn replay(&self, sink: &EventSink) -> Vec<RequestId> {
+        let state = self
+            .requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .pending
+            .iter()
+            .filter(|(_, request)| {
+                request.answer.is_some()
+                    && request
+                        .attention
+                        .as_ref()
+                        .is_some_and(|attention| attention.phase == RequestPhase::Presented)
+            })
+            .map(|(id, request)| {
+                sink.replay_interaction(request.event.clone());
+                *id
+            })
+            .collect()
+    }
+
     pub(crate) fn new(next_id: Arc<AtomicU64>) -> Self {
         Self {
             next_id,
@@ -124,14 +148,14 @@ impl RequestTable {
         &self,
         id: RequestId,
         tx: &EventSink,
-        accepts: impl FnOnce(&PendingAnswer) -> bool,
+        accepts: impl FnOnce(&PendingAnswer, &EngineEvent) -> bool,
     ) -> Option<PendingAnswer> {
         let mut requests = self
             .requests
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let request = requests.pending.get_mut(&id)?;
-        if !accepts(request.answer.as_ref()?)
+        if !accepts(request.answer.as_ref()?, &request.event)
             || request
                 .attention
                 .as_ref()
@@ -147,28 +171,30 @@ impl RequestTable {
     pub(crate) fn answer(&self, command: EngineCommand, tx: &EventSink) {
         match command {
             EngineCommand::PermissionAnswer { id, decision } => {
-                if let Some(PendingAnswer::Permission(reply)) = self.take(id, tx, |answer| {
+                if let Some(PendingAnswer::Permission(reply)) = self.take(id, tx, |answer, _| {
                     matches!(answer, PendingAnswer::Permission(_))
                 }) {
                     let _ = reply.send(decision);
                 }
             }
             EngineCommand::QuestionAnswer { id, answers } => {
-                if let Some(PendingAnswer::Question(reply)) = self.take(id, tx, |answer| {
+                if let Some(PendingAnswer::Question(reply)) = self.take(id, tx, |answer, event| {
                     matches!(answer, PendingAnswer::Question(_))
+                        && matches!(event, EngineEvent::QuestionRequest { request, .. }
+                            if answers.as_ref().map_or(true, |answers| answers.is_empty() || request.accepts_answers(answers)))
                 }) {
                     let _ = reply.send(answers);
                 }
             }
             EngineCommand::ManagedMcpAnswer { id, reply } => {
                 if let Some(PendingAnswer::ManagedMcp(sender)) =
-                    self.take(id, tx, |a| matches!(a, PendingAnswer::ManagedMcp(_)))
+                    self.take(id, tx, |answer, _| matches!(answer, PendingAnswer::ManagedMcp(_)))
                 {
                     let _ = sender.send(reply);
                 }
             }
             EngineCommand::HostContextAnswer { id, context } => {
-                if let Some(PendingAnswer::HostContext(reply)) = self.take(id, tx, |answer| {
+                if let Some(PendingAnswer::HostContext(reply)) = self.take(id, tx, |answer, _| {
                     matches!(answer, PendingAnswer::HostContext(_))
                 }) {
                     let _ = reply.send(context);
@@ -274,6 +300,7 @@ impl RequestTable {
                 id,
                 PendingRequest {
                     answer: Some(answer),
+                    event: event.clone(),
                     attention,
                     origin: agent,
                     scope: self.scope.clone(),

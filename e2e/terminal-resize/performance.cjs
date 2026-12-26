@@ -2,8 +2,9 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
-const { resources } = require('./resources.cjs');
+const { createApplicationSampler, incrementalApplication } = require('./resources.cjs');
 const { performance } = require('node:perf_hooks');
+const { waitForControl } = require('./host.cjs');
 
 function percentile(values, fraction) {
   assert(values.length, 'no latency samples');
@@ -20,12 +21,24 @@ async function run(host, config) {
   const report = { version: 1, case: config.case, spec: config.spec,
     preview: config.env.SUDOCODE_EXPERIMENT_PROSE_PREVIEW, metadata: host.metadata,
     metrics: {}, contracts: {}, input_samples_ms: {}, turns: [] };
-  const samples = {}, turnCosts = [], resizeSamples = [], cancelSamples = [];
+  const samples = {}, turnCosts = [], resizeSamples = [];
+  assert.deepEqual(config.cancelPhases, ['wait', 'stream'], 'both cancel phases are required');
+  const cancelSamples = Object.fromEntries(config.cancelPhases.map(phase => [`cancel_${phase}`, []]));
   let peak = 0;
+  const resourceScope = config.resourceScope || 'process';
+  const applicationResource = createApplicationSampler(child.pid, config);
+  report.resource_scope = resourceScope;
+  report.cpu_scope = 'application plus configured independent daemon process trees; differences around each phase';
+  report.memory_scope = 'launcher/descendant RSS plus positive daemon RSS growth from pre-launch; shared pages may be counted twice; absolute daemon samples retained';
+  report.peers_before_launch = child.peersBeforeLaunch;
+  report.hosting = config.hosting || 'direct';
+  report.process_samples = [];
   const sampleResource = () => {
-    const resource = resources(child.pid);
+    const sampled = applicationResource();
+    const resource = incrementalApplication(sampled, child.peersBeforeLaunch);
     assert(Object.values(resource).every(Number.isFinite), 'invalid process accounting');
     peak = Math.max(peak, resource.peak_mib);
+    report.process_samples.push(sampled);
     return resource;
   };
   // Resource snapshots surround phases; no ps/getconf subprocesses run while
@@ -72,6 +85,18 @@ async function run(host, config) {
   function remove(name) { fs.rmSync(path.join(config.root, name), { force: true }); }
   const ready = name => fs.existsSync(path.join(config.root, name));
   try {
+    if (config.resourceScope === 'tree') {
+      // Measure actual native input readiness rather than a --version process.
+      // Exclude observer/module setup; include the launcher and admission.
+      await fastWait(() => state.frames > 0 && hasDraft(''));
+      const prompt = performance.now() - host.launchedAt;
+      child.write('StartupProbe');
+      await fastWait(() => hasDraft('StartupProbe'));
+      report.startup = { prompt_ms: prompt, usable_input_ms: performance.now() - host.launchedAt,
+        cache_scope: 'fresh fixture/config; already running daemon; OS file cache not evicted' };
+      await clear();
+    }
+    await waitForControl(config);
     await settle(text => text.includes('❯'));
     await sleep(100);
     const idle = { bytes: state.bytes, frames: state.frames, ...sampleResource() };
@@ -170,26 +195,42 @@ async function run(host, config) {
         report.turns.push(after);
         (samples.wire ||= []).push((state.bytes - beforeBytes) / 1024);
       }
-      // Each cancel has its own producer gates. Reusing a release path could
-      // leave the previous SSE writer waiting after the next turn removes it.
+      // A server-side SSE write does not prove the client consumed it. Measure
+      // before any response, then after visible content, without racing usage
+      // accounting into and out of the same latency distribution.
       const controlPath = path.join(config.root, 'prose-control.json');
       const control = JSON.parse(fs.readFileSync(controlPath, 'utf8'));
-      for (let index = 0; index < config.sampling.cancel; index++) {
-        for (const key of ['start_ready', 'start_release', 'ready', 'release'])
-          control[key] = path.join(config.root, `cancel-${index}-${key}`);
-        fs.writeFileSync(controlPath, JSON.stringify(control));
-        const previous = snapshot().toLowerCase().split('cancelled').length;
-        child.write(config.prompt + '\r');
-        await fastWait(() => fs.existsSync(control.start_ready) && hasForegroundActivity(viewport()));
-        const started = performance.now();
-        child.write('\x1b');
-        await fastWait(() => hasDraft('') && snapshot().toLowerCase().split('cancelled').length > previous
-          && !hasForegroundActivity(viewport()));
-        cancelSamples.push(performance.now() - started);
-        fs.writeFileSync(control.start_release, 'release');
-        fs.writeFileSync(control.release, 'release');
+      for (const phase of config.cancelPhases) {
+        const values = cancelSamples[`cancel_${phase}`];
+        for (let index = 0; index < config.sampling.cancel; index++) {
+          const marker = `CancelVisible${phase}${index}MARK`;
+          control.document = marker + '\n';
+          control.chunk_chars = 1024;
+          control.delay_ms = 0;
+          // Never reuse a release path while a previous producer can await it.
+          for (const key of ['request_ready', 'request_release', 'start_ready', 'start_release', 'ready', 'release'])
+            control[key] = path.join(config.root, `cancel-${phase}-${index}-${key}`);
+          if (phase === 'stream') {
+            fs.writeFileSync(control.request_release, 'release');
+            fs.writeFileSync(control.start_release, 'release');
+          }
+          fs.writeFileSync(controlPath, JSON.stringify(control));
+          const previous = snapshot().toLowerCase().split('cancelled').length;
+          child.write(config.prompt + '\r');
+          await fastWait(() => hasForegroundActivity(viewport()) && (phase === 'wait'
+            ? fs.existsSync(control.request_ready) && !fs.existsSync(control.start_ready)
+            : fs.existsSync(control.ready) && snapshot().includes(marker)));
+          const started = performance.now();
+          child.write('\x1b');
+          await fastWait(() => hasDraft('') && snapshot().toLowerCase().split('cancelled').length > previous
+            && !hasForegroundActivity(viewport()));
+          values.push(performance.now() - started);
+          fs.writeFileSync(control.request_release, 'release');
+          fs.writeFileSync(control.start_release, 'release');
+          fs.writeFileSync(control.release, 'release');
+        }
+        report.metrics[`cancel_${phase}_ms`] = percentile(values, 0.95);
       }
-      report.metrics.cancel_ms = percentile(cancelSamples, 0.95);
       await settle(() => hasDraft(''));
       report.metrics.wire_kib = percentile(samples.wire, 0.5);
     }
@@ -202,7 +243,7 @@ async function run(host, config) {
     }
     report.metrics.paste_ms = percentile(samples.paste, 0.95);
     report.metrics.resize_ms = percentile(resizeSamples, 0.95);
-    report.action_samples_ms = { resize: resizeSamples, cancel: cancelSamples, paste: samples.paste };
+    report.action_samples_ms = { resize: resizeSamples, ...cancelSamples, paste: samples.paste };
     if (samples.first_visible) report.metrics.first_visible_ms = percentile(samples.first_visible, 0.5);
     report.metrics.cpu_ms = percentile(turnCosts, 0.5);
     const after = sampleResource();

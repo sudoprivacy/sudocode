@@ -147,6 +147,8 @@ impl From<OutputFormat> for CliOutputFormat {
 
 #[derive(Debug, Subcommand)]
 enum Cmd {
+    /// Launch the native terminal session through the local ManagedAgentService
+    Managed(super::managed::LaunchOptions),
     /// Show help information
     Help,
     /// Show version information
@@ -362,6 +364,7 @@ pub(crate) enum ServiceSub {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CliAction {
+    Managed(super::managed::LaunchOptions),
     Setup {
         mode: Option<super::setup::RuntimeMode>,
         owner_root: Option<PathBuf>,
@@ -506,7 +509,12 @@ pub(crate) enum CliAction {
     },
 }
 
-impl CliAction {}
+impl CliAction {
+    pub(crate) fn is_interactive(&self) -> bool {
+        matches!(self, Self::Repl { .. })
+            || matches!(self, Self::ResumeSession { commands, output_format: CliOutputFormat::Text, .. } if commands.is_empty())
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LocalHelpTopic {
@@ -571,6 +579,14 @@ fn parse_permission_mode_value(value: &str) -> Result<PermissionMode, String> {
 pub(crate) fn parse_args_with_prompt_overrides(
     args: &[String],
 ) -> Result<(CliAction, runtime::SystemPromptOverrides), String> {
+    // Keep native argv intact, including global options. Managed startup resolves
+    // it once with this same parser before entering the shared CLI path.
+    if args.first().is_some_and(|arg| arg == "managed") {
+        return Ok((
+            CliAction::Managed(super::managed::LaunchOptions::parse(&args[1..])?),
+            runtime::SystemPromptOverrides::default(),
+        ));
+    }
     // Slash-commands (`scode /help`) use a `/` prefix that clap can't handle.
     // Route them before calling clap.
     if let Some(first) = args.first() {
@@ -727,6 +743,9 @@ fn convert_cli_to_action(cli: Cli) -> Result<CliAction, String> {
     // Subcommand dispatch
     if let Some(cmd) = cli.command {
         return match cmd {
+            Cmd::Managed(_) => {
+                Err("Place native options after managed: scode managed [OPTIONS]".into())
+            }
             Cmd::Help => Ok(CliAction::Help { output_format }),
             Cmd::Version => Ok(CliAction::Version { output_format }),
             Cmd::Status => Ok(CliAction::Status {
@@ -1338,7 +1357,7 @@ pub(crate) fn validate_model_syntax(model: &str) -> Result<(), String> {
     }
     match trimmed {
         "claude-opus" | "claude-sonnet" | "claude-haiku" | "opus" | "sonnet" | "haiku" => {
-            return Ok(())
+            return Ok(());
         }
         _ => {}
     }

@@ -78,6 +78,10 @@ authon_wait_log 'Static topology applied' 45
 authon_stop
 FRONTDOOR_ID=managed-process-front-door
 FRONTDOOR_BUNDLE="$(authon_mint "$FRONTDOOR_ID")"
+# Admission authenticates the controller; normal CLI A2A needs its own
+# separately minted identity on both sides of the performance comparison.
+export NEXUS_A2A_NATIVE_CERT_DIR
+NEXUS_A2A_NATIVE_CERT_DIR="$(authon_mint managed-measurement-worker)"
 authon_boot
 authon_wait_log "Zone '$AUTHON_ZONE' registered" 45
 authon_wait_log 'VFS data plane ready' 45
@@ -93,6 +97,13 @@ done
 [ -n "$allowed" ] || { tail -40 "$AUTHON_DATA_DIR/daemon.log" >&2; exit 1; }
 SESSION_BUNDLE="$(mint_session_bundle "$ENDPOINT" "$(shell_path "$FRONTDOOR_BUNDLE")" \
   operator "$AUTHON_DATA_DIR/session-bundle")"
+
+echo '== peer mail waits past ACP traffic without losing its durable acknowledgement =='
+NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$SESSION_BUNDLE" \
+  cargo_in_workspace test "${MANIFEST[@]}" --locked -q -p runtime --test mailbox_nexus_live \
+  peer_control::live_peer_poll_waits_past_control_frames_and_preserves_acknowledgement \
+  -- --ignored --exact --nocapture | tee "$AUTHON_DATA_DIR/peer-control.log"
+grep -F 'test result: ok. 1 passed; 0 failed;' "$AUTHON_DATA_DIR/peer-control.log" >/dev/null
 
 echo "== independent scode: file tools, cancel, exit and ACP recovery =="
 NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$SESSION_BUNDLE" \
@@ -119,3 +130,44 @@ NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$SESSION_BUNDLE" \
   -- --ignored --exact --nocapture | tee "$AUTHON_DATA_DIR/managed-child.log"
 grep -F 'test result: ok. 1 passed; 0 failed;' "$AUTHON_DATA_DIR/managed-child.log" >/dev/null
 echo 'MANAGED SCODE CHILD E2E OK'
+
+echo '== existing terminal: managed native CLI, real file read and retirement =='
+NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$SESSION_BUNDLE" \
+  SCODE_TEST_BIN="$(native_path "$SCODE_BIN")" \
+  NEXUS_A2A_MODEL_URL="$NEXUS_A2A_MODEL_URL" NEXUS_A2A_TEST_MODEL="$MODEL" \
+  cargo_in_workspace test "${MANIFEST[@]}" --locked -q -p rusty-sudocode-cli --test pty_managed_native_live \
+  managed_cli_ -- --ignored --test-threads=1 --nocapture | tee "$AUTHON_DATA_DIR/managed-native.log"
+grep -F 'test result: ok. 3 passed; 0 failed;' "$AUTHON_DATA_DIR/managed-native.log" >/dev/null
+echo 'MANAGED NATIVE CLI E2E OK'
+
+echo '== native terminal and external ACP: shared prompts, approvals and teardown =='
+NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$SESSION_BUNDLE" \
+  SCODE_TEST_BIN="$(native_path "$SCODE_BIN")" \
+  cargo_in_workspace test "${MANIFEST[@]}" --locked -q -p rusty-sudocode-cli --test pty_managed_native \
+  -- --ignored --skip native_host_fixture --test-threads=1 --nocapture \
+  | tee "$AUTHON_DATA_DIR/managed-dual-input.log"
+grep -F 'test result: ok. 13 passed; 0 failed;' "$AUTHON_DATA_DIR/managed-dual-input.log" >/dev/null
+echo 'MANAGED DUAL INPUT E2E OK'
+
+# Additional migration acceptance. This does not replace the fixed-baseline
+# rendering gate. Reuse this exact authenticated daemon and session controller.
+if [ -n "${NEXUS_A2A_NATIVE_BENCHMARK_DIR:-}" ]; then
+  PYTHON="$(python3_bin)"
+  mkdir -p "$NEXUS_A2A_NATIVE_BENCHMARK_DIR"
+  cargo_in_workspace build "${MANIFEST[@]}" --locked --release -p rusty-sudocode-cli --bin scode
+  cargo_in_workspace test "${MANIFEST[@]}" --locked -p scode-benchmark-drivers \
+    --test benchmark_render_performance --test benchmark_hyperlinks --no-run --message-format=json \
+    >"$NEXUS_A2A_NATIVE_BENCHMARK_DIR/build-drivers.jsonl"
+  driver_artifact() {
+    "$JQ" -ers --arg name "$1" \
+      '[.[] | select(.reason == "compiler-artifact" and .target.name == $name and .executable != null) | .executable] | unique | if length == 1 then .[0] else error("expected one compiled measurement driver") end' \
+      "$NEXUS_A2A_NATIVE_BENCHMARK_DIR/build-drivers.jsonl"
+  }
+  export NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$SESSION_BUNDLE"
+  export NEXUS_A2A_DAEMON_PID="$AUTHON_DAEMON_PID"
+  RELEASE_BIN="$MANAGED_TARGET_DIR/release/scode"
+  [ -x "$RELEASE_BIN" ] || RELEASE_BIN="$RELEASE_BIN.exe"
+  "$PYTHON" ./managed-comparisons.py --render-driver "$(driver_artifact benchmark_render_performance)" \
+    --browser-driver "$(driver_artifact benchmark_hyperlinks)" --candidate "$RELEASE_BIN" \
+    --output "$NEXUS_A2A_NATIVE_BENCHMARK_DIR"
+fi

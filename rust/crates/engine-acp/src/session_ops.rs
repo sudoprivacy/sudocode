@@ -648,7 +648,15 @@ pub(crate) fn build_prompt_usage(
     complete: &TurnComplete,
     auto_compacted: bool,
 ) -> Option<PromptUsage> {
-    let catalog = engine.model_catalog();
+    build_prompt_usage_from_display(&engine.display_snapshot(), complete, auto_compacted)
+}
+
+pub(crate) fn build_prompt_usage_from_display(
+    view: &engine_core::engine_events::SessionDisplay,
+    complete: &TurnComplete,
+    auto_compacted: bool,
+) -> Option<PromptUsage> {
+    let catalog = &view.catalog;
     let _scope = catalog
         .as_ref()
         .map(runtime::model_discovery::ModelCatalog::enter);
@@ -659,7 +667,7 @@ pub(crate) fn build_prompt_usage(
     let model = complete
         .response_model
         .clone()
-        .unwrap_or_else(|| engine.current_model());
+        .unwrap_or_else(|| view.model.clone());
     let context_window = u64::from(runtime::model_capabilities::context_window_or_default(
         &model,
     ));
@@ -672,7 +680,7 @@ pub(crate) fn build_prompt_usage(
         cache_read_tokens: Some(u64::from(per_turn.cache_read_input_tokens)),
         cache_write_tokens: Some(u64::from(per_turn.cache_creation_input_tokens)),
         context_window_tokens: Some(context_window),
-        estimated_session_tokens: Some(engine.estimated_tokens() as u64),
+        estimated_session_tokens: Some(view.estimated_tokens as u64),
         cost_units: per_turn.cost_units,
         cost_currency: per_turn.cost_currency,
         cumulative_usage: Some(CumulativeUsage {

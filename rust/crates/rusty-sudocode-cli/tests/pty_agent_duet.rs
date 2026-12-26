@@ -14,8 +14,7 @@
 //! absent an endpoint, these tests report that transport acceptance was skipped.
 
 mod common;
-#[path = "support/node_home.rs"]
-mod node_home;
+use common::node_home;
 
 use std::path::Path;
 use std::time::{Duration, Instant};

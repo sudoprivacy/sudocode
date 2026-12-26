@@ -540,7 +540,14 @@ fn a_queued_compact_finishes_before_the_message_queued_after_it() {
     );
     let screen = common::expect_screen(
         &session,
-        |view| view.contains("Estimated tokens") && !view.contains("queued: "),
+        // Rendering the admitted input is asynchronous. Wait for both visible
+        // operands before asserting their order; an empty queue alone is not
+        // evidence that its prompt echo has reached the terminal yet.
+        |view| {
+            view.contains("Estimated tokens")
+                && view.contains("QUEUED_AFTER_COMPACT")
+                && !view.contains("queued: ")
+        },
         env.timeout(),
         "the compaction report is shown and nothing is left queued",
     );

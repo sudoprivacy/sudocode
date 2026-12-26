@@ -70,6 +70,16 @@ use crate::subagent_completion::{CompletionState, EventSink};
 /// The driver never inspects engine internals — it only calls these methods and
 /// forwards the results as [`EngineEvent`]s.
 pub trait EngineDelegate: Send + Sync + 'static {
+    fn history_page(
+        &self,
+        _session_id: &str,
+        _offset: usize,
+        _revision: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        Err("this engine has no persisted conversation reader".into())
+    }
+    /// Bind out-of-turn lifecycle changes to this pump's existing event route.
+    fn attach_lifecycle(&self, _events: crate::LifecycleEvents) {}
     /// Called at session composition, never while a turn owns the runtime lock.
     fn interaction_journal(
         &self,
@@ -85,6 +95,16 @@ pub trait EngineDelegate: Send + Sync + 'static {
     /// Whether this session requires fresh caller-owned context before each turn.
     fn requires_host_context(&self) -> bool {
         false
+    }
+
+    /// Lightweight turn label metadata, captured before execution takes a lock.
+    fn model_name(&self) -> Option<String> {
+        None
+    }
+
+    /// Optional presentation data. Requested only for session input consumers.
+    fn display_snapshot(&self) -> Option<engine_events::SessionDisplay> {
+        None
     }
 
     /// Replace only caller-owned appended context, retaining history and policy.
@@ -112,6 +132,12 @@ pub trait EngineDelegate: Send + Sync + 'static {
         prompter: &mut dyn PermissionPrompter,
     ) -> Result<TurnComplete, RuntimeError>;
 
+    /// Persist accepted human input for editor recall, without starting a turn.
+    /// Only a blocking finalizer or shutdown may wait for the session writer.
+    fn record_prompt_history(&self, _prompts: Vec<String>) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Prepare model-specific input after admission, before the model turn.
     fn prepare_prompt(
         &self,
@@ -119,6 +145,20 @@ pub trait EngineDelegate: Send + Sync + 'static {
         _image_policy: engine_events::ImageInputPolicy,
     ) -> Result<Vec<ContentBlock>, RuntimeError> {
         Ok(blocks)
+    }
+
+    /// Prepare a batch admitted by the session's common input queue.
+    fn prepare_inputs(
+        &self,
+        inputs: Vec<engine_events::TurnInput>,
+        image_policy: engine_events::ImageInputPolicy,
+    ) -> Result<Vec<ContentBlock>, RuntimeError> {
+        let mut blocks = Vec::new();
+        for input in inputs {
+            blocks.push(ContentBlock::Text { text: input.text });
+            blocks.extend(input.attachments);
+        }
+        self.prepare_prompt(blocks, image_policy)
     }
 
     /// Execute session management under the same admission and commit boundary.
@@ -260,9 +300,42 @@ pub struct EngineHandle {
     /// Receive [`EngineEvent`]s from the engine (deltas, requests, completion, …).
     pub events: std_mpsc::Receiver<EngineEvent>,
     stopped: std_mpsc::Receiver<()>,
+    control: Arc<crate::control_observer::ControlObserver>,
+    request_sequence: Arc<AtomicU64>,
 }
 
 impl EngineHandle {
+    /// Correlate replies without assigning overlapping IDs to multiple frontends.
+    #[must_use]
+    pub fn command_requests(&self) -> crate::CommandRequests {
+        crate::CommandRequests::new(Arc::clone(&self.request_sequence))
+    }
+
+    /// Subscribe the optional observer to output on the same ordered route.
+    /// The primary renderer's receiver and execution path remain direct.
+    pub fn observe_output(&self, enabled: bool) {
+        if self.control.observe_output(enabled) {
+            let _ = self
+                .commands
+                .send(EngineCommand::ReplayInteractions { request_id: None });
+        }
+    }
+
+    /// Attach one management consumer to this running pump. It receives state
+    /// transitions and command replies, while terminal input and streamed output
+    /// retain their original direct path. This does not start another engine.
+    /// A transport reconnect reuses this handle rather than attaching again.
+    pub fn observe_control(&self) -> Result<Self, String> {
+        let (events, stopped) = self.control.attach()?;
+        Ok(Self {
+            commands: self.commands.clone(),
+            events,
+            stopped,
+            control: Arc::clone(&self.control),
+            request_sequence: Arc::clone(&self.request_sequence),
+        })
+    }
+
     /// Close and await engine teardown, including delegate-owned resources.
     /// The caller must release any other lifecycle/delegate owners first.
     #[must_use]
@@ -297,6 +370,11 @@ impl EngineSession {
         let (cmd_tx, cmd_rx) = std_mpsc::channel::<EngineCommand>();
         let (evt_tx, evt_rx) = std_mpsc::channel::<EngineEvent>();
         let (stopped_tx, stopped_rx) = std_mpsc::channel();
+        let control = Arc::new(crate::control_observer::ControlObserver::default());
+        let running_control = crate::control_observer::RunningControl(Arc::clone(&control));
+        let route = Arc::new(evt_tx);
+        let sink = Arc::new(EventSink::new(&route, completions, Arc::clone(&control)));
+        delegate.attach_lifecycle(crate::LifecycleEvents(Arc::downgrade(&sink)));
 
         std::thread::Builder::new()
             .name("engine-session".into())
@@ -304,6 +382,7 @@ impl EngineSession {
                 // One executor for every session, including multi-session ACP.
                 // A new renderer must not multiply worker pools per conversation.
                 static EXECUTOR: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+                let running_control = running_control;
                 let runtime = EXECUTOR.get_or_init(|| {
                     tokio::runtime::Builder::new_multi_thread()
                         .worker_threads(2)
@@ -311,10 +390,11 @@ impl EngineSession {
                         .build()
                         .expect("engine-session tokio runtime")
                 });
-                let route = Arc::new(evt_tx);
-                runtime.block_on(drive(delegate, cmd_rx, EventSink::new(&route, completions)));
+                runtime.block_on(drive(delegate, cmd_rx, (*sink).clone()));
+                drop(sink);
                 drop(route);
                 let _ = stopped_tx.send(());
+                drop(running_control);
             })
             .expect("spawn engine-session thread");
 
@@ -322,6 +402,8 @@ impl EngineSession {
             commands: cmd_tx,
             events: evt_rx,
             stopped: stopped_rx,
+            control,
+            request_sequence: Arc::new(AtomicU64::new(1)),
         }
     }
 }
@@ -365,6 +447,7 @@ impl SessionCommands {
                         InputAction::AcquireLifecycle {
                             token,
                             allow_inputs: false,
+                            after_turn: false,
                         },
                 } if controls.delivering_only() => (id, token),
                 command => return Some(command),
@@ -395,6 +478,7 @@ impl SessionCommands {
             action: InputAction::AcquireLifecycle {
                 token,
                 allow_inputs: false,
+                after_turn: false,
             },
         })
     }
@@ -448,23 +532,29 @@ fn binding_holds_execution(controls: &InteractionControls, sink: &EventSink) -> 
 /// and its sender gets the answer a command that did not run always gets.
 fn cancel_waiting(commands: &mut SessionCommands, sink: &EventSink) {
     if let Some(command) = commands.waiting.take() {
-        refuse_waiting(
-            &command,
+        refuse_before_start(
+            command,
             sink,
             "Cancelled before it started; nothing was run",
         );
     }
 }
 
-/// Tell the sender of a command that waited for a binding that it never ran.
-fn refuse_waiting(command: &EngineCommand, sink: &EventSink, message: &str) {
-    if let EngineCommand::DirectTool { request_id, .. } = command {
-        let _ = sink.send(EngineEvent::CommandResult {
-            id: *request_id,
-            result: Ok(serde_json::json!({ "refused": message })),
-        });
+fn refuse_while_binding(command: EngineCommand, sink: &EventSink) {
+    let message = if matches!(command, EngineCommand::DirectTool { .. }) {
+        crate::session_inputs::DIRECT_BUSY
     } else {
-        let _ = sink.reject_prompt(message.into());
+        CONTROL_BUSY
+    };
+    refuse_before_start(command, sink, message);
+}
+
+/// Reply on the command's own channel and preserve the caller's identifiers.
+fn refuse_before_start(command: EngineCommand, sink: &EventSink, message: &str) {
+    if let EngineCommand::DirectTool { request_id, .. } = command {
+        refuse_direct(request_id, sink, message);
+    } else {
+        let _ = sink.reject_prompt(message.into(), TurnInput::from_command(command).ids());
     }
 }
 
@@ -492,12 +582,7 @@ async fn next_session_command(
         // command is refused, as it was before it could wait.
         if controls.binding_blocked() {
             if let Some(command) = tcmd_rx.waiting.take() {
-                let message = if matches!(command, EngineCommand::DirectTool { .. }) {
-                    crate::session_inputs::DIRECT_BUSY
-                } else {
-                    CONTROL_BUSY
-                };
-                refuse_waiting(&command, evt_tx, message);
+                refuse_while_binding(command, evt_tx);
             }
         }
         if let Some((command, state)) = evt_tx.inputs.next_prompt() {
@@ -528,7 +613,8 @@ async fn next_session_command(
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    let _ = evt_tx.reject_prompt(format!("Goal admission failed: {error}"));
+                    let _ =
+                        evt_tx.reject_prompt(format!("Goal admission failed: {error}"), Vec::new());
                 }
             }
         }
@@ -572,8 +658,10 @@ async fn drive(
             EngineCommand::Attention { request_id } => {
                 handle_attention(request_id, &evt_tx);
             }
-            EngineCommand::RuntimeStatus { request_id } => {
-                handle_runtime_status(request_id, &tasks, &evt_tx);
+            command @ (EngineCommand::HistoryPage { .. }
+            | EngineCommand::ReplayInteractions { .. }
+            | EngineCommand::RuntimeStatus { .. }) => {
+                read_session(command, &delegate, Some(&requests), &tasks, &evt_tx);
             }
             EngineCommand::Input { id, action } => {
                 handle_input(delegate.as_ref(), id, action, &evt_tx, &mut controls);
@@ -586,8 +674,11 @@ async fn drive(
                 request_id,
                 agent_id,
             } => handle_subagent_cancel(request_id, &agent_id, &evt_tx),
-            command @ (EngineCommand::Prompt { .. } | EngineCommand::Management { .. }) => {
-                if let Some(reason) = run_prompt_command(
+            command @ (EngineCommand::Prompt { .. }
+            | EngineCommand::Management { .. }
+            | EngineCommand::DirectTool { .. }
+            | EngineCommand::ResumeDirectInteraction { .. }) => {
+                if let Some(reason) = run_foreground_command(
                     &delegate,
                     command,
                     &evt_tx,
@@ -610,30 +701,11 @@ async fn drive(
             EngineCommand::BackgroundTask { action } => {
                 handle_background_task(action, &tasks, &evt_tx);
             }
-            command @ (EngineCommand::DirectTool { .. }
-            | EngineCommand::ResumeDirectInteraction { .. }) => {
-                if let Some(reason) = run_direct_command(
-                    &delegate,
-                    command,
-                    &evt_tx,
-                    &mut tcmd_rx,
-                    &requests,
-                    &tasks,
-                    &mut controls,
-                )
-                .await
-                {
-                    shutdown = reason;
-                    break;
-                }
-            }
             // Cancellation also reaches a lifecycle operation, such as manual
             // compaction, that holds the session's shared abort signal.
             EngineCommand::Cancel => {
                 cancel_waiting(&mut tcmd_rx, &evt_tx);
-                if let Some(state) = evt_tx.inputs.cancel() {
-                    let _ = evt_tx.send(EngineEvent::InputState(state));
-                }
+                cancel_input_queue(&evt_tx);
                 delegate.abort_signal().abort();
             }
             command @ (EngineCommand::PermissionAnswer { .. }
@@ -652,11 +724,11 @@ async fn drive(
     delegate.abort_signal().abort();
     controls.close(&evt_tx).await;
     requests.cancel_all(&evt_tx);
-    finish_engine_session(delegate.as_ref(), shutdown);
+    finish_engine_session(delegate.as_ref(), &evt_tx, shutdown);
 }
 
-/// Run a prompt or management command, or keep it until a binding is done.
-async fn run_prompt_command(
+/// A storage binding holds one new foreground command across all hosts.
+async fn run_foreground_command(
     delegate: &Arc<dyn EngineDelegate>,
     command: EngineCommand,
     evt_tx: &EventSink,
@@ -665,49 +737,11 @@ async fn run_prompt_command(
     tasks: &runtime::background_tasks::BackgroundTasks,
     controls: &mut InteractionControls,
 ) -> Option<ShutdownReason> {
-    if tcmd_rx.waiting.is_some() {
-        // One prompt waits. A sender that stacks another behind it is told
-        // so, and the first keeps its place.
-        let _ = evt_tx.reject_prompt(CONTROL_BUSY.into());
-        return None;
-    }
-    if binding_holds_execution(controls, evt_tx) {
-        // As `next_prompt` does for queued input: the sender sees a turn that
-        // starts a moment later, not a refusal to retry.
-        tcmd_rx.waiting = Some(command);
-        return None;
-    }
-    // A management command does not run beside a control that is no binding,
-    // such as a scan for replies. That one is refused, not held.
-    if matches!(command, EngineCommand::Management { .. })
-        && evt_tx.inputs.has_interaction_controls()
-    {
-        let _ = evt_tx.reject_prompt(CONTROL_BUSY.into());
-        return None;
-    }
-    let input = TurnInput::from_command(command);
-    run_one_turn(delegate, input, evt_tx, tcmd_rx, requests, tasks, controls).await
-}
-
-/// Run a direct call, or keep it until a binding is done.
-async fn run_direct_command(
-    delegate: &Arc<dyn EngineDelegate>,
-    command: EngineCommand,
-    evt_tx: &EventSink,
-    tcmd_rx: &mut SessionCommands,
-    requests: &RequestTable,
-    tasks: &runtime::background_tasks::BackgroundTasks,
-    controls: &mut InteractionControls,
-) -> Option<ShutdownReason> {
-    // By the rule a prompt follows. A binding is the session's own storage
-    // work, requested for instance by the release of a host request that was
-    // already answered: its caller can neither see nor time it. The call starts
-    // a moment later, after the rebinding, and is not refused.
-    if matches!(command, EngineCommand::DirectTool { .. }) {
+    // A resumed interaction already owns its place. It can unblock the
+    // binding that a new call is waiting for.
+    if !matches!(command, EngineCommand::ResumeDirectInteraction { .. }) {
         if tcmd_rx.waiting.is_some() {
-            // One command waits. A sender that stacks a call behind it is told
-            // so, and the first keeps its place.
-            refuse_waiting(&command, evt_tx, crate::session_inputs::DIRECT_BUSY);
+            refuse_while_binding(command, evt_tx);
             return None;
         }
         if binding_holds_execution(controls, evt_tx) {
@@ -715,11 +749,50 @@ async fn run_direct_command(
             return None;
         }
     }
-    let call = DirectCall::from_command(command);
-    run_direct_tool(delegate, call, evt_tx, tcmd_rx, requests, tasks, controls).await
+    match command {
+        EngineCommand::DirectTool { .. } | EngineCommand::ResumeDirectInteraction { .. } => {
+            let call = DirectCall::from_command(command);
+            run_direct_tool(delegate, call, evt_tx, tcmd_rx, requests, tasks, controls).await
+        }
+        // A management command cannot run beside other interaction controls,
+        // such as a scan for replies. Only a binding can hold it for later.
+        EngineCommand::Management { .. } if evt_tx.inputs.has_interaction_controls() => {
+            refuse_while_binding(command, evt_tx);
+            None
+        }
+        _ => {
+            let input = TurnInput::from_command(command);
+            run_one_turn(delegate, input, evt_tx, tcmd_rx, requests, tasks, controls).await
+        }
+    }
 }
 
-fn finish_engine_session(delegate: &dyn EngineDelegate, shutdown: ShutdownReason) {
+#[inline]
+fn cancel_input_queue(sink: &EventSink) {
+    if let Some(state) = sink.inputs.cancel() {
+        let _ = sink.send(EngineEvent::InputState(state));
+    }
+}
+
+// Never take the session writer from the command pump. Even while durable
+// admission is blocked, the host must be able to check status and cancel.
+fn flush_prompt_history(delegate: &dyn EngineDelegate, sink: &EventSink) {
+    let prompts = sink.inputs.take_prompt_history();
+    if !prompts.is_empty() {
+        if let Err(error) = delegate.record_prompt_history(prompts) {
+            let _ = sink.send(EngineEvent::Notice {
+                text: format!("Could not save prompt history: {error}"),
+            });
+        }
+    }
+}
+
+fn finish_engine_session(
+    delegate: &dyn EngineDelegate,
+    sink: &EventSink,
+    shutdown: ShutdownReason,
+) {
+    flush_prompt_history(delegate, sink);
     if let Some(tasks) = delegate.background_tasks() {
         tasks.shutdown();
     }
@@ -771,6 +844,30 @@ fn change_setting(delegate: &dyn EngineDelegate, command: EngineCommand, sink: &
     }
 }
 
+fn read_session(
+    command: EngineCommand,
+    delegate: &Arc<dyn EngineDelegate>,
+    table: Option<&RequestTable>,
+    tasks: &runtime::background_tasks::BackgroundTasks,
+    sink: &EventSink,
+) {
+    match command {
+        EngineCommand::HistoryPage {
+            request_id,
+            session_id,
+            offset,
+            revision,
+        } => history_page(delegate, request_id, session_id, offset, revision, sink),
+        EngineCommand::ReplayInteractions { request_id } => {
+            replay_interactions(request_id, table, sink);
+        }
+        EngineCommand::RuntimeStatus { request_id } => {
+            handle_runtime_status(request_id, tasks, sink);
+        }
+        _ => unreachable!("only read commands enter the shared query route"),
+    }
+}
+
 fn handle_attention(id: u64, sink: &EventSink) {
     let result = serde_json::to_value(sink.attention().as_ref()).map_err(|error| error.to_string());
     let _ = sink.send(EngineEvent::CommandResult { id, result });
@@ -784,6 +881,32 @@ fn handle_runtime_status(
     let result =
         serde_json::to_value(sink.runtime_status(tasks)).map_err(|error| error.to_string());
     let _ = sink.send(EngineEvent::CommandResult { id, result });
+}
+
+fn replay_interactions(id: Option<u64>, table: Option<&RequestTable>, sink: &EventSink) {
+    let pending = table.map_or_else(Vec::new, |table| table.replay(sink));
+    if let Some(id) = id {
+        let _ = sink.send(EngineEvent::CommandResult {
+            id,
+            result: Ok(serde_json::json!({"pending":pending})),
+        });
+    }
+}
+
+fn history_page(
+    delegate: &Arc<dyn EngineDelegate>,
+    id: u64,
+    session_id: String,
+    offset: usize,
+    revision: Option<String>,
+    sink: &EventSink,
+) {
+    let delegate = Arc::clone(delegate);
+    let sink = sink.clone();
+    tokio::task::spawn_blocking(move || {
+        let result = delegate.history_page(&session_id, offset, revision.as_deref());
+        let _ = sink.send(EngineEvent::CommandResult { id, result });
+    });
 }
 
 fn handle_subagent_cancel(id: u64, agent_id: &str, sink: &EventSink) {
@@ -820,15 +943,31 @@ fn handle_input(
     sink: &EventSink,
     controls: &mut InteractionControls,
 ) -> bool {
-    let releases_lifecycle = matches!(action, engine_events::InputAction::ReleaseLifecycle { .. });
     let result = admit_input(delegate, action, sink);
     let (result, cancelled) = match result {
-        Ok((receipt, state, cancelled)) => {
+        Ok(crate::session_inputs::InputActionResult {
+            receipt,
+            state,
+            cancel: cancelled,
+            prompt,
+            lifecycle_released,
+        }) => {
             if cancelled {
                 delegate.abort_signal().abort();
             }
+            if let Some(text) = prompt {
+                let _ = sink.send(EngineEvent::PromptAccepted { text });
+            }
             if let Some(state) = state {
                 let _ = sink.send(EngineEvent::InputState(state));
+            }
+            // A host may have changed settings or replaced its transcript
+            // under this lease. Refresh presentation from the engine after
+            // releasing ownership, before any queued turn can start.
+            if lifecycle_released && sink.inputs.enabled() {
+                if let Some(view) = delegate.display_snapshot() {
+                    let _ = sink.send(EngineEvent::SessionDisplay(Box::new(view)));
+                }
             }
             if sink.inputs.watch_background() {
                 if let Some(tasks) = delegate.background_tasks() {
@@ -839,7 +978,7 @@ fn handle_input(
                     );
                 }
             }
-            if releases_lifecycle {
+            if lifecycle_released {
                 controls.refresh(sink);
                 controls.retry();
             }
@@ -857,12 +996,13 @@ pub(crate) fn admit_input(
     delegate: &dyn EngineDelegate,
     action: engine_events::InputAction,
     sink: &EventSink,
-) -> Result<(serde_json::Value, Option<engine_events::InputState>, bool), String> {
+) -> Result<crate::session_inputs::InputActionResult, String> {
     if matches!(
         action,
         engine_events::InputAction::Submit { .. }
             | engine_events::InputAction::Flush
             | engine_events::InputAction::FlushOrCancel
+            | engine_events::InputAction::Escape
     ) && delegate.tool_control().1
     {
         Err("Tool execution is paused by the user".to_owned())
@@ -876,14 +1016,40 @@ struct TurnInput {
     blocks: Vec<ContentBlock>,
     management: Option<(String, engine_events::ManagementContext)>,
     image_policy: engine_events::ImageInputPolicy,
-    input_views: Vec<engine_events::InputView>,
+    inputs: Vec<engine_events::TurnInput>,
     shown: Vec<engine_events::InputEcho>,
     context: Option<engine_events::PromptContext>,
 }
 
 impl TurnInput {
+    fn goal_source(&self) -> Option<engine_events::InputSource> {
+        self.shown
+            .iter()
+            .map(|echo| echo.source)
+            .find(|source| matches!(source, engine_events::InputSource::Goal(_)))
+    }
+
+    fn label(&self) -> String {
+        if self.goal_source().is_some() {
+            return "Pursuing goal".into();
+        }
+        self.management.as_ref().map_or_else(
+            || {
+                self.inputs.first().map_or_else(
+                    || turn_label(&self.blocks),
+                    |input| input.display.chars().take(80).collect(),
+                )
+            },
+            |(line, _)| line.chars().take(80).collect(),
+        )
+    }
+
+    fn ids(&self) -> Vec<u64> {
+        self.inputs.iter().map(|input| input.id).collect()
+    }
+
     fn from_command(command: EngineCommand) -> Self {
-        let (blocks, context, management, shown) = match command {
+        let (blocks, mut context, management, shown) = match command {
             EngineCommand::Prompt {
                 blocks,
                 context,
@@ -905,9 +1071,9 @@ impl TurnInput {
             blocks,
             management,
             image_policy,
-            input_views: context
-                .as_ref()
-                .map_or_else(Vec::new, |context| context.input_views.clone()),
+            inputs: context
+                .as_mut()
+                .map_or_else(Vec::new, |context| std::mem::take(&mut context.inputs)),
             shown,
             context,
         }
@@ -919,10 +1085,10 @@ enum TurnOutcome {
     Finished(Result<Box<TurnComplete>, RuntimeError>),
 }
 
-fn report_turn_worker_result(evt_tx: &EventSink, result: TurnOutcome) {
+fn report_turn_worker_result(evt_tx: &EventSink, result: TurnOutcome, input_ids: Vec<u64>) {
     match result {
         TurnOutcome::Rejected(message) => {
-            let _ = evt_tx.reject_prompt(message);
+            let _ = evt_tx.reject_prompt(message, input_ids);
         }
         TurnOutcome::Finished(Ok(complete)) => {
             let _ = evt_tx.send(EngineEvent::TurnComplete(*complete));
@@ -954,25 +1120,24 @@ fn execute_turn_worker(
                 worker.set_trace_id(&context.trace_id);
             }
         }
-        let label = input.management.as_ref().map_or_else(
-            || {
-                if input
-                    .shown
-                    .iter()
-                    .any(|echo| matches!(echo.source, engine_events::InputSource::Goal(_)))
-                {
-                    "Pursuing goal".into()
-                } else {
-                    turn_label(&input.blocks)
-                }
-            },
-            |(line, _)| line.chars().take(80).collect(),
-        );
-        let _ = turn_tx.send(EngineEvent::TurnStarted { label });
+        let model = turn_tx
+            .inputs
+            .enabled()
+            .then(|| worker.model_name())
+            .flatten();
+        let _ = turn_tx.send(EngineEvent::TurnStarted {
+            label: input.label(),
+            model,
+            inputs: input.ids(),
+        });
         let mut observer = ObserverAdapter::with_sink(turn_tx.clone())
             .with_subagent_relay(SubagentRelay::new(turn_tx.clone()))
             .with_background_tasks(turn_tasks);
-        observer.initial_inputs = std::mem::take(&mut input.input_views);
+        observer.initial_inputs = input
+            .inputs
+            .iter()
+            .map(engine_events::TurnInput::view)
+            .collect();
         observer.shown = std::mem::take(&mut input.shown);
         let mut prompter = PrompterAdapter {
             tx: turn_tx.clone(),
@@ -1021,11 +1186,8 @@ fn spawn_turn_worker(
     // The same blocking worker owns admission, execution and durable completion.
     // The command pump remains available through all three stages.
     tokio::task::spawn_blocking(move || {
-        let goal = input
-            .shown
-            .iter()
-            .map(|echo| echo.source)
-            .find(|source| matches!(source, engine_events::InputSource::Goal(_)));
+        let input_ids = input.ids();
+        let goal = input.goal_source();
         let mut admitted = false;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             execute_turn_worker(
@@ -1063,7 +1225,13 @@ fn spawn_turn_worker(
                 let _ = sink.send(EngineEvent::InputDeferred(unapplied));
             }
         }
-        report_turn_worker_result(&sink, result);
+        flush_prompt_history(delegate.as_ref(), &sink);
+        if sink.inputs.enabled() {
+            if let Some(view) = delegate.display_snapshot() {
+                let _ = sink.send(EngineEvent::SessionDisplay(Box::new(view)));
+            }
+        }
+        report_turn_worker_result(&sink, result, input_ids);
         let _ = sink.send(EngineEvent::State(EngineState::Idle));
     })
 }
@@ -1072,9 +1240,10 @@ fn report_finalizer_result(result: Result<(), tokio::task::JoinError>, evt_tx: &
     if let Err(error) = result {
         // A panicked finalizer does not prove that its durable completion
         // failed. Preserve that uncertainty for recovery.
-        let _ = evt_tx.reject_prompt(format!(
-            "engine completion failed: {error}; inspect the saved session before retrying"
-        ));
+        let _ = evt_tx.reject_prompt(
+            format!("engine completion failed: {error}; inspect the saved session before retrying"),
+            Vec::new(),
+        );
         let _ = evt_tx.send(EngineEvent::State(EngineState::Idle));
     }
 }
@@ -1152,7 +1321,7 @@ async fn run_one_turn(
                     | EngineCommand::ManagedMcpAnswer { .. }
                     | EngineCommand::HostContextAnswer { .. })) => table.answer(command, evt_tx),
                 Some(EngineCommand::BackgroundTask { action }) => handle_background_task(action, tasks, evt_tx),
-                Some(EngineCommand::RuntimeStatus { request_id }) => handle_runtime_status(request_id, tasks, evt_tx),
+                Some(command @ (EngineCommand::HistoryPage { .. } | EngineCommand::ReplayInteractions { .. } | EngineCommand::RuntimeStatus { .. })) => read_session(command, delegate, Some(&table), tasks, evt_tx),
                 Some(EngineCommand::RefreshAgents) => refresh_agents(delegate, evt_tx),
                 Some(EngineCommand::Attention { request_id }) => handle_attention(request_id, evt_tx),
                 Some(EngineCommand::Completion { id, action }) => controls.completion(id, action, evt_tx),
@@ -1172,9 +1341,7 @@ async fn run_one_turn(
                 // Cancel aborts the in-flight turn; it then
                 // finishes (cancelled) and we fall through to the `result` arm.
                 Some(EngineCommand::Cancel) => {
-                    if let Some(state) = evt_tx.inputs.cancel() {
-                        let _ = evt_tx.send(EngineEvent::InputState(state));
-                    }
+                    cancel_input_queue(evt_tx);
                     abort.abort();
                     table.close_turn(evt_tx);
                 }
@@ -1243,9 +1410,13 @@ impl DirectCall {
 /// A direct call that arrives while other work holds the engine is refused, not
 /// queued: nothing ran, so the caller has a definite answer.
 fn refuse_busy(request_id: u64, sink: &EventSink) {
+    refuse_direct(request_id, sink, "the session is busy; nothing was run");
+}
+
+fn refuse_direct(id: u64, sink: &EventSink, message: &str) {
     let _ = sink.send(EngineEvent::CommandResult {
-        id: request_id,
-        result: Ok(serde_json::json!({ "refused": "the session is busy; nothing was run" })),
+        id,
+        result: Ok(serde_json::json!({ "refused": message })),
     });
 }
 
@@ -1353,10 +1524,7 @@ async fn run_direct_tool(
     };
     if let Err(message) = evt_tx.inputs.begin_direct() {
         if let Some(id) = request_id {
-            let _ = evt_tx.send(EngineEvent::CommandResult {
-                id,
-                result: Ok(serde_json::json!({"refused": message})),
-            });
+            refuse_direct(id, evt_tx, &message);
         } else {
             let _ = evt_tx.send(EngineEvent::InteractionError { message });
         }
@@ -1389,7 +1557,8 @@ async fn run_direct_tool(
                 }
                 Some(EngineCommand::DirectTool { request_id, .. }) => refuse_busy(request_id, evt_tx),
                 Some(EngineCommand::BackgroundTask { action }) => handle_background_task(action, tasks, evt_tx),
-                Some(EngineCommand::RuntimeStatus { request_id }) => handle_runtime_status(request_id, tasks, evt_tx),
+                Some(command @ (EngineCommand::HistoryPage { .. } | EngineCommand::ReplayInteractions { .. } | EngineCommand::RuntimeStatus { .. })) => read_session(command, delegate, Some(&table), tasks, evt_tx),
+
                 Some(EngineCommand::RefreshAgents) => refresh_agents(delegate, evt_tx),
                 Some(EngineCommand::Attention { request_id }) => handle_attention(request_id, evt_tx),
                 Some(EngineCommand::Completion { id, action }) => controls.completion(id, action, evt_tx),
@@ -1405,9 +1574,7 @@ async fn run_direct_tool(
                     table.close_turn(evt_tx);
                 }
                 Some(EngineCommand::Cancel) => {
-                    if let Some(state) = evt_tx.inputs.cancel() {
-                        let _ = evt_tx.send(EngineEvent::InputState(state));
-                    }
+                    cancel_input_queue(evt_tx);
                     abort.abort();
                     table.close_turn(evt_tx);
                 }
@@ -1457,7 +1624,11 @@ fn execute_input(
             auto_compaction: None,
         });
     }
-    let blocks = delegate.prepare_prompt(input.blocks, input.image_policy)?;
+    let blocks = if input.inputs.is_empty() {
+        delegate.prepare_prompt(input.blocks, input.image_policy)?
+    } else {
+        delegate.prepare_inputs(input.inputs, input.image_policy)?
+    };
     prompter
         .tx
         .interactions

@@ -32,6 +32,9 @@ mod pty_headless;
 #[path = "../pty_mcp_manage.rs"]
 mod pty_mcp_manage;
 
+#[path = "../pty_managed_native.rs"]
+mod pty_managed_native;
+
 #[path = "../pty_model_switch_iocraft.rs"]
 mod pty_model_switch_iocraft;
 

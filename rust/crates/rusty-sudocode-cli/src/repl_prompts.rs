@@ -7,28 +7,33 @@ use crate::repl_ui;
 use engine_core::{EngineCommand, EngineEvent};
 use runtime::{PermissionPrompter, QuestionPrompter};
 
-pub(crate) type PendingQuestionAnswer = Arc<Mutex<Option<tokio::sync::oneshot::Sender<String>>>>;
+pub(crate) type PendingQuestionAnswer =
+    Arc<Mutex<Option<(u64, tokio::sync::oneshot::Sender<String>)>>>;
 
 pub(crate) fn consume_pending_question_answer(
     pending: &PendingQuestionAnswer,
+    question_id: Option<u64>,
     text: String,
 ) -> bool {
-    let Some(tx) = pending
+    let mut pending = pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if pending
+        .as_ref()
+        .is_none_or(|(id, _)| Some(*id) != question_id)
+    {
+        return false;
+    }
+    let (_, tx) = pending.take().expect("matched pending question");
+    tx.send(text).is_ok()
+}
+
+pub(crate) fn cancel_pending_question_answer(pending: &PendingQuestionAnswer) -> Option<u64> {
+    pending
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take()
-    else {
-        return false;
-    };
-    let _ = tx.send(text);
-    true
-}
-
-pub(crate) fn cancel_pending_question_answer(pending: &PendingQuestionAnswer) {
-    let _ = pending
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
+        .map(|(id, _)| id)
 }
 
 /// Keep the event pump draining while the existing input owner awaits a reply.
@@ -45,7 +50,7 @@ fn relay_prompt_reply<T: Send + 'static>(
 
 #[derive(Clone)]
 struct IocraftQuestionPrompter {
-    cancelled: Arc<std::sync::atomic::AtomicBool>,
+    cancelled: Arc<Mutex<Arc<std::sync::atomic::AtomicBool>>>,
     ui: repl_ui::UiCommandSender,
     pending_answer: PendingQuestionAnswer,
     agent: Option<String>,
@@ -57,7 +62,7 @@ impl IocraftQuestionPrompter {
             ui,
             pending_answer,
             agent: None,
-            cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cancelled: Arc::default(),
         }
     }
 
@@ -66,8 +71,10 @@ impl IocraftQuestionPrompter {
         request: &runtime::QuestionPromptRequest,
         index: usize,
         earlier: Option<&[runtime::QuestionPromptAnswer]>,
+        question_id: u64,
     ) {
         let mut field = question_field(request, index, earlier);
+        field.question_id = Some(question_id);
         field.title = match (&self.agent, &field.title) {
             (Some(agent), Some(title)) => Some(format!("{agent} · {title}")),
             (Some(agent), None) => Some(agent.clone()),
@@ -76,31 +83,45 @@ impl IocraftQuestionPrompter {
         self.ui.show_turn_question(field);
     }
 
-    fn prepare_answer_receiver(&self) -> Result<tokio::sync::oneshot::Receiver<String>, String> {
+    fn prepare_answer_receiver(
+        &self,
+        cancelled: &std::sync::atomic::AtomicBool,
+        request: &runtime::QuestionPromptRequest,
+        index: usize,
+        earlier: Option<&[runtime::QuestionPromptAnswer]>,
+    ) -> Result<(u64, tokio::sync::oneshot::Receiver<String>), String> {
+        static NEXT_FIELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT_FIELD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (tx, rx) = tokio::sync::oneshot::channel();
         {
             let mut pending = self
                 .pending_answer
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if self.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+            if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err("question prompt cancelled".into());
             }
             if pending.is_some() {
                 return Err("question prompt already pending".to_string());
             }
-            *pending = Some(tx);
+            *pending = Some((id, tx));
+            // Publish under the same guard as cancellation, so a resolved
+            // request cannot enqueue a stale ShowQuestion after its dismissal.
+            self.show_field(request, index, earlier, id);
         }
-        Ok(rx)
+        Ok((id, rx))
     }
 }
 
 impl runtime::QuestionPrompter for IocraftQuestionPrompter {
     fn cancel_pending(&mut self) {
         self.cancelled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        cancel_pending_question_answer(&self.pending_answer);
-        self.ui.clear_turn_question();
+        if let Some(id) = cancel_pending_question_answer(&self.pending_answer) {
+            self.ui.resolve_question(id);
+        }
     }
 
     fn ask(
@@ -114,6 +135,11 @@ impl runtime::QuestionPrompter for IocraftQuestionPrompter {
         &mut self,
         request: &runtime::QuestionPromptRequest,
     ) -> runtime::PromptReply<Result<Vec<runtime::QuestionPromptAnswer>, String>> {
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        *self
+            .cancelled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&cancelled);
         let this = self.clone();
         let request = request.clone();
         Box::pin(async move {
@@ -122,20 +148,31 @@ impl runtime::QuestionPrompter for IocraftQuestionPrompter {
                 vec![None; request.fields.len()];
             let mut index = 0;
             while index < request.fields.len() {
-                let rx = this.prepare_answer_receiver()?;
-                this.show_field(&request, index, answers[index].as_deref());
-                let Ok(raw) = rx.await else {
-                    this.ui.clear_turn_question();
+                let (id, rx) = this.prepare_answer_receiver(
+                    &cancelled,
+                    &request,
+                    index,
+                    answers[index].as_deref(),
+                )?;
+                let raw = if let Ok(answer) = rx.await {
+                    answer.trim().to_string()
+                } else {
+                    this.ui.resolve_question(id);
                     return Err("question prompt cancelled".into());
                 };
+                this.ui.resolve_question(id);
                 if raw == repl_ui::QUESTION_BACK {
                     index = index.saturating_sub(1);
                     continue;
                 }
-                answers[index] = Some(answers_for_field(&request.fields[index], raw));
+                let field = &request.fields[index];
+                let selected = answers_for_field(field, raw);
+                if !field.accepts_selection(&selected) {
+                    continue;
+                }
+                answers[index] = Some(selected);
                 index += 1;
             }
-            this.ui.clear_turn_question();
             Ok(answers.into_iter().flatten().flatten().collect())
         })
     }

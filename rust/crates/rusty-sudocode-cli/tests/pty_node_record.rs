@@ -12,10 +12,10 @@ mod common;
 #[cfg(unix)]
 #[path = "support/freeze.rs"]
 mod freeze;
-#[path = "support/node_home.rs"]
-mod node_home;
 #[path = "support/status_command.rs"]
 mod status_command;
+
+use common::node_home;
 
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};

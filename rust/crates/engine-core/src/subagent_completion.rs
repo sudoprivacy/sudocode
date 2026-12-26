@@ -243,6 +243,7 @@ pub(crate) struct EventSink {
     attention: Arc<Mutex<Arc<engine_events::AttentionState>>>,
     pub(crate) completions: Arc<CompletionState>,
     pub(crate) inputs: Arc<crate::session_inputs::SessionInputs>,
+    control: Arc<crate::control_observer::ControlObserver>,
     pub(crate) interactions: Arc<crate::interactions::SessionInteractions>,
 }
 
@@ -260,9 +261,17 @@ fn snapshot_runtime_status(
 }
 
 impl EventSink {
+    pub(crate) fn replay_interaction(&self, event: EngineEvent) {
+        if !self.control.replay(&event) {
+            if let Ok(route) = self.route() {
+                let _ = route.send(event);
+            }
+        }
+    }
     pub(crate) fn new(
         tx: &Arc<std::sync::mpsc::Sender<EngineEvent>>,
         completions: Arc<CompletionState>,
+        control: Arc<crate::control_observer::ControlObserver>,
     ) -> Self {
         Self {
             directory_inflight: Arc::default(),
@@ -272,6 +281,7 @@ impl EventSink {
             state: Arc::new(Mutex::new(engine_events::EngineState::Idle)),
             attention: Arc::default(),
             inputs: Arc::default(),
+            control,
             interactions: Arc::default(),
         }
     }
@@ -301,8 +311,9 @@ impl EventSink {
     pub(crate) fn reject_prompt(
         &self,
         message: String,
+        inputs: Vec<u64>,
     ) -> Result<(), std::sync::mpsc::SendError<()>> {
-        self.send(EngineEvent::PromptRejected { message })?;
+        self.send(EngineEvent::PromptRejected { message, inputs })?;
         self.send(EngineEvent::State(engine_events::EngineState::Idle))
     }
 
@@ -335,6 +346,7 @@ impl EventSink {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             *current = state;
+            self.control.send(&EngineEvent::State(state));
             return tx
                 .send(EngineEvent::State(state))
                 .map_err(|_| std::sync::mpsc::SendError(()));
@@ -375,14 +387,17 @@ impl EventSink {
                 } else {
                     self.inputs.observe(&event)
                 };
+                self.control.send(&event);
                 tx.send(event).map_err(|_| std::sync::mpsc::SendError(()))?;
                 if let Some(state) = input_state {
-                    tx.send(EngineEvent::InputState(state))
-                        .map_err(|_| std::sync::mpsc::SendError(()))?;
+                    let event = EngineEvent::InputState(state);
+                    self.control.send(&event);
+                    tx.send(event).map_err(|_| std::sync::mpsc::SendError(()))?;
                 }
             }
             Ok(())
         } else {
+            self.control.send(&event);
             tx.send(event).map_err(|_| std::sync::mpsc::SendError(()))
         }
     }

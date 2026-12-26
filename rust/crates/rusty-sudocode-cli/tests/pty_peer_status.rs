@@ -6,8 +6,7 @@
 //! from the session itself is to ask it.
 
 mod common;
-#[path = "support/node_home.rs"]
-mod node_home;
+use common::node_home;
 
 use std::time::{Duration, Instant};
 

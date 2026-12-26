@@ -42,6 +42,7 @@ pub(crate) fn select_session(
     Some(show_slash_selection(
         ui,
         QuestionPromptView {
+            question_id: None,
             presentation: runtime::QuestionPresentation::Question,
             title: Some("Sessions".into()),
             description: Some("Type to filter; Enter to switch; Esc to cancel".into()),
@@ -108,6 +109,7 @@ pub(crate) fn confirm_delete(
     Some(show_slash_selection(
         ui,
         QuestionPromptView {
+            question_id: None,
             presentation: runtime::QuestionPresentation::Question,
             title: Some("Delete session".into()),
             description: Some("This cannot be undone.".into()),

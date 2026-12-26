@@ -46,7 +46,7 @@ use crate::render::wake::{
     self, held_by_loop, shared_with_loop, Animating, HeldByLoop, Local, OnInput, ReadOnInput,
     SharedWithLoop, Wake, WakeListener, WakingSender,
 };
-use engine_events::EngineState;
+use engine_events::{EngineState, EscapeAction};
 use iocraft::prelude::*;
 
 mod agents;
@@ -127,6 +127,8 @@ pub struct QuestionOptionView {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuestionPromptView {
+    /// Identity of this displayed field; answers and dismissal retain it.
+    pub question_id: Option<u64>,
     pub presentation: runtime::QuestionPresentation,
     pub title: Option<String>,
     pub description: Option<runtime::PromptText>,
@@ -532,6 +534,10 @@ impl ToolCard {
 
 #[derive(Clone, Debug)]
 pub enum UiCommand {
+    /// Stop the render loop even when shutdown originates outside its input UI.
+    Shutdown,
+    PermissionMode(engine_events::PermissionMode),
+    PromptAccepted(String),
     AgentDirectory(Result<serde_json::Value, String>),
     Attention(Arc<engine_events::AttentionState>),
     /// Session-owned reviews are independent of transient task attention.
@@ -546,7 +552,10 @@ pub enum UiCommand {
     },
     ShowQuestion(QuestionPromptView, QuestionOwner),
     /// Clear the question on screen; with an owner, only that owner's.
-    ClearQuestion(Option<QuestionOwner>),
+    ClearQuestion {
+        owner: Option<QuestionOwner>,
+        question_id: Option<u64>,
+    },
     ShowInteraction(InteractionFocus, QuestionPromptView),
     CloseInteraction,
     SetTurnResult {
@@ -587,9 +596,7 @@ pub enum UiCommand {
         delivery: engine_events::InputDelivery,
     },
     InputRemove(u64),
-    PendingInputsClear,
-    /// Whether Esc now stops the turn for a message that is held behind it.
-    EscInterrupts(bool),
+    Escape(EscapeAction),
 }
 
 shared_with_loop! {
@@ -612,6 +619,18 @@ pub enum QuestionOwner {
 }
 
 impl UiCommandSender {
+    pub fn permission_mode(&self, mode: engine_events::PermissionMode) {
+        self.send(UiCommand::PermissionMode(mode));
+    }
+
+    pub fn prompt_accepted(&self, text: String) {
+        self.send(UiCommand::PromptAccepted(text));
+    }
+
+    pub fn shutdown(&self) {
+        self.send(UiCommand::Shutdown);
+    }
+
     fn send(&self, command: UiCommand) {
         self.tx.send(command);
     }
@@ -650,12 +669,17 @@ impl UiCommandSender {
     }
 
     pub fn clear_question(&self) {
-        self.send(UiCommand::ClearQuestion(None));
+        self.send(UiCommand::ClearQuestion {
+            owner: None,
+            question_id: None,
+        });
     }
 
-    /// Clear the turn's question, leaving a REPL picker on screen.
-    pub fn clear_turn_question(&self) {
-        self.send(UiCommand::ClearQuestion(Some(QuestionOwner::Turn)));
+    pub fn resolve_question(&self, question_id: u64) {
+        self.send(UiCommand::ClearQuestion {
+            owner: Some(QuestionOwner::Turn),
+            question_id: Some(question_id),
+        });
     }
 
     pub(crate) fn show_interaction(&self, focus: InteractionFocus, question: QuestionPromptView) {
@@ -728,20 +752,12 @@ impl UiCommandSender {
         });
     }
 
-    pub fn steering_push(&self, input: &engine_events::TurnInput) {
-        self.pending_input(input.view(), engine_events::InputDelivery::Steer);
-    }
-
     pub fn pending_input_remove(&self, id: u64) {
         self.send(UiCommand::InputRemove(id));
     }
 
-    pub fn pending_inputs_clear(&self) {
-        self.send(UiCommand::PendingInputsClear);
-    }
-
-    pub(crate) fn esc_interrupts(&self, interrupts: bool) {
-        self.send(UiCommand::EscInterrupts(interrupts));
+    pub(crate) fn escape_action(&self, action: EscapeAction) {
+        self.send(UiCommand::Escape(action));
     }
 }
 
@@ -754,7 +770,7 @@ fn submit_dialpad_selection(
     focus: Option<InteractionFocus>,
 ) {
     if let Some(option) = question.options.get(selected_index) {
-        send_question_answer(input_tx, option.value.clone(), focus);
+        send_question_answer(input_tx, option.value.clone(), focus, question.question_id);
     }
 }
 
@@ -762,10 +778,14 @@ fn send_question_answer(
     input_tx: &SyncSender<InputEvent>,
     answer: String,
     focus: Option<InteractionFocus>,
+    question_id: Option<u64>,
 ) {
     let event = match focus {
         Some(focus) => InputEvent::InteractionAnswer { focus, answer },
-        None => InputEvent::QuestionAnswer(answer),
+        None => InputEvent::QuestionAnswer {
+            question_id,
+            text: answer,
+        },
     };
     let _ = input_tx.send(event);
 }
@@ -1261,7 +1281,10 @@ pub enum InputEvent {
     },
     /// An option value, literal custom text, or QUESTION_BACK. The input view
     /// already resolves digit shortcuts; consumers must preserve this value.
-    QuestionAnswer(String),
+    QuestionAnswer {
+        question_id: Option<u64>,
+        text: String,
+    },
     OpenInteractions(Option<InteractionFocus>),
     DismissInteraction,
     InteractionAnswer {
@@ -1298,16 +1321,13 @@ fn review_shortcut(code: KeyCode, modifiers: KeyModifiers, slot: AttentionSlot) 
 /// The footer's keys while a turn runs.
 #[must_use]
 #[inline]
-pub(crate) const fn running_input_controls(
-    has_pending_input: bool,
-    esc_interrupts: bool,
-) -> &'static str {
-    if esc_interrupts {
-        "Esc interrupt and send · Ctrl+C cancel · Enter steer · Tab queue"
-    } else if has_pending_input {
-        "Esc flush · Ctrl+C cancel · Enter steer · Tab queue"
-    } else {
-        "Esc/Ctrl+C cancel · Enter steer · Tab queue"
+pub(crate) const fn running_input_controls(action: EscapeAction) -> &'static str {
+    match action {
+        EscapeAction::Interrupt => {
+            "Esc interrupt and send · Ctrl+C cancel · Enter steer · Tab queue"
+        }
+        EscapeAction::Flush => "Esc flush · Ctrl+C cancel · Enter steer · Tab queue",
+        EscapeAction::Cancel => "Esc/Ctrl+C cancel · Enter steer · Tab queue",
     }
 }
 
@@ -1537,11 +1557,9 @@ held_by_loop! {
         /// The status line a resumed session opens with. Part of the first frame,
         /// not a later command, so the editor never accepts input without it.
         initial_turn_result: Option<(u32, Arc<StyledText>)>,
-        /// Empty-buffer `↑` hook: pops the newest **human** queued item out of the
-        /// coordinator's staging area and returns its text for the input slot,
-        /// skipping inbound A2A/peer items. `None` when no queue is wired (the
-        /// handler then walks prompt history as before). Backed by the shared
-        /// `Arc<Mutex<TurnInputCoordinator>>` the coordinator loop also holds.
+        /// Empty-buffer `↑` asks the engine for editable queued human text.
+        /// Peer input and messages with attachments stay queued. With no
+        /// recalled text the editor walks prompt history.
         dequeue_hook: Option<ReadOnInput<DequeueFn>>,
     }
 }
@@ -1590,6 +1608,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     // to maintain consistent hook ordering.
     let (term_width, term_height) = hooks.use_terminal_size();
     let input_frame = hooks.use_input_frame();
+    let editor_frame = hooks.use_input_frame();
     let input_trace = hooks.use_memo(
         || input_trace::InputTrace::open().map(|trace| Arc::new(Mutex::new(trace))),
         (),
@@ -1642,14 +1661,15 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let mut question_owner = hooks.use_state(|| QuestionOwner::Repl);
     let mut should_exit = hooks.use_state(|| false);
     let mut last_ctrlc = hooks.use_state(|| None::<Instant>);
-    let history = hooks.use_state(|| input_history.to_vec());
+    let mut prompt_history = hooks.use_state(|| input_history.to_vec());
+    let mut active_permission_mode = hooks.use_state(|| permission_mode);
     let mut history_cursor = hooks.use_state(|| None::<usize>);
     let saved_input = hooks.use_state(String::new);
     let mut tab_candidates = hooks.use_state(Vec::<String>::new);
     let mut tab_index = hooks.use_state(|| 0usize);
     let mut footer_hint = hooks.use_state(|| None::<(String, Instant)>);
     let mut footer_tips = hooks.use_state(FooterTips::default);
-    let mut esc_interrupts = hooks.use_state(|| false);
+    let mut escape = hooks.use_state(EscapeAction::default);
     let mut dialpad_cursor = hooks.use_state(|| 0usize);
     // Free-text buffer for a DialPad's built-in custom-input row. Every DialPad
     // has this row (empty until the question opts in via `allow_custom_input`);
@@ -1666,6 +1686,29 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let mut input_reviewable = hooks.use_state(|| true);
     let mut measurements = hooks.use_ref_default::<Measurements>();
 
+    // TextInput drains its keys before the parent hook. Send Ctrl+C from
+    // the same consumer as Enter so a single read cannot invert their order.
+    // The parent still owns cancellation when the editor cannot take input.
+    let mut interrupt = move |tx: &SyncSender<InputEvent>| {
+        let now = Instant::now();
+        if last_ctrlc
+            .get()
+            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(800))
+        {
+            let _ = tx.send(InputEvent::Exit);
+            should_exit.set(true);
+        } else {
+            last_ctrlc.set(Some(now));
+            let _ = tx.send(InputEvent::Cancel);
+            let hint = format!(
+                "{}Press Ctrl-C again to exit{}",
+                crate::render::DIM,
+                crate::render::RESET
+            );
+            footer_hint.set(Some((hint, now + ctrlc_hint_ttl())));
+        }
+    };
+
     // Drain keys against their current UI owner before applying asynchronous
     // panel changes. Otherwise the editor's /ps submission Enter can also enter
     // task details when OpenTasks is applied between the two event consumers.
@@ -1674,8 +1717,8 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let _stdout_for_events = stdout.clone();
 
     hooks.use_terminal_events({
-        let _pending_for_keys = Arc::clone(&pending);
         let input_frame = input_frame.clone();
+        let editor_frame = editor_frame.clone();
         let record_input = move |input, frame_current| {
             if let Some(trace) = &input_trace {
                 trace.lock().unwrap_or_else(std::sync::PoisonError::into_inner).record(
@@ -1873,7 +1916,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                         if !*has_submitted.read() {
                                             has_submitted.set(true);
                                         }
-                                        send_question_answer(&input_tx_for_events, answer, interaction.clone());
+                                        send_question_answer(&input_tx_for_events, answer, interaction.clone(), question.question_id);
                                         dialpad_input.set(String::new());
                                         if interaction.is_none() {
                                             paste_store.write().clear();
@@ -1891,7 +1934,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                     }
                                 }
                             }
-                            InputSlot::FuzzySelect(_) => {
+                            InputSlot::FuzzySelect(current) => {
                                 // Prefer the highlighted option. If nothing
                                 // matches the filter but the question allows
                                 // custom input, submit the raw filter text as a
@@ -1909,7 +1952,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                 };
                                 if let Some(answer) = answer {
                                     if !*has_submitted.read() { has_submitted.set(true); }
-                                    send_question_answer(&input_tx_for_events, answer, interaction.clone());
+                                    send_question_answer(&input_tx_for_events, answer, interaction.clone(), current.question.question_id);
                                     if interaction.is_none() {
                                         input_value.set(String::new());
                                         input_slot.set(InputSlot::TextInput);
@@ -1954,12 +1997,12 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     KeyCode::Left | KeyCode::BackTab if matches!(current_slot, InputSlot::DialPad(_) | InputSlot::FuzzySelect(_)) => {
                         let back = match &current_slot {
                             InputSlot::DialPad(q) | InputSlot::FuzzySelect(FuzzySelectState { question: q, .. }) => {
-                                q.back_value.clone()
+                                q.back_value.clone().map(|value|(value,q.question_id))
                             }
                             InputSlot::TextInput => None,
                         };
-                        if let Some(val) = back {
-                            send_question_answer(&input_tx_for_events, val, interaction.clone());
+                        if let Some((val,question_id)) = back {
+                            send_question_answer(&input_tx_for_events, val, interaction.clone(), question_id);
                             if interaction.is_none() {
                                 input_slot.set(InputSlot::TextInput);
                                 input_value.set(String::new());
@@ -1992,7 +2035,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             let slot = input_slot.read();
                             if let InputSlot::FuzzySelect(ref fs) = *slot {
                                 if let Some(option) = fs.selected_option() {
-                                    send_question_answer(&input_tx_for_events, option.value.clone(), interaction.clone());
+                                    send_question_answer(&input_tx_for_events, option.value.clone(), interaction.clone(), fs.question.question_id);
                                 }
                             }
                             drop(slot);
@@ -2114,25 +2157,12 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         }
                     }
                     KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => {
-                        let now = Instant::now();
-                        if last_ctrlc
-                            .read()
-                            .is_some_and(|t| now.duration_since(t).as_millis() < 800)
-                        {
-                            let _ = input_tx_for_events.send(InputEvent::Exit);
-                            should_exit.set(true);
-                        } else {
-                            last_ctrlc.set(Some(now));
-                            let _ = input_tx_for_events.send(InputEvent::Cancel);
-                            let hint_msg = format!("{}Press Ctrl-C again to exit{}", crate::render::DIM, crate::render::RESET);
-                            footer_hint.set(Some((hint_msg, Instant::now() + ctrlc_hint_ttl())));
-                            // The mounted editor clears its own buffer in this
-                            // key event, before subsequent typing. Panel input
-                            // has a different owner and is cleared here.
-                            if !matches!(current_slot, InputSlot::TextInput) {
-                                input_value.set(String::new());
-                                dialpad_input.set(String::new());
-                            }
+                        if !editor_frame.is_current() {
+                            interrupt(&input_tx_for_events);
+                        }
+                        if !matches!(current_slot, InputSlot::TextInput) {
+                            input_value.set(String::new());
+                            dialpad_input.set(String::new());
                         }
                     }
                     KeyCode::Esc => {
@@ -2314,6 +2344,17 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             if let Ok(rx) = ui_rx_for_future.lock() {
                 loop {
                     match rx.try_recv() {
+                    Ok(UiCommand::PromptAccepted(text)) => {
+                        input_history::append(&mut prompt_history.write(), &text);
+                    }
+                    Ok(UiCommand::PermissionMode(mode)) => {
+                        if active_permission_mode.read().as_str() != mode.as_str() {
+                            active_permission_mode.set(mode.as_str().to_owned());
+                        }
+                    }
+                    Ok(UiCommand::Shutdown) => {
+                        should_exit.set(true);
+                    }
                         Ok(UiCommand::AgentDirectory(result)) => {
                             tasks_for_future.lock().unwrap_or_else(std::sync::PoisonError::into_inner).peers(result);
                             frame.set(frame.get().wrapping_add(1));
@@ -2418,10 +2459,12 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                 input_slot.set(InputSlot::TextInput);
                             }
                         }
-                        Ok(UiCommand::ClearQuestion(only)) => {
-                            let is_plain_input = matches!(*input_slot.read(), InputSlot::TextInput);
-                            if !is_plain_input && focused_interaction.read().is_none()
-                                && only.is_none_or(|owner| owner == question_owner.get()) {
+                        Ok(UiCommand::ClearQuestion { owner, question_id }) => {
+                            let matches = match &*input_slot.read() {
+                                InputSlot::DialPad(q) | InputSlot::FuzzySelect(FuzzySelectState { question: q, .. }) => question_id.is_none() || q.question_id == question_id,
+                                InputSlot::TextInput => false,
+                            };
+                            if matches && focused_interaction.read().is_none() && owner.is_none_or(|owner| owner == question_owner.get()) {
                                 input_slot.set(InputSlot::TextInput);
                                 input_value.set(String::new());
                             }
@@ -2530,11 +2573,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             }
                             frame.set(frame.get().wrapping_add(1));
                         }
-                        Ok(UiCommand::EscInterrupts(interrupts)) => esc_interrupts.set(interrupts),
-                        Ok(UiCommand::PendingInputsClear) => {
-                            if let Ok(mut pending) = pending_for_future.lock() { pending.retain(|item| matches!(item, PendingItem::Tool(_))); }
-                            frame.set(frame.get().wrapping_add(1));
-                        }
+                        Ok(UiCommand::Escape(action)) => escape.set(action),
                         Err(TryRecvError::Empty) => break,
                         Err(TryRecvError::Disconnected) => break,
                     }
@@ -2730,19 +2769,14 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         InputSlot::FuzzySelect(fs) => (Some(fs.format_panel()), "\u{1f50d} "),
     };
 
-    let perm = permission_mode.clone();
+    let perm = active_permission_mode.read().clone();
     let sep = "\u{2500}".repeat(w);
-    let pending_input = pending
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .any(|item| matches!(item, PendingItem::Input { .. }));
-    // Only turn and queue state choose the keys — never typing — so the footer changes when
-    // a turn starts or ends, as the rest of the screen does, and keystrokes
-    // never redraw it. While queued input exists, Esc flushes it; once only a
-    // sent message is held behind the turn, Esc interrupts for it.
+    // The engine publishes this hint on queue transitions. The overlay also
+    // contains tool cards and need not be scanned to choose the footer.
+    let escape = escape.get();
+    let pending_input = escape != EscapeAction::Cancel;
     let keys = if turn_active {
-        running_input_controls(pending_input, esc_interrupts.get())
+        running_input_controls(escape)
     } else if pending_input {
         "Esc flush · Enter send · ↑ edit queued"
     } else if submitted {
@@ -3008,6 +3042,13 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     });
     let reviewable = input_warning.is_none();
     input_frame.set_enabled(reviewable);
+    let editor_focused = reviewable
+        && matches!(current_input_slot, InputSlot::TextInput)
+        && matches!(
+            task_focus,
+            TaskFocus::Input | TaskFocus::Footer | TaskFocus::Tip
+        );
+    editor_frame.set_enabled(editor_focused);
     if input_reviewable.get() != reviewable {
         input_reviewable.set(reviewable);
     }
@@ -3093,7 +3134,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             #({
                 let tasks_for_edit = Arc::clone(&tasks);
                 let mut input_history = input_history::InputHistory {
-                    history,
+                    history: prompt_history,
                     selected: history_cursor,
                     saved_input,
                     dequeue: dequeue_hook.clone(),
@@ -3101,6 +3142,11 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 };
                 let input_tx_for_edit = input_tx.clone();
                 let on_edit: TextInputEditHandler = Box::new(move |event, current, cursor| {
+                    if matches!(event, TerminalEvent::Key(KeyEvent { code: KeyCode::Char('c'), modifiers, .. })
+                        if modifiers.contains(KeyModifiers::CONTROL)) {
+                        interrupt(&input_tx_for_edit);
+                        return Some(TextInputEdit { value: String::new(), cursor_offset: 0 });
+                    }
                     // Read focus at event time: several keys can arrive before
                     // the next render. TextInput remains the only draft editor.
                     let mut browser = tasks_for_edit.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3137,9 +3183,11 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                         paste_store.write().clear();
                                         next_paste_id.set(1);
                                         let trimmed = text.trim();
-                                        let mut history = input_history.history.write();
-                                        if !trimmed.is_empty() && history.last().is_none_or(|last| last != trimmed) {
-                                            history.push(trimmed.to_string());
+                                        // Commands belong to the terminal editor. Model
+                                        // input arrives from the engine after admission,
+                                        // in the same order for terminal and ACP callers.
+                                        if trimmed.starts_with('/') || trimmed.starts_with('!') {
+                                            input_history::append(&mut input_history.history.write(), trimmed);
                                         }
                                         if *code == KeyCode::Tab { InputEvent::Queue { text, display, pasted } }
                                         else { InputEvent::Submit { text, display, pasted } }
@@ -3152,9 +3200,6 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                 Some(TextInputEdit { value: String::new(), cursor_offset: 0 })
                             } else { Some(TextInputEdit { value: current.to_string(), cursor_offset: cursor }) }
                         }
-                        TerminalEvent::Key(KeyEvent { code, modifiers, .. })
-                            if *code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL) =>
-                            Some(TextInputEdit { value: String::new(), cursor_offset: 0 }),
                         // Image paste: an empty bracketed paste (Cmd+V on macOS
                         // with only an image on the clipboard), or Ctrl+V/Alt+V.
                         TerminalEvent::BracketedPaste(pasted) if pasted.is_empty() => {
@@ -3220,7 +3265,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         TextInput(
                             color: input_foreground,
                             value: val,
-                            has_focus: reviewable && matches!(current_input_slot, InputSlot::TextInput) && matches!(task_focus, TaskFocus::Input | TaskFocus::Footer | TaskFocus::Tip),
+                            has_focus: editor_focused,
                             multiline: true,
                             auto_grow: false,
                             on_edit: Some(on_edit),
@@ -3483,6 +3528,7 @@ mod tests {
 
     fn question_with_options() -> QuestionPromptView {
         QuestionPromptView {
+            question_id: None,
             presentation: runtime::QuestionPresentation::Question,
             title: Some("Setup".to_string()),
             description: None,

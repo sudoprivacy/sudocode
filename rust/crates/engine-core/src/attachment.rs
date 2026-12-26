@@ -111,6 +111,9 @@ impl EngineAttachment {
             previous.close();
         }
         delegate.attach_completions(&self.completions)?;
+        if let Some(events) = self.delegate.lifecycle.get() {
+            delegate.attach_lifecycle(events.clone());
+        }
         let observation = read.and_then(|read| delegate.observe_runtime_status(read));
         *current = Some(delegate);
         self.delegate
@@ -157,6 +160,7 @@ impl EngineSession {
     pub fn deferred(completions: Arc<CompletionState>) -> (EngineHandle, EngineAttachment) {
         let delegate = Arc::new(DeferredDelegate {
             inner: Mutex::new(None),
+            lifecycle: std::sync::OnceLock::new(),
             abort: HookAbortSignal::default(),
             runtime_observation: Arc::default(),
         });
@@ -172,6 +176,7 @@ impl EngineSession {
 }
 
 struct DeferredDelegate {
+    lifecycle: std::sync::OnceLock<crate::LifecycleEvents>,
     inner: Mutex<Option<Arc<dyn EngineDelegate>>>,
     abort: HookAbortSignal,
     runtime_observation: Arc<Mutex<DeferredRuntimeObservation>>,
@@ -210,6 +215,29 @@ impl DeferredDelegate {
 }
 
 impl EngineDelegate for DeferredDelegate {
+    fn history_page(
+        &self,
+        session_id: &str,
+        offset: usize,
+        revision: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        self.get()?.history_page(session_id, offset, revision)
+    }
+    fn model_name(&self) -> Option<String> {
+        self.get().ok().and_then(|delegate| delegate.model_name())
+    }
+    fn display_snapshot(&self) -> Option<engine_events::SessionDisplay> {
+        self.get()
+            .ok()
+            .and_then(|delegate| delegate.display_snapshot())
+    }
+
+    fn attach_lifecycle(&self, events: crate::LifecycleEvents) {
+        assert!(
+            self.lifecycle.set(events).is_ok(),
+            "deferred engine already has a pump"
+        );
+    }
     fn agent_directory(&self) -> Result<serde_json::Value, String> {
         self.get()?.agent_directory()
     }
@@ -273,6 +301,20 @@ impl EngineDelegate for DeferredDelegate {
             .map_err(RuntimeError::new)?
             .run_turn(blocks, observer, prompter)
     }
+    fn record_prompt_history(&self, prompts: Vec<String>) -> Result<(), String> {
+        self.get()?.record_prompt_history(prompts)
+    }
+
+    fn prepare_inputs(
+        &self,
+        inputs: Vec<engine_events::TurnInput>,
+        policy: engine_events::ImageInputPolicy,
+    ) -> Result<Vec<runtime::ContentBlock>, runtime::RuntimeError> {
+        self.get()
+            .map_err(RuntimeError::new)?
+            .prepare_inputs(inputs, policy)
+    }
+
     fn prepare_prompt(
         &self,
         blocks: Vec<ContentBlock>,

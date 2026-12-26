@@ -1,7 +1,7 @@
 //! ACP wire adaptation over one persistent engine command/event handle.
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -19,7 +19,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use crate::acp_sdk_server::SessionSubagents;
 use crate::session_ops;
 
-type ControlWaiter = std::sync::mpsc::Sender<Result<Value, String>>;
+pub(crate) type LifecycleObserver = Arc<dyn Fn(&EngineEvent) + Send + Sync>;
 
 #[derive(Default)]
 struct ConnectionState {
@@ -28,6 +28,7 @@ struct ConnectionState {
     keepalive: Option<Arc<SessionDriver>>,
     pending_configuration: Option<u64>,
     tasks: bool,
+    input_updates: bool,
 }
 
 impl ConnectionState {
@@ -42,6 +43,7 @@ impl ConnectionState {
         self.connection = None;
         self.keepalive = None;
         self.pending_configuration = None;
+        self.input_updates = false;
     }
 }
 
@@ -53,28 +55,46 @@ struct InteractionTask {
 pub(crate) struct SessionDriver {
     commands: std::sync::mpsc::Sender<EngineCommand>,
     handle: Mutex<Option<EngineHandle>>,
-    attachment: EngineAttachment,
+    /// ACP owns completion attachment only when it also owns the engine input.
+    /// A native terminal observer must retain the direct CLI's storage policy.
+    attachment: Option<EngineAttachment>,
     listener: Mutex<Option<UnboundedSender<EngineEvent>>>,
     connection: Mutex<ConnectionState>,
     subagents: Mutex<Option<Weak<SessionSubagents>>>,
-    requests: Mutex<HashMap<u64, ControlWaiter>>,
-    next_request: AtomicU64,
+    requests: engine_core::CommandRequests,
     bridge_stopped: Mutex<std::sync::mpsc::Receiver<()>>,
     abort: Mutex<runtime::HookAbortSignal>,
     interactive: Mutex<HashMap<engine_core::RequestId, InteractionTask>>,
-    input_turn: AtomicU64,
     native_input: AtomicBool,
     input_state: tokio::sync::watch::Sender<Option<engine_core::engine_events::InputState>>,
-    hosted_factory: Mutex<Option<Weak<dyn crate::acp_sdk_server::HostedSessionFactory>>>,
+    lifecycle_observer: Mutex<Option<LifecycleObserver>>,
+    durable_session_id: Mutex<String>,
+    interaction_replay: Mutex<()>,
+    replaying_interactions: AtomicBool,
+    history_reads: Mutex<()>,
 }
 
 impl SessionDriver {
-    pub(crate) fn completion_retirement(&self) -> engine_core::CompletionRetirement {
-        self.attachment.completion_retirement()
+    pub(crate) fn durable_session_id(&self) -> String {
+        self.durable_session_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
-    fn new(
-        (mut handle, attachment): (EngineHandle, EngineAttachment),
+    pub(crate) fn completion_retirement(&self) -> Option<engine_core::CompletionRetirement> {
+        self.attachment
+            .as_ref()
+            .map(EngineAttachment::completion_retirement)
+    }
+
+    fn new(source: (EngineHandle, EngineAttachment), session_id: String) -> Arc<Self> {
+        Self::with_attachment(source.0, Some(source.1), session_id)
+    }
+
+    fn with_attachment(
+        mut handle: EngineHandle,
+        attachment: Option<EngineAttachment>,
         session_id: String,
     ) -> Arc<Self> {
         let (_, unused) = std::sync::mpsc::channel();
@@ -82,50 +102,44 @@ impl SessionDriver {
         let (stopped_tx, stopped_rx) = std::sync::mpsc::channel();
         let driver = Arc::new(Self {
             commands: handle.commands.clone(),
+            requests: handle.command_requests(),
             handle: Mutex::new(Some(handle)),
             attachment,
             listener: Mutex::new(None),
             connection: Mutex::new(ConnectionState::default()),
             subagents: Mutex::new(None),
-            requests: Mutex::new(HashMap::new()),
-            next_request: AtomicU64::new(1),
             bridge_stopped: Mutex::new(stopped_rx),
             abort: Mutex::new(runtime::HookAbortSignal::default()),
             interactive: Mutex::new(HashMap::new()),
-            input_turn: AtomicU64::new(0),
             native_input: AtomicBool::new(false),
             input_state: tokio::sync::watch::channel(None).0,
-            hosted_factory: Mutex::new(None),
+            lifecycle_observer: Mutex::new(None),
+            durable_session_id: Mutex::new(session_id.clone()),
+            interaction_replay: Mutex::new(()),
+            replaying_interactions: AtomicBool::new(false),
+            history_reads: Mutex::new(()),
         });
-        let (tx, mut rx) = unbounded_channel();
+        let runtime = tokio::runtime::Handle::current();
+        let weak = Arc::downgrade(&driver);
         std::thread::Builder::new()
             .name("acp-engine-events".into())
             .spawn(move || {
+                // Engine events arrive on a blocking receiver. Dispatch in order
+                // here and let asynchronous replies use this session's runtime.
+                let _entered = runtime.enter();
                 while let Ok(event) = events.recv() {
-                    if tx.send(event).is_err() {
+                    let Some(driver) = weak.upgrade() else {
                         break;
-                    }
+                    };
+                    driver.on_event(&session_id, event);
                 }
+                // No reply can follow: wake every request still waiting for one.
+                if let Some(driver) = weak.upgrade() {
+                    driver.requests.close();
+                }
+                let _ = stopped_tx.send(());
             })
             .expect("spawn ACP engine event bridge");
-        let weak = Arc::downgrade(&driver);
-        tokio::spawn(async move {
-            while let Some(event) = rx.recv().await {
-                let Some(driver) = weak.upgrade() else {
-                    break;
-                };
-                driver.on_event(&session_id, event);
-            }
-            // No reply can follow: wake every request still waiting for one.
-            if let Some(driver) = weak.upgrade() {
-                driver
-                    .requests
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clear();
-            }
-            let _ = stopped_tx.send(());
-        });
         driver
     }
 
@@ -164,15 +178,33 @@ impl SessionDriver {
             self.notify_client(crate::attention_control::notification(session_id, state));
             return;
         }
-        if let EngineEvent::State(state) = &event {
-            if let Some(factory) = self
-                .hosted_factory
+        if let EngineEvent::SessionChanged { session_id } = &event {
+            self.durable_session_id
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
-                .and_then(Weak::upgrade)
+                .clone_from(session_id);
+        }
+        if matches!(
+            &event,
+            EngineEvent::State(_) | EngineEvent::SessionChanged { .. }
+        ) {
+            if let Some(observer) = self
+                .lifecycle_observer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
             {
-                factory.state_changed(*state);
+                observer(&event);
+            }
+        }
+        if let EngineEvent::InteractionResolved { id } = &event {
+            if let Some(task) = self
+                .interactive
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(id)
+            {
+                task.task.abort();
             }
         }
         if self.answer_interaction(session_id, &event) {
@@ -186,10 +218,7 @@ impl SessionDriver {
         ) {
             self.retain_interactions(|_, pending| pending.is_attention);
         }
-        let input_update = self.input_update(&event);
-        if let Some(update) = input_update {
-            self.notify_client(crate::input_control::notification(session_id, &update));
-        }
+        self.publish_input_update(session_id, &event);
         match event {
             EngineEvent::Interactions(snapshot) => {
                 self.notify_client(crate::interaction_control::notification(
@@ -246,14 +275,7 @@ impl SessionDriver {
                 }
             }
         }
-        if let Some(waiter) = self
-            .requests
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&id)
-        {
-            let _ = waiter.send(result);
-        }
+        let _ = self.requests.resolve(id, result);
     }
 
     fn answer_interaction(self: &Arc<Self>, session_id: &str, event: &EngineEvent) -> bool {
@@ -316,24 +338,13 @@ impl SessionDriver {
                     }
                     _ => unreachable!(),
                 };
-                let mut interactive = self
-                    .interactive
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                interactive.retain(|_, pending| !pending.task.is_finished());
                 let id = match event {
                     EngineEvent::PermissionRequest { id, .. }
                     | EngineEvent::QuestionRequest { id, .. } => *id,
                     _ => unreachable!(),
                 };
-                interactive.insert(
-                    id,
-                    InteractionTask {
-                        task: tokio::spawn(answer),
-                        is_attention: true,
-                    },
-                );
-            } else {
+                self.start_interaction(id, answer);
+            } else if !self.has_native_renderer() {
                 match event {
                     EngineEvent::PermissionRequest { id, .. } => {
                         let _ = self.send(EngineCommand::PermissionAnswer {
@@ -357,12 +368,85 @@ impl SessionDriver {
         false
     }
 
+    /// Replace a client RPC only during explicit recovery of the same engine request.
+    fn start_interaction(
+        &self,
+        id: engine_core::RequestId,
+        answer: futures::future::BoxFuture<'static, ()>,
+    ) {
+        let mut interactive = self
+            .interactive
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        interactive.retain(|_, pending| !pending.task.is_finished());
+        if let Some(previous) = interactive.get(&id) {
+            if !self.replaying_interactions.load(Ordering::Acquire) {
+                return;
+            }
+            previous.task.abort();
+        }
+        interactive.insert(
+            id,
+            InteractionTask {
+                task: tokio::spawn(answer),
+                is_attention: true,
+            },
+        );
+    }
+
+    #[inline]
+    fn publish_input_update(&self, session_id: &str, event: &EngineEvent) {
+        // Internal prompt completion follows the engine projection even when
+        // the client has never opted into the input-delivery wire extension.
+        let projection_changed = if let EngineEvent::InputState(state) = event {
+            let previous = self.input_state.send_replace(Some(state.clone()));
+            // Internal phases still advance the watch and revision. The wire
+            // sends a snapshot only when its projected contents change, using
+            // that same watch rather than retaining another queue-state copy.
+            previous.is_none_or(|mut previous| {
+                previous.revision = state.revision;
+                previous != *state
+            })
+        } else {
+            true
+        };
+        let input_connection = (projection_changed
+            && matches!(
+                event,
+                EngineEvent::InputState(_)
+                    | EngineEvent::InputCommitted(_)
+                    | EngineEvent::TurnComplete(_)
+                    | EngineEvent::TurnFailed { .. }
+                    | EngineEvent::PromptRejected { .. }
+            ))
+        .then(|| {
+            let state = self
+                .connection
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state
+                .input_updates
+                .then(|| state.connection.clone())
+                .flatten()
+        })
+        .flatten();
+        if let Some(connection) = input_connection {
+            if let Some(update) = self.input_update(event) {
+                let _ = connection
+                    .send_notification(crate::input_control::notification(session_id, &update));
+            }
+        }
+    }
+
     fn input_update(&self, event: &EngineEvent) -> Option<Value> {
+        let active_turn = || {
+            self.input_state
+                .borrow()
+                .as_ref()
+                .and_then(|state| state.active_turn_id)
+        };
         match event {
             EngineEvent::InputState(state) => {
-                self.input_state.send_replace(Some(state.clone()));
-                self.input_turn
-                    .store(state.active_turn_id.unwrap_or(0), Ordering::Relaxed);
                 Some(serde_json::json!({"kind":"state", "state":state}))
             }
             EngineEvent::InputCommitted(input) => {
@@ -370,16 +454,17 @@ impl SessionDriver {
                     serde_json::json!({"kind":"committed", "clientId":pending.client_id, "display":pending.display, "source":pending.source})
                 })
             }
-            EngineEvent::TurnComplete(complete) if self.input_turn.load(Ordering::Relaxed) != 0 => {
+            EngineEvent::TurnComplete(complete) => {
+                let turn_id = active_turn()?;
                 Some(serde_json::json!({
-                    "kind":"turn_complete", "turnId":self.input_turn.load(Ordering::Relaxed),
+                    "kind":"turn_complete", "turnId":turn_id,
                     "stopReason": if complete.cancelled { "cancelled" } else { "end_turn" },
                     "usage":crate::input_control::usage(complete.turn_usage),
                     "cumulativeUsage":crate::input_control::usage(complete.session_usage),
                 }))
             }
-            EngineEvent::TurnFailed { message, .. } | EngineEvent::PromptRejected { message }
-                if self.input_turn.load(Ordering::Relaxed) != 0 =>
+            EngineEvent::TurnFailed { message, .. } | EngineEvent::PromptRejected { message, .. }
+                if active_turn().is_some() =>
             {
                 Some(serde_json::json!({"kind":"error", "message":message}))
             }
@@ -394,9 +479,13 @@ impl SessionDriver {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .and_then(Weak::upgrade);
-        let turn_event = matches!(
+        let listener = matches!(
             &event,
             EngineEvent::TextDelta { .. }
+                | EngineEvent::TurnStarted { .. }
+                | EngineEvent::SessionDisplay(_)
+                | EngineEvent::InputState(_)
+                | EngineEvent::InputCommitted(_)
                 | EngineEvent::KnowledgeSegments(_)
                 | EngineEvent::ManagedMcpRequest { .. }
                 | EngineEvent::State(_)
@@ -408,7 +497,14 @@ impl SessionDriver {
                 | EngineEvent::PromptRejected { .. }
                 | EngineEvent::Error { .. }
         )
-        .then(|| event.clone());
+        .then(|| {
+            self.listener
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        })
+        .flatten();
+        let turn_event = listener.map(|tx| (tx, event.clone()));
         if let Some(notification) =
             session_ops::engine_event_to_session_update(session_id, event, route.is_some())
         {
@@ -422,15 +518,8 @@ impl SessionDriver {
                 let _ = connection.send_notification(notification);
             }
         }
-        if let Some(event) = turn_event {
-            if let Some(listener) = self
-                .listener
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
-            {
-                let _ = listener.send(event);
-            }
+        if let Some((listener, event)) = turn_event {
+            let _ = listener.send(event);
         }
     }
 
@@ -466,7 +555,7 @@ impl SessionDriver {
             .abort
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = engine.abort_signal();
-        driver.attachment.attach(engine)?;
+        driver.owned_attachment()?.attach(engine)?;
         *driver
             .subagents
             .lock()
@@ -474,12 +563,38 @@ impl SessionDriver {
         Ok(driver)
     }
 
+    /// The native renderer already drives this engine. Attach only its filtered
+    /// management handle; no second pump, turn listener or permission owner.
+    pub(crate) fn native_control(
+        handle: EngineHandle,
+        engine: &SessionEngine,
+        session_id: String,
+        observer: LifecycleObserver,
+    ) -> Arc<Self> {
+        let driver = Self::with_attachment(handle, None, session_id);
+        *driver
+            .lifecycle_observer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(observer);
+        *driver
+            .abort
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = engine.abort_signal();
+        driver
+    }
+
     pub(crate) fn attach_session(
         &self,
         session: &runtime::Session,
         cwd: &Path,
     ) -> Result<(), String> {
-        self.attachment.attach_session(session, cwd)
+        self.owned_attachment()?.attach_session(session, cwd)
+    }
+
+    fn owned_attachment(&self) -> Result<&EngineAttachment, String> {
+        self.attachment
+            .as_ref()
+            .ok_or_else(|| "The native terminal owns this engine's attachment".into())
     }
 
     pub(crate) fn control(&self, action: CompletionAction) -> Result<Value, String> {
@@ -490,27 +605,9 @@ impl SessionDriver {
     }
 
     fn request(&self, command: impl FnOnce(u64) -> EngineCommand) -> Result<Value, String> {
-        let id = self.next_request.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = std::sync::mpsc::channel();
         self.requests
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id, tx);
-        if let Err(error) = self.send(command(id)) {
-            self.requests
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&id);
-            return Err(error);
-        }
-        let result = rx
-            .recv_timeout(Duration::from_secs(30))
-            .map_err(|e| e.to_string());
-        self.requests
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&id);
-        result?
+            .begin(|id| self.send(command(id)))?
+            .wait(Some(Duration::from_secs(30)))
     }
 
     pub(crate) async fn control_async(
@@ -528,9 +625,18 @@ impl SessionDriver {
         factory: Option<&Arc<dyn crate::acp_sdk_server::HostedSessionFactory>>,
     ) {
         *self
-            .hosted_factory
+            .lifecycle_observer
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = factory.map(Arc::downgrade);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = factory.map(|factory| {
+            let factory = Arc::downgrade(factory);
+            Arc::new(move |event: &EngineEvent| {
+                if let EngineEvent::State(state) = event {
+                    if let Some(factory) = factory.upgrade() {
+                        factory.state_changed(*state);
+                    }
+                }
+            }) as LifecycleObserver
+        });
     }
 
     pub(crate) fn input_changes(
@@ -539,26 +645,23 @@ impl SessionDriver {
         self.input_state.subscribe()
     }
 
+    /// Wire opt-in belongs to the connection, not to the engine's input mode.
+    /// Native terminal input and ordinary ACP prompts do not subscribe a client.
+    pub(crate) fn subscribe_input_updates(&self) {
+        self.connection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .input_updates = true;
+    }
+
     /// Atomically fence automatic input before host lifecycle operations.
     pub(crate) async fn lifecycle(
         self: &Arc<Self>,
         allow_inputs: bool,
-    ) -> Result<LifecycleGuard, String> {
+    ) -> Result<engine_core::LifecycleGuard, String> {
         let driver = Arc::clone(self);
-        let token = self.next_request.fetch_add(1, Ordering::Relaxed);
-        let guard = LifecycleGuard {
-            driver: Arc::clone(self),
-            token,
-        };
         tokio::task::spawn_blocking(move || {
-            driver.request(|id| EngineCommand::Input {
-                id,
-                action: engine_core::engine_events::InputAction::AcquireLifecycle {
-                    token,
-                    allow_inputs,
-                },
-            })?;
-            Ok::<_, String>(guard)
+            driver.requests.lifecycle(&driver.commands, allow_inputs)
         })
         .await
         .map_err(|error| error.to_string())?
@@ -578,7 +681,9 @@ impl SessionDriver {
             if !self.native_input.swap(true, Ordering::Relaxed) {
                 // Native hosts consume completions through the same engine input queue.
                 state.tasks = true;
-                drop(self.configure_connection(&mut state));
+                if !self.has_native_renderer() {
+                    drop(self.configure_connection(&mut state));
+                }
             }
         }
         let driver = Arc::clone(self);
@@ -597,6 +702,49 @@ impl SessionDriver {
         tokio::task::spawn_blocking(move || driver.request(command))
             .await
             .map_err(|error| error.to_string())?
+    }
+
+    pub(crate) async fn replay_interactions(self: &Arc<Self>) -> Result<Value, String> {
+        let driver = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _replay = driver
+                .interaction_replay
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            driver.replaying_interactions.store(true, Ordering::Release);
+            let result = driver.request(|id| EngineCommand::ReplayInteractions {
+                request_id: Some(id),
+            });
+            driver
+                .replaying_interactions
+                .store(false, Ordering::Release);
+            result
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+
+    pub(crate) async fn history_page(
+        self: &Arc<Self>,
+        session_id: String,
+        offset: usize,
+        revision: Option<String>,
+    ) -> Result<Value, String> {
+        let driver = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _read = driver
+                .history_reads
+                .try_lock()
+                .map_err(|_| "a history read is already in progress")?;
+            driver.request(|request_id| EngineCommand::HistoryPage {
+                request_id,
+                session_id,
+                offset,
+                revision,
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())?
     }
 
     pub(crate) async fn interactions(
@@ -651,66 +799,39 @@ impl SessionDriver {
         name: &str,
         input: String,
     ) -> Result<Value, engine_core::DirectToolError> {
-        let id = self.next_request.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.requests
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id, tx);
-        let sent = self.send(EngineCommand::DirectTool {
-            request_id: id,
-            name: name.to_string(),
-            input,
-        });
-        let result = match sent {
-            Ok(()) => tokio::task::spawn_blocking(move || rx.recv())
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|reply| {
-                    reply.map_err(|_| "the engine session closed before replying".to_string())
+        let reply = self
+            .requests
+            .begin(|request_id| {
+                self.send(EngineCommand::DirectTool {
+                    request_id,
+                    name: name.to_owned(),
+                    input,
                 })
-                .and_then(|reply| reply)
-                .map_err(engine_core::DirectToolError::Unknown),
-            Err(error) => Err(engine_core::DirectToolError::Refused(error)),
-        };
-        self.requests
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&id);
-        result
+            })
+            .map_err(engine_core::DirectToolError::Refused)?;
+        tokio::task::spawn_blocking(move || reply.wait(None))
+            .await
+            .map_err(|error| engine_core::DirectToolError::Unknown(error.to_string()))?
+            .map_err(engine_core::DirectToolError::Unknown)
     }
 
     /// Publish connection/protocol state and its causal event barrier together.
     fn configure_connection(
         &self,
         state: &mut ConnectionState,
-    ) -> std::sync::mpsc::Receiver<Result<Value, String>> {
-        let id = self.next_request.fetch_add(1, Ordering::Relaxed);
-        let (reply, receiver) = std::sync::mpsc::channel();
-        self.requests
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id, reply);
+    ) -> Result<engine_core::CommandReply, String> {
         state.abort_transport();
-        state.pending_configuration = Some(id);
-        if let Err(error) = self.send(EngineCommand::Completion {
-            id: Some(id),
-            action: CompletionAction::Configure {
-                tasks: state.tasks,
-                connected: state.connection.is_some(),
-            },
-        }) {
-            state.disconnect();
-            if let Some(reply) = self
-                .requests
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&id)
-            {
-                let _ = reply.send(Err(error));
-            }
-        }
-        receiver
+        self.requests.begin(|id| {
+            state.pending_configuration = Some(id);
+            self.send(EngineCommand::Completion {
+                id: Some(id),
+                action: CompletionAction::Configure {
+                    tasks: state.tasks,
+                    connected: state.connection.is_some(),
+                },
+            })
+            .inspect_err(|_| state.disconnect())
+        })
     }
 
     pub(crate) fn set_task_protocol(&self, tasks: bool) {
@@ -719,13 +840,43 @@ impl SessionDriver {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.tasks = tasks;
-        drop(self.configure_connection(&mut state));
+        if !self.has_native_renderer() {
+            drop(self.configure_connection(&mut state));
+        }
+    }
+
+    pub(crate) fn has_native_renderer(&self) -> bool {
+        self.attachment.is_none()
+    }
+
+    pub(crate) fn bind_native(self: &Arc<Self>, connection: ConnectionTo<Client>) {
+        debug_assert!(self.has_native_renderer());
+        {
+            let mut state = self
+                .connection
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.connection = Some(connection);
+            state.keepalive = Some(Arc::clone(self));
+        }
+        if let Some(handle) = self
+            .handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            handle.observe_output(true);
+        }
     }
 
     pub(crate) async fn bind(
         self: &Arc<Self>,
         connection: ConnectionTo<Client>,
     ) -> Result<(), String> {
+        if self.has_native_renderer() {
+            self.bind_native(connection);
+            return Ok(());
+        }
         let receiver = {
             let mut state = self
                 .connection
@@ -733,24 +884,35 @@ impl SessionDriver {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.connection = Some(connection);
             state.keepalive = Some(Arc::clone(self));
-            self.configure_connection(&mut state)
+            self.configure_connection(&mut state)?
         };
         // Setup is ordered with durable controls. Only this dependent host
         // operation waits; the engine pump keeps serving input/status/cancel.
-        tokio::task::spawn_blocking(move || receiver.recv_timeout(Duration::from_secs(30)))
+        tokio::task::spawn_blocking(move || receiver.wait(Some(Duration::from_secs(30))))
             .await
-            .map_err(|error| error.to_string())?
             .map_err(|error| error.to_string())??;
         Ok(())
     }
 
     pub(crate) fn unbind(&self) {
+        if self.has_native_renderer() {
+            if let Some(handle) = self
+                .handle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+            {
+                handle.observe_output(false);
+            }
+        }
         let mut state = self
             .connection
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.disconnect();
-        drop(self.configure_connection(&mut state));
+        if !self.has_native_renderer() {
+            drop(self.configure_connection(&mut state));
+        }
     }
 
     fn deliver(
@@ -920,6 +1082,22 @@ impl SessionDriver {
     }
 
     pub(crate) fn send(&self, command: EngineCommand) -> Result<(), String> {
+        if self.attachment.is_none()
+            && !matches!(
+                command,
+                EngineCommand::RuntimeStatus { .. }
+                    | EngineCommand::Attention { .. }
+                    | EngineCommand::HistoryPage { .. }
+                    | EngineCommand::ReplayInteractions { .. }
+                    | EngineCommand::Input { .. }
+                    | EngineCommand::Cancel
+                    | EngineCommand::Close
+                    | EngineCommand::PermissionAnswer { .. }
+                    | EngineCommand::QuestionAnswer { .. }
+            )
+        {
+            return Err("Native sessions accept input through the shared engine queue".into());
+        }
         self.commands
             .send(command)
             .map_err(|_| "engine session closed".into())
@@ -939,7 +1117,9 @@ impl SessionDriver {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         let reaped = handle.is_none_or(|handle| handle.shutdown(Duration::from_secs(30)));
-        self.attachment.release();
+        if let Some(attachment) = &self.attachment {
+            attachment.release();
+        }
         let stopped = self
             .bridge_stopped
             .lock()
@@ -947,7 +1127,7 @@ impl SessionDriver {
             .recv_timeout(Duration::from_secs(30))
             .is_ok();
         drop(self);
-        let retired = retirement.wait(Duration::from_secs(30));
+        let retired = retirement.is_none_or(|retirement| retirement.wait(Duration::from_secs(30)));
         if !reaped {
             Err("engine thread not reaped")
         } else if !stopped {
@@ -977,19 +1157,5 @@ impl Drop for TurnListener {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-    }
-}
-
-/// Dropping the host's lease resumes the engine pump without an additional task.
-pub(crate) struct LifecycleGuard {
-    driver: Arc<SessionDriver>,
-    token: u64,
-}
-impl Drop for LifecycleGuard {
-    fn drop(&mut self) {
-        let _ = self.driver.send(EngineCommand::Input {
-            id: 0,
-            action: engine_core::engine_events::InputAction::ReleaseLifecycle { token: self.token },
-        });
     }
 }

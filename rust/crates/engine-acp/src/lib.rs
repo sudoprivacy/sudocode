@@ -18,9 +18,11 @@ pub mod managed;
 #[cfg(feature = "mailbox")]
 pub mod managed_agent;
 pub mod managed_child;
+pub mod native_control;
 mod peer_input;
 /// scode `peerInput` version 3: offers, acknowledgement tokens and windows.
 pub mod peer_offer;
+mod recovery;
 mod session_driver;
 /// ACP-side session lifecycle + turn glue on top of the `engine_core` seam
 /// (build/load/fork a session, drive it through `EngineHandle`, and translate

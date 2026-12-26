@@ -621,7 +621,7 @@ struct ManagedCapabilities {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-struct SessionCapabilities {
+struct SessionMethods {
     memory: bool,
     tasks: bool,
     cron: bool,
@@ -630,7 +630,7 @@ struct SessionCapabilities {
 #[derive(Debug, Clone, Copy, Default)]
 struct ConnectionCapabilities {
     mcp: ManagedCapabilities,
-    session: SessionCapabilities,
+    session: SessionMethods,
     vault_approval: bool,
 }
 
@@ -3563,7 +3563,7 @@ pub(crate) async fn run_acp_on_transport(
                                 context: negotiate("knowledgeContext", !hosted),
                                 evidence: negotiate("managedMcpEvidence", !hosted),
                             },
-                            session: SessionCapabilities {
+                            session: SessionMethods {
                                 tasks: negotiate("tasks", true),
                                 cron: negotiate("sessionCron", true),
                                 memory: negotiate("memoryManagement", true),

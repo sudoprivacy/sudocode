@@ -38,8 +38,7 @@ try {
 import { sendScodeMessage } from '@sudocode/acp/scodeA2a';
 import { runScodeMcp } from '@sudocode/acp/mcp';
 import { connectCodex } from '@sudocode/acp';
-import { forwardScodeToCodex } from '@sudocode/acp/codexCallback';
-void [connectScode, sendScodeMessage, runScodeMcp, connectCodex, forwardScodeToCodex];
+void [connectScode, sendScodeMessage, runScodeMcp, connectCodex];
 `);
   run(process.execPath, [path.join(root, 'node_modules/typescript/bin/tsc'),
     '--noEmit', '--strict', '--skipLibCheck', '--module', 'commonjs', '--moduleResolution', 'node',

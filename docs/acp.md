@@ -7,8 +7,8 @@ transports use the same request handler and agent engine.
 ## TypeScript client and MCP bridge
 
 The [shared TypeScript package](../sdk/typescript/README.md) provides the ACP
-connection, direct A2A helpers, a standalone stdio MCP bridge and an optional
-Codex callback adapter. It can be installed independently of Hydra and uses
+connection, direct A2A helpers, a standalone stdio MCP bridge and the Codex
+and Claude Code attachments. It can be installed independently of Hydra and uses
 the full scode executable. The package guide owns installation, config,
 source/checksum receipts and existing-thread handoff limits.
 
@@ -328,16 +328,14 @@ an invalid response leaves the original envelope unread for receiver retry.
 The ten-second request timeout bounds each handoff; it does not expire the
 message. A receipt means custody transfer, not a completed model turn.
 
-The SDK's Codex callback uses a private disk inbox, stable downstream IDs and
-`thread/queue/addOnce`; lost responses can be retried without duplicate enqueue.
-A full or unwritable inbox refuses acceptance so the server retains the message.
+A client that cannot store the message refuses the request, so the server
+retains it.
 No scode model turn runs for client-owned peer input. Sender policy remains in
 force, and the envelope is peer data rather than user authority.
 
 Version 1 remains available to notification-only clients: its cursor advances
 when the notification is written to the transport, with no durable downstream
-acceptance guarantee. The Codex bridge requires v2 and does not silently fall
-back. Hosted sessions do not offer client-owned peer input.
+acceptance guarantee. Hosted sessions do not offer client-owned peer input.
 
 Version 3 has the client read the mailbox itself. scode sends
 `_sudocode/session/peer_unread` with the session's unread count whenever it
@@ -347,8 +345,9 @@ reads, rendered by scode within the request's `maxBytes` of JSON-encoded
 text (echoed as `peerInput.textBytes: "json"`), with each conversation's
 unread frames in windows cut on character boundaries and a token bound to each
 frame's exact content. A frame stays unread until its token comes back, and a
-large frame is read in further windows. The Claude Code bridge requires version
-3. [Peer reception](design/peer-mailbox-delivery.md#scode-peerinput-version-3)
+large frame is read in further windows. The SDK's Codex and Claude Code bridges
+require version 3 and refuse a scode without it.
+[Peer reception](design/peer-mailbox-delivery.md#scode-peerinput-version-3)
 is the contract.
 
 ### Direct A2A requests
@@ -381,7 +380,11 @@ code `-32602` and `error.data.sudocode.directA2a` containing
 `{ "version": 1, "outcome": "not_submitted" }` attests that the host rejected
 the request before tool execution. This includes an unknown session, invalid
 params, paused tools, a busy session and a session control change. The reason
-is carried in `error.data.detail`. After
+is carried in `error.data.detail`. A call that arrives while the session is
+rebinding its interaction journal, for example right after
+`session/setPermissionMode` returned, is not refused: it waits for that binding
+and then runs. A call cancelled during that wait never runs and is answered
+`not_submitted`. After
 admission, driver or response failures use `-32603` with top-level
 `error.data.outcome: "unknown"` and matching versioned phase metadata. A
 cancelled call never returns a partial tool result as if final. Generic
@@ -450,7 +453,7 @@ and absence from model history. `e2e/nexus-a2a/run.sh` also runs
 opaque TCP traffic is held while pause cancels a request, and a post-execution
 hook withholds a reply while the node already holds the message. Their model
 endpoint refuses every inference request and must record zero calls. This is
-not a cross-host idle callback or production deployment acceptance.
+not a cross-host idle wake or production deployment acceptance.
 
 ### Runtime status (extension v1)
 
@@ -1536,6 +1539,27 @@ The task extension retains each migrated sub-agent source, frozen payload,
 publication ordinal, ACK and context. Protocol capability negotiation controls
 which completion payloads the controller can handle; the storage binding
 controls writer compatibility.
+
+### Session tasks (v1)
+
+Set `initialize.params.clientCapabilities._meta.sudocode.tasks.version = 1`.
+Only clients that opt in receive `initialize.result._meta.sudocode.tasks.version = 1`
+and can query an already registered, persistent session on that connection.
+Without negotiation the method returns `-32601`. Send
+`_sudocode/session/tasks` with only `{ "sessionId": "…" }`. The response
+contains the same `sessionId` and one `snapshot` of the native task store.
+The request does not load a session, start a turn, or change any approvals.
+An unknown session or an unreadable store returns an error. Clients should
+distinguish these errors and an absent capability from an empty snapshot.
+
+- `goal`, `task`, `proposed`, `plan_revision`, `approval_revision` and `todos`
+  follow `get_goal`. Use the reported goal status even if all todos are done.
+- `plan` includes the current implementation and revision. It can exist
+  without a goal. When the plan uses a different definition, `plan_task`
+  supplies that definition. Otherwise use `task`.
+- `todos` may be null or an entire replacement list, including an empty
+  list. Refresh after a turn or reconnect. Preserve the native session ID
+  and use the original session for goal changes and plan review.
 
 ### Outstanding request attention (v1)
 

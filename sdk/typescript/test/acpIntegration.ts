@@ -1,6 +1,6 @@
 import * as assert from 'node:assert/strict';
 import * as path from 'node:path';
-import type { ScodeAcpConfig, SessionNotification, ScodeQuestionRequest, ScodePeerMessage } from '../src/scodeAcp';
+import type { ScodeAcpConfig, SessionNotification, ScodeQuestionRequest } from '../src/scodeAcp';
 const root = path.resolve(__dirname, '../..');
 const { connectScode, validateScodeQuestionResponse } = require(process.env.SCODE_ACP_TEST_LIBRARY
   ?? path.join(root, 'dist/index.cjs')) as typeof import('../src/scodeAcp');
@@ -101,18 +101,22 @@ async function main(): Promise<void> {
     assert.doesNotThrow(() => validateScodeQuestionResponse(request, { answers: [{ id: 'q', value: 'opaque native value' }] }));
   }
 
-  // A client that owns peer input receives each message instead of the session.
-  const peerMessages: ScodePeerMessage[] = [];
-  const peerOwner = await connectScode({ ...base, onPeerMessage: message => { peerMessages.push(message); } });
+  // A config with an option the function does not accept is refused by that
+  // name, and nothing is exchanged with a child.
+  const exchanged: unknown[] = [];
+  await assert.rejects(connectScode({ ...base, unsupportedOption: true,
+    onProtocol: (_direction: string, message: unknown) => { exchanged.push(message); } } as ScodeAcpConfig),
+    /connectScode does not accept the option "unsupportedOption"/);
+  assert.deepEqual(exchanged, []);
+
+  // A client that owns peer input declares it, and scode confirms it.
+  const peerOwner = await connectScode({ ...base, onPeerUnread: () => {} });
   try {
-    await peerOwner.request('session/prompt', prompt(peerOwner.sessionId, 'peer-message'));
-    assert.deepEqual(peerMessages.map(message => message.sudocode.a2a.from), ['fixture-peer', 'stranger']);
-    assert.match(peerMessages[0].text, /^<mailbox-message from="fixture-peer">/);
-    assert.equal(peerMessages[0].body, 'hello from fixture-peer');
+    assert.equal(peerOwner.receiveHealth.inputOwner, 'client');
   } finally { await peerOwner.close(); }
   // An older scode would answer every peer itself as well; the owner is refused.
   await assert.rejects(connectScode({ ...base, scodeArgv: [process.execPath, fixture, 'no-peer-input'],
-    onPeerMessage: () => {}, onError: () => {} }), /client-owned peer input/);
+    onPeerUnread: () => {}, onError: () => {} }), /requires peerInput version 3 and this scode answered no version; update scode/);
 
   for (const scenario of ['no-load', 'load-fails']) {
     const observed: string[] = [];

@@ -303,7 +303,7 @@ const endpoint = http.createServer((req, res) => {
         const auditLog = path.join(root, 'sdk-owner.jsonl');
         fs.writeFileSync(sdkRuntime, JSON.stringify({ version: 1, mode: 'codex-autojoin',
           native: { codexArgv: [options.codex], socket, env }, auditLog, stateDirectory: path.join(root, 'sdk-state'),
-          peers: [], peerPolicy: 'node-namespace', endpoint: { port, token: crypto.randomBytes(32).toString('hex') },
+          peers: [], peerPolicy: 'node-namespace', peerInputVersion: 3, endpoint: { port, token: crypto.randomBytes(32).toString('hex') },
           enrollmentArgv: [process.execPath, '-e', 'process.exit(1)'] }), {flag:'wx',mode:0o600});
         // The actual inbox can present one operator-prepared sample even while
         // the private owner refuses to attach an ACP receiver.

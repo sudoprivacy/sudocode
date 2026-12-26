@@ -207,7 +207,7 @@ export function openClaudeDelivery(options: { stateDirectory: string; sessionId:
       } catch (error) { process.stderr.write(`Delivery epoch not renewed: ${String(error)}\n`); }
     },
     attach(connection) {
-      const opened = openScodeMailbox(connection, sessionId, RESULT_BYTES, undefined, maxTextBytes);
+      const opened = openScodeMailbox(connection, sessionId, RESULT_BYTES, maxTextBytes);
       mailbox = opened;
       void evaluate();
       return opened;

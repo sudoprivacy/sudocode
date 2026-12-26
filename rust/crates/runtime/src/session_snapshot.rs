@@ -42,12 +42,13 @@ fn native_read(fs: &dyn FsBackend, path: &str) -> Result<Option<Vec<u8>>, String
 
 pub(crate) struct Sidecars {
     pub tasks: Arc<Snapshot>,
+    pub cron: Arc<Snapshot>,
     pub interactions: Arc<Snapshot>,
 }
 
 pub(crate) struct Snapshot {
     pub fs: Arc<dyn FsBackend>,
-    path: String,
+    pub path: String,
     prefix: Mutex<log::Prefix>,
     managed: bool,
 }
@@ -68,6 +69,7 @@ impl Sidecars {
         };
         Self {
             tasks: bind(crate::session_tasks::storage_path(transcript)),
+            cron: bind(crate::session_cron::storage_path(transcript)),
             interactions: bind(crate::session_interactions::storage_path(transcript)),
         }
     }

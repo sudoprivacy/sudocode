@@ -1,83 +1,209 @@
-//! The single row above the composer. Select a view from the current
-//! projection, never store a second copy of a request or its decision here.
-use super::layout::ansi_with_style;
-use crate::render::{styled_text::StyledText, text_layout::display_width, theme, TextRole};
-use engine_events::{InteractionRequest, InteractionSnapshot};
+//! A bounded view of the next review above the composer. The engine owns
+//! pending requests, the question editor owns all choices and answers.
+use super::layout::Slot;
+use crate::render::styled_text::StyledText;
+use crate::render::text_layout::{display_width, single_line, truncate_to_width};
+use crate::render::{theme, ColorSupport};
+use crossterm::style::{Color, ContentStyle};
+use engine_events::{Interaction, InteractionRequest, InteractionSnapshot};
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum AttentionSlot {
     #[default]
     Empty,
-    Reviews {
-        plans: usize,
-        questions: usize,
-        permissions: usize,
+    Preview {
+        label: &'static str,
+        action: &'static str,
+        subject: Arc<str>,
+        total: usize,
+    },
+    Reviewing {
+        position: usize,
+        total: usize,
     },
 }
 
 impl AttentionSlot {
-    pub(super) fn select(snapshot: Option<&InteractionSnapshot>) -> Self {
-        let (mut plans, mut questions, mut permissions) = (0, 0, 0);
-        for item in snapshot
-            .into_iter()
-            .flat_map(InteractionSnapshot::pending_requests)
-        {
-            match &item.request {
-                InteractionRequest::Permission(_) => permissions += 1,
-                request if request.is_plan() => plans += 1,
-                InteractionRequest::Question(_) => questions += 1,
-            }
-        }
-        if plans + questions + permissions > 0 {
-            return Self::Reviews {
-                plans,
-                questions,
-                permissions,
+    pub(super) fn select(
+        snapshot: Option<&InteractionSnapshot>,
+        focused: Option<&Interaction>,
+    ) -> Self {
+        let Some(snapshot) = snapshot else {
+            return Self::Empty;
+        };
+        let Some(first) = snapshot.pending_requests().next() else {
+            // Lower-priority views such as a future goal belong here.
+            return Self::Empty;
+        };
+        let total = snapshot.pending_requests().count();
+        if let Some(index) = focused.and_then(|current| {
+            snapshot
+                .pending_requests()
+                .position(|r| r.id == current.id && r.revision == current.revision)
+        }) {
+            return Self::Reviewing {
+                position: index + 1,
+                total,
             };
         }
-        // Lower-priority projections (such as a future active goal) belong
-        // here, after unanswered requests. An idle slot reserves no rows.
-        Self::Empty
+        // Match the first request opened by the shortcut, including after resume.
+        // Never put a command, its arguments or an entire plan in live chrome.
+        let (label, action, subject) = match &first.request {
+            InteractionRequest::Permission(p) => {
+                ("Tool permission", "review", p.tool_name.as_str())
+            }
+            InteractionRequest::Question(q) if first.request.is_plan() => (
+                "Plan approval required",
+                "review",
+                q.description
+                    .as_ref()
+                    .and_then(|doc| plan_subject(doc.as_str()))
+                    .unwrap_or("Review the proposed plan"),
+            ),
+            InteractionRequest::Question(q) => (
+                "Question",
+                "answer",
+                q.fields
+                    .first()
+                    .map(|field| field.prompt.as_str())
+                    .filter(|s| !s.is_empty())
+                    .or(q.title.as_deref())
+                    .unwrap_or("Review the question"),
+            ),
+        };
+        let bounded = &subject[..subject.floor_char_boundary(1024)];
+        let subject = single_line(bounded).replace(['\u{0085}', '\u{2028}', '\u{2029}'], " ");
+        Self::Preview {
+            label,
+            action,
+            subject: subject.trim().into(),
+            total,
+        }
     }
 
-    pub(super) fn render(self, width: usize, reviewing: bool) -> Arc<StyledText> {
-        let Self::Reviews {
-            plans,
-            questions,
-            permissions,
-        } = self
-        else {
-            return Arc::default();
+    pub(super) fn render(&self, width: usize, support: ColorSupport) -> (Slot, Option<Color>) {
+        if width < 16 || matches!(self, Self::Empty) {
+            return (Slot::default(), None);
+        }
+        let (body, accent) = theme().review_styles(support);
+        let mut text = StyledText::default();
+        let (full, summary) = match self {
+            Self::Empty => unreachable!(),
+            Self::Reviewing { position, total } => {
+                // The open editor already shows the document and choices.
+                let line = if *total == 1 {
+                    "Esc back".to_owned()
+                } else {
+                    fitting(
+                        width,
+                        [
+                            format!("♦ {position} of {total} · Shift+← next · Esc back"),
+                            format!("{position}/{total} · Alt+Q next · Esc back"),
+                            format!("{position}/{total} Alt+Q Esc"),
+                        ],
+                    )
+                };
+                text.push(accent, &line);
+                let line = Arc::new(text);
+                (line.clone(), line)
+            }
+            Self::Preview {
+                label,
+                action,
+                subject,
+                total,
+            } => {
+                let progress = if *total > 1 {
+                    format!("1 of {total}")
+                } else {
+                    String::new()
+                };
+                let heading = format!(" ♦ {label}");
+                let compact = fitting(
+                    width,
+                    [
+                        if progress.is_empty() {
+                            format!("{heading} · Alt+Q {action}")
+                        } else {
+                            format!("{heading} · {progress} · Alt+Q {action}")
+                        },
+                        format!("♦ {total} pending · Alt+Q {action}"),
+                        format!("♦ {total} · Alt+Q"),
+                    ],
+                );
+                let mut line = StyledText::default();
+                line.push(accent, &compact);
+                let summary = Arc::new(line);
+                if width >= 40 {
+                    text.push(accent, &heading);
+                    push_right(&mut text, width, body, &progress);
+                    text.push(body, "\n");
+                    text.push(
+                        body,
+                        &format!("   {}", truncate_to_width(subject, width - 4)),
+                    );
+                    text.push(body, "\n");
+                    text.push(accent, " Shift+←");
+                    text.push(body, &format!(" to {action}"));
+                    push_right(&mut text, width, accent, "Alt+Q");
+                } else {
+                    text.append(&summary);
+                    text.push(
+                        body,
+                        &format!("\n  {}", truncate_to_width(subject, width - 3)),
+                    );
+                }
+                (Arc::new(text), summary)
+            }
         };
-        let total = plans + questions + permissions;
-        let labels = [
-            (plans, "plan approval"),
-            (questions, "question"),
-            (permissions, "permission"),
-        ];
-        let summary = labels
-            .into_iter()
-            .filter(|(n, _)| *n > 0)
-            .map(|(n, kind)| format!("{n} {kind}{}", if n == 1 { "" } else { "s" }))
-            .collect::<Vec<_>>()
-            .join(" · ");
-        let (keys, short) = if !reviewing {
-            ("Shift+← / Alt+Q review", "Alt+Q review")
-        } else if total > 1 {
-            ("Shift+← next · Esc back", "Alt+Q next")
-        } else {
-            ("Esc back", "Esc back")
-        };
-        let line = [
-            format!("◇ {summary} · {keys}"),
-            format!("◇ {summary} · {short}"),
-            format!("{total} pending · {short}"),
-            format!("{total} · {}", if reviewing { "Esc back" } else { "Alt+Q" }),
-        ]
+        (
+            Slot {
+                full,
+                summary,
+                minimum_full_rows: 0,
+            },
+            body.background_color,
+        )
+    }
+}
+
+fn fitting<const N: usize>(width: usize, lines: [String; N]) -> String {
+    lines
         .into_iter()
         .find(|line| display_width(line) <= width)
-        .unwrap_or_default();
-        ansi_with_style(line, theme().style(TextRole::Notice))
+        .unwrap_or_default()
+}
+
+fn push_right(text: &mut StyledText, width: usize, style: ContentStyle, right: &str) {
+    let left = text.text.rsplit('\n').next().unwrap_or_default();
+    let gap = width.saturating_sub(display_width(left) + display_width(right) + 1);
+    if !right.is_empty() && gap >= 2 {
+        text.push(style, &" ".repeat(gap));
+        text.push(style, right);
     }
+}
+
+/// Prefer the task objective. Older documents start with generic sections
+/// and often have a top-level heading in the implementation instead.
+fn plan_subject(document: &str) -> Option<&str> {
+    let mut first = None;
+    let mut objective = false;
+    for line in document[..document.floor_char_boundary(65_536)]
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(title) = line.strip_prefix("# ") {
+            return Some(title);
+        }
+        if line.starts_with('#') {
+            objective = line.eq_ignore_ascii_case("## Objective");
+        } else if objective {
+            return Some(line);
+        } else {
+            first.get_or_insert(line);
+        }
+    }
+    first
 }

@@ -72,6 +72,7 @@ pub(super) fn ansi_with_style(
     ))
 }
 
+#[derive(Clone, Default)]
 pub(super) struct Slot {
     pub minimum_full_rows: usize,
     pub full: Arc<StyledText>,

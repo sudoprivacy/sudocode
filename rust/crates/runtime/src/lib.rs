@@ -95,6 +95,7 @@ pub mod cron_schedule;
 pub mod cron_scheduler;
 pub mod cron_service;
 pub mod plan_store;
+pub mod session_cron;
 pub mod spawn_task;
 mod sse;
 pub mod stale_base;

@@ -1043,28 +1043,7 @@ fn journey(ending: &str) {
         }
         assert_eq!(env.captured_message_count(), 2);
         if ending == "cancel" {
-            // Leave the cancelled producer gated. Only the next turn can
-            // deliver this reply, using the same engine and terminal.
-            let next = common::terminal_host::prose_prompt(
-                &env,
-                "NativeAfterCancel",
-                json!({"ready": null, "release": null, "delay_ms": 1}),
-            );
-            let before = common::turn_status_marker(&terminal);
-            terminal.send(&format!("{next}\r")).unwrap();
-            common::expect_screen(
-                &terminal,
-                |screen| screen.contains("NativeAfterCancel"),
-                env.timeout(),
-                "a fresh terminal turn survives ACP cancellation",
-            );
-            common::expect_turn_complete_after(
-                &terminal,
-                &before,
-                env.timeout(),
-                "the fresh turn completed",
-            );
-            assert_eq!(env.captured_message_count(), 3);
+            assert_turn_after_cancel(&env, &mut terminal);
         }
     }
     if ending == "switch" {
@@ -1090,6 +1069,31 @@ fn journey(ending: &str) {
     if ending == "close" {
         assert_direct_provider_prefix(&env, &prompt);
     }
+}
+
+fn assert_turn_after_cancel(env: &TestEnv, terminal: &mut pty_expect::PtySession) {
+    // Leave the cancelled producer gated. Only the next turn can
+    // deliver this reply, using the same engine and terminal.
+    let next = common::terminal_host::prose_prompt(
+        env,
+        "NativeAfterCancel",
+        json!({"ready": null, "release": null, "delay_ms": 1}),
+    );
+    let before = common::turn_status_marker(terminal);
+    terminal.send(&format!("{next}\r")).unwrap();
+    common::expect_screen(
+        terminal,
+        |screen| screen.contains("NativeAfterCancel"),
+        env.timeout(),
+        "a fresh terminal turn survives ACP cancellation",
+    );
+    common::expect_turn_complete_after(
+        terminal,
+        &before,
+        env.timeout(),
+        "the fresh turn completed",
+    );
+    assert_eq!(env.captured_message_count(), 3);
 }
 
 fn finish_native_fixture(env: &TestEnv, terminal: &mut pty_expect::PtySession) {

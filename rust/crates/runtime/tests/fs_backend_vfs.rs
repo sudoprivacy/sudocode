@@ -290,6 +290,29 @@ fn trusted_local_scope_enforces_capability_and_canonical_prefixes() {
     ));
 }
 
+/// A node nobody can reach gives no answer about any entry. Reading that as
+/// "the entry is missing" would drop an agent from the recipient list, or tell
+/// an agent that it has no peers.
+#[test]
+fn a_node_that_does_not_answer_is_not_a_missing_entry() {
+    // Nothing listens on a port that was bound and released.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let node = listener.local_addr().unwrap();
+    drop(listener);
+    let client = Arc::new(
+        nexus_vfs_client::NexusVfsClient::connect(&format!("http://{node}"))
+            .expect("lazy client construction"),
+    );
+    let fs = NexusVfsFsBackend::from_arc_mtls(Arc::clone(&client), "agent-key".into(), "root");
+    let error = fs
+        .exists("/agents/peer/conversations")
+        .expect_err("no node answered, so nobody knows whether the entry exists");
+    assert_ne!(error.kind(), io::ErrorKind::NotFound, "{error}");
+
+    let mailbox = runtime::mailbox::Mailbox::over_nexus_mtls(client, "me", "agent-key", "root");
+    assert!(mailbox.list_recipients().is_err());
+}
+
 #[test]
 fn every_remote_backend_constructor_fails_before_rpc() {
     fn denied<T>(result: std::io::Result<T>) {
@@ -2051,25 +2074,80 @@ fn remote_existence_preserves_admission_and_policy_errors() {
     let local = vfs_backend(&kernel);
     local.create_dir_all("/ws").unwrap();
     local.write("ready.txt", b"ready").unwrap();
-    install_file_policy(&kernel);
+    let policy = install_file_policy(&kernel);
     let (remote, _host, client) = remote_backend(&kernel);
     assert!(remote.exists("/ws/ready.txt").unwrap());
     assert!(!remote.exists("/ws/missing.txt").unwrap());
-    // Over mTLS the server normalizes an AUTHENTICATION refusal to "not
-    // found": every bad token below gets Ok(false) for a file that exists,
-    // so an unauthenticated prober learns nothing about existence. The
-    // error-preserving half of the old contract — policy (authz) failures
-    // surfacing as PermissionDenied / Other — still holds and is asserted by
-    // remote_append and remote_stat below through the same transport.
-    for key in ["invalid-key", "denied-key", "unavailable-key"] {
+    // The node answers a refused credential as a refusal. The backend reads
+    // it as absence: each refused token below gets Ok(false) for a file that
+    // exists, so a refused prober learns nothing about existence.
+    for key in ["invalid-key", "denied-key"] {
         let fs = runtime::NexusVfsFsBackend::from_arc_mtls(Arc::clone(&client), key.into(), "root");
         assert!(
             !fs.exists("/ws/ready.txt").unwrap(),
             "{key}: an authentication refusal must read as absence, not leak existence"
         );
     }
+    // A credential the node could not check was not refused. The node gave
+    // no answer about the file, and "absent" would be one.
+    let unchecked = runtime::NexusVfsFsBackend::from_arc_mtls(
+        Arc::clone(&client),
+        "unavailable-key".into(),
+        "root",
+    );
+    let error = unchecked
+        .exists("/ws/ready.txt")
+        .expect_err("the node could not check the credential, so it did not answer");
+    assert!(
+        error.to_string().contains("credential store unavailable"),
+        "{error}"
+    );
+    // The same for one path the node cannot decide about, here and now.
+    *policy.broken.lock().unwrap() = Some("/ws/ready.txt".into());
+    let error = remote
+        .exists("/ws/ready.txt")
+        .expect_err("the node could not check the path, so it did not answer");
+    assert!(
+        error.to_string().contains("policy store unavailable"),
+        "{error}"
+    );
+    *policy.broken.lock().unwrap() = None;
+    assert!(remote.exists("/ws/ready.txt").unwrap());
     // A rejected request cannot poison the credential used by the shared channel.
     assert!(!remote.exists("/ws/missing.txt").unwrap());
+}
+
+/// The recipient list is built from one listing and one presence probe per
+/// entry. A probe the node does not answer must fail the list: a list without
+/// that agent would say it is not there.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_recipient_whose_presence_cannot_be_checked_fails_the_listing() {
+    let kernel = kernel_with_root_backend();
+    let local = vfs_backend(&kernel);
+    local.create_dir_all("/ws").unwrap();
+    local.write("ready.txt", b"ready").unwrap();
+    for agent in ["alpha", "beta"] {
+        local
+            .create_dir_all(&format!("/agents/{agent}/conversations"))
+            .unwrap();
+    }
+    let policy = install_file_policy(&kernel);
+    let (_remote, _host, client) = remote_backend(&kernel);
+    let mailbox = runtime::mailbox::Mailbox::over_nexus_mtls(client, "alpha", "agent-key", "root");
+    assert_eq!(mailbox.list_recipients().unwrap(), ["alpha", "beta"]);
+
+    *policy.broken.lock().unwrap() = Some("/agents/beta/conversations".into());
+    let error = mailbox
+        .list_recipients()
+        .expect_err("beta's presence could not be checked");
+    assert!(
+        error.contains("beta") && error.contains("policy store unavailable"),
+        "{error}"
+    );
+
+    *policy.broken.lock().unwrap() = None;
+    assert_eq!(mailbox.list_recipients().unwrap(), ["alpha", "beta"]);
 }
 
 #[test]

@@ -18,8 +18,8 @@ use crate::{normalize_permission_mode, DEFAULT_MODEL};
 // through `cli::args::` (and the ones this module still calls) from there, so
 // the move is invisible at every existing call site.
 pub(crate) use engine_host::config::{
-    default_permission_mode, load_sudocode_config_for_current_dir, permission_mode_from_label,
-    require_sudocode_config_for_cwd, resolve_model_alias_with_config, resolve_repl_model,
+    default_model, default_permission_mode, load_sudocode_config_for_current_dir,
+    permission_mode_from_label, require_sudocode_config_for_cwd, resolve_model_alias_with_config,
     set_cli_account_override, AllowedToolSet,
 };
 
@@ -37,7 +37,8 @@ pub(crate) use engine_host::config::{
 )]
 #[allow(clippy::struct_excessive_bools)]
 struct Cli {
-    /// Model to use for inference (e.g. opus, sonnet, anthropic/claude-opus-4-6)
+    /// Model to use for inference (e.g. opus, sonnet, anthropic/claude-opus-4-6);
+    /// `auto` uses the default
     #[arg(long, global = true)]
     model: Option<String>,
 
@@ -655,7 +656,7 @@ fn standalone_model(model: &str, flag: Option<&str>) -> String {
     if flag.is_some() {
         model.to_string()
     } else {
-        resolve_repl_model(model.to_string())
+        default_model()
     }
 }
 
@@ -675,8 +676,13 @@ fn convert_cli_to_action(cli: Cli) -> Result<CliAction, String> {
     } else {
         cli.output_format.into()
     };
-    let model_flag_raw = cli.model.clone();
-    let model = match &cli.model {
+    // `--model auto` names no model, so from here on it is no flag: every
+    // entry point then takes the default lookup it already has.
+    let model_flag_raw = cli
+        .model
+        .clone()
+        .filter(|model| !runtime::is_auto_model(model));
+    let model = match &model_flag_raw {
         Some(m) => {
             validate_model_syntax(m)?;
             resolve_model_alias_with_config(m)
@@ -979,7 +985,7 @@ fn parse_slash_command_invocation(args: &[String]) -> Result<CliAction, String> 
             match classify_skills_slash_command(args.as_deref()) {
                 SkillSlashDispatch::Invoke(prompt) => Ok(CliAction::Prompt {
                     prompt,
-                    model: resolve_repl_model(DEFAULT_MODEL.to_string()),
+                    model: default_model(),
                     output_format,
                     allowed_tools: None,
                     permission_mode: default_permission_mode(),

@@ -135,15 +135,15 @@ pub use compact::{
     AUTOCOMPACT_BUFFER_TOKENS, COMPACTION_FAILED, COMPACT_MAX_OUTPUT_TOKENS,
 };
 pub use config::{
-    default_config_home, load_plugin_mcp_servers, ConfigEntry, ConfigError, ConfigLoader,
-    ConfigMigration, ConfigScope, ConfigSource, McpConfigCollection, McpManagedProxyServerConfig,
-    McpOAuthConfig, McpRemoteServerConfig, McpSdkServerConfig, McpServerConfig,
-    McpStdioServerConfig, McpTransport, McpWebSocketServerConfig, MigrationScope, ModelConfigEntry,
-    ModelProviderMapping, OAuthConfig, ProviderConnectionConfig, ProviderFallbackConfig,
-    ResolvedPermissionMode, RuntimeConfig, RuntimeFeatureConfig, RuntimeHookConfig,
-    RuntimePermissionRuleConfig, RuntimePluginConfig, ScopedMcpServerConfig, SudoCodeConfig,
-    WebSearchConfig, PERMISSION_MODE_ACCEPTED, PERMISSION_MODE_OPTIONS, SAMPLE_SUDOCODE_JSON,
-    SUDOCODE_SETTINGS_SCHEMA_NAME,
+    default_config_home, is_auto_model, load_plugin_mcp_servers, ConfigEntry, ConfigError,
+    ConfigLoader, ConfigMigration, ConfigScope, ConfigSource, McpConfigCollection,
+    McpManagedProxyServerConfig, McpOAuthConfig, McpRemoteServerConfig, McpSdkServerConfig,
+    McpServerConfig, McpStdioServerConfig, McpTransport, McpWebSocketServerConfig, MigrationScope,
+    ModelConfigEntry, ModelProviderMapping, OAuthConfig, ProviderConnectionConfig,
+    ProviderFallbackConfig, ResolvedPermissionMode, RuntimeConfig, RuntimeFeatureConfig,
+    RuntimeHookConfig, RuntimePermissionRuleConfig, RuntimePluginConfig, ScopedMcpServerConfig,
+    SudoCodeConfig, WebSearchConfig, PERMISSION_MODE_ACCEPTED, PERMISSION_MODE_OPTIONS,
+    SAMPLE_SUDOCODE_JSON, SUDOCODE_SETTINGS_SCHEMA_NAME,
 };
 pub use config_schema::{
     resolve_input_kind, ConfigInputKind, FieldSchema, FieldType, SETTINGS_SCHEMA, SUDOCODE_SCHEMA,

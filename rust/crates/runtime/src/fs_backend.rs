@@ -2403,6 +2403,28 @@ impl NexusVfsFsBackend {
     fn remote_stat(&self, path: &str) -> io::Result<nexus_vfs_client::VfsStat> {
         self.client.stat(path, &self.auth_token)
     }
+
+    /// Whether the node shows an entry at an admitted `path`.
+    ///
+    /// A missing entry is `false`, and so is one the node refuses to show this
+    /// caller: the node answers a refusal as a refusal, and reading it as
+    /// absence here means a refused caller learns nothing by probing. Any
+    /// other failure is no answer: the node did not reply, or could not check.
+    /// That is an error, because "nothing is there" is an answer nobody gave.
+    fn shows(&self, path: &str) -> io::Result<bool> {
+        match self.remote_stat(path) {
+            Ok(_) => Ok(true),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
 }
 
 /// How long an idempotent write keeps trying through failures that leave its outcome
@@ -2724,11 +2746,8 @@ impl FsBackend for NexusVfsFsBackend {
 
     fn exists(&self, path: &str) -> io::Result<bool> {
         // Admission refusals (scope verdict, unverified source) are errors.
-        // Beyond that, existence must not leak: the server normalizes an
-        // authentication refusal to absence and the client reads any stat
-        // failure the same way, so an unauthenticated prober learns nothing.
         let path = &self.authorize_target(path, ResourceAccessKind::Read)?;
-        Ok(self.remote_stat(path).is_ok())
+        self.shows(path)
     }
 
     /// A `DT_LINK`, with the destination in the entry's metadata.
@@ -2801,7 +2820,10 @@ impl FsBackend for NexusVfsFsBackend {
     /// plant its own rows, so the cost this adds to a write is that one `stat`.
     fn create_dir_all(&self, path: &str) -> io::Result<()> {
         let path = &self.authorize_target(path, ResourceAccessKind::Write)?;
-        if self.exists(path)? {
+        // The fast path needs a yes. With no answer about the entry, the
+        // writes below settle it and ride out what can be ridden out.
+        let probe = &self.authorize_target(path, ResourceAccessKind::Read)?;
+        if self.shows(probe).unwrap_or(false) {
             return Ok(());
         }
         let mut prefix = String::with_capacity(path.len());

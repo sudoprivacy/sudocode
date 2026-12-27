@@ -5,10 +5,21 @@ ship with `scode` and the provider-specific request handling.
 
 ## Model selection
 
+A session runs the first model named by:
+
+1. `--model <name>`
+2. `ANTHROPIC_MODEL`
+3. `model` in settings (local, then project, then user)
+4. the compiled-in default
+
 An explicit `--model` wins over `ANTHROPIC_MODEL` and the configured `model`,
-including when it names the compiled-in default model. Without the flag,
-the environment wins over configuration, followed by the compiled-in default.
-The same selection applies to interactive sessions, resumed sessions and `-p`.
+including when it names the compiled-in default model. The same selection
+applies to interactive sessions, resumed sessions, `-p` and every `scode acp`
+session.
+
+The selection is made when a session starts or resumes, in that session's
+workspace. It does not change a running session. A long-running `scode acp`
+process picks up a changed default for its next session.
 
 `--model` uses the selected account's credentials and quota. It does not change
 accounts or replenish an exhausted quota. Use `--account <profile>` to select a
@@ -18,9 +29,24 @@ configured account for this invocation, for example:
 scode --account sudorouter --model gpt-6-luna
 ```
 
+### `auto`
+
+`auto` names no model. The place that says it behaves as if it had named none.
+
+| Where | Result |
+|---|---|
+| `--model auto` | same as no flag |
+| `ANTHROPIC_MODEL=auto` | same as unset |
+| `"model": "auto"` in a settings file | that file names none; a lower file's model applies |
+| `/model auto`, ACP `session/set_model` | the session returns to steps 2 to 4 |
+| sub-agent `model: "auto"` | same as omitted: the parent's model |
+
+`auto` is reserved. A configured model or alias with that name is not used.
+
 ## Aliases
 
-Short names resolve to the current pinned versions:
+Short names resolve to the current pinned versions. `auto` is not an alias;
+see [`auto`](#auto) above.
 
 | Alias | Resolves to | Provider |
 |---|---|---|

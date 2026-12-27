@@ -15,8 +15,8 @@ use std::time::Instant;
 use engine_core::AuthMode;
 use plugins::PluginLoadOutcome;
 use runtime::{
-    estimate_block_tokens, estimate_session_tokens, ApiClient, CompactionConfig, PermissionMode,
-    SystemPrompt,
+    estimate_block_tokens, estimate_session_tokens, ApiClient, CompactionConfig, CompactionError,
+    PermissionMode, RuntimeError, SystemPrompt,
 };
 use serde_json::{Map, Value};
 
@@ -1337,10 +1337,8 @@ impl engine_core::EngineDelegate for SessionEngine {
             if let Some(error) = Self::compaction_finalization_error(&session)
                 .filter(|_| attempt.is_ok() || cancelled)
             {
-                return Err(runtime::RuntimeError::new(format!(
-                    "{}: {error}",
-                    runtime::COMPACTION_FAILED
-                )));
+                let error = CompactionError::Failed(error);
+                return Err(RuntimeError::new(error.to_string()));
             }
             if cancelled {
                 return Ok(engine_core::TurnComplete {

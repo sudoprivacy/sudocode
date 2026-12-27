@@ -545,19 +545,26 @@ fn fixture(workspace: &HarnessWorkspace) -> PathBuf {
 /// invoking compaction helpers directly. These numbers are NOT a claim about
 /// the provider's tokenizer: the subsequent request is checked independently.
 fn budget_fixture(env: &TestEnv) -> PathBuf {
+    budget_fixture_with_thinking(env, None)
+}
+
+fn budget_fixture_with_thinking(env: &TestEnv, mut thinking: Option<ContentBlock>) -> PathBuf {
     let mut session = Session::new().with_workspace_root(env.workspace_root());
     session.model = Some("claude-sonnet-4-6".into());
+    let thinking_tokens = thinking.as_ref().map_or(0, runtime::estimate_block_tokens);
     for index in 0..10 {
         let prefix = format!("PROJECT_ALPHA decision {index}: ");
         let text = prefix.clone() + &"x".repeat(5_997 - prefix.len());
         let message = if index % 2 == 0 {
             ConversationMessage::user_text(text)
         } else {
-            ConversationMessage::assistant(vec![ContentBlock::Text { text }])
+            let mut blocks: Vec<_> = thinking.take().into_iter().collect();
+            blocks.push(ContentBlock::Text { text });
+            ConversationMessage::assistant(blocks)
         };
         session.push_message(message).unwrap();
     }
-    assert_eq!(estimate_session_tokens(&session), 15_000);
+    assert_eq!(estimate_session_tokens(&session), 15_000 + thinking_tokens);
     let path = env.workspace_root().join("history.jsonl");
     session.save_to_path(&path).unwrap();
     path
@@ -1048,6 +1055,49 @@ fn transport_retries_share_the_operation_budget_and_keep_source_history() {
     assert!(requests.iter().all(|request| {
         is_compaction_request(request) && request["messages"].to_string().contains("decision 0")
     }));
+}
+
+#[test]
+fn compaction_privacy_rejection_tries_only_the_text_projection() {
+    const PRIVATE_THINKING: &str = "synthetic private thinking";
+    for rejects_projection in [false, true] {
+        let mode = if rejects_projection {
+            "budget-privacy-both-rejected"
+        } else {
+            "budget-privacy-projection"
+        };
+        let provider = Provider::new(mode);
+        let env = budget_env(mode, &provider);
+        let path = budget_fixture_with_thinking(
+            &env,
+            Some(ContentBlock::Thinking {
+                thinking: PRIVATE_THINKING.into(),
+                signature: Some("fixture-signature".into()),
+            }),
+        );
+        let before = Session::load_from_path(&path).unwrap();
+        let (code, screen) = compact_env(&env, &path);
+        let after = Session::load_from_path(&path).unwrap();
+        let report = after.last_compaction_report.as_ref().unwrap();
+        assert_eq!(report.attempts, 2, "{screen}");
+        assert_eq!(report.completed_responses, usize::from(!rejects_projection));
+        if rejects_projection {
+            assert_ne!(code, 0);
+            assert!(screen.contains("privacy_rejected"), "{screen}");
+            assert_eq!(after.messages(), before.messages());
+            assert_eq!(after.compaction, before.compaction);
+        } else {
+            assert_eq!(code, 0, "{screen}");
+            assert!(estimate_session_tokens(&after) < estimate_session_tokens(&before));
+        }
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(is_compaction_request));
+        let sent = |index: usize| requests[index]["messages"].to_string();
+        assert!(sent(0).contains(PRIVATE_THINKING));
+        assert!(!sent(1).contains(PRIVATE_THINKING));
+        assert!(sent(1).contains("PROJECT_ALPHA decision 0"));
+    }
 }
 
 #[test]
@@ -3226,6 +3276,16 @@ fn model_compaction_response(
         (
             "400 Bad Request",
             json!({"type":"error","error":{"type":"invalid_request_error","message":format!("internal deployment rejected model={} max_tokens={}", request["model"], request["max_tokens"])}}),
+        )
+    } else if mode == "budget-privacy-both-rejected"
+        || (mode == "budget-privacy-projection"
+            && request["messages"]
+                .to_string()
+                .contains("synthetic private thinking"))
+    {
+        (
+            "422 Unprocessable Entity",
+            json!({"type":"error", "error":{"type":"invalid_request_error", "code":"privacy_rejected", "message":"fixture privacy rejection"}}),
         )
     } else if mode == "long-summary-fallback" && number == 1 {
         (

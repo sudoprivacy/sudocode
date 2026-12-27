@@ -54,6 +54,30 @@ pub struct MemoryContext {
 }
 
 impl MemoryContext {
+    /// Prompt building and user-directed edits resolve exactly the same primary scope.
+    #[must_use]
+    pub fn for_session<'a>(
+        fs: &'a dyn FsBackend,
+        cwd: &Path,
+        agent_type: Option<&str>,
+        variant: MemoryPromptVariant,
+    ) -> (Self, &'a dyn FsBackend) {
+        let (memory_dir, memory_fs): (Option<PathBuf>, &dyn FsBackend) = match fs
+            .managed_root(crate::fs_backend::ManagedRoot::Memory)
+        {
+            Some(root) => {
+                let dir = match agent_type {
+                    Some(agent) => crate::memory::agent_memory_dir_under(Path::new(&root), agent),
+                    None => PathBuf::from(root),
+                };
+                (Some(dir), fs)
+            }
+            None => (None, crate::fs_backend::host_fs()),
+        };
+        let memory_ctx = Self::resolve(memory_dir.as_deref(), Some(cwd), agent_type, variant);
+        (memory_ctx, memory_fs)
+    }
+
     /// Resolve a context from the pieces a call site actually has.
     #[must_use]
     pub fn resolve(

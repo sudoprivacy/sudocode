@@ -110,7 +110,7 @@ mod session;
 mod session_inputs;
 pub mod subagent_completion;
 pub use engine_client::EngineApiClient;
-pub use session::{DirectToolError, EngineDelegate, EngineHandle, EngineSession};
+pub use session::{DirectToolError, EngineDelegate, EngineHandle, EngineSession, HostServices};
 
 // Re-export the seam data types so a renderer / engine gets the WHOLE seam from
 // `engine_core` alone (`use engine_core::{EngineEvent, EngineCommand,

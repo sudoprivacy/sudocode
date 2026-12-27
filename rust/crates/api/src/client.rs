@@ -395,7 +395,7 @@ impl ProviderClient {
             model: request.model.clone(),
             scope,
             provider,
-            events_seen: 0,
+            model_started: false,
             replayed: false,
             done: false,
             last_request_id: None,
@@ -531,15 +531,15 @@ impl RawMessageStream {
 
 /// A logical provider stream. Socket bytes, SSE comments and provider pings do
 /// not complete `next_event`, so liveness is measured at this shared boundary.
-/// One safe replay is allowed before any event escapes, within the same HTTP
-/// attempt budget. After events escape, failure is surfaced without replay.
+/// One safe replay is allowed before any model event escapes, within the same
+/// HTTP attempt budget. History progress is forwarded independently.
 pub struct MessageStream {
     inner: Option<RawMessageStream>,
     replay: Option<ReplayRequest>,
     model: String,
     scope: RequestScope,
     provider: &'static str,
-    events_seen: u64,
+    model_started: bool,
     replayed: bool,
     done: bool,
     last_request_id: Option<String>,
@@ -555,7 +555,7 @@ impl std::fmt::Debug for MessageStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MessageStream")
             .field("provider", &self.provider)
-            .field("events_seen", &self.events_seen)
+            .field("model_started", &self.model_started)
             .field("replayed", &self.replayed)
             .field("done", &self.done)
             .finish_non_exhaustive()
@@ -594,10 +594,12 @@ impl MessageStream {
             };
             match result {
                 Ok(Some(event)) => {
-                    self.events_seen = self.events_seen.saturating_add(1);
-                    // Large conversations are needed for replay only until the
-                    // first event. Do not retain another history for the turn.
-                    self.replay = None;
+                    // History progress can reach the caller before inference
+                    // starts. Keep the replay request until model events arrive.
+                    if !matches!(&event, StreamEvent::HistoryMigration { .. }) {
+                        self.model_started = true;
+                        self.replay = None;
+                    }
                     return Ok(Some(event));
                 }
                 Ok(None) => {
@@ -607,7 +609,7 @@ impl MessageStream {
                 }
                 Err(error) => {
                     self.last_request_id = self.request_id().map(ToOwned::to_owned);
-                    let error = if self.events_seen > 0
+                    let error = if self.model_started
                         && error.is_retryable()
                         && !runtime::compaction_scope::is_active()
                     {
@@ -624,7 +626,7 @@ impl MessageStream {
                     self.scope.record_stream_failure(&error);
                     // Drop the failed body before opening a replacement request.
                     self.inner = None;
-                    if self.events_seen == 0
+                    if !self.model_started
                         && self.replay.is_some()
                         && !self.replayed
                         && error.is_retryable()
@@ -636,7 +638,7 @@ impl MessageStream {
                             self.done = true;
                             return Err(error);
                         }
-                        let replay = self.replay.as_ref().expect("no event has escaped");
+                        let replay = self.replay.as_ref().expect("no model event has escaped");
                         match self
                             .scope
                             .scope(

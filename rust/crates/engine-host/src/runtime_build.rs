@@ -576,8 +576,11 @@ pub fn build_runtime_plugin_state_with_loader(
         .clone()
         .with_hooks(runtime_config.hooks().merged(&plugin_hook_config));
     let tool_registry = GlobalToolRegistry::with_plugin_tools(plugin_registry.aggregated_tools()?)?;
-    let (mcp_state, runtime_tools) =
+    let (mcp_state, mut runtime_tools) =
         build_runtime_mcp_state(runtime_config, &plugin_load_outcome, session_mcp)?;
+    if crate::vault_available() {
+        runtime_tools.extend(crate::vault::definitions());
+    }
     let tool_registry = match tool_registry.with_runtime_tools(runtime_tools) {
         Ok(tool_registry) => tool_registry,
         Err(error) => {
@@ -855,6 +858,19 @@ fn session_api_client(
     )
 }
 
+fn prompt_inputs(
+    host: &HostContext,
+    config: &RuntimeConfig,
+) -> std::io::Result<runtime::SessionPromptSnapshot> {
+    let root = host.fs.working_root()?;
+    Ok(runtime::SessionPromptSnapshot {
+        prompt: config.system_prompt.clone(),
+        memory_enabled: config.memory.is_enabled(),
+        workspace_root: runtime::fs_backend::prompt_workspace(host.fs.as_ref(), &root).to_owned(),
+        agent_name: host.resolved_agent_name(),
+    })
+}
+
 pub(crate) fn build_runtime_with_plugin_state(
     host: &HostContext,
     mut session: Session,
@@ -903,17 +919,10 @@ pub(crate) fn build_runtime_with_plugin_state(
         mcp_state.as_deref(),
     )
     .map_err(std::io::Error::other)?;
-    let workspace_root = host.fs.working_root()?;
-    let agent_name = host.resolved_agent_name();
     let snapshot = runtime_prompt_snapshot(
         host,
         &session,
-        runtime::SessionPromptSnapshot {
-            prompt: config.system_prompt.clone(),
-            memory_enabled: config.memory.is_enabled(),
-            workspace_root,
-            agent_name,
-        },
+        prompt_inputs(host, &config)?,
         &tool_registry,
         &plugin_load_outcome,
         peer.as_ref(),
@@ -930,6 +939,8 @@ pub(crate) fn build_runtime_with_plugin_state(
         tool_registry.clone(),
         mcp_state.clone(),
     );
+    #[cfg(unix)]
+    tool_executor.bind_vault(session_id);
     tool_executor.managed_mcp = client.managed_mcp.clone();
     tool_executor.set_runtime_observation(host.runtime_observation.clone());
     // Hand the dispatcher this session's peer mailbox, so a recipient name means

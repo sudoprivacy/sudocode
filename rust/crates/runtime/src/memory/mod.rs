@@ -14,6 +14,7 @@
 pub mod entry;
 pub mod index;
 pub mod loader;
+pub mod management;
 pub mod provider;
 
 /// One process-wide lock for every test in this module tree that mutates

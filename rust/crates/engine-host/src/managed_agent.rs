@@ -30,12 +30,12 @@ const MODEL_LABEL: &str = "model";
 const DEFAULT_MODEL: &str = "claude-sonnet-4-6";
 
 /// The model a managed agent runs: its descriptor's `model` label, or the
-/// default when it carries none.
+/// default when it carries none. A label of `auto` names no model.
 #[must_use]
 pub fn managed_model(desc: &runtime::spawn_task::AgentDescriptor) -> String {
     desc.labels
         .get(MODEL_LABEL)
-        .filter(|model| !model.is_empty())
+        .filter(|model| !model.is_empty() && !runtime::is_auto_model(model))
         .cloned()
         .unwrap_or_else(|| DEFAULT_MODEL.to_string())
 }
@@ -170,8 +170,9 @@ pub fn prepare_managed_agent(
     // host has to explain: where its shell runs.
     let mut system_prompt = SystemPrompt::default();
     system_prompt.append_dynamic_section(a2a_prompt_section(&desc.name));
+    let root = host.fs.working_root().map_err(|error| error.to_string())?;
     if let Some(section) = cohost_shell_prompt_section(
-        &host.fs.working_root().map_err(|error| error.to_string())?,
+        runtime::fs_backend::prompt_workspace(host.fs.as_ref(), &root),
         &host.shell_root,
     ) {
         system_prompt.append_dynamic_section(section);

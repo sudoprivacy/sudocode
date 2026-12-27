@@ -50,11 +50,17 @@ struct InteractionTask {
     is_attention: bool,
 }
 
+struct PromptRoute {
+    events: UnboundedSender<EngineEvent>,
+    // Only the client that admitted this turn can review its signed preview.
+    vault_reviewer: Option<ConnectionTo<Client>>,
+}
+
 pub(crate) struct SessionDriver {
     commands: std::sync::mpsc::Sender<EngineCommand>,
     handle: Mutex<Option<EngineHandle>>,
     attachment: EngineAttachment,
-    listener: Mutex<Option<UnboundedSender<EngineEvent>>>,
+    listener: Mutex<Option<PromptRoute>>,
     connection: Mutex<ConnectionState>,
     subagents: Mutex<Option<Weak<SessionSubagents>>>,
     requests: Mutex<HashMap<u64, ControlWaiter>>,
@@ -256,21 +262,37 @@ impl SessionDriver {
         }
     }
 
-    fn answer_interaction(self: &Arc<Self>, session_id: &str, event: &EngineEvent) -> bool {
-        if let EngineEvent::HostContextRequest { id } = event {
-            let id = *id;
-            let connection = self
-                .connection
+    fn host_connection(
+        &self,
+        call: &engine_core::engine_events::HostCall,
+    ) -> Option<ConnectionTo<Client>> {
+        if matches!(call, engine_core::engine_events::HostCall::VaultApproval(_)) {
+            self.listener
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .and_then(|route| route.vault_reviewer.clone())
+        } else {
+            self.connection
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .connection
-                .clone();
+                .clone()
+        }
+    }
+
+    fn answer_interaction(self: &Arc<Self>, session_id: &str, event: &EngineEvent) -> bool {
+        if let EngineEvent::HostContextRequest { id, call } = event {
+            let call = call.clone();
+            let id = *id;
+            let connection = self.host_connection(&call);
             let driver = Arc::clone(self);
             let session_id = session_id.to_owned();
             let task = tokio::spawn(async move {
                 let context = match connection {
                     Some(connection) => {
-                        crate::acp_sdk_server::resolve_host_context(&session_id, connection).await
+                        crate::acp_sdk_server::resolve_host_call(&session_id, call, connection)
+                            .await
                     }
                     None => Err("No connected client can resolve session context".into()),
                 };
@@ -430,7 +452,7 @@ impl SessionDriver {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .as_ref()
             {
-                let _ = listener.send(event);
+                let _ = listener.events.send(event);
             }
         }
     }
@@ -901,7 +923,9 @@ impl SessionDriver {
     pub(crate) fn listen(
         self: &Arc<Self>,
         connection: ConnectionTo<Client>,
+        vault_approval: bool,
     ) -> (TurnListener, UnboundedReceiver<EngineEvent>) {
+        let vault_reviewer = vault_approval.then(|| connection.clone());
         // Ordinary turn traffic must not opt a client into durable delivery.
         self.connection
             .lock()
@@ -916,7 +940,10 @@ impl SessionDriver {
             listener.is_none(),
             "session lane must serialize turn listeners"
         );
-        *listener = Some(tx);
+        *listener = Some(PromptRoute {
+            events: tx,
+            vault_reviewer,
+        });
         (TurnListener(Arc::clone(self)), rx)
     }
 

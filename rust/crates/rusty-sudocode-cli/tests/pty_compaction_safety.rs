@@ -3758,26 +3758,38 @@ fn compaction_chrome_cancel_clears_phase_and_preserves_history_and_queue() {
 
 #[test]
 fn compaction_chrome_failure_clears_phase_and_preserves_history() {
-    let provider = Provider::new("chrome-error");
-    let (_env, path, mut cli) = chrome_compaction_session(&provider, false);
-    let before = Session::load_from_path(&path).unwrap();
-    provider.response_released.store(true, Ordering::Relaxed);
-    common::expect_screen(
-        &cli,
-        |view| !chrome_is_compacting(view) && view.contains("history preserved"),
-        Duration::from_secs(30),
-        "failed checkpoint reports preserved history without stale busy phase",
-    );
-    common::expect_screen(
-        &cli,
-        |view| view.contains("/help"),
-        Duration::from_secs(30),
-        "idle footer restored after failure",
-    );
-    chrome_exit(&mut cli);
-    let after = Session::load_from_path(&path).unwrap();
-    assert_eq!(after.messages(), before.messages());
-    assert_eq!(after.compaction, before.compaction);
+    for automatic in [false, true] {
+        let provider = Provider::new("chrome-error");
+        let (_env, path, mut cli) = chrome_compaction_session(&provider, automatic);
+        let before = Session::load_from_path(&path).unwrap();
+        provider.response_released.store(true, Ordering::Relaxed);
+        common::expect_screen(
+            &cli,
+            |view| {
+                !chrome_is_compacting(view)
+                    && common::screen_contains(view, "fixture summarizer unavailable")
+                    && common::screen_contains(view, "history preserved")
+            },
+            Duration::from_secs(30),
+            "failed checkpoint reports the provider error and preserves history",
+        );
+        common::expect_screen(
+            &cli,
+            |view| view.contains("/help"),
+            Duration::from_secs(30),
+            "idle footer restored after failure",
+        );
+        chrome_exit(&mut cli);
+        assert!(provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(is_compaction_request));
+        let after = Session::load_from_path(&path).unwrap();
+        assert_eq!(after.messages(), before.messages());
+        assert_eq!(after.compaction, before.compaction);
+    }
 }
 
 fn chrome_footer(view: &str) -> &str {

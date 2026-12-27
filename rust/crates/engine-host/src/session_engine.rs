@@ -1331,13 +1331,18 @@ impl engine_core::EngineDelegate for SessionEngine {
                 runtime::CompactionTrigger::Preflight,
                 Some(observer),
             ));
-            if let Some(error) = Self::compaction_finalization_error(&session) {
+            let cancelled = session.abort_signal.is_aborted();
+            // A failed report also describes provider failures. Preserve the
+            // runtime's error when an uncancelled attempt already returned one.
+            if let Some(error) = Self::compaction_finalization_error(&session)
+                .filter(|_| attempt.is_ok() || cancelled)
+            {
                 return Err(runtime::RuntimeError::new(format!(
                     "{}: {error}",
                     runtime::COMPACTION_FAILED
                 )));
             }
-            if session.abort_signal.is_aborted() {
+            if cancelled {
                 return Ok(engine_core::TurnComplete {
                     iterations: 0,
                     turn_usage: runtime::TokenUsage::default(),

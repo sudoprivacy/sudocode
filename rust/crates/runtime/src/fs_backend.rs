@@ -732,13 +732,17 @@ fn read_byte_tail<B: FsBackend + ?Sized>(
     block_ms: u64,
 ) -> io::Result<(Vec<u8>, u64, bool)> {
     read_tail_with(cursor, block_ms, |_| match backend.read(path) {
-        Ok(bytes) => Ok(TailPayload::Bytes(bytes)),
+        Ok(mut bytes) => {
+            let start = usize::try_from(cursor).map_or(bytes.len(), |start| start.min(bytes.len()));
+            Ok(TailPayload::Bytes(bytes.split_off(start)))
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(TailPayload::Bytes(Vec::new())),
         Err(error) => Err(error),
     })
 }
 
 enum TailPayload {
+    /// A byte-addressed file's bytes from the cursor to its end.
     Bytes(Vec<u8>),
     Frame(Vec<u8>, u64),
 }
@@ -785,11 +789,9 @@ fn read_tail_with(
                 return Ok((bytes, next, eof));
             }
         };
-        let next = bytes.len() as u64;
-        if next > cursor {
-            let start = usize::try_from(cursor)
-                .map_err(|_| io::Error::other("cursor exceeds addressable file size"))?;
-            return Ok((bytes[start..].to_vec(), next, false));
+        if !bytes.is_empty() {
+            let next = cursor.saturating_add(bytes.len() as u64);
+            return Ok((bytes, next, false));
         }
         if block_ms == 0 || std::time::Instant::now() >= deadline {
             return Ok((Vec::new(), cursor, true));

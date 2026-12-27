@@ -475,7 +475,10 @@ remaining. With no recognized outline the row shows `Summarizing` and
 the estimate. A provider that buffers its answer can stay at waiting until
 the response arrives. A new request shows its attempt number and resets the
 section and output counts. Narrow screens drop details before the timer.
-The final report includes the elapsed time through validation.
+The final report includes the elapsed time through validation. When the
+provider rejects the summary request, Sudo Code shows the provider error and
+keeps the existing history. A failed preflight compaction also stops the
+pending model request.
 Queued messages remain visible above it. With no pending input the footer
 shows `Esc/Ctrl+C cancel`; with pending input it shows `Esc flush` and
 `Ctrl+C cancel` separately. Flushing requests delivery of pending input;

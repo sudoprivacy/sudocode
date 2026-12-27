@@ -1648,7 +1648,10 @@ async fn native_control_handshake(
     observe_tasks: bool,
 ) {
     let capabilities = if observe_tasks {
-        json!({"_meta":{"sudocode":{"tasks":{"version":1},"sessionCron":{"version":1}}}})
+        json!({"_meta":{"sudocode":{
+            "tasks":{"version":1}, "sessionCron":{"version":1},
+            "memoryManagement":{"version":1}, "vaultApproval":{"version":1}
+        }}})
     } else {
         json!({})
     };
@@ -1666,7 +1669,14 @@ async fn native_control_handshake(
         observe_tasks.then_some(1)
     );
     assert_eq!(meta["sessionRecovery"]["version"], 1);
-    assert!(meta.get("sessionCron").is_none(), "{meta}");
+    for capability in [
+        "sessionCron",
+        "memoryManagement",
+        "hostSkills",
+        "vaultApproval",
+    ] {
+        assert!(meta.get(capability).is_none(), "{meta}");
+    }
     assert_eq!(
         init["result"]["_meta"]["sudocode"]["nativeTerminalControl"]["inputOwner"],
         "shared"
@@ -1685,6 +1695,11 @@ async fn native_control_handshake(
             5,
             "session/setPermissionMode",
             json!({"sessionId":sid,"permissionMode":"danger-full-access"}),
+        ),
+        (
+            8,
+            "_sudocode/session/memory",
+            json!({"sessionId":sid,"operation":{"op":"list"}}),
         ),
     ] {
         let denied = request(writer, lines, id, method, params).await;

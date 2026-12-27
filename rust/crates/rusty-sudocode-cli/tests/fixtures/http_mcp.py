@@ -1,5 +1,6 @@
 """Real HTTP MCP fixture with authorization and a causal call receipt."""
 
+import hashlib
 import json
 import pathlib
 import sys
@@ -16,12 +17,18 @@ class MCP(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
-        if self.headers.get("Authorization") != "Bearer " + token:
+        auth = self.headers.get("Authorization", "")
+        verify_owner = token == "--owner-browser"
+        if (not verify_owner and auth != "Bearer " + token) or (
+            verify_owner and (self.path != "/v1/engine/mcp" or not auth.startswith("Bearer ") or len(auth) != 50)
+        ):
             self.send_response(401)
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if verify_owner:
+            request["tokenSha256"] = hashlib.sha256(auth[7:].encode()).hexdigest()
         with proof.open("a", encoding="utf-8") as file:
             file.write(json.dumps(request) + "\n")
         method = request.get("method")

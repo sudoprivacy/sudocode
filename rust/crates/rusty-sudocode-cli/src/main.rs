@@ -4984,7 +4984,7 @@ impl LiveCli {
                         "is_error": is_error,
                     }));
                 }
-                EngineEvent::HostContextRequest { id } => {
+                EngineEvent::HostContextRequest { id, .. } => {
                     self.engine_handle
                         .commands
                         .send(EngineCommand::HostContextAnswer {

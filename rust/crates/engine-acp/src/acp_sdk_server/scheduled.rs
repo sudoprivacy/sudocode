@@ -129,7 +129,8 @@ pub(super) async fn serve(
     if let Some(job) = claimed {
         let mut result = "missed";
         if job.last_status.as_deref() != Some("missed") {
-            let (_listener, mut events) = driver.listen(cx.clone());
+            // A scheduled turn has no interactive owner to approve a Vault operation.
+            let (_listener, mut events) = driver.listen(cx.clone(), false);
             result = if submit(&driver, &cx, &job).await.is_ok() {
                 let progress = collect_prompt_events(
                     &mut events,

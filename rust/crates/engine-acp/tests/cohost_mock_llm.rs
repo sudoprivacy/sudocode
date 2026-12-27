@@ -402,7 +402,11 @@ fn assert_model_traffic(
             !system.contains("HOST_CONFIG_INSTRUCTIONS_MUST_STAY_PRIVATE"),
             "host instructions leaked"
         );
-        assert!(system.contains(workspace), "workspace missing");
+        assert!(system.contains("Working directory: ."), "workspace missing");
+        assert!(
+            !system.contains(workspace),
+            "process mount leaked into prompt"
+        );
         assert!(system.contains("Nexus filesystem"));
         assert!(
             system.contains(&format!("/agents/{agent_id}/memory")),

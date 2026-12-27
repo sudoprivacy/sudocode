@@ -199,6 +199,22 @@ fn managed_vfs_root(agent: Option<&str>, concern: ManagedRoot) -> Option<String>
     }
 }
 
+/// Managed process mounts change on each attach. Relative paths resolve
+/// through the live backend, so the prompt and its cache key can use `.`
+/// without naming a stale process. This is never used to authorize file I/O.
+#[must_use]
+pub fn prompt_workspace<'a>(fs: &dyn FsBackend, root: &'a str) -> &'a str {
+    let process_mount = root
+        .strip_prefix("/proc/")
+        .and_then(|path| path.strip_suffix("/workspace"))
+        .is_some_and(|pid| !pid.is_empty() && !pid.contains('/'));
+    if process_mount && fs.managed_root(ManagedRoot::Sessions).is_some() {
+        "."
+    } else {
+        root
+    }
+}
+
 /// Unified filesystem abstraction.
 ///
 /// Every method mirrors a common `std::fs` operation. Implementations must be

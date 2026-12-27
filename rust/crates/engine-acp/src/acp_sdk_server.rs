@@ -231,8 +231,21 @@ pub struct SdkAcpConfig {
 }
 
 // ---------------------------------------------------------------------------
-// Custom extension: session/setPermissionMode (not in ACP SDK schema)
+// Custom session extensions
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, JsonRpcRequest)]
+#[request(method = "_sudocode/session/memory", response = MemoryResponse)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct MemoryRequest {
+    session_id: String,
+    operation: runtime::memory::management::MemoryOperation,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, JsonRpcResponse)]
+pub(crate) struct MemoryResponse {
+    result: runtime::memory::management::MemoryResult,
+}
 
 /// Request to change the permission mode for a session.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, JsonRpcRequest)]
@@ -662,14 +675,35 @@ struct ManagedCapabilities {
     evidence: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct SessionMethods {
+    memory: bool,
+    tasks: bool,
+    cron: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ConnectionCapabilities {
+    mcp: ManagedCapabilities,
+    session: SessionMethods,
+    vault_approval: bool,
+}
+
+impl ConnectionCapabilities {
+    fn snapshot(shared: &Mutex<Self>) -> Self {
+        *shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// Ordinary controller turns use the same session-bound notification and control routes.
 async fn drive_prompt(
     req: PromptRequest,
     registry: SharedSessionRegistry,
     config: SdkAcpConfig,
     cx: ConnectionTo<Client>,
-    managed: ManagedCapabilities,
-    scoped_cron: bool,
+    capabilities: ConnectionCapabilities,
 ) -> Result<(PromptResponse, String), AcpError> {
     let (prompt_text, images) = extract_content_from_blocks(&req.prompt)?;
     let sid = req.session_id.to_string();
@@ -697,7 +731,7 @@ async fn drive_prompt(
         }
         let _lane = registry.enter_lane(&sid).await;
         let engine = validate_prompt_admission(&registry, &sid, &admitted_engine, admitted_epoch)?;
-        let context = prompt_context(&req, managed, is_management)?;
+        let context = prompt_context(&req, capabilities.mcp, is_management)?;
         return submit_native_prompt(prompt_text, images, context, &driver, &engine, cx, &sid)
             .await;
     }
@@ -717,7 +751,7 @@ async fn drive_prompt(
     // Connection setup can yield. Stop or replacement during that wait must
     // still invalidate the original prompt admission.
     let engine = validate_prompt_admission(&registry, &sid, &admitted_engine, admitted_epoch)?;
-    let context = prompt_context(&req, managed, is_management)?;
+    let context = prompt_context(&req, capabilities.mcp, is_management)?;
     let evidence = context
         .knowledge
         .as_ref()
@@ -725,12 +759,12 @@ async fn drive_prompt(
     let context = Some(context);
     let holds_cwd_lease =
         is_slash_command && session_ops::slash_command_holds_cwd_lease(&prompt_text);
-    let mut watch = if scoped_cron && !is_management {
+    let mut watch = if capabilities.session.cron && !is_management {
         scheduled::Watch::open(&engine, &req).await?
     } else {
         None
     };
-    let (_listener, mut events) = driver.listen(cx.clone());
+    let (_listener, mut events) = driver.listen(cx.clone(), capabilities.vault_approval);
     let _cwd_guard = if holds_cwd_lease {
         let cwd = session_cwd.clone().unwrap_or_else(|| PathBuf::from("."));
         Some(
@@ -821,7 +855,7 @@ async fn submit_native_prompt(
     cx: ConnectionTo<Client>,
     sid: &str,
 ) -> Result<(PromptResponse, String), AcpError> {
-    let (_listener, mut events) = driver.listen(cx.clone());
+    let (_listener, mut events) = driver.listen(cx.clone(), false);
     let image_policy = if images.is_empty() {
         engine_core::engine_events::ImageInputPolicy::Native
     } else {
@@ -2051,6 +2085,7 @@ fn initialize_meta(subagent_events: Option<u64>) -> Map<String, serde_json::Valu
     sudocode_ns.insert("systemPromptAppend".to_string(), json!(true));
     sudocode_ns.insert("toolPause".to_string(), json!({ "version": 1 }));
     sudocode_ns.insert("inputDelivery".to_string(), json!({ "version": 1 }));
+    sudocode_ns.insert("hostSkills".to_string(), json!({ "version": 1 }));
     sudocode_ns.insert("hostContext".to_string(), json!({ "version": 1 }));
     sudocode_ns.insert("runtimeStatus".to_string(), json!({ "version": 1 }));
     if runtime::experiments::is_enabled(runtime::experiments::Experiment::NonblockingInteractions) {
@@ -2138,13 +2173,38 @@ fn host_context_from_meta(
 
 /// Caller context is resolved at execution, never at input admission. A failed,
 /// disconnected or malformed provider cannot fall back to an older snapshot.
-pub(crate) async fn resolve_host_context(
+pub(crate) async fn resolve_host_call(
     session_id: &str,
+    call: engine_core::engine_events::HostCall,
     cx: ConnectionTo<Client>,
 ) -> Result<String, String> {
-    let params = json!({ "sessionId": session_id });
+    use engine_core::engine_events::HostCall;
+    let is_skill = matches!(call, HostCall::Skill(_));
+    let (method, params, result_key) = match call {
+        HostCall::VaultApproval(challenge) => {
+            return review_vault_operation(session_id, challenge, cx).await;
+        }
+        HostCall::Skill(name)
+            if !name.is_empty()
+                && name.len() <= 160
+                && !name.contains(['/', '\\'])
+                && !name.chars().any(char::is_control) =>
+        {
+            (
+                "_sudocode/session/skill",
+                json!({"sessionId":session_id, "name":name}),
+                "content",
+            )
+        }
+        HostCall::Skill(_) => return Err("Invalid host skill ID".into()),
+        HostCall::Context => (
+            "_sudocode/session/host_context",
+            json!({"sessionId":session_id}),
+            "appendSystemPrompt",
+        ),
+    };
     let request = ClientRequest::ExtMethodRequest(ExtRequest::new(
-        "_sudocode/session/host_context",
+        method,
         StdArc::from(serde_json::value::to_raw_value(&params).map_err(|error| error.to_string())?),
     ));
     let response = tokio::time::timeout(
@@ -2153,13 +2213,19 @@ pub(crate) async fn resolve_host_context(
     )
     .await
     .map_err(|_| "Host context resolution timed out".to_string())?
-    .map_err(|error| format!("Host context resolution failed: {error}"))?;
+    .map_err(|error| {
+        if is_skill {
+            "Host skill unavailable".to_owned()
+        } else {
+            format!("Host context resolution failed: {error}")
+        }
+    })?;
     response
-        .get("appendSystemPrompt")
+        .get(result_key)
         .and_then(|value| value.as_str())
-        .filter(|text| !text.trim().is_empty())
+        .filter(|text| !text.trim().is_empty() && (!is_skill || text.len() <= 256 * 1024))
         .map(str::to_owned)
-        .ok_or_else(|| "Host context response must contain non-empty appendSystemPrompt".into())
+        .ok_or_else(|| "Invalid host context response".into())
 }
 
 /// Read `_meta.sudocode.systemPrompt` / `_meta.sudocode.appendSystemPrompt`
@@ -3392,7 +3458,8 @@ pub(crate) fn answer_permission(
     driver: &Arc<crate::session_driver::SessionDriver>,
     cx: ConnectionTo<Client>,
 ) -> futures::future::BoxFuture<'static, ()> {
-    let mut request = build_acp_permission_request(session_id.to_string(), request);
+    let mut request =
+        permission_request(session_id.to_string(), &request.tool_name, &request.input);
     request.tool_call.meta = Some(Map::from_iter([(
         "sudocode".into(),
         json!({"attention":{"requestId":id}}),
@@ -3553,7 +3620,7 @@ async fn drive_direct_tool(
     let Some(driver) = registry.driver(&session_id) else {
         return Err(refuse("Unknown session"));
     };
-    let (_listener, mut events) = driver.listen(cx.clone());
+    let (_listener, mut events) = driver.listen(cx.clone(), false);
     let reply = driver.direct_tool(name, input.to_string());
     tokio::pin!(reply);
     let value = loop {
@@ -3576,16 +3643,13 @@ async fn drive_direct_tool(
 }
 
 /// Build an ACP `RequestPermissionRequest` from a runtime `PermissionRequest`.
-fn build_acp_permission_request(
-    session_id: String,
-    request: &PermissionRequest,
-) -> RequestPermissionRequest {
+fn permission_request(session_id: String, name: &str, input: &str) -> RequestPermissionRequest {
     let tool_call = ToolCallUpdate::new(
         format!("perm-{}", uuid_v4()),
         ToolCallUpdateFields::new()
-            .title(request.tool_name.clone())
+            .title(name.to_owned())
             .status(ToolCallStatus::InProgress)
-            .raw_input(serde_json::Value::String(request.input.clone())),
+            .raw_input(serde_json::Value::String(input.to_owned())),
     );
 
     let options = vec![
@@ -3612,6 +3676,49 @@ fn build_acp_permission_request(
     ];
 
     RequestPermissionRequest::new(session_id, tool_call, options)
+}
+
+/// Only the local executor verifies and consumes the proof. Never return it as
+/// tool output or treat a generic permission decision as an executor receipt.
+async fn review_vault_operation(
+    session_id: &str,
+    challenge: String,
+    cx: ConnectionTo<Client>,
+) -> Result<String, String> {
+    let mut request = permission_request(session_id.to_owned(), "vault_use", "{}");
+    request.options.retain(|o| {
+        matches!(
+            o.kind,
+            PermissionOptionKind::AllowOnce | PermissionOptionKind::RejectOnce
+        )
+    });
+    request.tool_call.meta = Some(Map::from_iter([(
+        "sudocode".into(),
+        json!({"vaultApproval":{"version":1,"challenge":challenge}}),
+    )]));
+    let response = cx
+        .send_request(request)
+        .block_task()
+        .await
+        .map_err(|_| "Vault approval unavailable")?;
+    if !matches!(response.outcome, RequestPermissionOutcome::Selected(ref choice) if choice.option_id.0.as_ref() == "allow_once")
+    {
+        return Err("Vault approval declined".into());
+    }
+    response
+        .meta
+        .and_then(|m| {
+            let proof = m.get("sudocode")?.get("vaultApproval")?;
+            if proof.get("version")?.as_u64()? != 1 {
+                return None;
+            }
+            proof
+                .get("receipt")?
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() < 4096)
+                .map(str::to_owned)
+        })
+        .ok_or_else(|| "Missing Vault approval".into())
 }
 
 /// Map an ACP permission response to a `PermissionPromptDecision`.
@@ -3676,9 +3783,7 @@ pub(crate) async fn run_acp_on_transport(
     let peer_offers = Arc::new(PeerOffers::default());
     let subagent_completions = Arc::new(AtomicBool::new(false));
     let task_completions = Arc::new(AtomicBool::new(false));
-    let scoped_cron = Arc::new(AtomicBool::new(false));
-    let task_observations = Arc::new(AtomicBool::new(false));
-    let managed_mcp = Arc::new(Mutex::new(ManagedCapabilities::default()));
+    let capabilities = Arc::new(Mutex::new(ConnectionCapabilities::default()));
 
     Agent
         .builder()
@@ -3708,12 +3813,10 @@ pub(crate) async fn run_acp_on_transport(
         .on_receive_request(
             {
                 let registry = Arc::clone(&registry);
-                let managed_mcp = Arc::clone(&managed_mcp);
+                let capabilities = Arc::clone(&capabilities);
                 let subagent_events = Arc::clone(&subagent_events);
                 let subagent_completions = Arc::clone(&subagent_completions);
                 let task_completions = Arc::clone(&task_completions);
-                let scoped_cron = Arc::clone(&scoped_cron);
-                let task_observations = Arc::clone(&task_observations);
                 let peer_offers = Arc::clone(&peer_offers);
                 async move |req: InitializeRequest,
                             responder: Responder<InitializeResponse>,
@@ -3756,28 +3859,8 @@ pub(crate) async fn run_acp_on_transport(
                     subagent_completions.store(completion_version, Ordering::SeqCst);
                     let mut meta = initialize_meta(subagent_version);
                     meta.get_mut("sudocode").unwrap()["sessionRecovery"] = json!({"version":1,"historyFormat":"sudocode-conversation-jsonl/1"});
-                    // Hosted sessions also support observations. Preserve the
-                    // initialize wire for clients that did not request them.
-                    let observe = subagent_completions::negotiated(
-                        req.client_capabilities.meta.as_ref(),
-                        "tasks",
-                    );
-                    task_observations.store(observe, Ordering::SeqCst);
-                    if observe {
-                        meta.get_mut("sudocode").unwrap()["tasks"] = json!({"version": 1});
-                    }
-                    // A registered schedule needs exclusive session ownership.
-                    // The terminal can switch transcripts behind its control address.
-                    let cron = !native_control && subagent_completions::negotiated(
-                        req.client_capabilities.meta.as_ref(),
-                        "sessionCron",
-                    );
-                    scoped_cron.store(cron, Ordering::SeqCst);
-                    if cron {
-                        meta.get_mut("sudocode").unwrap()["sessionCron"] = json!({"version":1});
-                    }
-                    let mut negotiate = |key: &str| {
-                        let enabled = !hosted
+                    let mut negotiate = |key: &str, supported: bool| {
+                        let enabled = supported
                             && subagent_completions::negotiated(
                                 req.client_capabilities.meta.as_ref(),
                                 key,
@@ -3787,13 +3870,27 @@ pub(crate) async fn run_acp_on_transport(
                         }
                         enabled
                     };
-                    *managed_mcp
+                    *capabilities
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = ManagedCapabilities {
-                        tools: negotiate("managedMcp"),
-                        context: negotiate("knowledgeContext"),
-                        evidence: negotiate("managedMcpEvidence"),
-                    };
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        ConnectionCapabilities {
+                            mcp: ManagedCapabilities {
+                                tools: negotiate("managedMcp", !hosted),
+                                context: negotiate("knowledgeContext", !hosted),
+                                evidence: negotiate("managedMcpEvidence", !hosted),
+                            },
+                            session: SessionMethods {
+                                tasks: negotiate("tasks", true),
+                                // The native terminal owns settings and can replace the
+                                // active transcript behind its stable control address.
+                                cron: negotiate("sessionCron", !native_control),
+                                memory: negotiate("memoryManagement", !native_control),
+                            },
+                            vault_approval: negotiate(
+                                "vaultApproval",
+                                !native_control && engine_host::vault_available(),
+                            ),
+                        };
                     // Hosted sessions have no client of their own to own peer
                     // input; their host already routes it.
                     let input = peer_offers.input.get().expect("initialized above");
@@ -4024,15 +4121,11 @@ pub(crate) async fn run_acp_on_transport(
         // A probe neither creates a session nor invokes the model.
         .on_receive_request(
             {
-                let enabled = Arc::clone(&managed_mcp);
+                let enabled = Arc::clone(&capabilities);
                 async move |req: ProbeRequest,
                             responder: Responder<ProbeResponse>,
                             cx: ConnectionTo<Client>| {
-                    if !enabled
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .tools
-                    {
+                    if !ConnectionCapabilities::snapshot(&enabled).mcp.tools {
                         responder.respond_with_error(Error::method_not_found())?;
                         return Ok(());
                     }
@@ -4051,22 +4144,16 @@ pub(crate) async fn run_acp_on_transport(
             {
                 let registry = Arc::clone(&registry);
                 let config = config.clone();
-                let managed_mcp = Arc::clone(&managed_mcp);
-                let scoped_cron = Arc::clone(&scoped_cron);
+                let capabilities = Arc::clone(&capabilities);
                 async move |req: PromptRequest,
                             responder: Responder<PromptResponse>,
                             cx: ConnectionTo<Client>| {
                     let registry = Arc::clone(&registry);
                     let config = config.clone();
                     let connection = cx.clone();
-                    let cron_enabled = scoped_cron.load(Ordering::SeqCst);
-                    let managed = *managed_mcp
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let negotiated = ConnectionCapabilities::snapshot(&capabilities);
                     cx.spawn(async move {
-                        match drive_prompt(req, registry, config, connection, managed, cron_enabled)
-                            .await
-                        {
+                        match drive_prompt(req, registry, config, connection, negotiated).await {
                             Ok((response, _)) => responder.respond(response)?,
                             Err(error) => responder.respond_with_error(acp_error_to_sdk(&error))?,
                         }
@@ -4618,6 +4705,51 @@ pub(crate) async fn run_acp_on_transport(
             },
             on_receive_request!(),
         )
+        .on_receive_request(
+            {
+                let registry = Arc::clone(&registry);
+                let capabilities = Arc::clone(&capabilities);
+                async move |req: MemoryRequest,
+                            responder: Responder<MemoryResponse>,
+                            cx: ConnectionTo<Client>| {
+                    if !ConnectionCapabilities::snapshot(&capabilities)
+                        .session
+                        .memory
+                    {
+                        responder.respond_with_error(Error::invalid_request())?;
+                        return Ok(());
+                    }
+                    let registry = Arc::clone(&registry);
+                    cx.spawn(async move {
+                        let Some(_lane) = registry.try_enter_lane(&req.session_id) else {
+                            responder.respond_with_error(Error::invalid_request())?;
+                            return Ok(());
+                        };
+                        let Some(driver) = registry.driver(&req.session_id) else {
+                            responder.respond_with_error(Error::invalid_request())?;
+                            return Ok(());
+                        };
+                        let Ok(_lifecycle) = driver.lifecycle(false).await else {
+                            responder.respond_with_error(Error::invalid_request())?;
+                            return Ok(());
+                        };
+                        let Some(engine) = registry.engine(&req.session_id) else {
+                            responder.respond_with_error(Error::invalid_request())?;
+                            return Ok(());
+                        };
+                        let result = tokio::task::spawn_blocking(move || {
+                            engine.manage_memory(req.operation)
+                        })
+                        .await
+                        .unwrap_or(runtime::memory::management::MemoryResult::Unavailable);
+                        responder.respond(MemoryResponse { result })?;
+                        Ok(())
+                    })?;
+                    Ok(())
+                }
+            },
+            on_receive_request!(),
+        )
         // --- session/setPermissionMode (custom extension) ---
         .on_receive_request(
             {
@@ -4853,7 +4985,7 @@ pub(crate) async fn run_acp_on_transport(
                     }
                     Dispatch::Request(message, responder)
                         if is_session_observation(message.method())
-                            && (message.method() != TASKS_METHOD || task_observations.load(Ordering::SeqCst)) =>
+                            && (message.method() != TASKS_METHOD || ConnectionCapabilities::snapshot(&capabilities).session.tasks) =>
                     {
                         let registry = Arc::clone(&registry);
                         let (method, params) = message.into_parts();
@@ -4918,7 +5050,7 @@ pub(crate) async fn run_acp_on_transport(
                     }
                     Dispatch::Request(message, responder)
                         if message.method() == scheduled::METHOD
-                            && scoped_cron.load(Ordering::SeqCst) =>
+                            && ConnectionCapabilities::snapshot(&capabilities).session.cron =>
                     {
                         let registry = Arc::clone(&registry);
                         let connection = cx.clone();
@@ -4934,7 +5066,7 @@ pub(crate) async fn run_acp_on_transport(
                     Dispatch::Request(message, responder)
                         if crate::cron_control::matches(message.method())
                             && !hosted
-                            && !scoped_cron.load(Ordering::SeqCst) =>
+                            && !ConnectionCapabilities::snapshot(&capabilities).session.cron =>
                     {
                         if !cron_watching.swap(true, std::sync::atomic::Ordering::SeqCst) {
                             let watcher = cx.clone();
@@ -4992,6 +5124,9 @@ pub(crate) async fn run_acp_on_transport(
             on_receive_dispatch!(),
         )
         .connect_to(transport)
+        // Erase the nested SDK handler type at the connection boundary so
+        // transport callers do not instantiate the whole chain in their future.
+        .boxed()
         .await?;
 
     Ok(())

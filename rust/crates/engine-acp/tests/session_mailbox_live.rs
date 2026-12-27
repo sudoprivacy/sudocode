@@ -129,7 +129,8 @@ fn assert_request_context(directory: &std::path::Path, process_id: &str) {
             assert!(body["tools"].as_array().is_none_or(Vec::is_empty));
             continue;
         }
-        assert!(system.contains(&format!("/proc/{process_id}/workspace")));
+        assert!(system.contains("Working directory: ."));
+        assert!(!system.contains(&format!("/proc/{process_id}/workspace")));
         assert!(system.contains("Nexus filesystem"));
         assert!(
             system.contains("/agents/stock-worker/memory"),

@@ -871,6 +871,8 @@ pub const FORK_BOILERPLATE_TAG: &str = "fork-boilerplate";
 pub struct ToolDispatchContext {
     /// Same SID binding for Goal, `WritePlan` and `TodoWrite`.
     pub task_turn: Option<crate::session_tasks::TaskTurn>,
+    /// Present only for workers executing without a durable session writer.
+    pub child_todos: Option<crate::session_tasks::ChildTodos>,
     /// Host-owned instance discovery; independent of transcript/model history.
     pub runtime_observation: Option<Arc<dyn crate::runtime_status::RuntimeObservationHost>>,
     /// The parent's assistant message that emitted the currently-

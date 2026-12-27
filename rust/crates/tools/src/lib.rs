@@ -1996,8 +1996,9 @@ fn execute_tool_with_enforcer(
             tip.validate()?;
             Ok(json!({"tip": tip}).to_string())
         }
-        "TodoWrite" => from_value::<TodoWriteInput>(input)
-            .and_then(|input| run_todo_write(input, fs, ctx.and_then(|c| c.task_turn.as_ref()))),
+        "TodoWrite" => {
+            from_value::<TodoWriteInput>(input).and_then(|input| run_todo_write(input, fs, ctx))
+        }
         // The pid.* family — agent process control.
         "pid_kill" => call.kill_pid(),
         "pid_status" => call.pid_status(),
@@ -2060,16 +2061,18 @@ fn maybe_enforce_permission_check_with_mode(
 fn run_todo_write(
     input: TodoWriteInput,
     fs: &Arc<dyn FsBackend>,
-    turn: Option<&runtime::session_tasks::TaskTurn>,
+    ctx: Option<&ToolDispatchContext>,
 ) -> Result<String, String> {
     use runtime::todo_store::TodoStatus;
 
     let todos: Vec<runtime::Todo> = input.todos.into_iter().map(Into::into).collect();
 
-    let verification_streak_nudge = if let Some(turn) = turn {
+    let verification_streak_nudge = if let Some(turn) = ctx.and_then(|c| c.task_turn.as_ref()) {
         turn.todos(todos.clone())?
+    } else if let Some(child) = ctx.and_then(|c| c.child_todos.as_ref()) {
+        child.replace(todos.clone())
     } else {
-        // Ephemeral executors retain their existing workspace store.
+        // Direct execution outside a session retains the legacy CLI store.
         for todo in &todos {
             if todo.status == TodoStatus::Completed {
                 let _ = runtime::verification_watcher::record_completion_by_id(&todo.content);
@@ -6406,6 +6409,7 @@ fn build_agent_runtime(
     // Persist the child's own transcript using the parent's filesystem; it
     // may live in a store that has no path on the host filesystem.
     let session = Session::new()
+        .with_child_todos()
         .with_messages(job.inherited_messages.clone())
         .with_fs_backend(Arc::clone(&job.fs));
     // Use the config captured at spawn time instead of re-loading from disk.
@@ -14952,6 +14956,8 @@ fn prepare_agent_prompt(
     if normalized_subagent_type == "Verification" {
         if let Some(turn) = ctx.and_then(|c| c.task_turn.as_ref()) {
             turn.reset_verification()?;
+        } else if let Some(child) = ctx.and_then(|c| c.child_todos.as_ref()) {
+            child.reset_verification();
         } else {
             runtime::verification_watcher::reset_streak();
         }

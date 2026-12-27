@@ -3775,9 +3775,16 @@ fn compaction_chrome_failure_clears_phase_and_preserves_history() {
         );
         common::expect_screen(
             &cli,
-            |view| view.contains("/help"),
+            |view| {
+                if automatic {
+                    view.contains("queued: CHROME_INITIAL_TASK")
+                        && chrome_footer(view).contains("↑ edit queued")
+                } else {
+                    view.contains("/help")
+                }
+            },
             Duration::from_secs(30),
-            "idle footer restored after failure",
+            "editor is idle with any unsent input available",
         );
         chrome_exit(&mut cli);
         assert!(provider

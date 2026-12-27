@@ -5460,22 +5460,49 @@ fn dedupe_hits(hits: &mut Vec<SearchHit>) {
     hits.retain(|hit| seen.insert(hit.url.clone()));
 }
 
+const HOST_SKILL_PREFIX: &str = "host:";
+
+#[must_use]
+pub fn host_skill_name(input: &Value) -> Option<&str> {
+    input
+        .get("skill")?
+        .as_str()?
+        .strip_prefix(HOST_SKILL_PREFIX)
+}
+
+pub fn render_host_skill(input: &Value, body: String) -> Result<String, String> {
+    let skill = from_value::<SkillInput>(input)?;
+    let source = skill.skill.clone();
+    to_pretty_json(skill_output(skill, source, body))
+}
+
 fn execute_skill(input: SkillInput) -> Result<SkillOutput, String> {
+    if input.skill.starts_with(HOST_SKILL_PREFIX) {
+        return Err("A connected host is required to read this skill".into());
+    }
     let skill_path = resolve_skill_path(&input.skill)?;
     let prompt = std::fs::read_to_string(&skill_path).map_err(|error| error.to_string())?;
+    Ok(skill_output(
+        input,
+        skill_path.display().to_string(),
+        prompt,
+    ))
+}
+
+fn skill_output(input: SkillInput, path: String, prompt: String) -> SkillOutput {
     // Reuse the loader's parser rather than a second, looser one: this used to
     // scan for any line starting with `description:`, which meant a block
     // scalar surfaced as the literal `>-` and a `description:` inside the body
     // could win over the frontmatter.
     let description = commands::parse_skill_frontmatter(&prompt).1;
 
-    Ok(SkillOutput {
+    SkillOutput {
         skill: input.skill,
-        path: skill_path.display().to_string(),
+        path,
         args: input.args,
         description,
         prompt,
-    })
+    }
 }
 
 fn resolve_skill_path(skill: &str) -> Result<std::path::PathBuf, String> {
@@ -6458,9 +6485,10 @@ fn build_agent_system_prompt(
     if let Some(section) = commands::render_cli_packages_prompt_section(&shell_root) {
         prompt.append_dynamic_section(section);
     }
-    if let Some(section) =
-        runtime::spawn_task::cohost_shell_prompt_section(&cwd.to_string_lossy(), &shell_root)
-    {
+    if let Some(section) = runtime::spawn_task::cohost_shell_prompt_section(
+        runtime::fs_backend::prompt_workspace(fs, &cwd.to_string_lossy()),
+        &shell_root,
+    ) {
         prompt.append_dynamic_section(section);
     }
     if subagent_type == "fork" {

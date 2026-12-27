@@ -425,3 +425,6 @@ async fn acp_host_context_refreshes_queued_turns_and_fails_closed() {
         workspace.cleanup();
     }
 }
+
+#[path = "acp_host_operations.rs"]
+mod operations;

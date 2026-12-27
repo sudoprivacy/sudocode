@@ -67,6 +67,13 @@ pub mod managed_agent;
 pub mod managed_context;
 mod managed_session;
 pub mod runtime_build;
+mod vault;
+
+/// Whether the host configured a local executor. The path stays inside the engine.
+#[must_use]
+pub fn vault_available() -> bool {
+    vault::socket().is_some()
+}
 
 /// The standalone host's in-process kernel: the VFS a CLI session's file tools
 /// act on, so both hosts drive the engine through a kernel rather than one

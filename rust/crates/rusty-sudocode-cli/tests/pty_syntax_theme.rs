@@ -305,6 +305,32 @@ fn no_color_markdown_stays_plain() {
     showcase(false, true, true);
 }
 
+const PREVIEW_ROLES: [(&str, &str); 7] = [
+    ("LiveStrong", "strong"),
+    ("LiveBoth", "strong_emphasis"),
+    ("LiveRestored", "strong"),
+    ("LiveEmphasis", "emphasis"),
+    ("LiveLink", "link"),
+    ("LiveCode", "inline"),
+    ("ProseDone.", "prose"),
+];
+
+/// Whether the last preview on screen has all its words. A terminal that gets
+/// narrower cuts its rows off, so until scode redraws, the end of the preview
+/// can be there without its middle.
+fn shows_whole_preview(screen: &str) -> bool {
+    let text: String = screen.split_whitespace().collect();
+    text.rfind("ProseStart").is_some_and(|start| {
+        let preview = &text[start..];
+        preview.find("ProseDone.").is_some_and(|end| {
+            let preview = &preview[..end + "ProseDone.".len()];
+            PREVIEW_ROLES
+                .iter()
+                .all(|(label, _)| preview.contains(label))
+        })
+    })
+}
+
 fn check_preview_theme(session: &PtySession, variant: &Value, no_color: bool) {
     session.render(|screen| {
         let raw = screen.raw();
@@ -329,15 +355,7 @@ fn check_preview_theme(session: &PtySession, variant: &Value, no_color: bool) {
                 .find("ProseDone.")
                 .expect("complete preview body")
             + "ProseDone.".len();
-        for (label, role) in [
-            ("LiveStrong", "strong"),
-            ("LiveBoth", "strong_emphasis"),
-            ("LiveRestored", "strong"),
-            ("LiveEmphasis", "emphasis"),
-            ("LiveLink", "link"),
-            ("LiveCode", "inline"),
-            ("ProseDone.", "prose"),
-        ] {
+        for (label, role) in PREVIEW_ROLES {
             let position = start
                 + logical[start..end]
                     .find(label)
@@ -400,26 +418,22 @@ fn semantic_theme_survives_live_preview_resize_handoff_and_resume() {
         session.send(&format!("{prompt}\r")).unwrap();
         common::expect_screen(
             &session,
-            |s| {
-                s.split_whitespace()
-                    .collect::<String>()
-                    .contains("ProseDone.")
-                    && env.workspace_root().join("prose-ready").exists()
-            },
+            |s| shows_whole_preview(s) && env.workspace_root().join("prose-ready").exists(),
             common::DEFAULT_TIMEOUT,
             "themed live preview before EOF",
         );
         check_preview_theme(&session, variant, no_color);
         session.send("theme draft").unwrap();
+        common::expect_input_line(
+            &session,
+            "theme draft",
+            common::DEFAULT_TIMEOUT,
+            "draft typed",
+        );
         session.resize(80, 48).unwrap();
         common::expect_screen(
             &session,
-            |s| {
-                s.split_whitespace()
-                    .collect::<String>()
-                    .contains("ProseDone.")
-                    && common::input_line_of(s) == "theme draft"
-            },
+            |s| shows_whole_preview(s) && common::input_line_of(s) == "theme draft",
             common::DEFAULT_TIMEOUT,
             "resize preserves colored preview and draft",
         );
@@ -441,12 +455,7 @@ fn semantic_theme_survives_live_preview_resize_handoff_and_resume() {
         replay.resize(80, 80).unwrap();
         common::expect_screen(
             &replay,
-            |s| {
-                s.split_whitespace()
-                    .collect::<String>()
-                    .contains("ProseDone.")
-                    && s.contains('❯')
-            },
+            |s| shows_whole_preview(s) && s.contains('❯'),
             common::DEFAULT_TIMEOUT,
             "resumed themed transcript",
         );

@@ -789,6 +789,14 @@ fn local_browser_bearer_stays_out_of_the_restored_session_transport() {
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
 
+    struct Fixture(std::process::Child);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     let env = TestEnv::new_mock("owner-browser");
     let sid = {
         let mut host = Host::with_permissions(&env, false);
@@ -798,13 +806,6 @@ fn local_browser_bearer_stays_out_of_the_restored_session_transport() {
     let proof = env.workspace_root().join("browser-receipts.jsonl");
     let script =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/http_mcp.py");
-    struct Fixture(std::process::Child);
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     let mut server = Fixture(
         Command::new(python::resolve_python())
             .arg("-u")

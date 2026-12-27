@@ -1622,6 +1622,10 @@ distinguish these errors and an absent capability from an empty snapshot.
   list. Refresh after a turn or reconnect. Preserve the native session ID
   and use the original session for goal changes and plan review.
 
+When a host sets `--allowedTools` without `ToolSearch`, the selected tool
+schemas (including `TodoWrite` if allowed) are available on the first model
+request. This does not grant any additional tools or bypass permissions.
+
 Progress belongs to the registered session, even without tasks v1. An ACP
 session without progress starts empty. Neither a legacy workspace list nor
 the standalone CLI's `SUDOCODE_TODO_STORE` override is a source or destination

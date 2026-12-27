@@ -39,8 +39,8 @@ browser when detaching.
 
 ## Execution boundary
 
-The trusted execution adapter resolves a local browser capability for the
-live session. Check the grant in the service immediately before each effect.
+The [ACP host negotiation](acp.md#local-browser-for-a-restored-session)
+binds a local browser capability to one restored session. Check the grant in the service immediately before each effect.
 Bind navigation, tabs, keyboard, pointer, screenshots, uploads and downloads
 to that session. Accept session file handles instead of host paths. Do not
 accept a profile path, CDP endpoint, host token or routing identity from

@@ -517,6 +517,30 @@ cleanup. The join includes the worker's lock-release attempts; a failed remote
 unlock can still require backend TTL recovery. This changes no lease, cursor,
 delivery acknowledgement or retry policy.
 
+### Local browser for a restored session
+
+A trusted host may offer `clientCapabilities._meta.sudocode.ownerBrowser`
+in `initialize`. Version 1 accepts exactly one original `sessionId` and an
+integer `port` in 1024–65535. The host derives both from the enrolled
+execution. The engine fixes the endpoint to
+`http://127.0.0.1:<port>/v1/engine/mcp`. Neither the viewer nor tool
+arguments can provide a worker address, headers or a profile.
+
+Require HTTP MCP support and
+`result._meta.sudocode.ownerBrowser = {"version":1,"tokenSha256":"…"}`.
+The engine generates a fresh random bearer locally and returns only the
+lowercase SHA-256 digest of its ASCII representation. Register this digest
+with the local browser service over the authenticated host channel **before**
+`session/load`. Keep the browser out of `mcpServers`. ACP mailboxes may be
+durable. Do not include a bearer in session metadata or transcripts.
+
+The offer is consumed once on load. A different session ID, an existing
+live execution or a conflicting browser server in the request fails the
+load. Close the grant on cancellation, errors and disconnect. Reconnect
+with a new negotiation. Only the original Agent may resume the saved
+profile under the [managed browser contract](managed-browser.md).
+With no offer the session opens normally without this browser.
+
 ### Turn-scoped managed MCP
 
 A trusted controller opts in during `initialize` with

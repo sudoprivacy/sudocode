@@ -317,6 +317,7 @@ pub(crate) struct SessionObservationRequest {
 // Served from the catch-all dispatch rather than as typed handlers: every typed
 // handler nests the server's type one level deeper, and the chain is already at
 // the depth the compiler lays out by default in every crate that runs it.
+mod owner_browser;
 mod scheduled;
 const TASKS_METHOD: &str = "_sudocode/session/tasks";
 const RUNTIME_STATUS_METHOD: &str = "_sudocode/session/status";
@@ -3491,6 +3492,7 @@ pub(crate) async fn run_acp_on_transport(
     let peer_offers = Arc::new(PeerOffers::default());
     let subagent_completions = Arc::new(AtomicBool::new(false));
     let task_completions = Arc::new(AtomicBool::new(false));
+    let owner_browser = Arc::new(Mutex::new(None));
     let capabilities = Arc::new(Mutex::new(ConnectionCapabilities::default()));
 
     Agent
@@ -3504,6 +3506,7 @@ pub(crate) async fn run_acp_on_transport(
                 let subagent_completions = Arc::clone(&subagent_completions);
                 let task_completions = Arc::clone(&task_completions);
                 let peer_offers = Arc::clone(&peer_offers);
+                let owner_browser = Arc::clone(&owner_browser);
                 async move |req: InitializeRequest,
                             responder: Responder<InitializeResponse>,
                             _cx: ConnectionTo<Client>| {
@@ -3543,6 +3546,13 @@ pub(crate) async fn run_acp_on_transport(
                             ));
                     subagent_completions.store(completion_version, Ordering::SeqCst);
                     let mut meta = initialize_meta(subagent_version);
+                    *owner_browser
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        owner_browser::OwnerBrowser::negotiate(
+                            req.client_capabilities.meta.as_ref(),
+                            &mut meta,
+                        );
                     let mut negotiate = |key: &str, supported: bool| {
                         let enabled = supported
                             && subagent_completions::negotiated(
@@ -4002,6 +4012,7 @@ pub(crate) async fn run_acp_on_transport(
                 let subagent_completions = Arc::clone(&subagent_completions);
                 let task_completions = Arc::clone(&task_completions);
                 let peer_offers = Arc::clone(&peer_offers);
+                let owner_browser = Arc::clone(&owner_browser);
                 async move |req: LoadSessionRequest,
                             responder: Responder<LoadSessionResponse>,
                             cx: ConnectionTo<Client>| {
@@ -4034,6 +4045,10 @@ pub(crate) async fn run_acp_on_transport(
                     let cx_notify = cx.clone();
                     let sid = req.session_id.to_string();
                     let cwd = req.cwd;
+                    let browser = owner_browser
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
                     let completions_enabled = subagent_completions.load(Ordering::SeqCst);
                     let tasks_enabled = task_completions.load(Ordering::SeqCst);
                     let subagent_events =
@@ -4063,6 +4078,11 @@ pub(crate) async fn run_acp_on_transport(
                         let load_sid = sid.clone();
                         let result = tokio::task::spawn_blocking(move || {
                             if let Some((engine, live_cwd)) = live {
+                                if browser.is_some() {
+                                    return Err(AcpError::invalid_params(
+                                        "cannot replace the browser of a live execution",
+                                    ));
+                                }
                                 let cwd = engine_host::session::canonical_session_cwd(&cwd)
                                     .map_err(AcpError::invalid_params)?;
                                 if live_cwd != cwd {
@@ -4072,8 +4092,11 @@ pub(crate) async fn run_acp_on_transport(
                                 // children. New settings apply on a true cold rebuild.
                                 return Ok((engine, sid, cwd));
                             }
+                            let mut mcp_servers = acp_mcp_servers_to_scoped(&req.mcp_servers, &cwd);
+                            if let Some(browser) = browser {
+                                browser.install(&sid, &mut mcp_servers)?;
+                            }
                             if let Some(factory) = factory {
-                                let mcp_servers = acp_mcp_servers_to_scoped(&req.mcp_servers, &cwd);
                                 let (engine, cwd) = factory.open(
                                     Some(&sid),
                                     mcp_servers,
@@ -4088,7 +4111,6 @@ pub(crate) async fn run_acp_on_transport(
                                 AcpError::internal(format!("failed to enter cwd: {e}"))
                             })?;
                             let _scope = WorkspaceRootScope::enter(lease_cwd);
-                            let mcp_servers = acp_mcp_servers_to_scoped(&req.mcp_servers, &cwd);
                             let (engine, cwd) = session_ops::open_loaded_session(
                                 &config,
                                 &load_registry,

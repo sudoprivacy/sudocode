@@ -16,6 +16,8 @@ the content.
   permission modes and the Linux user-namespace sandbox.
 - [`acp.md`](./acp.md) — Agent Communication Protocol transports
   (stdio + WebSocket) and the embedded Web UI.
+- [`managed-browser.md`](./managed-browser.md) — placement, session ownership,
+  human handoff and provider authorization for managed browsers.
 - [`models.md`](./models.md) — model aliases and provider-specific
   request handling.
 - [`plugins.md`](./plugins.md) — authoring and using `scode` plugins

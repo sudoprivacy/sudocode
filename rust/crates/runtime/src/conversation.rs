@@ -2661,8 +2661,16 @@ where
             estimate_source: "local_history_estimate_v1".into(),
         };
         let abort = self.hook_abort_signal.clone();
-        let operation =
-            self.run_compaction_attempts(source, config, custom, options, scope, &mut report);
+        // The retry future holds multiple session snapshots. Keep it out of
+        // the cancellation race's stack frame as session state grows.
+        let operation = Box::pin(self.run_compaction_attempts(
+            source,
+            config,
+            custom,
+            options,
+            scope,
+            &mut report,
+        ));
         let mut result = scope
             .scope(async {
                 tokio::select! {

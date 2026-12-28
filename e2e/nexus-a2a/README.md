@@ -109,6 +109,17 @@ isolated authenticated daemon. They use fresh identities for each journey.
 * `live_streams_acp_pending_offer_and_handoff` exercises the real ACP stdio
   server. It checks version refusal, late credential publication, a changed
   storage declaration, an idempotent send, a long offer, redelivery and commit.
+  After the first handoff at position 2, the new receiver waits on the contact
+  directory and the empty stream together. A delayed append must yield a VFS
+  hint. A timeout followed by a successful scan still fails the check. The
+  receiver then reads the new input and commits it before handoff at position 3.
+
+Native discovery watches the directory while each tail blocks independently.
+ACP watches that directory together with up to 128 admitted empty streams.
+An offered head never serves as an idle target. The worker drops its owner
+lock before waiting so the host can acknowledge input and renew its lease.
+Every hint is advisory. The one-second reconciliation interval also covers
+remaining peers, missed events, route changes and legacy backends.
 
 The last two cases open a new authenticated receiver after the child releases
 ownership. They verify the exact durable position and absence of legacy

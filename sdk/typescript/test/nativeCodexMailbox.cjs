@@ -61,7 +61,9 @@ const root = fs.mkdtempSync(path.join(options['temp-root'] ?? os.tmpdir(), 'cx-m
 fs.chmodSync(root, 0o700);
 for (const name of ['home', 'user', 'work']) fs.mkdirSync(path.join(root, name), { mode: 0o700 });
 const home = path.join(root, 'home'), work = path.join(root, 'work');
-const socket = path.join(home, 'app-server-control/app-server-control.sock');
+const socket = path.join(home, 'app-server-control',
+  options['explicit-private-socket'] ? 'mailbox-fixture.sock' : 'app-server-control.sock');
+const listen = options['explicit-private-socket'] ? 'unix://' + socket : 'unix://';
 const driverFiles = driverArgv.filter(file => fs.existsSync(file) && fs.statSync(file).isFile());
 const probeFiles = probeArgv.filter(file => fs.existsSync(file) && fs.statSync(file).isFile());
 const promptGuard = path.join(__dirname, 'fixtures/nativeTuiPrompt.py');
@@ -433,7 +435,7 @@ const endpoint = http.createServer((req, res) => {
       '[mcp_servers.mailbox_probe.env]\nNATIVE_MAILBOX_FIXTURE_ROOT = '+JSON.stringify(root)+'\n'), { mode: 0o600, flag: 'wx' });
     receipt.privateConfig = { sha256: sha(path.join(home, 'config.toml')),
       soleFixtureToolApproval: hostProfile ? null : 'approve', approvalPolicy: 'never', sandboxMode: 'read-only' };
-    server = spawn(options.codex, ['app-server', '--listen', 'unix://'], { cwd: work, env, stdio: ['ignore', 'ignore', 'pipe'] });
+    server = spawn(options.codex, ['app-server', '--listen', listen], { cwd: work, env, stdio: ['ignore', 'ignore', 'pipe'] });
     serverExit = once(server, 'close'); server.stderr.on('data', data => { nativeStderr = (nativeStderr+data).slice(-20000); });
     receipt.nativePid = server.pid;
     await wait(() => socketEntryPresent(socket), 10000, 'Private native listener');
@@ -571,7 +573,7 @@ const endpoint = http.createServer((req, res) => {
     const tuiAction = settingsProbe || legacyInput ? ['resume', settingsThread] : ['Reply with the isolated fixture seed.'];
     // A runner may be ineligible for implicit daemon discovery. Test the
     // fixture-owned endpoint explicitly, retaining the original PID check.
-    const target = options['explicit-private-socket'] ? ['--remote', 'unix://'] : [];
+    const target = options['explicit-private-socket'] ? ['--remote', listen] : [];
     tui = spawn(driverArgv[0], [...driverArgv.slice(1), options.codex, ...target, '--no-alt-screen', '--cd', work, ...tuiAction],
       { cwd: work, env: { ...env, NATIVE_LIFECYCLE_PTY_TRACE: path.join(output, 'tui-trace.json') }, stdio: ['pipe', 'pipe', 'pipe'] });
     tuiExit = once(tui, 'close');

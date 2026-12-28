@@ -164,6 +164,17 @@ impl ProviderClient {
                     crate::ApiError::ToolCallingUnsupported { .. } => true,
                     crate::ApiError::Api {
                         status,
+                        error_type: Some(kind),
+                        ..
+                    } if *status == reqwest::StatusCode::UNPROCESSABLE_ENTITY
+                        && kind == "privacy_rejected" =>
+                    {
+                        // The text-only checkpoint omits historical thinking
+                        // and is evaluated by the same provider privacy policy.
+                        options.cache_prefix
+                    }
+                    crate::ApiError::Api {
+                        status,
                         message,
                         body,
                         ..

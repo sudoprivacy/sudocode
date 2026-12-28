@@ -272,13 +272,24 @@ fn tavily_roundtrip(
     prompt: &str,
 ) -> Vec<String> {
     let prompt = env.prompt(prompt, "web_search_roundtrip");
+    run_tavily(env, url, tools, limit, &prompt, "search roundtrip")
+}
+
+fn run_tavily(
+    env: &TestEnv,
+    url: &str,
+    tools: &str,
+    limit: &str,
+    prompt: &str,
+    expected: &str,
+) -> Vec<String> {
     let mut session = env.spawn_with_env(
         &[
             "--allowedTools",
             tools,
             "--permission-mode",
             "read-only",
-            &prompt,
+            prompt,
         ],
         &[
             ("SUDOCODE_TAVILY_API_KEY", "bocha-fixture-key"),
@@ -287,11 +298,69 @@ fn tavily_roundtrip(
             ("SUDOCODE_WEB_SEARCH_MAX_RESULTS", limit),
         ],
     );
-    session.expect("search roundtrip").unwrap_or_else(|error| {
+    session.expect(expected).unwrap_or_else(|error| {
         panic!("{error}: {}", common::screen_tail(&session, 2000));
     });
     assert_eq!(session.expect_eof().unwrap(), 0);
     env.captured_message_bodies()
+}
+
+fn search_batch(env: &TestEnv, url: &str, domains: &Value) -> String {
+    let calls = json!([{"id":"filtered","name":"WebSearch","input":{
+        "query":"documentation","allowed_domains": domains, "blocked_domains":[".ads.Example.org/"]
+    }}]);
+    let prompt = format!("PARITY_SCENARIO:tool_concurrency TOOL_BATCH:{calls}");
+    run_tavily(
+        env,
+        url,
+        "WebSearch",
+        "10",
+        &prompt,
+        "Concurrency batch done.",
+    )
+    .pop()
+    .unwrap()
+}
+
+#[test]
+fn tavily_filter_request_agrees_with_local_matching() {
+    for (domains, allowed, count) in [
+        (
+            json!(["https://RUST-LANG.org/", "例子.测试."]),
+            json!(["rust-lang.org", "xn--fsqu00a.xn--0zwm56d"]),
+            2,
+        ),
+        (json!([]), Value::Null, 3),
+    ] {
+        let env = TestEnv::new_mock("tavily-domains");
+        let sites = [
+            "doc.rust-lang.org.",
+            "xn--fsqu00a.xn--0zwm56d",
+            "other.example.org",
+            "ads.example.org",
+        ];
+        let hits: Vec<_> = sites
+            .iter()
+            .map(|site| {
+                json!({
+                    "title":site,"url":format!("https://{site}/"),"score":1,"content":"summary"
+                })
+            })
+            .collect();
+        let (url, server) = search_server(200, json!({"results":hits}));
+        let response = search_batch(&env, &url, &domains);
+        let request = server.join().unwrap();
+        assert_eq!(request["include_domains"], allowed);
+        assert_eq!(request["exclude_domains"], json!(["ads.example.org"]));
+        let output = search_tool_result(&response, "filtered");
+        let hits = output["results"][1]["content"].as_array().unwrap();
+        assert_eq!(hits.len(), count);
+        assert_eq!(hits[1]["title"], sites[1]);
+        assert!(!output.to_string().contains("ads.example.org"));
+    }
+    let env = TestEnv::new_mock("tavily-invalid-domain");
+    let response = search_batch(&env, "http://127.0.0.1:1/", &json!(["bad domain"]));
+    assert!(response.contains("WebSearch requires valid domain names"));
 }
 
 #[test]

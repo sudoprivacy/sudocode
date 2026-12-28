@@ -436,7 +436,10 @@ credentials; it does not reuse the model proxy key.
 The API URL above is the default when `provider` is `bocha`; it can be
 omitted. `SUDOCODE_BOCHA_API_URL` overrides it, and
 `SUDOCODE_WEB_SEARCH_PROVIDER=bocha` selects Bocha for a single process.
-`WebSearch` applies domain filters and removes duplicate URLs in source
+`WebSearch` normalizes domain filters before sending them and uses the
+same names to check returned URLs. It accepts internationalized names,
+trailing dots and HTTP(S) URLs. Empty lists impose no restriction.
+Invalid entries fail the search. Duplicate URLs are removed in source
 order. Bocha returns up to eight results.
 
 For a Tavily-compatible endpoint, use `provider: "tavily"` or set

@@ -3813,11 +3813,13 @@ fn run_web_fetch(input: WebFetchInput) -> Result<String, String> {
     .unwrap_or_else(|_| Err("web fetch thread panicked".into()))
 }
 
-#[allow(clippy::needless_pass_by_value)]
 fn run_web_search(
-    input: WebSearchInput,
+    mut input: WebSearchInput,
     ctx: Option<&ToolDispatchContext>,
 ) -> Result<String, String> {
+    // Send the same domain names that we enforce on the returned URLs.
+    input.allowed_domains = normalize_domain_filters(input.allowed_domains)?;
+    input.blocked_domains = normalize_domain_filters(input.blocked_domains)?;
     let pages = ctx.and_then(|ctx| ctx.search_pages.clone());
     // Run on a dedicated OS thread: execute_web_search drives the request with
     // block_on on the shared HTTP runtime, which panics if called from within
@@ -5177,18 +5179,10 @@ fn execute_bocha_search(
         "summary": true,
         "count": 8,
     });
-    if let Some(allowed) = input
-        .allowed_domains
-        .as_ref()
-        .filter(|domains| !domains.is_empty())
-    {
+    if let Some(allowed) = &input.allowed_domains {
         body["include"] = serde_json::json!(allowed.join("|"));
     }
-    if let Some(blocked) = input
-        .blocked_domains
-        .as_ref()
-        .filter(|domains| !domains.is_empty())
-    {
+    if let Some(blocked) = &input.blocked_domains {
         body["exclude"] = serde_json::json!(blocked.join("|"));
     }
     let response: serde_json::Value = block_on_http(async {
@@ -5572,24 +5566,59 @@ fn host_matches_list(url: &str, domains: &[String]) -> bool {
     let Some(host) = parsed.host_str() else {
         return false;
     };
-    let host = host.to_ascii_lowercase();
+    let host = host.trim_end_matches('.');
     domains.iter().any(|domain| {
-        let normalized = normalize_domain_filter(domain);
-        !normalized.is_empty() && (host == normalized || host.ends_with(&format!(".{normalized}")))
+        host == domain
+            || host
+                .strip_suffix(domain)
+                .is_some_and(|prefix| prefix.ends_with('.'))
     })
 }
 
-fn normalize_domain_filter(domain: &str) -> String {
-    let trimmed = domain.trim();
-    let candidate = reqwest::Url::parse(trimmed)
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_string))
-        .unwrap_or_else(|| trimmed.to_string());
-    candidate
-        .trim()
-        .trim_start_matches('.')
-        .trim_end_matches('/')
-        .to_ascii_lowercase()
+fn normalize_domain_filters(domains: Option<Vec<String>>) -> Result<Option<Vec<String>>, String> {
+    let Some(mut domains) = domains.filter(|list| !list.is_empty()) else {
+        return Ok(None);
+    };
+    for domain in &mut domains {
+        // An invalid allow-list entry must never silently broaden the search.
+        let invalid = || "WebSearch requires valid domain names".to_string();
+        let value = domain.trim();
+        let url = if value.contains("://") {
+            reqwest::Url::parse(value)
+        } else {
+            let name = value
+                .strip_prefix('.')
+                .unwrap_or(value)
+                .trim_end_matches('/');
+            if name.contains(['/', '?', '#', ':', '@']) {
+                return Err(invalid());
+            }
+            reqwest::Url::parse(&format!("https://{name}"))
+        }
+        .map_err(|_| invalid())?;
+        let host = url.host_str().ok_or_else(invalid)?;
+        let host = host.strip_suffix('.').unwrap_or(host);
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || value.contains(['\\', '\r', '\n', '\t'])
+            || !host.contains('.')
+            || host.len() > 253
+            || host.split('.').any(|label| {
+                label.is_empty()
+                    || label.len() > 63
+                    || label.starts_with('-')
+                    || label.ends_with('-')
+                    || !label
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            })
+        {
+            return Err(invalid());
+        }
+        host.clone_into(domain);
+    }
+    Ok(Some(domains))
 }
 
 fn dedupe_hits(hits: &mut Vec<SearchHit>) {

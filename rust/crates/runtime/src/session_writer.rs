@@ -546,6 +546,25 @@ impl SessionWriter {
             .map_err(|_| "session history cursor poisoned".into())
     }
 
+    /// None selects the legacy transcript. A record-log error cannot fall
+    /// back to a possibly older projection.
+    pub(crate) fn peer_admission(
+        &self,
+        peer: &crate::turn_input::PeerDelivery,
+        text: &str,
+        live: &[crate::ConversationMessage],
+    ) -> Result<Option<crate::turn_input::PromptAdmission>, String> {
+        self.history()?
+            .as_mut()
+            .map(|active| {
+                active
+                    .context
+                    .peer_admission(peer, text, live)
+                    .map_err(|e| e.to_string())
+            })
+            .transpose()
+    }
+
     /// Receipt recovery observes the whole authoritative log, even when this
     /// continuation intentionally restores an older completed projection.
     pub(crate) fn committed_interactions(

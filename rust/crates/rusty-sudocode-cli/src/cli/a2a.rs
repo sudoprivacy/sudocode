@@ -56,8 +56,8 @@ pub(crate) struct A2aSetupArgs {
     /// The real codex executable, not a launcher (default: PATH). Only for `setup codex`
     #[arg(long, value_name = "FILE")]
     pub(crate) codex_command: Option<PathBuf>,
-    /// Let Codex call the bridge's four tools without asking, so a message can
-    /// wake an idle session. Only for `setup codex`
+    /// Let Codex use agent discovery, send and mailbox recovery without
+    /// approval prompts. Only for `setup codex`
     #[arg(long)]
     pub(crate) approve_tools: bool,
     /// Write a codex launcher at this path, for people who start Codex with

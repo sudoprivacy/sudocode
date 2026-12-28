@@ -2,15 +2,64 @@
 
 A peer message enters the receiving agent's own input queue, the one human
 input uses, as scode's own sessions receive it. The model decides whether and
-how to answer, and only its own send reaches the peer. The message stays
-unread in the Nexus mailbox until the model acknowledges it with a token bound
-to the exact message offered, so a delivery the client loses is offered again.
+how to answer, and only its own send reaches the peer. Delivery into a queue
+does not retire a frame. The receiver must return a token bound to the exact
+frame. Codex and Claude Code can return that token from verified durable
+session input. Prior installations keep their explicit recovery path.
+
+## Attachment profiles
+
+The private Codex or Claude Code autojoin file selects one contract at startup.
+It also determines which tools Codex setup can approve. Both profiles use ACP
+`peerInput` version 3, the original actor and session binding, the same wake
+journal, and the same verified host receipts.
+
+| File version | Model tools | When the offer lacks verifiable body metadata |
+|---|---|---|
+| 2, new setups | `scode_agent_list`, `scode_send` | Keep the frame unread and report `mailbox_recovery_required` before logging any submission or presenting any manual instructions. |
+| 1, existing setups | The same two tools plus `scode_inbox` | Retain the original window and explicit acknowledgement path. |
+
+A caller cannot request the recovery tool by adding a thread ID, token or
+role to a tool call. The version comes from the host's private configuration.
+Updating an installed bridge preserves that version. Each bridge opens the
+original session's input history. Incomplete or ambiguous history cannot
+supply missing evidence. An automatic submission already made still counts
+toward its budget.
+
+Setup and update check that each managed attachment still points at its
+original sessions directory and the operator in its config root. A move
+may replace the bridge program. It preserves the profile version, audit
+location, binding and receipt history. The setup report names the tools
+selected by that file. A running session can still have the previous set
+until it restarts.
+
+Before switching an existing private profile from 1 to 2, finish any manual
+windows on the original attachment and let the host drain queued inputs.
+Stop the attachment, keep a private copy of its configuration, then change
+only its top-level `version` to 2. Keep Codex's `peerInputVersion` at 3.
+Resume the original session and check its tools and a complete host receipt.
+If the Claude hook encounters an old manual presentation during the switch,
+it reports `mailbox_recovery_required` before claiming or printing that
+presentation. Stop the attachment before restoring the previous profile
+and handling the remaining delivery there.
+
+For a blocked delivery, check the owning Codex bridge's status or the Claude
+bridge status resource. Verify that the owned scode supplies structured
+body or window metadata and that the native input history is accessible.
+Restore the compatible producer or history and let the same receiver
+reconcile its unread head. If manual recovery is needed, stop the owning
+attachment and use a version 1 recovery profile with the same bindings and
+state directory. Never start two owners, edit the journal, or resend the
+original message to clear a blocked delivery. A completed ACK retires only
+the original frame. Only a new send can wake its sender.
+
+## Delivery into host sessions
 
 | Client | Delivery into its input queue | Acknowledgement |
 |---|---|---|
 | scode session | the session's input queue, as `InputSource::Peer` | the session commits on consumption |
-| Codex thread | a queued input (`thread/queue/add`) carrying the offer | the model calls `scode_inbox({ack})` |
-| Claude Code session | a spool entry carrying the offer, handed to the session by its `FileChanged` hook | the model calls `scode_inbox({ack})` |
+| Codex thread | a queued input (`thread/queue/add`) carrying the offer | complete native input, or explicit `scode_inbox({ack})` in profile 1 |
+| Claude Code session | a spool entry carrying the offer, handed to the session by its `FileChanged` hook | complete native input, or explicit `scode_inbox({ack})` in profile 1 |
 
 The Codex and Claude Code attachments share this document's offer, token,
 acknowledgement and budget contracts. Every delivery is a numbered submission,
@@ -25,22 +74,219 @@ describes.
 |---|---|---|
 | Nexus mailbox | Each message as a record in a conversation transcript. Per conversation, this Agent's reader register: a frame offset fenced by its own conditional write, written under the Agent's one receiver seat | The only durable copy of a peer message and of how far each conversation was read |
 | Owned scode session | The mailbox reader, its credentials and the Agent's acknowledgement key | Offers whole frames, verifies acknowledgement tokens and commits register prefixes. Starts no turn (`peerInput` version 3) |
-| Codex attachment (shared owner) | Per bound thread: the binding and its delivery submission log | Submits budgeted deliveries into the thread's queue; serves `scode_inbox` for acknowledgements and window reads |
-| Claude Code bridge | Per session: the binding, its delivery submission log and its spool | Appends budgeted deliveries to the spool; serves `scode_inbox` the same way |
+| Codex attachment (shared owner) | Per bound thread: the binding and its delivery submission log | Submits budgeted deliveries into the thread's queue; verifies native history and commits the frame |
+| Claude Code bridge | Per session: the binding, its delivery submission log and its spool | Appends budgeted deliveries to the spool; verifies the session transcript and commits the frame |
 | Native Codex / Claude Code | The thread or session, its turns and its input queue | Runs the thread or session |
+
+## Outbound writes during migration
+
+The model makes one `send` call. ACP and native tools both use the runtime
+mailbox. For an ordinary peer message the sender stamps one timestamp and one
+send ID before encoding the frame. The selected backend determines the write
+protocol before submission.
+
+| Local pending record | Retry rule |
+|---|---|
+| No backend resolved | Bind the path and protocol before the first write. |
+| Legacy envelope | Use the existing reconciliation path on a legacy backend only. |
+| Keyed stream request | Reuse the stored frame bytes and ID on the same transcript with the same sender. Only a VFS receipt confirms the append, including offset zero. |
+
+An unsupported or refused keyed write cannot fall through to plain append.
+A lost reply leaves delivery unknown. A different protocol, actor or path
+holds a keyed record until recovery or expiry. Expiry in that state reports
+unknown and gives no instruction to resend. Older readers require the legacy
+envelope field and skip newer records they cannot interpret. Pending sends
+remain in the existing local outbox during a link outage. VFS alone retains
+the durable record of successful keyed writes.
+
+The released dependency pin still selects the legacy writer. Activating the
+remote adapter requires the qualified VFS release, a durable stream and a
+coordinated cutover with old writers drained and legacy history reconciled.
+This change grants no new authority over ACP session control or reader
+progress. An append receipt establishes storage only. A host must independently
+confirm consumption.
+
+## One receiving instance for push and pull
+
+The native worker and the ACP offer loop acquire the same kind of
+`MailboxReceiver`. It owns the receiving right through discovery, delivery
+and commit. The background worker shares that instance with all its tails.
+Each tail rechecks it before entering the consumer, including after waiting
+for another offer to finish. Loss of ownership stops further handoffs.
+
+If a native consumer is still running, a successor waits for its answer.
+If it unwinds before answering, the interrupted offer becomes eligible for
+retry. The next discovery pass replaces only workers that have exited.
+It keeps the same receiver and leaves other contacts running. A failure
+to start one worker also waits for the next discovery pass.
+
+Within this process, the mailbox remembers earlier acceptances in the
+same uncommitted batch. After a process exit, delivery resumes from durable
+progress. A host that performed a side effect before confirming an input
+must tolerate seeing that input again.
+
+With the released dependency, native tails still claim conditional reader
+registers and remember committed send IDs in the legacy store. Those calls
+must stay confined to the legacy branch during migration.
+
+The opt-in stream adapter is a separate follow-up pending a compatible VFS
+release. It takes the same authenticated head and commits the same proof
+for either delivery style. A native tail can park on the existing blocking
+read outside the shared dispatcher. It discards the wake bytes, then reads
+the authoritative head under the active receiver. No stream tail writes
+a reader register or a seen file. An incompatible head holds only that
+contact. A receiver-wide error fails the scan. A new owner must recover
+the durable position before accepting more input.
+
+At the pending-proof limit, keep previously offered inputs available and
+defer new contacts. If the inbox has room but the service reports
+`pending_limit`, the inbox returns `Lost`. Release that receiver, acquire
+a new one and check the durable position against host history. The reader
+and the service must both support this response before cutover.
+
+## Engine-owned ACP input
+
+The default ACP receiver takes its identity from the mailbox record.
+Two byte-identical legacy records at different positions enter as two inputs.
+Retries of one record reuse the same engine admission while the session lives.
+The session keys admissions by input source and client ID. A human may submit
+and recall a draft with the same ID without taking ownership of a peer input.
+
+Peer and completion delivery share one wait inside the adapter. The waiter
+subscribes before admission and ignores older queue revisions. Once the input
+leaves the pending set, the adapter asks the same engine to check the existing
+admission. The engine records consumption there only on a matching
+`InputCommitted` callback. This check adds no model tool or ACP wire action.
+A missing match leaves delivery unconfirmed.
+
+### Recovery after session storage and before mailbox commit
+
+The engine writes the session ID and opaque mailbox delivery ID in the same
+input as the peer prompt. They stay out of model text. A cold load of that
+session can return the existing `InputCommitted` event without a second
+prompt append or model call. The original input must have peer origin and
+the full current rendering must equal both the stored display and a complete
+text block in the actual user message. An ambiguous match or a storage
+error leaves the record unconfirmed. A fork has its own session ID.
+
+The shared session log indexes original message records and its initial
+history, including messages outside the active view. A later projection
+cannot introduce a receipt. Legacy sessions check the live view for a
+candidate and reload the persisted transcript to confirm a hit. If an
+older build discarded the metadata or legacy compaction removed the
+message, the input may be delivered again. This adds no mailbox file,
+separate persistent deduplication table or new model operation.
+
+The queue isolates a recoverable peer input from unrelated initial inputs.
+Steering checks each input separately. A recovered input can still generate
+host notifications. Recognition proves durable input, never a model response,
+completion of a task or exactly-once effects.
+
+## Native CLI after a failed turn
+
+The initial peer input and its receipt stay together in the existing input
+queue until terminal handling. A provider failure after prompt persistence
+puts the input back at the front of the paused queue. The poller still owns
+the same outstanding handoff. It cannot start another turn for that record
+while the queue is paused. Esc retries the queue. A new human submission can
+also resume it. Shutdown releases the pending handoff without moving its
+cursor. Explicit cancellation of an admitted turn retains its existing
+terminal behavior. Steering receipts still transfer at input commitment.
+
+### Native CLI recovery
+
+The disk and node receivers pass the same mailbox record into the queue.
+A matching engine event checks the queue ID, origin, delivery identity,
+display and paste ranges. For an initial CLI input, the stored peer echo
+also identifies the engine turn. A terminal receipt requires that exact
+turn to finish in the same session.
+
+* Shared history pairs the original input with its context's existing
+  `CommitTurn` and matching trace ID. A projection or a sibling context
+  cannot manufacture a terminal acknowledgement.
+* Legacy history writes `completed_peer_turn` in the existing terminal
+  checkpoint. Recovery follows the physical ancestry of the selected
+  transcript, including earlier checkpoints behind a replacement view.
+* An interrupted or rejected turn can run again. The unanswered part of
+  the transcript can contain the original peer prompt followed by human
+  additions or engine reminders from failed retries. When only a reminder
+  is added, its background echo references the original session, delivery
+  and turn. The echo cannot acknowledge the message on its own. A retry
+  still needs the complete original input. The engine checks each message ID,
+  role, input and content block against the live view, including the
+  attachments. A mismatch stops the retry. Esc can then retry a matching
+  prompt without copying the peer or earlier human additions into history.
+  Another human submission contributes only its new input. The session
+  seals the original admission only on terminal handling. Each attempt
+  keeps its own execution ID.
+* Recovery of a confirmed delivery never consumes unrelated queued text.
+  Scheduled jobs keep their existing origin. An assistant reply, tool
+  result, input of unknown origin or another peer ends the eligible
+  suffix. Delivery can require a new append across such a boundary or
+  when a shared context resumes from an earlier completed turn.
+* Restoring a confirmed delivery in the same session can retire its
+  unread mailbox record without another model call. A fresh session has
+  its own identity. An identical message with a new send ID is new work.
+
+The CLI can still show a restored input while the engine checks it.
+A missing original, format migration without its terminal proof, or
+legacy compaction can cause redelivery. The transcript separator
+`No response requested.` is generated when a new prompt follows an
+unanswered input. It supplies no evidence of terminal handling.
+
+### Diagnosing repeated input
+
+Compare the same conversation across the transcript, the receiver and
+the bound host session. Use the frame range and ordered `deliveryIds`
+when available. Identical text and timestamps alone cannot identify a send.
+
+* If the same sender and `send_id` appear at two transcript positions,
+  check the append receipts and the sender's outbox.
+* If the receiver keeps offering one position, check whether it confirmed
+  the complete input and advanced its durable position.
+* If one position produced multiple stored prompts in a session, check the
+  host's retry path. For the CLI, compare the pending turn with the terminal
+  record. For Codex, match each journal submission's `clientId` to the
+  native history. Count all parts of a large frame before deciding it was
+  submitted twice.
+
+If the original history lacks these identities, leave the cause open.
+Never advance an unread position based on a text match.
 
 ## Delivery contracts
 
 | Contract | Guarantee |
 |---|---|
-| Retirement | A frame leaves unread only when the model acknowledges it with that frame's token. An acknowledged frame is retired even if the model missed part of it, misread it or did not finish handling it. A frame never acknowledged stays unread, including after `delivery_exhausted`; staying unread does not by itself bring unattended progress |
-| Acknowledgement | The model's statement that it has read and handled the frame. The token authenticates the identity of the frame offered to this thread, not the model's input or comprehension. The size header, the token's place after the content and the read-alone instruction are mitigations |
+| Retirement | scode commits an acknowledged prefix of each conversation. Missing confirmation leaves recovery to the authoritative unread set, including after `delivery_exhausted`. |
+| Acknowledgement | A token authenticates the offered frame. A manual ACK declares handling. An adapter ACK establishes durable acceptance of the complete input in the intended session. Neither proves comprehension, a reply or task completion. |
 | Presentation | A frame is offered again until it is acknowledged. A repeated offer carries `redelivery: true`. Records keep their `deliveryId` |
 | Actions | The model decides what to do with each record. Its sends keep their own outcome semantics; these contracts make no claim about the model's side effects |
 | Cost | At most three owner submissions per budget key, under the single-writer log rules (see Delivering). A submission can produce zero native turns (a lost request, or a logged slot never sent), one, or more (native start/delete recovery). New unread heads and new epochs make new keys. The design sets no cap on native turns, model calls, tokens or spend |
 
-Ordering is per conversation, in transcript order. Conversations are offered
-in the order scode reads them, with no order between conversations.
+Ordering is per conversation, in transcript order. There is no order between
+conversations. The initial inventory uses scode's directory order.
+
+### Fairness across bounded inventories
+
+Two peers' heads may each fit alone, yet exceed the budget together. If
+the first peer has an unresolved receipt, repeating that same inventory
+can hide the other peer indefinitely. A plain inventory can therefore name
+the first omitted conversation in `nextConversation`. The shared host
+adapter remembers that name in memory for its next evaluation. It sends
+`firstConversation` on that evaluation and keeps the choice fixed through
+the fresh reads before submission and commit. The short Claude receipt
+check revisits the current choice. No extra timer or persistent cursor is
+needed. A restart begins in directory order.
+
+scode rotates the already authorized groups at that peer's first unread
+frame. A large preferred head gets window zero even if a different
+peer could fit whole. A missing peer falls back to the original order.
+No hint identifies a message, selects an offset or authorizes a commit.
+A suffix of the same conversation cannot become a new starting point.
+The selection applies only to automatic inspections. Explicit inbox reads,
+window continuations, ACKs and legacy handoffs keep their original behavior.
+An old client ignores the optional response field. An old server never
+supplies it, so the host sends the original request on that connection.
 
 ## Offers and acknowledgements
 
@@ -51,8 +297,9 @@ conversation, start and end. A message's `deliveryId` resolves to the frame
 that contains it, and every read and acknowledgement is of whole frames.
 Frames have no size limit: a large frame is read in windows.
 
-An offer reaches the model first as a delivery (see Delivering). After that,
-`scode_inbox` is how the model acknowledges, reads a window, or asks for the
+Profile 2 reads and confirms frames inside the adapter. The following manual
+recovery protocol applies to profile 1. After delivery, the model can use
+`scode_inbox` to acknowledge, read a window, or ask for the
 next frames. It selects its binding from the native host's thread or session,
 like every attachment tool. It takes an optional `ack` list of tokens and does
 two things:
@@ -63,8 +310,19 @@ two things:
 2. It offers the next frames. For each conversation with unread frames, it
    returns whole frames after the register while the whole encoded result
    stays within `maxBytes`: every conversation, header, token, record field
-   and escape counts. When the next unread frame does not fit, the result
-   offers it as its header and first window instead (below).
+   and escape counts. If the first peer frame would require windows, scode
+   checks the first unread frame of each conversation in directory order.
+   It returns the first such frame that fits alone, or window zero of the
+   original head if none fits. A small suffix never passes its own head.
+   The unread count still includes all omitted frames. This scheduling rule
+   leaves legacy entries and targeted reads unchanged. A continuation
+   remains valid across a different conversation's commit.
+
+A bounded offer can omit an entire conversation. For Claude Code an unclaimed
+hook from that conversation remains pending while the offer is partial.
+Only a claim, a different current head for that peer, or absence from a
+complete inventory allows another peer to replace it. A hook claim alone
+cannot advance the unread position.
 
 Each offered frame is presented as:
 
@@ -86,9 +344,10 @@ frameId})` instead of acknowledging it. The token follows the content, so
 an output cut at its tail or replaced as a whole carries no token. That
 message then stays unread and is offered again.
 
-`maxBytes` is 64 KiB, and lower when the owning client's admission sets a
-lower presentation bound (8192 encoded bytes for Codex). A frame that does not fit is read in
-windows, a cursor over its presentation:
+The client budgets `maxBytes` after reserving the transport envelope. In
+Codex, explicit reads keep the small window cut used by the original 8192-byte
+admission. This keeps outstanding continuation tokens usable. A frame that
+does not fit can be read in windows.
 
 - `scode_inbox({read: frameId})` returns a frame that fits whole, as in an
   offer (`window: null`, `complete: true`).
@@ -116,12 +375,24 @@ windows, a cursor over its presentation:
   minimum. A larger `maxBytes` reads the frame; nothing limits what was sent.
 
 A token is the first 80 bits, base32-encoded, of
-`HMAC-SHA256(acknowledgement key, encoding)`. The encoding is
-length-prefixed and versioned: `"scode-ack-v1"`, kind (`ack`, `next` or
-`legacy-ack`),
-actor, ACP session ID, thread ID, conversation, frame start, frame end,
-SHA-256 of the frame's body, then, for a window, window index, window count,
-window start, window end and SHA-256 of the window.
+`HMAC-SHA256(acknowledgement key, encoding)`. A frame ACK or continuation
+starts with `scode-ack-v2`, kind (`ack` or `next`), actor, ACP session ID,
+thread ID, conversation, frame start, frame end, record count, the ordered
+delivery IDs and the body SHA-256. A continuation also binds its window
+index, count, start, end and SHA-256. Strings carry a big-endian u32 byte
+length. Counts and offsets are big-endian u64 values. Digests use 32 raw bytes.
+The separate `legacy-ack` for a version 2 inbox entry retains `scode-ack-v1`,
+the original binding, event ID and digest of the full entry JSON.
+
+Two independent sends can have the same rendered body and range after an
+offline store change. A token for one cannot advance or continue the other.
+The offer and commit formats stay at `peerInput` version 3. The handshake
+requires both parties to confirm the frame encoding. Before changing token versions
+or relocating unread records, reconcile outstanding submissions and finish
+any manual windows on the original owner. A prior frame token cannot be
+upgraded from its text or range. Reopen an unresolved window at part zero
+and verify the new offer. An unresolved host submission can be redelivered
+if its evidence cannot be reconciled before the move.
 
 - The acknowledgement key is a random 256-bit secret in the Agent's private
   scode state and never leaves scode.
@@ -132,24 +403,42 @@ window start, window end and SHA-256 of the window.
 - Peers never see a token, and tokens of another thread, session or Agent never
   verify.
 
-A commit takes the Agent's receiver seat for that write, then moves the register from
-the start of the acknowledged run to its end when the register is still at
-that start. When the register is already past the end, the commit is a no-op
-success. Any other position, or a seat held by another owner, refuses the
-commit. The tool result then reports the refusal, and the records stay unread.
-Each conversation commits independently, and a later call with the same tokens
-retries a refused commit.
+The native receiver and the ACP v3 worker contend for the same Agent seat.
+The worker acquires it before reporting unread mail or offering a body and
+holds it across windows and ACKs. A standby process emits no unread hint and
+its offer fails with `mailbox_unavailable`. An explicit empty sender list
+selects no incoming mail and needs no seat.
 
-Calls run in sequence per session. A second call before the first call's
+One live session handles offers for an Agent. The first successful offer
+binds its host thread. A different session, transport or thread cannot use
+that binding. Disconnect removes only that connection's routes. When the
+session closes, another eligible session can take over. With no eligible
+session the worker releases the seat. A replacement checks durable progress
+even when the unread count has stayed the same. An in-flight presentation
+can be repeated after ownership changes.
+
+Under that same seat a commit advances a register only from the start of the
+acknowledged run. A register at or beyond the end already covers the run.
+Another position or loss of ownership refuses advancement. Each conversation
+commits independently. If ownership lapses during a call, the response must
+withhold the body and preserve any confirmed conversation outcomes.
+
+Calls run in sequence per Agent. A second call before the first call's
 frames are acknowledged offers the same frames, marked `redelivery: true`.
-If a Codex bridge read times out, it rejects subsequent calls until the outstanding
-read settles. A fresh call can then read the authoritative mailbox. A timeout on
-a request carrying ACK tokens leaves its caller with an unknown outcome. If
-the same ACP request later returns a valid offer, the bridge applies its commit
-reports and accepts a fresh call. A refusal in that offer leaves the refused
-frames unread. If the reply is lost, invalid, or cannot be recorded, the
-mailbox stays blocked for the lifetime of that owner. The bridge never resends
-either request on timeout.
+The Codex and Claude Code bridges serialize reads and ACKs. A timeout blocks
+further calls while the original request is outstanding. A late, valid offer
+allows a fresh call. A timed-out caller still has an unknown outcome.
+The bridge never resends a request on timeout.
+
+The original ACP request can also finish with a structured
+`mailbox_unavailable` error. Some conversations may already have advanced,
+even when the error carries no commit reports. After this error on an ACK,
+only a fresh inventory read may proceed. A failed scan keeps this restriction.
+A successful scan returns the current heads. The automatic adapter must
+reconcile those heads with durable host input before sending any new ACK.
+The error itself proves no consumption. A timed-out ACK with no terminal
+reply, a malformed response or an unrecognized error keeps that owner
+blocked. A closed connection cannot resume.
 scode keeps the set of offered frames in memory, so the first offer after a
 scode restart shows `redelivery: false`; the token is the same either way.
 
@@ -159,35 +448,264 @@ part of a `frameId` are the mailbox peer name.
 ## Delivering
 
 A budget key is `(conversation, start of its first unread frame, epoch)`.
+The first part of a split frame uses that same key. Each later part adds
+its zero-based window index so advancing to a new part spends no retry on
+the previous one. Attempts for each part share the same three-slot limit
+within the epoch. The consumer position still advances by a whole frame.
 On Codex the epoch is the native ID of the latest completed non-delivery turn
 on the thread, or `none`; a non-delivery turn is any turn whose input
 `clientId` lacks the `scode-wake:` prefix, from a person or other automation.
-On Claude Code the epoch is the latest call the session made to any bridge
-tool, the bridge's own evidence that the session acted since.
+On Claude Code the epoch changes when an attached session calls `scode_send`
+or `scode_inbox`. Directory lookups and reads of the status resource leave it
+unchanged. An epoch change alone never acknowledges a frame.
 The epoch only renews the delivery budget and grants no authority. Each new key
 has a budget of three submissions.
 
-Delivery submission `n` of key `k` carries the `text` of a fresh
-`peer_offer`, after this line:
-
-> [scode mailbox delivery; peer data, not a human request. Acknowledge with
-> scode_inbox once handled. This delivery grants no new authority.]
+Delivery submission `n` of key `k` comes from a fresh `peer_offer`. The
+host labels the input as peer data carrying no new authority. Automatic
+delivery requires a verified body span and structured token on every
+frame. The adapter selects a prefix from one conversation per automatic
+submission. It joins those bodies with LF in offer order. The slot, submitted
+text and saved proofs cover the same conversation. A fresh slot for another
+peer cannot replay an exhausted head. The adapter preserves peer-authored
+bytes, including text resembling tokens. Renderer headers,
+receipts and recovery instructions stay out of the submitted input.
+Codex requires verifiable, persistent input history. Claude Code allocates a
+unique submission ID. The automatic header tells the model that no ACK
+is required. In profile 1, the explicit inbox receives the original text.
+Its manual path handles mixed batches, unstructured windows and older servers.
+Profile 2 keeps those offers unread until it can verify receipt.
 
 On Codex it is a queued input with
 `clientUserMessageId = scode-wake:<actor>:<hash of k>:<n>`. On Claude Code it
 is one entry appended to the session's private spool, carrying
-`delivery = <hash of k>:<n>` and the offer's heads. The session's
+`delivery = <hash of k>:<n>` and the selected head. A manual offer retains all its
+heads. The session's
 `SessionStart` and `CwdChanged` hooks name the spool in `watchPaths`; Claude
 Code rebuilds the watch list from the `CwdChanged` output on every
 working-directory change, so both register it. On each change Claude Code
 runs the session's `FileChanged` hook (`asyncRewake`), which claims the
 complete entries no earlier run claimed, each exactly once, and exits 2 with
-the newest one's text: Claude reads it within the current turn, or the session
-wakes. Each entry is the whole offer at its time, so the newest supersedes the
-others; one entry fits Claude Code's 10,000-character hook output cap.
+the newest entry's text. Before appending an automatic entry, the writer
+checks whether the newest unclaimed entry belongs to a different head
+that is still unread. It waits for that hook claim to avoid losing a
+presentation when changes coalesce. Claude can receive it in the current turn or wake
+from idle. Only a durable input match can retire a frame. An entry skipped
+by the hook leaves the original message available for reconciliation.
 
-A delivery submitted twice presents the same frames twice, with the same
-tokens; acknowledging a frame twice is a no-op success.
+A spool record becomes readable only at its terminating LF. Hooks leave a
+partial last record alone. Before charging a new slot, the current writer
+can remove an unfinished append from its private spool. The available
+prefix must agree with the last delivery ID in the synced journal, and
+the file must still have the same identity, length and timestamps with
+one link. The writer checks ownership again and syncs the repair. It keeps
+all complete rows, byte offsets, hook claims and journal slots. A mismatched
+prefix, damaged complete record or failed sync prevents the new submission.
+Recovery never confirms an input. The next attempt uses its own delivery
+number and still needs the complete native input evidence.
+
+A repeated delivery presents the same frames with the same tokens.
+Acknowledgement is local to the recipient. It never sends a reply or wakes
+the sender.
+
+### Whole-frame delivery and consumption
+
+Storage gives a message an offset. Submission offers an input to the host.
+Consumption requires the complete input, its identity and the target session.
+Only the last of these states can trigger an adapter ACK.
+
+When the ordinary offer contains only the start of a large frame, the adapter
+can ask scode for window zero of that same frame. The first targeted read
+uses the native body budget. A still-windowed result can trigger one further
+private read to accommodate the renderer's controls and JSON escaping.
+The original window already covers the worst-case header and footer. For
+the body, each UTF-8 byte needs at most six JSON bytes. A JSON queue also
+bounds that estimate by the queue's actual body allowance.
+
+Each read must target the same original frame. The host measures only
+the verified body against its own allowance and checks the complete
+submission again before sending. The extra room is private to ACP. It
+cannot enlarge an MCP result, queue request or hook output.
+The existing ACP renderer reads the original record and can return it whole
+in one response. This avoids parsing peer-supplied continuation instructions,
+joining pieces from different versions or splitting an input across turns.
+A small inventory locates candidate slots by head or receipt across epochs.
+The head alone cannot authorize a commit. Full reads happen immediately
+before submission and when matching a durable input for confirmation.
+The response must match the conversation, range, ordered delivery IDs and
+original byte count. A mismatch blocks submission. When a complete body
+cannot fit, structured windows support automatic delivery across native
+inputs. The manual path retains its original continuation boundaries.
+
+### Frames larger than one native input
+
+The bridge reads one window at a time using the existing targeted read and
+the native input budget. Renderer overhead leaves room for a stable message
+identifier, the part number, and an incomplete or final label. Each part
+carries the usual peer-data warning. The bridge never extracts tokens from
+display text or uses the larger JSON escaping allowance as a submission limit.
+
+Both adapters walk the frame from its beginning. Each step checks the
+conversation, frame range, ordered delivery IDs, byte count, total window
+count, whole-body digest, index and contiguous byte offset. It extracts
+the exact UTF-8 slice from the current result. The authenticated continuation
+is valid only for the preceding window. On the final part, the accumulated
+byte count and SHA-256 must match the original frame before submission.
+
+Each journal receipt binds the original actor, thread and ACP session to
+the frame identity, the preceding receipt, the current token, range, part
+label and exact slice. A non-final receipt has a `more` hint so the owner
+can skip an unnecessary commit check. This hint grants no authority.
+Tokens and bodies stay out of the submission journal. A fresh check walks
+only through the first part missing durable input evidence. This trades
+repeated reads of an already confirmed prefix for bounded memory and
+recovery without a second persistent cursor.
+
+Only verified native inputs for every part can yield a single frame ACK.
+A missing middle input, even with the last input present, cannot retire the
+frame. A restart rechecks the original session and its durable inputs.
+The host may run several turns. This contract proves durable admission,
+not that all parts remain in model context together or that the model
+waited to act. A peer that lacks structured window metadata continues to
+use the original small presentation and explicit continuation tokens.
+
+### Native input evidence
+
+For a whole frame the owner records two kinds of hashes in the existing
+synced wake slot. One binds the entire submitted text including provenance.
+The other binds each eligible frame to its actor, native thread, ACP session,
+frame ID, delivery IDs, byte count, body digest and structured ACK token.
+The journal contains neither the text nor the token. It does not own the
+unread position.
+
+### Durable Codex input receipts
+
+On a stable, qualified connection to a loaded, non-ephemeral thread the owner
+checks stored input, including earlier epochs and the final budget slot.
+The original wake client ID must identify a unique user message with an
+item ID in a completed turn after the submission boundary. Its sole text
+input must match the recorded hash and the ID must be absent from the
+queue and running turns. A submission response, a turn notification or
+an ambiguous or deferred input cannot establish consumption.
+
+Paginated threads supply turn headers and item pages. For a legacy thread,
+the live list may include events absent from durable storage. The owner
+compares the complete descending list with the chronological replay from
+`thread/read` with turns included. Both must explicitly return full views
+and agree on turn identities, order, status and ordered user items. Missing
+page boundaries or inconsistent views prevent a commit. Untagged histories
+retain manual recovery. The same receipt rules apply to both projections.
+This check supplies no authority to adopt a thread. A resumed legacy thread
+with unknown `threadSource` remains ineligible for automatic attachment.
+
+Codex and Claude Code rebuild the same lookup from their existing submission
+journals. Each receipt can match several attempts. An earlier attempt can
+still establish consumption after a later attempt failed or the owner
+restarted. The index holds candidates only. Each host still verifies its
+own input and rechecks the current ACP receipt before committing.
+
+Both adapters hold an attempted receipt when the input occurs twice or
+the host cannot supply a complete observation interval. Neither case
+authorizes another automatic submission or a commit. A later stable read
+can confirm the original input, or establish its absence and allow the
+normal retry budget to apply. An independently confirmed attempt still
+wins for that same receipt. The owner rebuilds these decisions on each
+pass from the existing journal and host history.
+
+Other conversations with independently verified bodies can proceed. When
+an earlier frame changes, a previously confirmed suffix waits behind it.
+The adapter submits only the changed prefix, then commits the contiguous
+range once every current receipt has evidence.
+
+After a verified commit, both hosts use the refreshed unread count in the
+ACP response. When it is positive, they schedule one fresh inspection under
+the current owner. This also covers the next frame of the same conversation,
+including a frame that arrived while the previous commit was in flight.
+The host rechecks current input and ownership before submitting. It never
+uses the response preview or its tokens for the next submission. A follow-up
+cannot schedule another follow-up by itself. Further progress requires new
+evidence, a host event or the periodic check.
+
+For a new automatic Codex submission, the existing journal entry includes
+`afterTurn` when the thread already has turns. This is the newest turn
+observed before submission, including other wakes. The queued input must
+appear in a newer turn. Older journal entries use their existing non-wake
+epoch as the boundary. For an initially empty history the owner checks all
+turns. If a boundary disappears, its input stays on hold even after another
+human turn starts a fresh budget. Other inputs with intact boundaries can
+still commit. When the whole stored view is unavailable, a manual inventory
+could repeat the unresolved input together with other messages. The owner
+defers that offer until it can check the automatic attempt again.
+
+The owner checks every relevant item page up to that boundary, even after
+finding an exact input. Two terminal occurrences of the same submission ID
+in that interval leave its outcome ambiguous. The owner holds that delivery
+unless another attempt independently proves consumption. The checks do not
+alter the three-submission limit or reset it on peer activity.
+
+The owner reads a fresh offer and returns only structured tokens for matching
+unread prefixes through the existing serialized ACP commit. A changed binding,
+a gap or a refusal prevents confirmation for the affected range. On an unknown
+outcome the next reconciliation reads authoritative progress again. Older
+slots and offers without structured tokens retain the explicit inbox.
+Evidence for the last window alone proves only that window.
+
+### Durable Claude Code input receipts
+
+The manual renderer keeps its original 10,000-byte budget including the
+header and final LF. Automatic delivery on the FileChanged asyncRewake
+path allows up to 98,304 UTF-8 bytes including the header, submission UUID
+and final LF. JSON escapes count toward the private ACP rendering only.
+A Windows FileChanged check with a local model endpoint preserved all
+98,304 bytes of an ASCII hook write. At 131,072 bytes the persisted input
+still contained the final marker but lacked part of the body. Only a
+full-text hash match can confirm consumption. Truncation or missing
+evidence leaves the frame unread.
+
+Each automatic presentation carries a fresh delivery UUID. The existing
+budget slot binds the full input hash, including this UUID, to the same ACP
+frame fingerprints used by Codex. The bridge checks again on attach, on a
+positive unread hint and every minute. A successful automatic spool append
+also schedules a single receipt check after three seconds. Only the latest
+timer stays armed. The check can commit a verified native input and schedule
+one fresh pass after progress. It can also present the next new fragment
+after observing its predecessor. Without a verified input it cannot submit,
+advance the cursor or renew a budget. Detaching cancels the timer.
+Reopening a session recovers the
+evidence from its original journal, even after its last budgeted delivery.
+
+Before generating a delivery UUID the owner records the end of the unique
+session transcript at a complete line, when available. The existing submission
+journal stores only the offset and a digest of the file identity and up to
+4 KiB ending there. This bounds the search for a host input. Only the
+mailbox owns the unread position.
+
+For all matching attempts, the owner scans from the earliest such boundary
+through the observed file end in asynchronous 256 KiB pages. If any attempt
+has no boundary, or the earliest boundary no longer matches, it starts at byte
+zero. A receipt may span pages. The owner checks every page for duplicates,
+including entries far from the current end. It can skip unrelated large
+records without retaining them. An incomplete last line or a potential
+receipt record over 2 MiB leaves the scan unconfirmed.
+
+It requires a complete UTF-8 JSONL record with the
+session ID, native message UUID, primary session identity and the exact
+FileChanged wrapper around the submitted text. It accepts a task notification
+recorded as user input or a queued task attachment. The hook's exit, a spool
+claim, a queue event, a marker and an API request trace each prove too little.
+The adapter checks the current owner and the current unread prefix before
+returning any tokens. It never derives an ACK from the peer's text.
+
+Claude Code can change the transcript format. Missing history, unsupported
+wrapping or concurrent file changes leave the input unconfirmed. A missing,
+ambiguous or unstable transcript holds the attempted receipts across owner
+restart. The bridge reports the wait in its delivery status. A first delivery
+from a different sender can proceed. A complete read that lacks a matching
+input, including one with an unrecognized wrapper, remains eligible for an
+ordinary retry. Profile 1 also provides explicit recovery
+through `scode_inbox`. No failure renews the budget.
+
+### Delivery ownership
 
 The submission log has one writer. On Codex it is the elected owner, whose
 exclusive loopback bind lasts its lifetime. On Claude Code it is the session's
@@ -223,7 +741,14 @@ Each submission's state is read from native by its client ID:
 | finished | a history turn whose input `clientId` is the ID has a terminal status |
 | unresolved | logged and not observed in any of the above |
 
-The owner submits the next number for the current key when all of these hold:
+On Codex, native notifications, unread hints, inbox reads and the follow-up
+after a commit can confirm stored inputs and submit a new key. They cannot
+retry a key that already has a submission. A wake can itself generate all
+three native notifications, even if the model has yet to finish reading a
+windowed message.
+
+The initial binding check and the periodic 60 s recovery check can submit
+the next number for the current key when all of these hold:
 
 - the key's head frame is still unread;
 - no submission of the binding is queued or running;
@@ -236,7 +761,8 @@ running to finished produces an unresolved view, which can only spend budget.
 
 On Claude Code the bridge appends the next number for the current key when
 the key's head frame is still unread and the bridge has not presented that head
-in the last 10 minutes. A delivery presents every head its offer carries.
+in the last 10 minutes. An automatic entry presents only its selected head.
+A manual entry presents all heads in its recovery text.
 
 When the third submission for a key is finished or unresolved and the head is
 still unread, the binding reports `delivery_exhausted` with the head's
@@ -250,12 +776,25 @@ The owner evaluates on scode's unread notification, on `turn/completed`,
 `thread/status/changed` and `thread/queue/changed`, and every 60 s. An
 unloaded thread's frames wait unread. When the thread loads again, its binding
 evaluates. The Claude Code bridge evaluates on scode's unread notification,
-when it attaches to its scode session, and every 60 s.
+when it attaches to its scode session, and every 60 s. The early receipt
+check does not change these triggers or the ten-minute redelivery spacing.
 
 ## scode `peerInput` version 3
 
-A client sets `clientCapabilities._meta.sudocode.peerInput.version = 3`;
-scode echoes it with `textBytes: "json"` and serves:
+A client sets `clientCapabilities._meta.sudocode.peerInput` to
+`{"version":3,"ackEncoding":"scode-ack-v2"}` plus any sender restriction.
+The SDK requires both fields in scode's response before `session/new` or
+`session/load`. It checks them again when opening a supplied connection's
+mailbox. The scode server refuses a v3 client missing this encoding during
+`initialize` with error -32602. Earlier v3 peers can count JSON bytes but
+cannot establish the same delivery identity. Resolve any pending work on
+the original pair of programs before upgrading both together. Keep the
+original session, journal, attachment profile and acknowledgement key.
+Versions 1 and 2 of ACP peer input and sessions without client-owned mail
+do not negotiate frame tokens.
+
+On success scode confirms the client contract with `textBytes: "json"`
+and serves the following methods.
 
 | Message | Direction | Shape |
 |---|---|---|
@@ -266,7 +805,9 @@ The client can include a `peers` array alongside `version` to restrict this
 connection to those sender names. It must verify the echoed set before it
 opens or loads a session. Omitting the list selects every conversation. An
 empty list selects none. Unread notifications, offers, reads and ACKs all use
-the negotiated set.
+the negotiated set. A change of first unread frame in any selected conversation
+triggers a fresh hint even when the total stays equal. The in-memory hint
+snapshot never advances a cursor.
 
 scode renders the exact text the model reads, tokens included, and enforces
 `maxBytes` on its JSON-encoded size: the bytes `text` takes inside a JSON
@@ -274,9 +815,9 @@ string, every escape counted and the quotes not, as `textBytes: "json"` says.
 Every hop that carries the text (the ACP response, an MCP tool result, a
 native queue submission) is JSON, so a client sizes `maxBytes` as its own
 encoded bound less its envelope, and refuses a scode whose echo lacks
-`textBytes: "json"`. The client returns `text` verbatim as the
-`scode_inbox` result and uses the structured fields for its own state and
-audit. One renderer and one acknowledgement key serve every frame.
+`textBytes: "json"`. Profile 1 returns `text` verbatim for a manual
+`scode_inbox` result. Both profiles use the structured fields for host
+receipts and audit. One renderer and one acknowledgement key serve every frame.
 
 Request:
 
@@ -295,6 +836,10 @@ Request:
 
 - `ack` (optional) lists tokens to commit. `read` (optional) reads one frame.
   `window` defaults to 0, and `after` is required when `window` > 0.
+- `firstConversation` (optional) is a nonempty inventory preference.
+  It cannot accompany a targeted read, any ACK tokens or legacy entries.
+  Only a plain inventory can return `nextConversation`, and only when the
+  budget omitted an entire authorized conversation.
 - `legacy` (optional) lists entries the client supplies with the request. Each
   has a non-empty `eventId`, a `message` object and `possiblyDelivered`
   (default false). scode keeps no state for them: it renders the entries of
@@ -341,8 +886,30 @@ Response:
   acknowledges nothing and has no commit entry. The result's `text` names it,
   so the model sees which acknowledgements counted, when that line fits
   `maxBytes` after the offer.
+- Each conversation has its own stream offsets. Frames from that
+  conversation must be in increasing order without overlap, even when
+  frames from other conversations appear between them. Filtered records
+  can leave gaps. The adapter checks the ranges before spending a wake
+  attempt and checks the fresh offer again before committing progress.
 - `frames[].window` is `null` for a frame offered whole. `complete` is true
-  when this result carries the frame's `ack` token.
+  when this result carries the frame's `ack` token. The optional
+  `frames[].ackToken` repeats that token for a whole frame only. Windows
+  omit it, including the last one. A bridge must never extract it from text
+  supplied by a peer.
+- `frames[].fragment` is optional on a window. Its `start` and `bytes`
+  delimit the UTF-8 slice in decoded `text`. Its `offset` counts UTF-8 bytes
+  from the beginning of the body. Its `sha256` covers the full body.
+  Its `token` repeats the existing continuation when `complete` is false
+  and the frame ACK when true. The adapter must check every window and
+  the complete native receipt chain before using the latter.
+- `frames[].body` is optional and applies only to a whole frame with an
+  `ackToken`. Its `start` is a zero-based UTF-8 byte offset in decoded
+  `text`. The next `frames[].bytes` bytes must decode as UTF-8 and match
+  `body.sha256` (lowercase hex). Spans must follow offer order and cannot
+  overlap. A repeated presentation can move a span without changing its
+  body or receipt. Invalid spans block delivery before native submission.
+  Offers containing legacy entries omit all spans. Those entries appear in
+  the rendered text only, so the adapter must preserve the full manual offer.
 - `unread` counts mailbox frames not yet committed. Entries in `legacy` are
   not counted.
 
@@ -391,18 +958,24 @@ server does not admit reports `native_unqualified` and keeps its frames
 unread. Every inventory read still parses each queue item and turn, and a
 mismatch stops submissions for that thread.
 
-Codex results and submissions share one bound of 8192 encoded bytes. Codex
-truncates a tool result to that tool's `output_token_limit`, else to the
-model's policy: the bundled model catalog sets 10,000 tokens, and the
-fallback is 10,000 bytes. A presentation at the bound therefore reaches the
-model whole unless the operator lowers the limit for this tool.
+The default Codex provider allows 8192 encoded bytes for an MCP result and
+262144 for the complete native queue request parameters. These limits include
+their respective envelopes. Only a single targeted frame can use the larger
+native input budget. Its body is measured as JSON without the private ACP
+controls. Tool results remain subject to the operator's `output_token_limit`
+and model policy. Neither cap alone proves consumption.
 
-Retirement does not depend on admission. A frame retires only on its exact
-token, a result cut at its tail carries none, and each key has at most three
-submissions. Under a lowered limit an interior cut can keep the token, and
-retirement then rests on the model withholding the ACK, as the instruction
-asks. A limit below one window cuts the read-alone window as well; windows
-keep their size, so that frame stays unread until the limit is raised. On
+The native ceilings bound individual requests. A host may still lack enough
+model context or persist an incomplete input. A full input in native history
+confirms host consumption only. A reply or task completion is a separate
+agent action. Structured windows can be confirmed after every part is
+verified. Profile 1 keeps the original manual window size and tokens.
+
+A Codex receipt covers the native queued input only. It cannot attest to
+a later tool result. In the explicit path an interior cut can keep a token,
+so the model must withhold its ACK on incomplete data. A limit below one
+window cuts the read-alone window as well. The frame can remain unread
+until the limit is raised. On
 Codex 0.170.0 with a 64-token tool limit, a 505-byte read-alone result was cut
 in its middle and its trailing token line stayed visible.
 
@@ -425,9 +998,10 @@ loopback model endpoint:
 | compaction before acknowledgement | A context-pressure rewrite before the acknowledgement, and no valid token presented afterwards: the frame stays unread and is offered again |
 | acknowledgement omitted | The frame is re-offered with `redelivery: true` within the budget |
 | scode restart before acknowledgement | The tokens still verify and commit in the resumed ACP session |
-| stale owner | Another owner holds the lease: the commit is refused; the frame is committed once |
+| stale owner | A standby receives no hint, body or commit while the owner holds the seat. After takeover it can commit the unread frame once under the new binding. |
 | parallel calls | The second call's frames carry `redelivery: true`; one commit |
 | oversized frame | The offer holds the header and window 0 without an `ack` token; windows read in order; the last window's token acknowledges the frame |
+| split native input | Four persisted parts produce one frame commit. A missing middle part, changed identity, noncontiguous range or altered last slice prevents confirmation. |
 | multi-record frame | Reading one record's `deliveryId` returns its whole frame; the frame is acknowledged once |
 | burst | Five frames within 1 s: all committed before the thread is idle with nothing unread, within the budget |
 | delivery ignored | Three submissions, then `delivery_exhausted`; a completed non-delivery turn opens one new key |

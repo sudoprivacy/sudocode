@@ -9,7 +9,7 @@ const { once } = require('node:events');
 
 exports.prepare = async function ({ root, executable, previousScode, library, internals, env, receipt, restartBeforeAck = false, burst = false, truncation = false }) {
   const { connectScode, sendScodeMessage } = require(library);
-  const { openCodexMailboxOwner, openScodeMailbox, upgradedMailboxProfile } = require(internals);
+  const { openCodexMailboxOwner, openScodeMailbox, upgradedMailboxProfile, MAILBOX_HOST_RECEIPT } = require(internals);
   const evidence = receipt.realMailbox = { scope: 'Real local-pair append/offer/ACK, not authenticated Nexus Node enrollment or release acceptance',
     offers: [], tools: [], unreadEvents: [], modelPresentations: [], children: [], cleanup: [] };
   const multipleFrames = burst || truncation;
@@ -148,7 +148,11 @@ exports.prepare = async function ({ root, executable, previousScode, library, in
     return connection;
   };
   let ack, burstTokens, duplicateIssued = false, calls = 0;
-  const body = 'REAL-MESSAGE-BEGIN\n'+Array.from({ length: 180 }, (_, i) => `line ${i} 正文🙂 "quoted" \\ escaped\n`).join('')+'REAL-MESSAGE-END';
+  // Keep all original lines. Their encoded bytes alone fit in 16 KiB,
+  // so include a full bound of content to force the window/restart path.
+  const body = 'REAL-MESSAGE-BEGIN\n'+Array.from({ length: 180 }, (_, i) => `line ${i} 正文🙂 "quoted" \\ escaped\n`).join('') +
+    'x'.repeat(bound)+'REAL-MESSAGE-END';
+  assert(Buffer.byteLength(body) > bound);
   const burstBodies = Array.from({ length: 5 }, (_, i) => `BURST-${i}-BEGIN 正文🙂 "quoted" \\ escaped BURST-${i}-END`);
   const completeModelBody = () => {
     if (burst) {
@@ -234,6 +238,12 @@ exports.prepare = async function ({ root, executable, previousScode, library, in
         assert.equal(new Set(first.frames.flatMap(frame => frame.deliveryIds)).size, 5);
         assert.equal([...first.text.matchAll(/⟦ack ([^\s⟧]+)⟧/g)].length, 5);
         evidence.burst.frames = first.frames;
+        if (first.hostText !== undefined) {
+          assert(first.frames.every(frame => frame.body && frame.ackToken));
+          for (const message of burstBodies) assert(first.hostText.includes(message));
+          assert(!first.hostText.includes('⟦ack ') && !first.hostText.includes('scode_inbox'));
+          evidence.burst.hostText = first.hostText;
+        }
       } else {
         assert(first.frames[0].window?.count > 1 && !first.frames[0].complete);
         assert(!first.text.includes('⟦ack '), 'First window cannot expose a completion ACK');
@@ -323,6 +333,15 @@ exports.prepare = async function ({ root, executable, previousScode, library, in
       assert(inputs.some(value => value.includes(text)), 'Actual model request must contain the entire most recent scode presentation');
       if (!evidence.modelPresentations.includes(text)) evidence.modelPresentations.push(text);
       assert(++calls <= 20, 'Private model call bound');
+      if (burst && !last && delivery.startsWith(MAILBOX_HOST_RECEIPT + '\n')) {
+        assert(evidence.burst.hostText, 'Bound whole bodies required for automatic delivery');
+        assert.equal(text, MAILBOX_HOST_RECEIPT + '\n' + evidence.burst.hostText);
+        assert.equal(evidence.tools.length, 0);
+        completeModelBody();
+        // Exercise deliberate manual recovery even with a newer sender.
+        // Only this explicit inbox read should expose the renderer's tokens.
+        return {};
+      }
       const continuation = /⟦continue with scode_inbox\(\{read: "([^"]+)", window: (\d+), after: "([^"]+)"\}\)⟧/.exec(text);
       if (continuation) {
         assert(!text.includes('⟦ack '), 'An incomplete window must have no ACK');
@@ -358,6 +377,10 @@ exports.prepare = async function ({ root, executable, previousScode, library, in
       assert(evidence.modelPresentations.at(-1).includes('⟦unread 0⟧'));
       const visible = completeModelBody();
       if (burst) {
+        if (evidence.burst.hostText && evidence.modelPresentations[0].startsWith(MAILBOX_HOST_RECEIPT + '\n')) {
+          assert.deepEqual(evidence.tools[0].params.arguments, {});
+          assert.equal(evidence.tools.length, 3, 'one explicit recovery read, ACK and duplicate');
+        }
         assert.equal(ackRequests[0].params.ack.length, 6);
         assert.equal(ackRequests[1].params.ack.length, 5);
         const frames = evidence.burst.frames;

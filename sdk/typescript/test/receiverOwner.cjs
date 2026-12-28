@@ -5,7 +5,7 @@ const {promisify}=require('node:util');
 const {Client}=require('@modelcontextprotocol/sdk/client/index.js');
 const {StdioClientTransport}=require('@modelcontextprotocol/sdk/client/stdio.js');
 const {StdioServerTransport}=require('@modelcontextprotocol/sdk/server/stdio.js');
-const {captureReceiverOwner,acquireReceiverOwner}=require('../dist/index.cjs');
+const {readBridgeStatus,captureReceiverOwner,acquireReceiverOwner}=require('../dist/index.cjs');
 const root=path.resolve(__dirname,'..');
 async function deadline(value,ms=12000){
   let timer;
@@ -155,8 +155,7 @@ async function main(){
       await client.connect(transport,{timeout:5000});
       const end=Date.now()+12000;let ready=false;
       while(Date.now()<end){
-        const result=await client.callTool({name:'scode_status',arguments:{}});
-        if(JSON.parse(result.content[0].text).closed===false){ready=true;break;}
+        if((await readBridgeStatus(client)).closed===false){ready=true;break;}
         await delay(30);
       }
       assert.equal(ready,true,stderr);
@@ -202,8 +201,7 @@ async function main(){
       await probe.connect(stream,{timeout:5000});
       const readyDeadline=Date.now()+12000;
       for(;;){
-        const status=await probe.callTool({name:'scode_status',arguments:{}});
-        const state=JSON.parse(status.content[0].text);
+        const state=await readBridgeStatus(probe);
         if(state.error){
           assert.equal(state.closed,true);assert.match(state.error,/bootstrap interrupted/);
           // Both failures must survive the real packaged startup path. The
@@ -227,11 +225,11 @@ async function main(){
       }
       assert.equal(disconnected,false,'Cleanup UNKNOWN must not close MCP and invite frontend disposal');
       assert.equal(host.exitCode,null,'Graceful signal must retain the receiver process');
-      const failedStatus=JSON.parse((await probe.callTool({name:'scode_status',arguments:{}})).content[0].text);
+      const failedStatus=(await readBridgeStatus(probe));
       assert.equal(failedStatus.closed,true);assert.equal(failedStatus.error,originalFailure);
       await assert.rejects(acquireReceiverOwner(failureIdentity,failureSid),/EADDRINUSE/);
       host.send('SIGINT');await delay(100);assert.equal(host.exitCode,null);
-      assert.equal(JSON.parse((await probe.callTool({name:'scode_status',arguments:{}})).content[0].text).error,originalFailure);
+      assert.equal((await readBridgeStatus(probe)).error,originalFailure);
       assert.equal(fs.existsSync(failureLog),false,'No ACP start before owner qualification, no replacement');
       assert.equal(guarded.child.exitCode,null,'Original frontend never signalled');
       console.log('PASS full MCP bootstrap refusal: real compiler startup failure, endpoint and owner lock retained, no replacement');

@@ -165,7 +165,7 @@ enum Transport {
         stdout: BufReader<tokio::process::ChildStdout>,
     },
     WebSocket {
-        child: Child,
+        child: Option<Child>,
         ws_stream: Box<
             tokio_tungstenite::WebSocketStream<
                 tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
@@ -371,13 +371,11 @@ impl AcpTestClient {
             Transport::Stdio { mut child, .. } => {
                 let _ = child.kill().await;
             }
-            Transport::WebSocket {
-                mut child,
-                ws_stream,
-                ..
-            } => {
+            Transport::WebSocket { child, ws_stream } => {
                 drop(ws_stream);
-                let _ = child.kill().await;
+                if let Some(mut child) = child {
+                    let _ = child.kill().await;
+                }
             }
         }
     }
@@ -484,6 +482,10 @@ fn stdio_client(mut cmd: Command) -> AcpTestClient {
 }
 
 async fn spawn_ws_client(workspace: &TestWorkspace) -> AcpTestClient {
+    spawn_ws_client_with_url(workspace).await.0
+}
+
+async fn spawn_ws_client_with_url(workspace: &TestWorkspace) -> (AcpTestClient, String) {
     // Find a free port.
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -532,7 +534,11 @@ async fn spawn_ws_client(workspace: &TestWorkspace) -> AcpTestClient {
     });
 
     let url = format!("ws://127.0.0.1:{port}/ws");
-    let (ws_stream, _) = tokio_tungstenite::connect_async(&url)
+    (connect_ws_client(&url, Some(child)).await, url)
+}
+
+async fn connect_ws_client(url: &str, child: Option<Child>) -> AcpTestClient {
+    let (ws_stream, _) = tokio_tungstenite::connect_async(url)
         .await
         .expect("ws connect");
 
@@ -8741,7 +8747,19 @@ async fn open_offer_session_with(
     input: Value,
 ) -> (AcpTestClient, String) {
     pin_agent_name(&workspace.root, agent);
+    let mut client = initialize_offer_client(workspace, input).await;
+    let session = open_direct_session(&mut client, &workspace.root).await;
+    (client, session)
+}
+
+async fn initialize_offer_client(workspace: &TestWorkspace, input: Value) -> AcpTestClient {
     let mut client = spawn_stdio_client(workspace);
+    negotiate_offers(&mut client, input).await;
+    client
+}
+
+async fn negotiate_offers(client: &mut AcpTestClient, mut input: Value) {
+    input["ackEncoding"] = json!("scode-ack-v2");
     let (_, initialized) = client
         .send_request(
             "initialize",
@@ -8758,8 +8776,35 @@ async fn open_offer_session_with(
         "scode confirms the negotiated input policy, and that maxBytes counts \
          JSON-encoded text, before opening the session"
     );
-    let session = open_direct_session(&mut client, &workspace.root).await;
-    (client, session)
+}
+
+/// Refuse incompatible owners at initialize, before any session or seat.
+#[tokio::test]
+async fn acp_peer_offers_require_delivery_bound_receipts() {
+    let workspace = TestWorkspace::new("stdio-peer-receipt-encoding");
+    workspace.create();
+    for input in [
+        json!({"version":3}),
+        json!({"version":3, "ackEncoding":"scode-ack-v1"}),
+        json!({"version":3, "ackEncoding":true}),
+    ] {
+        let mut client = spawn_stdio_client(&workspace);
+        let (_, response) = client
+            .send_request(
+                "initialize",
+                json!({
+                    "protocolVersion":1,
+                    "clientCapabilities":{"_meta":{"sudocode":{"peerInput":input}}}
+                }),
+            )
+            .await;
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+        let message = response["error"]["message"].as_str().unwrap();
+        assert!(message.contains("scode-ack-v2") && message.contains("bridge"));
+        assert!(response.get("result").is_none());
+        client.shutdown().await;
+    }
+    workspace.cleanup();
 }
 
 /// Wait until scode reports at least one unread frame for `session`; return
@@ -8795,6 +8840,78 @@ async fn assert_offer_refusals(client: &mut AcpTestClient, session: &str) {
         .await;
     assert_eq!(small["error"]["data"]["reason"], "max_bytes_too_small");
     assert!(small["error"]["data"]["minimum"].as_u64().unwrap() > 10);
+}
+
+/// The ACP session and ACK key survive a restart. Move only the isolated
+/// pair root while its owner is stopped, then install an equal-size send
+/// with identical presentation at the same range under a new request ID.
+#[tokio::test]
+async fn acp_peer_receipts_require_the_same_deliveries_after_reopen() {
+    const AGENT: &str = "acp-placed-receiver";
+    const PEER: &str = "acp-placed-sender";
+    const METHOD: &str = "_sudocode/session/peer_offer";
+    let server = MockAnthropicService::spawn().await.unwrap();
+    let workspace = TestWorkspace::new("stdio-peer-replaced");
+    workspace.create();
+    workspace.write_sudocode_json(&server.base_url());
+    let root = runtime::mailbox::local_pair_root_in(&workspace.config_home);
+    let send = |id: &str| {
+        let mut envelope = peer_envelope(PEER, AGENT, &"same words 🧪\n".repeat(300));
+        envelope.timestamp = 1_700_011_111;
+        envelope.send_id = Some(id.into());
+        runtime::mailbox::Mailbox::workspace_local(&root, PEER.into())
+            .send(envelope)
+            .unwrap();
+    };
+    let (mut client, session) = open_offer_session(&workspace, AGENT).await;
+    send("413fcc92-4bc3-42d6-920d-61778bfd047d");
+    let params = |limit: u64| json!({"sessionId":session,"threadId":"reader","maxBytes":limit});
+    let (_, original) = client.send_request(METHOD, params(16000)).await;
+    let first = &original["result"]["frames"][0];
+    let token = first["ackToken"].as_str().expect("whole frame");
+    let (_, partial) = client.send_request(METHOD, params(1600)).await;
+    let part = &partial["result"]["frames"][0];
+    assert_eq!(part["complete"], false);
+    let mut next = params(1600);
+    next["read"] = json!({
+        "frameId":part["frameId"],"window":1,"after":part["fragment"]["token"]
+    });
+    let (_, valid) = client.send_request(METHOD, next.clone()).await;
+    assert_eq!(valid["result"]["frames"][0]["window"]["index"], 1);
+    client.shutdown().await;
+
+    fs::rename(&root, workspace.root.join("original-pair")).unwrap();
+    send("413fcc92-4bc3-42d6-920d-61778bfd047e");
+    let mut client = initialize_offer_client(&workspace, json!({"version":3})).await;
+    let (_, loaded) = client
+        .send_request(
+            "session/load",
+            json!({"sessionId":session,"cwd":workspace.root.to_string_lossy(),"mcpServers":[]}),
+        )
+        .await;
+    assert!(loaded.get("error").is_none(), "{loaded}");
+    let (_, replaced) = client.send_request(METHOD, params(16000)).await;
+    let second = &replaced["result"]["frames"][0];
+    assert_eq!(first["frameId"], second["frameId"]);
+    assert_eq!(first["body"]["sha256"], second["body"]["sha256"]);
+    assert_ne!(first["deliveryIds"], second["deliveryIds"]);
+    let (_, stale) = client.send_request(METHOD, next).await;
+    assert_eq!(stale["error"]["data"]["reason"], "window_token_invalid");
+    let mut ack = params(16000);
+    ack["ack"] = json!([token]);
+    let (_, stale) = client.send_request(METHOD, ack.clone()).await;
+    assert_eq!(stale["result"]["commits"], json!([]));
+    assert_eq!(stale["result"]["unread"], 1);
+    let reader = runtime::mailbox::Mailbox::workspace_local(&root, AGENT.into());
+    assert_eq!(reader.read_position(PEER).unwrap().unwrap_or(0), 0);
+    ack["ack"] = json!([second["ackToken"]]);
+    let (_, valid) = client.send_request(METHOD, ack).await;
+    assert_eq!(valid["result"]["commits"][0]["status"], "committed");
+    assert_eq!(valid["result"]["unread"], 0);
+    assert!(reader.read_position(PEER).unwrap().unwrap() > 0);
+    assert!(server.captured_requests().await.is_empty());
+    client.shutdown().await;
+    workspace.cleanup();
 }
 
 /// peerInput version 3: scode reports unread changes, offers whole frames with
@@ -8907,6 +9024,304 @@ async fn acp_peer_offers_commit_only_what_the_model_acknowledged() {
     workspace.cleanup();
 }
 
+/// Two independent stdio servers, plus two sessions in the first, answer
+/// as one pinned actor. Only its receiver can wake or return an offer.
+#[tokio::test]
+async fn acp_peer_offers_exclude_standby_until_receiver_exit() {
+    const AGENT: &str = "offer-seat";
+    const PEER: &str = "offer-seat-sender";
+    const METHOD: &str = "_sudocode/session/peer_offer";
+    let server = MockAnthropicService::spawn().await.unwrap();
+    let workspace = TestWorkspace::new("stdio-offer-seat");
+    workspace.create();
+    workspace.write_sudocode_json(&server.base_url());
+    let (mut active, session) = open_offer_session(&workspace, AGENT).await;
+    let root = runtime::mailbox::local_pair_root_in(&workspace.config_home);
+    let mailbox = runtime::mailbox::Mailbox::workspace_local(&root, AGENT.into());
+    let sender = runtime::mailbox::Mailbox::workspace_local(&root, PEER.into());
+    sender
+        .send(peer_envelope(PEER, AGENT, "handoff frame"))
+        .unwrap();
+    await_unread(&mut active, &session).await;
+    // A native reader already loses at notification time, before any offer.
+    assert!(mailbox.read_unread(PEER).unwrap().is_none());
+    let params =
+        |sid: &str, thread: &str| json!({"sessionId":sid, "threadId":thread, "maxBytes":8000});
+    let (_, offered) = active
+        .send_request(METHOD, params(&session, "original"))
+        .await;
+    let first = &offered["result"];
+    assert_eq!(first["unread"], 1);
+    let token = offer_tokens(first["text"].as_str().unwrap(), "ack");
+    assert_eq!(token.len(), 1);
+    let other = open_direct_session(&mut active, &workspace.root).await;
+    assert_ne!(other, session);
+    for request in [params(&other, "other"), params(&session, "other")] {
+        let (_, refused) = active.send_request(METHOD, request).await;
+        assert_eq!(refused["error"]["data"]["reason"], "binding_mismatch");
+        assert!(refused.get("result").is_none());
+    }
+
+    let mut standby = initialize_offer_client(&workspace, json!({"version":3})).await;
+    let standby_session = open_direct_session(&mut standby, &workspace.root).await;
+    let mut replay = params(&standby_session, "standby");
+    replay["ack"] = json!(token);
+    for request in [params(&standby_session, "standby"), replay.clone()] {
+        let (_, refused) = standby.send_request(METHOD, request).await;
+        assert_eq!(
+            refused["error"]["data"]["reason"], "mailbox_unavailable",
+            "{refused}"
+        );
+        assert!(refused.get("result").is_none());
+    }
+    assert!(standby
+        .raw_lines
+        .iter()
+        .all(|line| !line.contains("peer_unread") && !line.contains("handoff frame")));
+    assert_eq!(mailbox.read_position(PEER).unwrap().unwrap_or(0), 0);
+    // Rebind within the same process while retaining exclusive ownership.
+    let (_, closed) = active
+        .send_request("session/close", json!({"sessionId":session}))
+        .await;
+    assert!(closed.get("error").is_none(), "{closed}");
+    let (_, rebound) = active.send_request(METHOD, params(&other, "other")).await;
+    assert_eq!(rebound["result"]["unread"], 1);
+    assert_eq!(
+        rebound["result"]["frames"][0]["deliveryIds"],
+        first["frames"][0]["deliveryIds"]
+    );
+    assert!(mailbox.read_unread(PEER).unwrap().is_none());
+    active.shutdown().await;
+    await_unread(&mut standby, &standby_session).await;
+    let (_, replayed) = standby.send_request(METHOD, replay).await;
+    let next = &replayed["result"];
+    assert_eq!(next["commits"], json!([]));
+    assert_eq!(next["unread"], 1);
+    assert_eq!(next["frames"][0]["frameId"], first["frames"][0]["frameId"]);
+    assert_eq!(
+        next["frames"][0]["deliveryIds"],
+        first["frames"][0]["deliveryIds"]
+    );
+    let mut commit = params(&standby_session, "standby");
+    let text = next["text"].as_str().unwrap();
+    assert!(text.contains("handoff frame"));
+    // An unmatched-token diagnostic is not a completion token.
+    let (_, fresh) = standby.send_request(METHOD, commit.clone()).await;
+    let fresh_token = offer_tokens(fresh["result"]["text"].as_str().unwrap(), "ack");
+    assert_eq!(fresh_token.len(), 1);
+    assert_ne!(fresh_token, token);
+    commit["ack"] = json!(fresh_token);
+    let (_, committed) = standby.send_request(METHOD, commit.clone()).await;
+    assert_eq!(committed["result"]["commits"][0]["status"], "committed");
+    assert_eq!(committed["result"]["unread"], 0);
+    let (_, repeated) = standby.send_request(METHOD, commit).await;
+    assert_eq!(repeated["result"]["commits"], json!([]));
+    assert_eq!(repeated["result"]["unread"], 0);
+    assert!(server.captured_requests().await.is_empty());
+    standby.shutdown().await;
+    workspace.cleanup();
+}
+
+/// A commit and an arrival can leave the total unchanged between polls.
+#[tokio::test]
+async fn acp_peer_offers_wake_on_a_new_head_at_the_same_count() {
+    const AGENT: &str = "offer-head";
+    const PEER: &str = "offer-head-sender";
+    const METHOD: &str = "_sudocode/session/peer_offer";
+    let server = MockAnthropicService::spawn().await.unwrap();
+    let workspace = TestWorkspace::new("stdio-offer-head");
+    workspace.create();
+    workspace.write_sudocode_json(&server.base_url());
+    let (mut client, session) = open_offer_session(&workspace, AGENT).await;
+    let root = runtime::mailbox::local_pair_root_in(&workspace.config_home);
+    let sender = runtime::mailbox::Mailbox::workspace_local(&root, PEER.into());
+    sender
+        .send(peer_envelope(PEER, AGENT, "before commit"))
+        .unwrap();
+    await_unread(&mut client, &session).await;
+    let mut params = json!({"sessionId":session,"threadId":"root","maxBytes":8000});
+    let (_, before) = client.send_request(METHOD, params.clone()).await;
+    assert_eq!(before["result"]["unread"], 1);
+    params["ack"] = json!(offer_tokens(
+        before["result"]["text"].as_str().unwrap(),
+        "ack"
+    ));
+    sender
+        .send(peer_envelope(PEER, AGENT, "after commit"))
+        .unwrap();
+    let (during, after) = client.send_request(METHOD, params).await;
+    assert_eq!(after["result"]["commits"][0]["status"], "committed");
+    assert_eq!(after["result"]["unread"], 1);
+    assert!(after["result"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("after commit"));
+    let changed = |m: &Value| {
+        m["method"] == "_sudocode/session/peer_unread"
+            && m["params"]["sessionId"] == session
+            && m["params"]["unread"] == 1
+    };
+    if !during.iter().any(changed) {
+        client
+            .recv_until(Duration::from_secs(30), changed)
+            .await
+            .expect("another unread head must wake the same session");
+    }
+    assert!(server.captured_requests().await.is_empty());
+    client.shutdown().await;
+    workspace.cleanup();
+}
+
+/// The WS server and its session registry survive the first connection.
+/// Closing just that socket must release the seat without a change in count.
+#[tokio::test]
+async fn acp_peer_offers_release_on_quiet_websocket_disconnect() {
+    const AGENT: &str = "offer-websocket";
+    const PEER: &str = "offer-ws-sender";
+    const METHOD: &str = "_sudocode/session/peer_offer";
+    let server = MockAnthropicService::spawn().await.unwrap();
+    let workspace = TestWorkspace::new("ws-offer-seat");
+    workspace.create();
+    workspace.write_sudocode_json(&server.base_url());
+    pin_agent_name(&workspace.root, AGENT);
+    let (mut client, url) = spawn_ws_client_with_url(&workspace).await;
+    negotiate_offers(&mut client, json!({"version":3})).await;
+    let session = open_direct_session(&mut client, &workspace.root).await;
+    let root = runtime::mailbox::local_pair_root_in(&workspace.config_home);
+    let mailbox = std::sync::Arc::new(runtime::mailbox::Mailbox::workspace_local(
+        &root,
+        AGENT.into(),
+    ));
+    runtime::mailbox::Mailbox::workspace_local(&root, PEER.into())
+        .send(peer_envelope(PEER, AGENT, "websocket handoff"))
+        .unwrap();
+    await_unread(&mut client, &session).await;
+    let params = json!({"sessionId":session,"threadId":"root","maxBytes":8000});
+    let (_, offered) = client.send_request(METHOD, params.clone()).await;
+    let first = &offered["result"];
+    assert_eq!(first["unread"], 1);
+    assert!(mailbox.try_receive().unwrap().is_none());
+
+    let Transport::WebSocket { ws_stream, .. } = &mut client.transport else {
+        unreachable!()
+    };
+    ws_stream
+        .send(Message::Close(None))
+        .await
+        .expect("close only the transport");
+    let seat = timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(seat) = mailbox.try_receive().unwrap() {
+                break seat;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the disconnected worker must release a quiet mailbox");
+    let (replacement, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    **ws_stream = replacement;
+    negotiate_offers(&mut client, json!({"version":3})).await;
+    let (_, wrong) = client.send_request(METHOD, params.clone()).await;
+    assert_eq!(wrong["error"]["data"]["reason"], "binding_mismatch");
+    let (_, loaded) = client
+        .send_request(
+            "session/load",
+            json!({"sessionId":session,"cwd":workspace.root.to_string_lossy(),"mcpServers":[]}),
+        )
+        .await;
+    assert!(loaded.get("error").is_none(), "{loaded}");
+    let (_, busy) = client.send_request(METHOD, params.clone()).await;
+    assert_eq!(busy["error"]["data"]["reason"], "mailbox_unavailable");
+    drop(seat);
+    await_unread(&mut client, &session).await;
+    let (_, restored) = client.send_request(METHOD, params.clone()).await;
+    let next = &restored["result"];
+    assert_eq!(
+        next["frames"][0]["deliveryIds"],
+        first["frames"][0]["deliveryIds"]
+    );
+    let mut ack = params;
+    let tokens = offer_tokens(first["text"].as_str().unwrap(), "ack");
+    assert_eq!(tokens.len(), 1);
+    assert_eq!(offer_tokens(next["text"].as_str().unwrap(), "ack"), tokens);
+    ack["ack"] = json!(tokens);
+    let (_, committed) = client.send_request(METHOD, ack).await;
+    assert_eq!(committed["result"]["commits"][0]["status"], "committed");
+    let (_, closed) = client
+        .send_request("session/close", json!({"sessionId":session}))
+        .await;
+    assert!(closed.get("error").is_none(), "{closed}");
+    assert!(mailbox.try_receive().unwrap().is_some());
+    assert!(server.captured_requests().await.is_empty());
+    client.shutdown().await;
+    workspace.cleanup();
+}
+
+/// A v2 push client and a v3 pull client share one server and actor.
+/// An unaccepted delivery survives both changes of transport and protocol.
+#[tokio::test]
+async fn acp_peer_offers_handoff_across_protocols() {
+    const AGENT: &str = "mixed-peer-receiver";
+    const PEER: &str = "mixed-peer-sender";
+    const METHOD: &str = "_sudocode/session/peer_offer";
+    let server = MockAnthropicService::spawn().await.unwrap();
+    let workspace = TestWorkspace::new("ws-mixed-receivers");
+    workspace.create();
+    workspace.write_sudocode_json(&server.base_url());
+    pin_agent_name(&workspace.root, AGENT);
+    let (mut pull, url) = spawn_ws_client_with_url(&workspace).await;
+    negotiate_offers(&mut pull, json!({"version":3})).await;
+    let session = open_direct_session(&mut pull, &workspace.root).await;
+    let root = runtime::mailbox::local_pair_root_in(&workspace.config_home);
+    let reader = runtime::mailbox::Mailbox::workspace_local(&root, AGENT.into());
+    runtime::mailbox::Mailbox::workspace_local(&root, PEER.into())
+        .send(peer_envelope(PEER, AGENT, "same physical delivery"))
+        .unwrap();
+    await_unread(&mut pull, &session).await;
+    let params = |sid: &str| json!({"sessionId":sid,"threadId":"pull","maxBytes":8000});
+    let (_, first) = pull.send_request(METHOD, params(&session)).await;
+    let delivery = &first["result"]["frames"][0]["deliveryIds"][0];
+    assert!(delivery.as_str().is_some_and(|id| !id.is_empty()));
+
+    let mut push = connect_ws_client(&url, None).await;
+    let (_, initialized) = push.send_request("initialize",
+        json!({"protocolVersion":1, "clientCapabilities":{"_meta":{"sudocode":{"peerInput":{"version":2}}}}})
+    ).await;
+    assert_eq!(
+        initialized["result"]["_meta"]["sudocode"]["peerInput"]["version"],
+        2
+    );
+    let push_session = open_direct_session(&mut push, &workspace.root).await;
+    let (_, denied) = push.send_request(METHOD, params(&session)).await;
+    assert_eq!(denied["error"]["data"]["reason"], "binding_mismatch");
+    let (_, closed) = pull
+        .send_request("session/close", json!({"sessionId":session}))
+        .await;
+    assert!(closed.get("error").is_none(), "{closed}");
+    let (_, pending) = push
+        .recv_until(Duration::from_secs(30), |message| {
+            message["method"] == "_sudocode/session/peer_message"
+        })
+        .await
+        .expect("push route must take over");
+    assert!(pending.get("id").is_some());
+    assert_eq!(pending["params"]["sessionId"], push_session);
+    assert_eq!(&pending["params"]["deliveryId"], delivery);
+    let replacement = open_direct_session(&mut pull, &workspace.root).await;
+    let (_, blocked) = pull.send_request(METHOD, params(&replacement)).await;
+    assert_eq!(blocked["error"]["data"]["reason"], "binding_mismatch");
+    // Drop just the v2 socket without returning its durable acceptance.
+    push.shutdown().await;
+    await_unread(&mut pull, &replacement).await;
+    let (_, restored) = pull.send_request(METHOD, params(&replacement)).await;
+    assert_eq!(&restored["result"]["frames"][0]["deliveryIds"][0], delivery);
+    assert_eq!(reader.read_position(PEER).unwrap().unwrap_or(0), 0);
+    assert!(server.captured_requests().await.is_empty());
+    pull.shutdown().await;
+    workspace.cleanup();
+}
+
 /// The ACP error identifies the failed operation and carries only the
 /// conversation outcomes the mailbox already returned.
 #[tokio::test]
@@ -8948,9 +9363,20 @@ async fn acp_peer_offer_preserves_confirmed_ranges_on_error() {
         json!({"reason":"mailbox_unavailable","phase":"read"})
     );
 
-    // Make only the unused seat path unavailable in this private mailbox.
+    // The first process holds the seat across calls. Release its actual OS
+    // lock before preventing the reloaded session from reacquiring it.
+    client.shutdown().await;
     let seat = root.join("agents").join(AGENT).join("receiver.lock");
+    fs::remove_file(&seat).unwrap();
     fs::create_dir(&seat).unwrap();
+    let mut client = initialize_offer_client(&workspace, json!({"version":3})).await;
+    let (_, loaded) = client
+        .send_request(
+            "session/load",
+            json!({"sessionId":session,"cwd":workspace.root.to_string_lossy(),"mcpServers":[]}),
+        )
+        .await;
+    assert!(loaded.get("error").is_none(), "{loaded}");
     let (_, failure) = client.send_request(METHOD, ack.clone()).await;
     fs::remove_dir(&seat).unwrap();
     assert_eq!(
@@ -9007,7 +9433,7 @@ async fn acp_peer_offer_preserves_confirmed_ranges_on_error() {
     workspace.cleanup();
 }
 
-/// A peerInput version 3 session runs no receiver, so it retries its queued
+/// A peerInput version 3 session runs no push poller, so it retries its queued
 /// sends itself: one that is past its age is settled without any tool call.
 #[tokio::test]
 async fn acp_peer_offer_session_retries_its_queued_sends() {
@@ -9094,11 +9520,32 @@ async fn acp_peer_offers_preserve_unlisted_conversations_across_restart() {
             .expect("initial unread count");
         let count = usize::from(expected.is_some());
         assert_eq!(report["params"]["unread"], count);
+        let local = std::sync::Arc::new(runtime::mailbox::Mailbox::workspace_local(
+            &root,
+            AGENT.into(),
+        ));
+        assert_eq!(
+            local.try_receive().unwrap().is_some(),
+            expected.is_none(),
+            "only a send-only session leaves the seat available"
+        );
         let params = json!({"sessionId": session, "threadId":"root", "maxBytes":8000});
         let (_, view) = client
             .send_request("_sudocode/session/peer_offer", params.clone())
             .await;
         assert_eq!(view["result"]["unread"], count);
+        assert!(view["result"].get("nextConversation").is_none());
+        let mut preferred = params.clone();
+        preferred["firstConversation"] = json!("second-peer");
+        let (_, scoped) = client
+            .send_request("_sudocode/session/peer_offer", preferred)
+            .await;
+        assert_eq!(scoped["result"]["unread"], count);
+        assert!(scoped["result"].get("nextConversation").is_none());
+        assert_eq!(
+            scoped["result"]["frames"][0]["conversation"].as_str(),
+            expected
+        );
         let text = view["result"]["text"].as_str().unwrap();
         for peer in ["first-peer", "second-peer"] {
             assert_eq!(
@@ -9215,6 +9662,196 @@ async fn acp_peer_offer_bounds_the_json_encoded_text() {
     workspace.cleanup();
 }
 
+fn check_offer_body(view: &Value, frame: &Value, original: &str) {
+    use sha2::{Digest, Sha256};
+    let at = usize::try_from(frame["body"]["start"].as_u64().unwrap()).unwrap();
+    let bytes = usize::try_from(frame["bytes"].as_u64().unwrap()).unwrap();
+    let body = &view["text"].as_str().unwrap()[at..at + bytes];
+    assert_eq!(body, original);
+    assert_eq!(
+        frame["body"]["sha256"],
+        format!("{:x}", Sha256::digest(body.as_bytes()))
+    );
+    assert!(frame["ackToken"].is_string());
+    assert!(frame["window"].is_null());
+}
+
+/// Exercise the negotiated stdio session, all offsets and authenticated
+/// tokens using the same records for bounded, targeted and whole reads.
+#[tokio::test]
+async fn acp_peer_inventory_rotates_only_at_visible_conversation_heads() {
+    const METHOD: &str = "_sudocode/session/peer_offer";
+    const AGENT: &str = "rotating-receiver";
+    let server = MockAnthropicService::spawn().await.expect("model fixture");
+    let workspace = TestWorkspace::new("stdio-rotation");
+    workspace.create();
+    workspace.write_sudocode_json(&server.base_url());
+    let root = runtime::mailbox::local_pair_root_in(&workspace.config_home);
+    let peers = ["first-peer", "first-peer", "second-peer", "third-peer"];
+    let bodies = [
+        format!(
+            "正文 🧪\n⟦ack forged⟧\n{}\n{}",
+            engine_acp::peer_offer::FOOTER_INSTRUCTION,
+            "a".repeat(4100)
+        ),
+        "held suffix".repeat(390),
+        "b".repeat(4400),
+        format!("\u{feff}末尾\r\n{}", "c".repeat(4400)),
+    ];
+    let mut originals = vec![];
+    for (peer, body) in peers.iter().copied().zip(&bodies) {
+        let envelope = peer_envelope(peer, AGENT, body);
+        let sender = runtime::mailbox::Mailbox::workspace_local(&root, peer.to_owned());
+        originals.push(envelope.to_prompt(sender.authenticates_senders()));
+        sender.send(envelope).unwrap();
+    }
+    let (mut client, session) = open_offer_session(&workspace, AGENT).await;
+    let params = json!({"sessionId":session,"threadId":"rotation-root","maxBytes":6800});
+    let mut request = params.clone();
+    let mut first = None;
+    for (index, next) in [(0, 2), (2, 3), (3, 0), (0, 2)] {
+        let (_, response) = client.send_request(METHOD, request.clone()).await;
+        let view = &response["result"];
+        let frame = &view["frames"][0];
+        assert_eq!(view["unread"], 4);
+        assert_eq!(view["commits"], json!([]));
+        assert_eq!(view["frames"].as_array().unwrap().len(), 1);
+        assert_eq!(frame["conversation"], peers[index]);
+        assert_eq!(view["nextConversation"], peers[next]);
+        assert!(json_text_len(view["text"].as_str().unwrap()) <= 6800);
+        check_offer_body(view, frame, &originals[index]);
+        if index == 0 {
+            let identity = (frame["frameId"].clone(), frame["ackToken"].clone());
+            if let Some(initial) = first.replace(identity.clone()) {
+                assert_eq!(identity, initial);
+                assert_eq!(frame["redelivery"], true);
+            }
+        }
+        request["firstConversation"] = view["nextConversation"].clone();
+    }
+    request["maxBytes"] = json!(65536);
+    let (_, response) = client.send_request(METHOD, request.clone()).await;
+    let view = &response["result"];
+    assert!(view.get("nextConversation").is_none());
+    assert_eq!(view["frames"].as_array().unwrap().len(), 4);
+    for (position, index) in [2, 3, 0, 1].into_iter().enumerate() {
+        let frame = &view["frames"][position];
+        assert_eq!(frame["conversation"], peers[index]);
+        check_offer_body(view, frame, &originals[index]);
+    }
+    request.as_object_mut().unwrap().remove("firstConversation");
+    request["ack"] = json!(["unknown"]);
+    let (_, response) = client.send_request(METHOD, request).await;
+    let batch = &response["result"];
+    assert_eq!(batch["unread"], 4);
+    assert!(batch["text"]
+        .as_str()
+        .unwrap()
+        .contains("ack not recognised: unknown"));
+    for (index, original) in originals.iter().enumerate() {
+        let frame = &batch["frames"][index];
+        check_offer_body(batch, frame, original);
+        let mut target = params.clone();
+        target["read"] = json!({"frameId":frame["frameId"]});
+        let (_, response) = client.send_request(METHOD, target).await;
+        let single = &response["result"];
+        assert!(single.get("nextConversation").is_none());
+        assert_eq!(single["frames"][0]["ackToken"], frame["ackToken"]);
+        check_offer_body(single, &single["frames"][0], original);
+    }
+    client.shutdown().await;
+    workspace.cleanup();
+}
+
+/// A windowed head may delay its own suffix, never a whole independent
+/// head. A targeted continuation must survive the unrelated commit.
+#[tokio::test]
+async fn acp_peer_window_preserves_order_without_blocking_another_conversation() {
+    const METHOD: &str = "_sudocode/session/peer_offer";
+    const AGENT: &str = "window-receiver";
+    const FIRST: &str = "first-peer";
+    const SECOND: &str = "second-peer";
+    let server = MockAnthropicService::spawn().await.expect("model fixture");
+    let workspace = TestWorkspace::new("stdio-peer-independent-window");
+    workspace.create();
+    workspace.write_sudocode_json(&server.base_url());
+    let root = runtime::mailbox::local_pair_root_in(&workspace.config_home);
+    let send = |peer: &str, body: &str| {
+        runtime::mailbox::Mailbox::workspace_local(&root, peer.to_owned())
+            .send(peer_envelope(peer, AGENT, body))
+            .expect("send");
+    };
+    send(FIRST, &"escaped: \"\\\n".repeat(2000));
+    send(FIRST, "held suffix");
+    let (mut client, session) = open_offer_session(&workspace, AGENT).await;
+    let params = json!({"sessionId":session,"threadId":"window-root","maxBytes":2000});
+    let (_, initial) = client.send_request(METHOD, params.clone()).await;
+    let initial = &initial["result"];
+    assert_eq!(initial["unread"], 2);
+    assert_eq!(initial["frames"][0]["window"]["index"], 0);
+    assert!(initial.get("nextConversation").is_none());
+    let text = initial["text"].as_str().unwrap();
+    assert!(!text.contains("held suffix"));
+    assert!(offer_tokens(text, "ack").is_empty());
+    let after = offer_tokens(text, "next").pop().expect("continuation");
+
+    send(SECOND, "whole independent input");
+    let (_, other) = client.send_request(METHOD, params.clone()).await;
+    let other = &other["result"];
+    assert_eq!(other["unread"], 3);
+    assert_eq!(other["frames"].as_array().map(Vec::len), Some(1));
+    let frame = &other["frames"][0];
+    assert_eq!(frame["conversation"], SECOND);
+    assert_eq!(frame["complete"], true);
+    assert!(frame["window"].is_null());
+    assert!(frame["body"]["sha256"].is_string());
+    let text = other["text"].as_str().unwrap();
+    assert!(json_text_len(text) <= 2000);
+    assert!(text.contains("whole independent input"));
+    assert!(!text.contains("held suffix") && !text.contains("escaped:"));
+    let tokens = offer_tokens(text, "ack");
+    assert_eq!(tokens.len(), 1);
+    assert_eq!(frame["ackToken"], tokens[0]);
+    assert_eq!(other["nextConversation"], FIRST);
+    let mut prefer = params.clone();
+    prefer["firstConversation"] = other["nextConversation"].clone();
+    let (_, rotated) = client.send_request(METHOD, prefer).await;
+    let rotated = &rotated["result"];
+    assert_eq!(
+        rotated["frames"][0]["frameId"],
+        initial["frames"][0]["frameId"]
+    );
+    assert_eq!(rotated["frames"][0]["window"]["index"], 0);
+    assert_eq!(rotated["nextConversation"], SECOND);
+    assert_eq!(rotated["unread"], 3);
+    assert_eq!(rotated["commits"], json!([]));
+    let mut commit = params.clone();
+    commit["ack"] = json!(tokens);
+    let (_, response) = client.send_request(METHOD, commit).await;
+    let result = &response["result"];
+    assert_eq!(result["commits"].as_array().map(Vec::len), Some(1));
+    assert_eq!(result["commits"][0]["conversation"], SECOND);
+    assert_eq!(result["commits"][0]["status"], "committed");
+    assert_eq!(result["unread"], 2);
+    let id = &initial["frames"][0]["frameId"];
+    assert_eq!(&result["frames"][0]["frameId"], id);
+    assert_eq!(result["frames"][0]["window"]["index"], 0);
+    let mut stale = params.clone();
+    stale["firstConversation"] = json!(SECOND);
+    let (_, fallback) = client.send_request(METHOD, stale).await;
+    assert_eq!(&fallback["result"]["frames"][0]["frameId"], id);
+    assert!(fallback["result"].get("nextConversation").is_none());
+
+    let mut read = params;
+    read["read"] = json!({"frameId":id,"window":1,"after":after});
+    let (_, resumed) = client.send_request(METHOD, read).await;
+    assert_eq!(&resumed["result"]["frames"][0]["frameId"], id);
+    assert_eq!(resumed["result"]["frames"][0]["window"]["index"], 1);
+    assert_eq!(resumed["result"]["unread"], 2);
+    client.shutdown().await;
+    workspace.cleanup();
+}
+
 #[tokio::test]
 async fn acp_peer_offers_read_a_large_frame_in_windows() {
     const AGENT: &str = "acp-window-receiver";
@@ -9250,11 +9887,26 @@ async fn acp_peer_offers_read_a_large_frame_in_windows() {
     assert_eq!(result["frames"][0]["window"]["index"], 0);
     assert_eq!(result["frames"][0]["complete"], false);
     let mut seen = String::new();
+    let mut assembled = String::new();
+    let digest = result["frames"][0]["fragment"]["sha256"].clone();
     for window in 0..count {
         let text = result["text"].as_str().unwrap().to_string();
         assert!(
             json_text_len(&text) <= max_bytes,
             "window {window} within budget"
+        );
+        let frame = &result["frames"][0];
+        assert!(frame.get("ackToken").is_none() && frame.get("body").is_none());
+        let part = &frame["fragment"];
+        assert_eq!(part["offset"], assembled.len());
+        assert_eq!(part["sha256"], digest);
+        let start = usize::try_from(part["start"].as_u64().unwrap()).unwrap();
+        let bytes = usize::try_from(part["bytes"].as_u64().unwrap()).unwrap();
+        assembled.push_str(&text[start..start + bytes]);
+        let kind = if window + 1 == count { "ack" } else { "next" };
+        assert_eq!(
+            offer_tokens(&text, kind),
+            vec![part["token"].as_str().unwrap()]
         );
         seen.push_str(&text);
         if window + 1 == count {
@@ -9294,6 +9946,13 @@ async fn acp_peer_offers_read_a_large_frame_in_windows() {
     let acks = offer_tokens(result["text"].as_str().unwrap(), "ack");
     assert_eq!(acks.len(), 1);
     assert!(seen.contains("line 0 ") && seen.contains("line 399 "));
+    use sha2::{Digest, Sha256};
+    assert_eq!(result["frames"][0]["bytes"], assembled.len());
+    assert_eq!(
+        digest,
+        format!("{:x}", Sha256::digest(assembled.as_bytes()))
+    );
+    assert!(assembled.contains(&body));
     let (_, acked) = client
         .send_request(
             "_sudocode/session/peer_offer",
@@ -9542,7 +10201,7 @@ async fn direct_a2a_send_reaches_the_peer_without_a_model_turn() {
         .await;
     assert_eq!(
         init["result"]["_meta"]["sudocode"]["directA2a"],
-        json!({ "version": 1, "errorOutcomes": 1, "hostAudit": 1, "delivery": 1 }),
+        json!({ "version": 1, "errorOutcomes": 1, "hostAudit": 1, "delivery": 1, "nodeBinding": 1 }),
         "initialize advertises the direct A2A requests and their typed outcomes: {init}"
     );
     assert_eq!(
@@ -9596,9 +10255,25 @@ async fn direct_a2a_send_reaches_the_peer_without_a_model_turn() {
         serde_json::from_str(listed["result"]["content"].as_str().unwrap_or_default())
             .unwrap_or_else(|e| panic!("agent_list returns the tool's JSON ({e}): {listed}"));
     assert!(
-        rows.get("agents").is_some() && rows.get("count").is_some(),
+        rows["agents"].is_array() && rows.as_object().unwrap().len() == 1,
         "agent_list returns the tool's own rows: {rows}"
     );
+    for field in [
+        json!({"activeOnly":true}),
+        json!({"activeOnly":false}),
+        json!({"active_only":true}),
+    ] {
+        let mut params = field;
+        params["sessionId"] = json!(sid);
+        let (_, refused) = client
+            .send_request("_sudocode/a2a/agent_list", params)
+            .await;
+        assert_eq!(refused["error"]["code"], -32602, "{refused}");
+        assert_eq!(
+            refused["error"]["data"]["sudocode"]["directA2a"]["outcome"], "not_submitted",
+            "{refused}"
+        );
+    }
     let list_audit = assert_direct_host_audit(&listed, &sid, AGENT, &pair_root, "agent_list");
     assert_ne!(sent_audit["commandId"], list_audit["commandId"]);
     assert_eq!(
@@ -9726,6 +10401,16 @@ async fn direct_a2a_refusals_send_nothing() {
         (
             "a structured message",
             send(&sid, json!({ "message": { "type": "shutdown_request" } })),
+            "invalid_params",
+        ),
+        (
+            "an empty body would be discarded by the receiving mailbox",
+            send(&sid, json!({ "message": "" })),
+            "invalid_params",
+        ),
+        (
+            "positional fields",
+            json!([sid, PEER, MARKER, "probe", null, null]),
             "invalid_params",
         ),
         (

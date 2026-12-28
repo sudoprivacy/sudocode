@@ -134,6 +134,10 @@ impl CliToolExecutor {
         self.mailbox = Some(mailbox);
     }
 
+    pub(crate) fn peer_mailbox(&self) -> Option<Arc<runtime::mailbox::Mailbox>> {
+        self.mailbox.clone()
+    }
+
     pub fn set_runtime_observation(
         &mut self,
         host: Option<Arc<dyn runtime::runtime_status::RuntimeObservationHost>>,
@@ -545,10 +549,8 @@ impl CliToolExecutor {
                 // and heard nothing.
                 //
                 // The branch also picked between two different TOOLS. The A2A
-                // arm was a two-field pipe; the registry's `send` validates the
-                // recipient, broadcasts to `*`, carries a summary and the
-                // structured kinds. Routing a local recipient through the
-                // former silently dropped all of that.
+                // arm was a two-field pipe. The registry validates the
+                // recipient and text, handles broadcast and carries a summary.
                 //
                 // So `send` now goes where every other tool goes, and
                 // `runtime::mailbox::sending_mailbox()` — the session's mailbox,

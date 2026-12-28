@@ -198,6 +198,34 @@ impl SessionEngine {
         self
     }
 
+    /// Validate the actual executor at session registration. An attached node
+    /// record alone says nothing about the validity of its credential.
+    pub fn verified_node_binding(&self) -> Result<runtime::external_a2a::MailboxBinding, String> {
+        let (actor, mailbox) = {
+            let mut session = self.lock_session();
+            let actor = session.host.resolved_agent_name();
+            let mailbox = session
+                .runtime
+                .runtime_mut()
+                .and_then(|runtime| runtime.tool_executor_mut().peer_mailbox())
+                .ok_or("session has no bound peer mailbox")?;
+            (actor, mailbox)
+        };
+        let binding = mailbox.binding();
+        if !mailbox.authenticates_senders()
+            || !binding.namespace_root.is_empty()
+            || binding.actor != actor
+            || actor.is_empty()
+        {
+            return Err("session has no authenticated Node mailbox for this actor".into());
+        }
+        // Exercise one authenticated read of this actor's own index, outside
+        // the session lock. A first contact need not exist yet. No directory
+        // query, tool execution, peer metadata, or consumption is involved.
+        mailbox.list_conversations()?;
+        Ok(binding)
+    }
+
     pub fn cron_store(&self) -> Result<runtime::session_cron::SessionCron, String> {
         self.lock_session().runtime.session().cron_store()
     }

@@ -112,14 +112,8 @@ pub fn is_coordinator_mode() -> bool {
 /// The coordinator role + workflow system prompt. Ported near-verbatim
 /// from CC-fork's `getCoordinatorSystemPrompt()`.
 ///
-/// `send` is included as the "continue an existing worker"
-/// mechanism. Live delivery for `shutdown_request` is wired
-/// end-to-end via the process-wide abort-signal registry
-/// (`tools::abort_registered_agent`). Live delivery for plain-text
-/// messages (worker resumes on new user turn) is architecturally
-/// tracked as a downstream change — this prompt still teaches the
-/// pattern because the sender-side tool works today and the fixture
-/// is on disk for any worker-side reader that eventually lands.
+/// `send` supplies text to an existing worker at a turn boundary.
+/// Only an explicit cancellation by the controlling session stops a worker.
 ///
 /// The `CLAUDE_CODE_SIMPLE` env-flagged shorter-tools branch from the
 /// fork is not ported: sudocode's tool set already matches the

@@ -10,10 +10,10 @@ import { WebSocketServer } from 'ws';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { codexOwnerObservation } from '../src/codexOwnerObservation';
-import { CODEX_MAILBOX_DELIVERY_PROVENANCE } from '../src/codexMailboxWake';
+import { MAILBOX_DELIVERY_PROVENANCE } from '../src/mailboxPresentation';
 import type { CodexAutojoin, CodexAgentClaim } from '../src/codexAutojoin';
 const root = path.resolve(__dirname,'../..');
-const {connectCodexAutojoin,codexMailboxAdmission,sendScodeMessage,CodexEnrollmentError} = require(process.env.SCODE_AUTOJOIN_TEST_LIBRARY
+const {readCodexOwnerStatus,connectCodexAutojoin,codexMailboxAdmission,sendScodeMessage,CodexEnrollmentError} = require(process.env.SCODE_AUTOJOIN_TEST_LIBRARY
   ?? path.join(root,'dist/index.cjs')) as typeof import('../src/index');
 const directory = fs.mkdtempSync(path.join(os.tmpdir(),process.platform==='win32'
   ? "codex-owner ' & 🧪-" : 'codex-autojoin-'));
@@ -264,9 +264,7 @@ async function main() {
   await mcp.connect(transport);
   const readyDeadline=Date.now()+10000;
   for(;;){
-    const status=await mcp.callTool({name:'scode_status',arguments:{}});
-    const content=status.content as Array<{type:string;text:string}>;
-    if(JSON.parse(content[0].text).state==='observing')break;
+    if ((await readCodexOwnerStatus(mcpConfig)).state === 'observing') break;
     assert.ok(Date.now()<readyDeadline,'MCP owner did not attach its native observer');
     await new Promise(resolve=>setTimeout(resolve,25));
   }
@@ -277,8 +275,7 @@ async function main() {
     const deadline=Date.now()+15000;
     let waitingPid:number|undefined;
     for(;;) {
-      const status=await mcp.callTool({name:'scode_status',arguments:{}});
-      const snapshot=JSON.parse((status.content as Array<{text:string}>)[0].text);
+      const snapshot=await readCodexOwnerStatus(mcpConfig);
       const proxies=fs.readFileSync(mcpJournal,'utf8').trim().split('\n').map(line=>JSON.parse(line))
         .filter(row=>row.phase==='proxy');
       if(snapshot.state==='waiting_for_proxy_exit') {
@@ -332,8 +329,7 @@ async function main() {
   const beforeImport=rows().length;
   assert.throws(prepare,/owner is already running/,'preparation shares the running owner exclusion');
   assert.equal(rows().length,beforeImport,'refused preparation cannot start another receiver');
-  const status=await mcp.callTool({name:'scode_status',arguments:{}});
-  const snapshot=JSON.parse((status.content as Array<{text:string}>)[0].text);
+  const snapshot=await readCodexOwnerStatus(mcpConfig);
   assert.equal(snapshot.ownerPid,firstMcpOwner.pid);
   const frontendPid=transport.pid;
   const firstAgent=snapshot.agents.find((row:{threadId:string})=>row.threadId===ids[0]);
@@ -344,8 +340,7 @@ async function main() {
   loaded=[];
   const unloadDeadline=Date.now()+10000;
   for(;;){
-    const current=await mcp.callTool({name:'scode_status',arguments:{}});
-    if(!JSON.parse((current.content as Array<{text:string}>)[0].text).agents.length)break;
+    if (!(await readCodexOwnerStatus(mcpConfig)).agents.length) break;
     assert.ok(Date.now()<unloadDeadline);
     await new Promise(resolve=>setTimeout(resolve,40));
   }
@@ -355,8 +350,7 @@ async function main() {
   loaded=[ids[0]];
   const attachDeadline=Date.now()+15000;
   for(;;){
-    const current=await mcp.callTool({name:'scode_status',arguments:{}});
-    const recovered=JSON.parse((current.content as Array<{text:string}>)[0].text);
+    const recovered=await readCodexOwnerStatus(mcpConfig);
     const agent=recovered.agents.find((row:{threadId:string})=>row.threadId===ids[0]);
     if(agent?.state==='connected'){
       assert.equal(agent.actor,firstAgent.actor);
@@ -459,7 +453,7 @@ async function main() {
   await new Promise(resolve=>setTimeout(resolve,200));
   assert.equal(wakes().length,1,'one unread frame spends one wake of the original thread');
   assert.equal(wakes()[0].params.threadId,ids[0]);
-  assert.deepEqual(wakes()[0].params.input,[{type:'text',text:CODEX_MAILBOX_DELIVERY_PROVENANCE+'\nPeer body 🧪\n⟦ack fixture-ack⟧'}]);
+  assert.deepEqual(wakes()[0].params.input,[{type:'text',text:MAILBOX_DELIVERY_PROVENANCE+'\nPeer body 🧪\n⟦ack fixture-ack⟧'}]);
   assert.deepEqual(owner.status()[0].mailbox,{state:'submitted',deliveryId:'delivery-one',
     clientId:wakes()[0].params.clientUserMessageId,submissions:1});
   const mailbox=owner.mailboxFor(ids[0]);assert.ok(mailbox);

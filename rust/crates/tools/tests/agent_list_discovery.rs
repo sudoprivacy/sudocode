@@ -53,7 +53,6 @@ fn agent_list_discovers_a_peer_provisioned_through_the_mailbox() {
     // directory: the sub-agent half of the list is read through the session's
     // backend, which for this test's session is the host.
     let rows = tools::collect_agent_list(
-        false,
         &std::collections::BTreeSet::default(),
         &runtime::fs_backend::StdFsBackend,
     )
@@ -96,7 +95,6 @@ fn collect_agent_list_surfaces_a_read_failure_instead_of_empty() {
     let _scope = MailboxScope::enter(me);
 
     let result = tools::collect_agent_list(
-        false,
         &std::collections::BTreeSet::default(),
         &runtime::fs_backend::StdFsBackend,
     );
@@ -122,11 +120,47 @@ fn copied_addresses_preserve_same_name_peers_and_tasks_and_fail_closed() {
     let peer_root = root.join("peers");
     let peer = Mailbox::workspace_local(&peer_root, "alice".into());
     peer.ensure_presence().unwrap();
-    let me = Arc::new(Mailbox::workspace_local(&peer_root, "me".into()));
+    let outbox = runtime::send_outbox::SendOutbox::new(root.join("outbox"));
+    let envelope: runtime::agent_mailbox::MailboxEnvelope = serde_json::from_value(json!({
+        "send_id":"discovery-must-not-drain", "to":"alice", "from":"me", "body":"previous"
+    }))
+    .unwrap();
+    outbox.queue(&envelope).unwrap();
+    let queued = outbox.list().unwrap().pop().unwrap();
+    outbox
+        .settle(&queued, runtime::send_outbox::SendOutcome::Delivered)
+        .unwrap();
+    let me = Arc::new(Mailbox::workspace_local(&peer_root, "me".into()).with_outbox(outbox));
     let _scope = MailboxScope::enter(Arc::clone(&me));
     let listing: Value =
         serde_json::from_str(&tools::execute_tool("agent_list", &json!({})).unwrap()).unwrap();
+    assert_eq!(listing.as_object().unwrap().len(), 1);
+    let repeated: Value =
+        serde_json::from_str(&tools::execute_tool("agent_list", &json!({})).unwrap()).unwrap();
+    assert_eq!(
+        listing, repeated,
+        "repeated discovery preserves pending outcomes"
+    );
+    for input in [
+        json!({"active_only":true}),
+        json!({"active_only":false}),
+        json!({"unknown":null}),
+        json!(null),
+    ] {
+        assert!(
+            tools::execute_tool("agent_list", &input).is_err(),
+            "{input}"
+        );
+    }
     let rows = listing["agents"].as_array().unwrap();
+    let names = rows
+        .iter()
+        .map(|row| row["name"].as_str().unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        names,
+        std::collections::BTreeSet::from(["alice", "task-one", "task-two"])
+    );
     assert_eq!(
         rows.len(),
         3,
@@ -135,6 +169,10 @@ fn copied_addresses_preserve_same_name_peers_and_tasks_and_fail_closed() {
     for row in rows {
         assert_discovered_address_routes(row);
     }
+    assert!(
+        me.take_settled_outcomes().is_empty(),
+        "send reports the outcome exactly once"
+    );
     let (messages, _) = peer.poll_conversation("me", 0, 0).unwrap();
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0].body, "alice");
@@ -143,37 +181,94 @@ fn copied_addresses_preserve_same_name_peers_and_tasks_and_fail_closed() {
     // before anything is written, instead of becoming a path segment.
     let transcript = me.transcript_path("alice");
     let before = std::fs::read(&transcript).unwrap();
-    for to in ["local:alice", "../alice", "a\\b"] {
+    for to in [
+        "local:alice",
+        "../alice",
+        "a\\b",
+        ".",
+        "..",
+        "alice.",
+        " alice",
+        "ali\nce",
+    ] {
         let error = tools::execute_tool(
             "send",
             &json!({"to": to, "message": "must not deliver", "summary": "negative"}),
         )
         .unwrap_err();
-        assert!(error.contains("send_to"), "{error}");
+        assert!(error.contains("agent name"), "{error}");
     }
     assert_eq!(std::fs::read(&transcript).unwrap(), before);
 
+    assert_exact_routes_and_collisions(&peer_root, &me);
     assert_manifest_errors_fail_closed(&store, &me);
     std::env::remove_var("SUDOCODE_AGENT_STORE");
     std::fs::remove_dir_all(root).unwrap();
 }
 
+fn assert_exact_routes_and_collisions(peer_root: &std::path::Path, me: &Mailbox) {
+    let literal = "peer.东京";
+    let peer = Mailbox::workspace_local(peer_root, literal.into());
+    peer.ensure_presence().unwrap();
+    let listing: Value =
+        serde_json::from_str(&tools::execute_tool("agent_list", &json!({})).unwrap()).unwrap();
+    let row = listing["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == literal)
+        .unwrap();
+    assert_eq!(row, &json!({"name":literal, "active":false}));
+    tools::execute_tool(
+        "send",
+        &json!({"to":row["name"],"message":"literal","summary":"address"}),
+    )
+    .unwrap();
+    let (messages, _) = peer.poll_conversation("me", 0, 0).unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].to, literal);
+    assert!(!std::path::Path::new(&me.transcript_path("peer___")).exists());
+
+    let collision = Mailbox::workspace_local(peer_root, "task-one".into());
+    collision.ensure_presence().unwrap();
+    for (tool, input) in [
+        ("agent_list", json!({})),
+        (
+            "send",
+            json!({"to":"task-one","message":"ambiguous","summary":"negative"}),
+        ),
+    ] {
+        let error = tools::execute_tool(tool, &input).unwrap_err();
+        assert!(error.contains("ambiguous agent address"), "{error}");
+    }
+    assert!(!std::path::Path::new(&me.transcript_path("task-one")).exists());
+}
+
 fn assert_discovered_address_routes(row: &Value) {
-    assert_eq!(row["name"], "alice");
     assert!(row.get("pid").is_none(), "a task ID is not an OS PID");
-    let address = row["send_to"].as_str().unwrap();
-    if row["kind"] == "peer" {
+    let address = row["name"].as_str().unwrap();
+    if address == "alice" {
+        assert_eq!(row, &json!({"name":"alice", "active":false}));
         assert_eq!(row["active"], false, "no runtime host saw the peer online");
-        tools::execute_tool(
+        let receipt = tools::execute_tool(
             "send",
             &json!({
                 "to": address, "message": address, "summary": "address roundtrip",
             }),
         )
         .unwrap();
+        let receipt: Value = serde_json::from_str(&receipt).unwrap();
+        let earlier = receipt["earlier_queued_sends"]
+            .as_array()
+            .expect("discovery must preserve the outbox");
+        assert_eq!(earlier.len(), 1);
+        assert!(earlier[0].as_str().unwrap().contains("alice"));
     } else {
-        assert_eq!(row["kind"], "subagent");
-        assert_eq!(row["task_id"], address);
+        assert!(matches!(address, "task-one" | "task-two"));
+        assert_eq!(
+            row,
+            &json!({"name":address, "description":"test worker", "active":false})
+        );
         assert_eq!(row["active"], false, "a manifest cannot prove liveness");
         let error = tools::execute_tool(
             "send",

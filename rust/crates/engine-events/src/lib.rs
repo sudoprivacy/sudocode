@@ -152,6 +152,13 @@ pub enum InputAction {
     FlushOrCancel,
     Recall,
     Snapshot,
+    /// Check a specific engine admission after observing a queue change.
+    /// This is an internal read. A wire client cannot assert consumption.
+    ConfirmCommit {
+        source: InputSource,
+        client_id: String,
+        id: u64,
+    },
     /// Fence automatic turns while a host performs an idle lifecycle operation.
     AcquireLifecycle {
         token: u64,

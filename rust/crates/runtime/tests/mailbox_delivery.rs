@@ -132,6 +132,18 @@ impl Receiver {
     }
 }
 
+#[path = "common/peer_handover.rs"]
+mod peer_handover;
+
+#[test]
+fn native_and_pulling_receivers_share_one_seat_and_consumed_prefix() {
+    let kernel = mounted_kernel();
+    let sender = mailbox(&kernel, "sender");
+    peer_handover::exercise(&sender, note("same body"), || {
+        Arc::new(mailbox(&kernel, "receiver"))
+    });
+}
+
 #[test]
 fn dropped_receipt_replays_and_acknowledged_receipt_does_not() {
     let (_sender, receiver) = pair();

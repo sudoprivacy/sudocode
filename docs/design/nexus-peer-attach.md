@@ -29,7 +29,7 @@ The peer store depends on one durable fact: whether the machine publishes a node
 
 A co-hosted agent never calls it, because its daemon injects the mailbox it lives in.
 
-There are no namespace qualifiers. `agent_list` returns bare names in `send_to`. `send` rejects `:`, `/`, `\` and `@` in a recipient, so a stale qualified name can't become a path segment.
+Use the bare `name` from `agent_list` as `send.to`. Internal navigator rows keep a separate display label. A direct send rejects namespace qualifiers, path separators, control characters, trailing dots, outer whitespace and the broadcast selector inside a name. Literal dots within a name and Unicode characters round-trip unchanged. A peer and a saved task with the same address are ambiguous.
 
 ## Federated attach
 

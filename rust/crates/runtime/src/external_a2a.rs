@@ -101,12 +101,7 @@ impl ExternalA2aCall {
                         crate::turn_input::InputDelivery::deserialize(value).is_ok()
                     })
             }
-            "agent_list" => {
-                fields.keys().all(|key| key == "active_only")
-                    && fields
-                        .get("active_only")
-                        .is_none_or(serde_json::Value::is_boolean)
-            }
+            "agent_list" => fields.is_empty(),
             _ => false,
         };
         if !valid {

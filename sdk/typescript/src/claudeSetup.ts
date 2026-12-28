@@ -4,9 +4,10 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'n
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
-import { atomicWrite, attachment, attachmentEnvironment, findOnPath, findWindowsCommand, journalLine, notAttached, prepareSharedSetup,
-  recordAttachment, setupConfigRoot, setupFailure, SetupStop, shellWord, splitShellWords, windowsCommandArgv, windowsCommandStop,
+import { atomicWrite, attachment, attachmentEnvironment, checkSetupProfile, configuredMailbox, findOnPath, findWindowsCommand, journalLine, notAttached, prepareSharedSetup,
+  recordAttachment, requireSetupBinding, setupConfigRoot, setupFailure, SetupStop, shellWord, splitShellWords, windowsCommandArgv, windowsCommandStop,
   type SetupOptions, type SetupResult } from './a2aSetup';
+import { CURRENT_MAILBOX_PROFILE } from './mailboxPresentation';
 import { validateClaudeAutojoinConfig, type ClaudeAutojoinConfig } from './claudeAutojoin';
 
 const execute = promisify(execFile);
@@ -156,19 +157,32 @@ export async function setupClaude(options: ClaudeSetupOptions): Promise<SetupRes
         { why: 'Then run setup again', argv: callerArgv }]);
     }
 
+    const current = readJson<ClaudeAutojoinConfig>(configFile);
+    const stateDirectory = path.join(claudeDirectory, 'sessions');
+    if (current) {
+      requireSetupBinding(root, 'claude', configFile, stateDirectory, current.value);
+      try { validateClaudeAutojoinConfig(current.value); }
+      catch (error) {
+        throw new SetupStop('refused', 'The existing Claude Code bridge profile is incompatible', [
+          `${configFile} failed validation. ${String(error)}`, 'Restore the original compatible profile before retrying.']);
+      }
+    }
     const shared = await prepareSharedSetup(options, 'claude');
     changed.push(...shared.changed);
     const moved = registered === 'ours_other_sdk' || hooksBefore.some(hook => hook.standing === 'ours_other_sdk');
 
     // The bridge config. Its folder keeps every session's identity, so it is never recreated.
-    const wanted: ClaudeAutojoinConfig = validateClaudeAutojoinConfig({ version: 1, mode: 'claude-autojoin',
-      stateDirectory: path.join(claudeDirectory, 'sessions'), auditLog: path.join(claudeDirectory, 'network.jsonl'),
-      enrollmentArgv: shared.enrollmentArgv, peerPolicy: 'node-namespace' });
-    const current = readJson<ClaudeAutojoinConfig>(configFile);
-    if (!current || JSON.stringify(current.value) !== JSON.stringify(wanted)) {
+    const wanted: ClaudeAutojoinConfig = validateClaudeAutojoinConfig(current
+      ? { ...current.value, enrollmentArgv: shared.enrollmentArgv }
+      : { version: CURRENT_MAILBOX_PROFILE, mode: 'claude-autojoin', stateDirectory,
+          auditLog: path.join(claudeDirectory, 'network.jsonl'), enrollmentArgv: shared.enrollmentArgv, peerPolicy: 'node-namespace' });
+    checkSetupProfile(configFile, current?.bytes);
+    const rewrite = !current || JSON.stringify(current.value) !== JSON.stringify(wanted);
+    const saved = rewrite ? Buffer.from(JSON.stringify(wanted, null, 2) + '\n') : current.bytes;
+    if (rewrite) {
       mkdirSync(claudeDirectory, { recursive: true, mode: 0o700 });
       journalLine(journal, { frontend: 'claude', step: 'config', file: configFile, replaced: Boolean(current) });
-      atomicWrite(configFile, JSON.stringify(wanted, null, 2) + '\n', 0o600);
+      atomicWrite(configFile, saved, 0o600);
       changed.push(`${current ? 'updated' : 'created'} bridge config ${configFile}`);
     }
 
@@ -241,13 +255,14 @@ export async function setupClaude(options: ClaudeSetupOptions): Promise<SetupRes
     }
 
     // Which installation this is, for a later update run from another shell.
+    checkSetupProfile(configFile, saved);
     const home = environment.CLAUDE_CONFIG_DIR || null;
     recordAttachment(root, 'claude', { home, command: claude });
     const state = !changed.length ? 'already_installed' : moved ? 'moved_to_this_sdk' : 'installed';
     journalLine(journal, { frontend: 'claude', step: 'done', state, entry: options.entry, home });
     return {
       ok: true, frontend: 'claude', state, changed,
-      verified: [...shared.verified, `bridge config ${configFile}`,
+      verified: [...shared.verified, `bridge config ${configFile}`, configuredMailbox(wanted.version),
         `the "${SERVER}" MCP entry, read back from ${files.global}`,
         `hooks SessionStart, CwdChanged and FileChanged (with asyncRewake), read back from ${files.settings}`],
       notVerified: ['No Claude Code session was started and no agent name was issued by this command.'],

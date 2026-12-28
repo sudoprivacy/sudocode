@@ -5,23 +5,32 @@ import { z } from 'zod';
 import type { ScodeConnection } from './scodeAcp';
 import { mailboxTextBudget, openScodeMailbox, scodeMailboxHeads, type ScodeMailbox, type ScodeMailboxHead } from './scodeMailbox';
 import { journalHash, openCodexJournal } from './codexJournal';
-import { CODEX_MAILBOX_DELIVERY_PROVENANCE } from './codexMailboxWake';
-import { appendClaudeDelivery, createExclusive } from './claudeWake';
+import { CLAUDE_MAILBOX_SUBMISSION_BYTES as NATIVE_HOOK_BYTES, MAILBOX_DELIVERY_PROVENANCE, requireReceiptPath } from './mailboxPresentation';
+import { appendClaudeDelivery, createExclusive, prepareClaudeDelivery } from './claudeWake';
+import { beforeClaudeSubmission, claudeBoundary, claudeStoredInputs, claudeSubmission } from './claudeTranscript';
+import { bindMailboxConsumption, mailboxEvidence, mailboxHeadKey, mailboxSubmissionProof, MailboxSubmissions } from './mailboxConsumption';
 
 /** Encoded bound of a `scode_inbox` result. */
 const RESULT_BYTES = 65536;
-/** Claude Code caps the hook output it adds to the context at 10,000
- * characters. A UTF-8 byte is at most one character, so a delivery fits. */
-const HOOK_OUTPUT_CHARACTERS = 10_000;
+/** Preserve the original cut for all outstanding manual window tokens.
+ * FileChanged can clip the middle of a long stderr even when both ends
+ * survive. Bound automatic inputs separately, including identity and LF,
+ * and require the full stored text hash before retirement. */
+const MANUAL_HOOK_BYTES = 10_000;
 const REDELIVERY_MS = 10 * 60_000;
 const EVALUATE_MS = 60_000;
+// FileChanged has no durable-input callback. Allow one early evidence check
+// per automatic submission, coalesced across the session. Never retry here.
+const RECEIPT_CHECK_MS = 3_000;
 const HEARTBEAT_MS = 5_000;
 const STALE_MS = 30_000;
 const STANDBY = 'another bridge owns this session\'s deliveries';
 
 const nonempty = z.string().min(1);
-const keySchema = z.object({ conversation: nonempty, start: z.number().int().nonnegative().safe(), epoch: nonempty });
-const slotSchema = z.object({ key: keySchema, n: z.number().int().min(1).max(3) });
+const keySchema = z.object({ conversation: nonempty, start: z.number().int().nonnegative().safe(), epoch: nonempty,
+  part:z.number().int().positive().safe().optional() });
+const slotSchema = z.object({ key: keySchema, n: z.number().int().min(1).max(3),
+  delivery: mailboxSubmissionProof.extend({before: claudeBoundary.optional()}).optional() });
 const GENERATION = /^[1-9][0-9]*$/;
 
 export interface ClaudeDeliveryStatus {
@@ -37,11 +46,12 @@ export interface ClaudeDeliveryStatus {
 }
 
 export interface ClaudeDelivery {
+  readonly manualInbox: boolean;
   /** The bound Agent; the loaded scode session must prove it is this one. */
   readonly actor: string;
   /** The native root the mailbox binds: the Claude Code session id. */
   readonly threadId: string;
-  /** The session called a bridge tool, which renews the delivery epoch. */
+  /** An attached session called send or inbox. Diagnostic and directory reads are passive. */
   called(): void;
   /** Open the mailbox of a connection whose Node identity was verified. */
   attach(connection: ScodeConnection): ScodeMailbox;
@@ -57,15 +67,15 @@ export interface ClaudeDelivery {
  * Budgeted delivery of one Claude Code session's mailbox offers into its spool.
  *
  * A budget key is (conversation, start of its head frame, epoch). The epoch is
- * the session's latest call to any bridge tool: the mtime of
+ * the mtime of the session's latest send or inbox call, stored in
  * `<session>.delivery.epoch`, which every bridge of the session touches, or
  * `none`. Each key has three deliveries, each logged and synced before its
  * spool entry is written. A head is delivered again only while it is unread
  * and at least ten minutes after this bridge last presented it. The spacing is
  * kept per head by time alone: scode's unread count is a polled hint that can
  * read zero for a moment, and a head that is offered again with the same start
- * was never committed. Only the model's acknowledgement through `scode_inbox`
- * retires a frame.
+ * was never committed. Retire only on a complete native transcript match
+ * against a current ACP proof, or through explicit inbox recovery.
  *
  * One bridge per session writes the log and the spool. Its claim is the
  * highest generation in `<session>.delivery.owner/`, created exclusively (a
@@ -73,7 +83,7 @@ export interface ClaudeDelivery {
  * Another bridge stands by while the claim is fresh and its pid lives, and
  * takes over a stale or dead claim by creating the next generation.
  */
-export function openClaudeDelivery(options: { stateDirectory: string; sessionId: string; actor: string; spool: string }): ClaudeDelivery {
+export function openClaudeDelivery(options: { manualInbox: boolean; stateDirectory: string; sessionId: string; actor: string; spool: string; projects: string }): ClaudeDelivery {
   const { sessionId, actor, spool } = options;
   const base = path.join(options.stateDirectory, `${sessionId}.delivery`);
   const owners = base + '.owner', epochFile = base + '.epoch';
@@ -84,14 +94,24 @@ export function openClaudeDelivery(options: { stateDirectory: string; sessionId:
     if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0) return false;
     try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM'; }
   };
-  const headId = (head: ScodeMailboxHead) => JSON.stringify([head.conversation, head.start]);
+  const headId = (head: ScodeMailboxHead, part = 0) => JSON.stringify([head.conversation, head.start, part]);
   const maxTextBytes = Math.min(mailboxTextBudget(RESULT_BYTES),
-    HOOK_OUTPUT_CHARACTERS - CODEX_MAILBOX_DELIVERY_PROVENANCE.length - 1);
+    MANUAL_HOOK_BYTES - MAILBOX_DELIVERY_PROVENANCE.length - 1);
+  const wholeTextBytes = NATIVE_HOOK_BYTES - Buffer.byteLength(claudeSubmission('')) - 1;
 
   let generation: number | undefined, holder: number | undefined, failure: string | undefined;
   let log: ReturnType<typeof openCodexJournal> | undefined;
-  let mailbox: ScodeMailbox | undefined;
+  let mailbox: { raw: ReturnType<typeof openScodeMailbox>; consumption: ReturnType<typeof bindMailboxConsumption> } | undefined;
+  type Slot = z.infer<typeof slotSchema>;
+  const submissions = new MailboxSubmissions<NonNullable<Slot['delivery']>>();
   const slots = new Map<string, number>(), presented = new Map<string, number>();
+  let lastDelivery: string | undefined;
+  const remember = (hash: string, { key, n, delivery }: Slot) => {
+    slots.set(hash, n);
+    if (delivery) submissions.add([mailboxHeadKey(key), ...delivery.receipts], delivery);
+    lastDelivery = `${hash}:${n}`;
+    return lastDelivery;
+  };
   let status: ClaudeDeliveryStatus = { state: 'idle' };
   let closed = false, chain: Promise<void> = Promise.resolve();
   const owns = () => generation !== undefined && top() === generation;
@@ -119,11 +139,11 @@ export function openClaudeDelivery(options: { stateDirectory: string; sessionId:
   const own = () => {
     const journal = openCodexJournal(base + '.jsonl', { kind: 'claude-mailbox-delivery-v1', sessionId, actor });
     try {
-      slots.clear();
+      slots.clear(); submissions.clear(); lastDelivery = undefined;
       for (const value of journal.records) {
         const row = slotSchema.parse(value), hash = journalHash(row.key);
         if (row.n !== (slots.get(hash) ?? 0) + 1) throw new Error('Delivery journal slots are not contiguous');
-        slots.set(hash, row.n);
+        remember(hash, row);
       }
     } catch (error) { journal.close(); throw error; }
     log = journal; status = { state: 'idle' };
@@ -149,36 +169,98 @@ export function openClaudeDelivery(options: { stateDirectory: string; sessionId:
       throw error;
     }
   };
-  const evaluate = () => {
+  let early: NodeJS.Timeout | undefined;
+  const cancelEarly = () => { clearTimeout(early); early = undefined; };
+  const evaluate = (mode: 'normal' | 'after-commit' | 'receipt' = 'normal',
+    stillAttached?: () => boolean): Promise<void> => {
     const task = chain.then(async () => {
-      if (closed || !log || !mailbox) return;
+      if (closed || !log || !mailbox || (stillAttached && !stillAttached())) return;
       try {
-        const offer = await mailbox.inspect();
-        const journal = log;
-        if (closed || !journal || !owns()) return;
+        const journal = log, attached = mailbox;
+        const currentOwner = () => !closed && journal === log && mailbox === attached && owns();
+        const offer = await attached.raw.inspectDelivery('submission', mode !== 'receipt');
+        if (!currentOwner()) return;
         const heads = scodeMailboxHeads(offer);
         if (offer.unread && !heads.length) throw new Error('Unread mailbox has no offered head');
         const now = performance.now();
         for (const [id, at] of presented) if (now - at >= REDELIVERY_MS) presented.delete(id);
-        if (!heads.length) { status = { state: 'idle' }; return; }
+        if (!heads.length) { cancelEarly(); status = { state: 'idle' }; return; }
         if (!offer.text) throw new Error('Unread mailbox offer has no presentation');
+        const receipts = attached.consumption.receipts(offer);
+        const candidates = submissions.matching(offer.fragments ? heads.map(mailboxHeadKey) : receipts);
+        const stored = candidates.size
+          ? await claudeStoredInputs(options.projects, sessionId, candidates, currentOwner) : undefined;
+        if (!currentOwner()) return;
+        const { confirmed, ambiguous, unavailable, held, canCommit } = mailboxEvidence(candidates, proof => {
+          if (!stored) return {receipts:proof.receipts, state:'unavailable'};
+          if (stored.duplicates.has(proof.textHash)) return {receipts:proof.receipts, state:'duplicate'};
+          if (stored.matches.has(proof.textHash)) return {receipts:proof.receipts, state:'confirmed', more:proof.more};
+        });
+        if (canCommit && (offer.fragments || attached.consumption.hasConfirmedHead(offer, confirmed))) {
+          const progress = await attached.consumption.commit(confirmed, currentOwner);
+          if (!currentOwner()) return;
+          if (progress || !offer.fragments) {
+            if (progress?.unread === 0) cancelEarly();
+            status = { state: progress?.unread === 0 ? 'idle' : 'waiting' };
+            if (progress?.unread && mode !== 'after-commit') {
+              void evaluate('after-commit', currentOwner);
+            }
+            return;
+          }
+        }
+        // A missing proof is never a short-interval wake or a retry.
+        if (mode === 'receipt' && !(offer.fragments && confirmed.size)) {
+          if (status.state === 'submitted') status = { state:'waiting' };
+          return;
+        }
         const current = epoch();
         let exhausted: ClaudeDeliveryStatus | undefined;
         for (const head of heads) {
-          const key = { conversation: head.conversation, start: head.start, epoch: current };
+          const selected = await attached.consumption.presentation(offer, head.conversation, held, confirmed);
+          if (!selected || !currentOwner()) continue;
+          const key = { conversation: head.conversation, start: head.start, epoch: current,
+            ...(selected.part ? {part:selected.part} : {}) };
           const hash = journalHash(key), n = (slots.get(hash) ?? 0) + 1;
+          // A receipt check can advance to an unseen fragment, never
+          // redeliver an earlier one or consume its retry budget.
+          if (mode === 'receipt' && (!selected.part || n !== 1)) continue;
           if (n > 3) { exhausted ??= { state: 'delivery_exhausted', deliveryId: head.deliveryId, submissions: 3 }; continue; }
-          const shown = presented.get(headId(head));
+          const shown = presented.get(headId(head, selected.part));
           if (shown !== undefined && now - shown < REDELIVERY_MS) continue;
-          // The number is spent before the entry exists, even if the write fails.
-          journal.append({ key, n }); slots.set(hash, n);
-          for (const each of heads) presented.set(headId(each), now);
-          const delivery = `${hash}:${n}`;
+          const automatic = selected.receipts.length > 0;
+          requireReceiptPath(automatic, options.manualInbox);
+          const before = automatic ? await beforeClaudeSubmission(options.projects, sessionId) : undefined;
+          const text = automatic ? claudeSubmission(selected.text) : MAILBOX_DELIVERY_PROVENANCE + '\n' + offer.text;
+          if (Buffer.byteLength(text) + 1 > (automatic ? NATIVE_HOOK_BYTES : MANUAL_HOOK_BYTES)) {
+            throw new Error('Claude submission exceeded its budget; presentation was not truncated');
+          }
+          const proof = automatic ? { textHash: journalHash(text), receipts:selected.receipts, before, ...(selected.more && {more:selected.more}) } : undefined;
+          if (!currentOwner()) return;
+          if (!prepareClaudeDelivery(spool, heads, head, offer.unread > offer.frames.length,
+            {last:lastDelivery, owns:currentOwner})) continue;
+          if (!currentOwner()) return;
+          // The number and proof are durable before a hook can see the entry.
+          const slot: Slot = { key, n, ...(proof && { delivery: proof }) };
+          journal.append(slot);
+          const delivery = remember(hash, slot);
+          const deliveredHeads = automatic ? [head] : heads;
+          for (const each of deliveredHeads) presented.set(headId(each, selected.part), now);
           status = { state: 'submitted', delivery, deliveryId: head.deliveryId, submissions: n };
-          appendClaudeDelivery(spool, { delivery, heads, text: CODEX_MAILBOX_DELIVERY_PROVENANCE + '\n' + offer.text });
+          appendClaudeDelivery(spool, { delivery, heads:deliveredHeads, text });
+          if (automatic) {
+            cancelEarly();
+            early = setTimeout(() => {
+              early = undefined;
+              void evaluate('receipt', () => log === journal && mailbox === attached);
+            }, RECEIPT_CHECK_MS);
+            early.unref();
+          }
           return;
         }
-        status = exhausted ?? { state: 'waiting' };
+        if (ambiguous.size) throw new Error('Duplicate Claude mailbox input in the same submission interval');
+        status = exhausted ?? (unavailable.size
+          ? { state: 'waiting', detail: 'Waiting for a complete Claude session history before retrying' }
+          : { state: 'waiting' });
       } catch (error) { status = { ...status, state: 'blocked', error: String(error) }; }
     });
     chain = task; return task;
@@ -189,13 +271,15 @@ export function openClaudeDelivery(options: { stateDirectory: string; sessionId:
   const periodic = setInterval(() => { void evaluate(); }, EVALUATE_MS);
   heartbeat.unref(); periodic.unref();
   const release = async () => {
+    cancelEarly();
     const previous = mailbox;
     mailbox = undefined;
     await chain;
-    await previous?.close();
+    await previous?.raw.close();
   };
   return {
     actor,
+    manualInbox: options.manualInbox,
     threadId: sessionId,
     called() {
       try {
@@ -207,8 +291,12 @@ export function openClaudeDelivery(options: { stateDirectory: string; sessionId:
       } catch (error) { process.stderr.write(`Delivery epoch not renewed: ${String(error)}\n`); }
     },
     attach(connection) {
-      const opened = openScodeMailbox(connection, sessionId, RESULT_BYTES, maxTextBytes);
-      mailbox = opened;
+      const opened = openScodeMailbox(connection, sessionId, RESULT_BYTES, maxTextBytes, wholeTextBytes, 'utf8');
+      const consumption = bindMailboxConsumption(opened, { actor, threadId: sessionId, acpSessionId: connection.sessionId },
+        async () => {
+          if (closed || mailbox?.raw !== opened || !owns() || connection.closed) throw new Error('Claude mailbox owner changed');
+        });
+      mailbox = { raw: opened, consumption };
       void evaluate();
       return opened;
     },

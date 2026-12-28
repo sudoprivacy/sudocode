@@ -264,8 +264,9 @@ impl RuntimeObservationHost for NodeRuntimeHost {
         // RustService responses are raw JSON, unlike the generic result envelope.
         let payload = client
             .call_with_deadline(
+                // Older nodes reject this field. Never retry as partial presence.
                 "runtime_directory.presence_v1",
-                b"{}",
+                br#"{"require_complete":true}"#,
                 "",
                 Duration::from_secs(2),
             )

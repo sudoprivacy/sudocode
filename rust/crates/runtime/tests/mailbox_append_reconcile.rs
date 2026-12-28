@@ -7,9 +7,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use kernel::kernel::conditional_content::ConditionalContentError;
 use kernel::kernel::Kernel;
 use runtime::agent_mailbox::MailboxEnvelope;
-use runtime::fs_backend::{FsDirEntry, FsMetadata};
+use runtime::fs_backend::{FsDirEntry, FsMetadata, StreamAppender};
 use runtime::mailbox::{InboxConvention, Mailbox};
 use runtime::send_outbox::{
     QueuedSend, SendOutbox, SendOutcome, SettledSend, MAX_AGE_SECS, MAX_ATTEMPTS,
@@ -45,7 +46,18 @@ enum Step {
     Classify,
 }
 
+#[derive(PartialEq, Debug)]
+struct Request {
+    path: String,
+    frame: Vec<u8>,
+    id: Vec<u8>,
+}
+
 struct Faulty {
+    keyed: AtomicBool,
+    committed: AtomicBool,
+    submitted: Mutex<Vec<Request>>,
+    ordinary_appends: AtomicUsize,
     inner: Arc<dyn FsBackend>,
     fault: Mutex<Fault>,
     /// This step fails with this kind, as a replica that is behind or a node
@@ -88,7 +100,53 @@ impl Faulty {
     }
 }
 
+// One real kernel append and a lost reply. The second call must present
+// exactly the original wire request before this fixture returns offset zero.
+// The VFS transport suite exercises real server deduplication separately.
+impl StreamAppender for Faulty {
+    fn write_stream_once(
+        &self,
+        path: &str,
+        data: &[u8],
+        id: &[u8],
+    ) -> Result<u64, ConditionalContentError> {
+        let mut calls = self.submitted.lock().unwrap();
+        let request = Request {
+            path: path.to_owned(),
+            frame: data.to_vec(),
+            id: id.to_vec(),
+        };
+        if calls.first().is_some_and(|first| first != &request) {
+            return Err(ConditionalContentError::Failed(
+                kernel::kernel::KernelError::BackendError("payload changed".into()),
+            ));
+        }
+        calls.push(request);
+        match *self.fault.lock().unwrap() {
+            Fault::Refuse => Err(ConditionalContentError::Unsupported),
+            Fault::CommitThenTimeOut => {
+                assert_eq!(calls.len(), 1);
+                self.inner.append(path, data).unwrap();
+                self.committed.store(true, Ordering::SeqCst);
+                Err(ConditionalContentError::Unknown("reply lost".into()))
+            }
+            Fault::TimeOut => Err(ConditionalContentError::Unknown("deadline".into())),
+            Fault::None => {
+                if !self.committed.load(Ordering::SeqCst) {
+                    self.inner.append(path, data).unwrap();
+                    self.committed.store(true, Ordering::SeqCst);
+                }
+                Ok(0)
+            }
+            Fault::NotCommitted => unreachable!("only used for legacy append"),
+        }
+    }
+}
+
 impl FsBackend for Faulty {
+    fn stream_appender(&self) -> Option<&dyn StreamAppender> {
+        self.keyed.load(Ordering::SeqCst).then_some(self)
+    }
     fn read(&self, path: &str) -> io::Result<Vec<u8>> {
         self.inner.read(path)
     }
@@ -96,6 +154,7 @@ impl FsBackend for Faulty {
         self.inner.write(path, data)
     }
     fn append(&self, path: &str, data: &[u8]) -> io::Result<()> {
+        self.ordinary_appends.fetch_add(1, Ordering::SeqCst);
         let timed_out =
             || io::Error::new(io::ErrorKind::TimedOut, "append did not commit: deadline");
         match *self.fault.lock().unwrap() {
@@ -193,6 +252,10 @@ fn pair() -> (Mailbox, Mailbox, Arc<Faulty>) {
         "/workspace",
     ));
     let faulty = Arc::new(Faulty {
+        keyed: AtomicBool::new(false),
+        committed: AtomicBool::new(false),
+        submitted: Mutex::new(Vec::new()),
+        ordinary_appends: AtomicUsize::new(0),
         inner: Arc::clone(&fs),
         fault: Mutex::new(Fault::None),
         before_append: Mutex::new(None),
@@ -271,6 +334,175 @@ fn receive_through(bob: Mailbox, last: &str) -> Vec<String> {
     receiver.join().unwrap();
     let bodies = delivered.lock().unwrap().clone();
     bodies
+}
+
+#[test]
+fn lost_keyed_reply_reopens_with_exact_bytes_without_scanning_or_downgrading() {
+    let (alice, bob, faulty) = pair();
+    faulty.keyed.store(true, Ordering::SeqCst);
+    faulty.set(Fault::CommitThenTimeOut);
+    let mut original = message("hello \"bob\"\n\u{1f642}", 100);
+    original.send_id = Some("stable-id".into());
+    let error = alice.send(original.clone()).unwrap_err();
+    assert!(error.contains("delivery unknown"), "{error}");
+    drop(alice);
+
+    let outbox = faulty.outbox("alice");
+    let record = faulty.outboxes.path().join("alice/stable-id.json");
+    let saved = std::fs::read(&record).unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    assert!(
+        payload.get("envelope").is_none(),
+        "legacy readers must skip this entry"
+    );
+    assert_eq!(
+        payload["stream_once"]["frame"].as_str().unwrap().as_bytes(),
+        original.to_bytes()
+    );
+    assert_eq!(outbox.list().unwrap()[0].envelope, original);
+
+    let moved = Mailbox::new(
+        faulty.clone(),
+        "alice".into(),
+        InboxConvention::new("/another-root"),
+    )
+    .with_outbox(faulty.outbox("alice"));
+    moved.retry_outbox(None).unwrap();
+    assert_eq!(std::fs::read(&record).unwrap(), saved);
+    assert_eq!(faulty.submitted.lock().unwrap().len(), 1);
+
+    let restored = Mailbox::new(
+        faulty.clone(),
+        "alice".into(),
+        InboxConvention::new("/workspace/mail"),
+    )
+    .with_outbox(faulty.outbox("alice"));
+    faulty.set(Fault::None);
+    faulty.keyed.store(false, Ordering::SeqCst);
+    restored.retry_outbox(None).unwrap();
+    assert_eq!(std::fs::read(&record).unwrap(), saved);
+    assert_eq!(faulty.ordinary_appends.load(Ordering::SeqCst), 0);
+    faulty.keyed.store(true, Ordering::SeqCst);
+    restored.retry_outbox(None).unwrap();
+    let calls = faulty.submitted.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], calls[1]);
+    assert_eq!(calls[0].id, b"stable-id");
+    assert_eq!(calls[0].path, restored.transcript_path("bob"));
+    assert_eq!(faulty.tail_reads.load(Ordering::SeqCst), 0);
+    assert!(outbox.list().unwrap().is_empty());
+    assert_eq!(
+        restored.take_settled_outcomes()[0].outcome,
+        SendOutcome::Delivered
+    );
+    assert_eq!(bodies(&bob), ["hello \"bob\"\n\u{1f642}"]);
+}
+
+#[test]
+fn keyed_preparation_failure_keeps_protocol_and_refusal_never_falls_back() {
+    let (alice, bob, faulty) = pair();
+    faulty.keyed.store(true, Ordering::SeqCst);
+    faulty.fail_before_append(Some((Step::Provision, io::ErrorKind::Other)));
+    assert!(alice
+        .send(message("first", 100))
+        .unwrap_err()
+        .starts_with("not sent yet"));
+    assert!(faulty.outbox("alice").list().unwrap()[0]
+        .stream_once
+        .is_some());
+    assert!(faulty.submitted.lock().unwrap().is_empty());
+    faulty.fail_before_append(None);
+    alice.retry_outbox(None).unwrap();
+    assert_eq!(bodies(&bob), ["first"]);
+    let mut changed = faulty
+        .submitted
+        .lock()
+        .unwrap()
+        .first()
+        .map(|call| MailboxEnvelope::from_bytes(&call.frame).unwrap())
+        .unwrap();
+    changed.body = "different bytes".to_string();
+    assert!(alice.send(changed).unwrap_err().contains("payload changed"));
+    assert!(faulty.outbox("alice").list().unwrap().is_empty());
+    assert_eq!(faulty.ordinary_appends.load(Ordering::SeqCst), 0);
+    assert_eq!(faulty.tail_reads.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn unresolved_send_binds_before_the_first_submission_and_reopens_keyed() {
+    let (ready, bob, faulty) = pair();
+    let waiting = Mailbox::daemon_resolving("alice".into(), || Err("offline".into()))
+        .with_outbox(faulty.outbox("alice"));
+    let mut first = message("no backend yet", 100);
+    first.kind.clear();
+    waiting.send(first).unwrap_err();
+    let pending = faulty.outbox("alice").list().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].attempts, 0);
+    faulty.keyed.store(true, Ordering::SeqCst);
+    faulty.set(Fault::TimeOut);
+    ready.retry_outbox(None).unwrap();
+    let bound = faulty.outbox("alice").list().unwrap();
+    assert_eq!(bound.len(), 1);
+    assert!(bound[0].stream_once.is_some());
+    assert_eq!(bound[0].attempts, 1);
+    assert_eq!(bound[0].send_id(), pending[0].send_id());
+    assert_eq!(faulty.submitted.lock().unwrap().len(), 1);
+    assert!(bodies(&bob).is_empty());
+    faulty.set(Fault::None);
+    ready.retry_outbox(None).unwrap();
+    assert_eq!(bodies(&bob), ["no backend yet"]);
+    assert!(faulty.outbox("alice").list().unwrap().is_empty());
+    assert_eq!(faulty.submitted.lock().unwrap().len(), 2);
+    assert_eq!(faulty.ordinary_appends.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn old_pending_requests_do_not_change_protocol_on_upgrade() {
+    let (alice, bob, faulty) = pair();
+    faulty.set(Fault::TimeOut);
+    alice.send(message("old", 100)).unwrap_err();
+    let saved = faulty.outbox("alice").list().unwrap();
+    assert_eq!(saved.len(), 1);
+    assert!(saved[0].stream_once.is_none());
+    faulty.set(Fault::None);
+    faulty.keyed.store(true, Ordering::SeqCst);
+    alice.retry_outbox(None).unwrap();
+    assert_eq!(faulty.outbox("alice").list().unwrap(), saved);
+    assert!(faulty.submitted.lock().unwrap().is_empty());
+    assert_eq!(faulty.ordinary_appends.load(Ordering::SeqCst), 1);
+    assert!(bodies(&bob).is_empty());
+}
+
+#[test]
+fn keyed_unknown_expires_without_instructing_a_fresh_resend() {
+    let (alice, bob, faulty) = pair();
+    faulty.keyed.store(true, Ordering::SeqCst);
+    faulty.set(Fault::Refuse);
+    alice.send(message("unsupported", 100)).unwrap_err();
+    assert!(faulty.outbox("alice").list().unwrap().is_empty());
+    assert_eq!(faulty.ordinary_appends.load(Ordering::SeqCst), 0);
+    faulty.submitted.lock().unwrap().clear();
+    faulty.set(Fault::TimeOut);
+    alice.send(message("uncertain", 100)).unwrap_err();
+    let pending = faulty.outbox("alice").list().unwrap().remove(0);
+    let record = faulty
+        .outboxes
+        .path()
+        .join("alice")
+        .join(format!("{}.json", pending.send_id()));
+    let expired = QueuedSend {
+        attempts: MAX_ATTEMPTS,
+        ..pending
+    };
+    std::fs::write(record, serde_json::to_vec(&expired).unwrap()).unwrap();
+    alice.retry_outbox(None).unwrap();
+    let results = alice.take_settled_outcomes();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].outcome, SendOutcome::Unknown);
+    assert!(!results[0].to_string().contains("resend if still needed"));
+    assert_eq!(faulty.submitted.lock().unwrap().len(), 1);
+    assert!(bodies(&bob).is_empty());
 }
 
 #[test]

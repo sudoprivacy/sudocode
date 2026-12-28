@@ -157,11 +157,10 @@ pub(super) fn agent_list_card(
         return generic_tool_card("agent_list", input, Some(output), status);
     };
     // Unknown shapes retain their generic result instead of silently losing data.
-    if agents.iter().any(|agent| {
-        ["name", "send_to", "kind"]
-            .iter()
-            .any(|key| text(agent, key).is_none())
-    }) {
+    if agents
+        .iter()
+        .any(|agent| agent_row_identity(agent).is_none())
+    {
         return generic_tool_card("agent_list", input, Some(output), status);
     }
     let _ = write!(header, " · {} agents", agents.len());
@@ -200,11 +199,29 @@ pub(super) fn agent_list_card(
     ToolCardContent::new(header, rows.join("\n"))
 }
 
+/// Old saved tool results and the peer navigator use rich rows. New model
+/// results contain only a routable name, activity and optional description.
+fn agent_row_identity(agent: &Value) -> Option<(&str, &str, &str)> {
+    let name = text(agent, "name")?;
+    match (agent.get("send_to"), agent.get("kind")) {
+        (Some(_), Some(_)) => Some((name, text(agent, "send_to")?, text(agent, "kind")?)),
+        (None, None)
+            if agent.get("active")?.is_boolean()
+                && agent.get("description").is_none_or(Value::is_string)
+                && agent
+                    .as_object()?
+                    .keys()
+                    .all(|key| matches!(key.as_str(), "name" | "active" | "description")) =>
+        {
+            Some((name, name, "agent"))
+        }
+        _ => None,
+    }
+}
+
 /// The tool card and peer navigator share directory wording and theme roles.
 pub(crate) fn agent_row(agent: &Value) -> Option<String> {
-    let name = text(agent, "name")?;
-    let address = text(agent, "send_to")?;
-    let kind = text(agent, "kind")?;
+    let (name, address, kind) = agent_row_identity(agent)?;
     let mut row = format!(
         "{kind}  {}{name}{}",
         crate::render::ansi_fg(crate::render::theme().agent_color(address)),

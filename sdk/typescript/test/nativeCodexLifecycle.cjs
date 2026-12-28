@@ -71,7 +71,7 @@ const buildManifest = JSON.parse(fs.readFileSync(path.join(sdkRoot,'manifest.jso
 const librarySha256 = crypto.createHash('sha256').update(fs.readFileSync(library)).digest('hex');
 assert.match(buildManifest.sourceCommit,/^[0-9a-f]{40}$/);
 assert.equal(buildManifest.files['dist/index.cjs'].sha256,librarySha256,'Use the hash-bound canonical library');
-const { connectCodex } = require(library);
+const { BRIDGE_STATUS_URI, connectCodex, observeCodexOwner } = require(library);
 assert.equal(typeof connectCodex,'function','Build the canonical SDK including #1080 first');
 if(options['legacy-import'])assert(operatorContext && managedPackageRoot && options.case==='idle',
   'Legacy import is an isolated real-Node managed-entry fixture, separate from the new-thread cases');
@@ -221,6 +221,24 @@ const request = async (client,label,method,params) => {
   receipt.requests.push({client:label,method,threadId:params.threadId});
   return client.request(method,params);
 };
+// Owner inventory cannot establish that a particular native thread sees the
+// intended frontend surface. Check that mapping before the live send as well.
+const nativeMessagingTools = async (client, threadId) => {
+  const page = await request(client, 'native messaging tools', 'mcpServerStatus/list', {
+    threadId, serverName: autojoinServer, detail: 'full',
+  });
+  assert.equal(page.nextCursor, null);
+  assert.equal(page.data.length, 1);
+  const [server] = page.data;
+  assert.equal(server.name, autojoinServer);
+  assert.equal(server.runtimeStatus, 'connected');
+  assert.equal(server.serverInfo?.name, 'nexus-scode');
+  assert.ok(server.toolsError == null);
+  assert.equal(server.serverCapabilities?.resources == null, true);
+  const tools = Object.keys(server.tools).sort();
+  assert.deepEqual(tools, ['scode_agent_list', 'scode_inbox', 'scode_send']);
+  return {threadId, tools};
+};
 const connect = async (label, events, socket=selectedSocket, env=childEnv) => {
   // --sock selects only this fixture endpoint; no env wrapper or second transport.
   const client=await connectCodex({codexArgv:configured.codexArgv,socket,env}, n=>{
@@ -339,10 +357,12 @@ const spawnTui = async (label,args=[],env=childEnv,launchWorkspace=workspace) =>
         const ids=(await request(old,'legacy inventory','thread/loaded/list',{})).data;
         if(ids.length===1){const {thread}=await request(old,'legacy original','thread/read',{threadId:ids[0],includeTurns:false});
           if(thread.status.type==='idle'){
-            const status=await request(old,'legacy original ACP readiness','mcpServer/tool/call',{
-              threadId:thread.id,server:'nexus_legacy',tool:'scode_status',arguments:{}});
-            assert.notEqual(status.isError,true,JSON.stringify(status));
-            const observed=JSON.parse(status.content[0].text);
+            const status=await request(old,'legacy original ACP readiness','mcpServer/resource/read',{
+              threadId:thread.id,server:'nexus_legacy',uri:BRIDGE_STATUS_URI});
+            assert.equal(status.contents.length,1,JSON.stringify(status));
+            assert.equal(status.contents[0].uri,BRIDGE_STATUS_URI);
+            assert.equal(status.contents[0].mimeType,'application/json');
+            const observed=JSON.parse(status.contents[0].text);
             assert.equal(observed.acpSessionId,profile.acpSessionId);
             receipt.legacyOriginalReadiness=observed;
             if(observed.closed===false&&Number.isInteger(observed.pid)){original=thread;return;}
@@ -624,10 +644,7 @@ const spawnTui = async (label,args=[],env=childEnv,launchWorkspace=workspace) =>
         if(operatorContext){
           const deadline=Date.now()+10000;
           for(;;){
-            const status=await request(observer,'actual current MCP owner readiness','mcpServer/tool/call',{
-              threadId:receipt.autojoinClaims[0].threadId,server:autojoinServer,tool:'scode_status',arguments:{}});
-            assert.notEqual(status.isError,true,JSON.stringify(status));
-            receipt.autojoinReadiness=JSON.parse(status.content[0].text);
+            receipt.autojoinReadiness=await observeCodexOwner(autojoinConfig);
             if(receipt.autojoinReadiness.state==='observing'&&receipt.autojoinClaims.every(claim=>
               receipt.autojoinReadiness.agents.some(agent=>agent.threadId===claim.threadId&&agent.actor===claim.actor&&agent.state==='connected')))break;
             assert.ok(Date.now()<deadline,'actual current owner did not attach both original roots');
@@ -635,7 +652,9 @@ const spawnTui = async (label,args=[],env=childEnv,launchWorkspace=workspace) =>
           }
         }
         receipt.autojoinTools=[];
+        receipt.nativeMessagingTools=[];
         for(const claim of receipt.autojoinClaims){
+          receipt.nativeMessagingTools.push(await nativeMessagingTools(observer,claim.threadId));
           // Actual native MCP routing overwrites a conflicting caller _meta.
           const result=await request(observer,'native MCP routing','mcpServer/tool/call',{
             threadId:claim.threadId,server:autojoinServer,tool:'scode_send',
@@ -824,10 +843,7 @@ const spawnTui = async (label,args=[],env=childEnv,launchWorkspace=workspace) =>
               let attached=true;
               if(operatorContext&&options.autojoin){
                 const claim=receipt.autojoinClaims.find(row=>row.threadId===original.id);
-                const status=await request(observer,'resumed original MCP owner readiness','mcpServer/tool/call',{
-                  threadId:original.id,server:autojoinServer,tool:'scode_status',arguments:{}});
-                assert.notEqual(status.isError,true,JSON.stringify(status));
-                const observed=JSON.parse(status.content[0].text);
+                const observed=await observeCodexOwner(autojoinConfig);
                 receipt.resumedAutojoinReadiness=observed;
                 attached=observed.state==='observing'&&observed.agents.some(row=>
                   row.threadId===original.id&&row.actor===claim.actor&&row.state==='connected');
@@ -846,6 +862,7 @@ const spawnTui = async (label,args=[],env=childEnv,launchWorkspace=workspace) =>
           const after=readAutojoinClaims();
           assert.deepEqual(after,receipt.autojoinClaims,'resume must not issue another Agent or operation');
           const claim=after.find(claim=>claim.threadId===restored.id);
+          receipt.resumedMessagingTools=await nativeMessagingTools(observer,restored.id);
           const result=await request(observer,'resumed native MCP routing','mcpServer/tool/call',{
             threadId:restored.id,server:autojoinServer,tool:'scode_send',
             arguments:{to:operatorContext?.recipient??'fixture-peer',message:'Resumed exact Agent 🧪',summary:'resume binding'},

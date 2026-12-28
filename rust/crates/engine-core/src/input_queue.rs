@@ -96,6 +96,7 @@ impl<R> QueuedInput<R> {
                 text: text.into(),
                 display: display.into(),
                 source,
+                peer_delivery: None,
                 pasted: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -383,7 +384,9 @@ impl<R> TurnInputCoordinator<R> {
     /// Esc: flush what is queued, interrupt for a message that is held, or
     /// cancel.
     pub fn escape(&mut self) -> Escape {
-        if !self.has_pending_input() {
+        // A retained initial receipt still belongs to this turn. It must
+        // never turn cancellation into a flush of an empty queue.
+        if !self.has_pending_followup() {
             return Escape::Cancel;
         }
         if self.escape_interrupts() {
@@ -416,6 +419,35 @@ impl<R> TurnInputCoordinator<R> {
         self.steering.keys().any(|id| !self.initial.contains(id))
     }
 
+    /// A callback for another origin or another rendering cannot retire this input.
+    #[must_use]
+    pub fn matches_view(&self, input: &InputView) -> bool {
+        self.steering.get(&input.id).is_some_and(|item| {
+            let pending = &item.input;
+            pending.source == input.source
+                && pending.peer_delivery == input.peer_delivery
+                && pending.display == input.display
+                && pending.pasted == input.pasted
+        })
+    }
+
+    pub(crate) fn commit_view(&mut self, input: &InputView) -> Option<R> {
+        if !self.matches_view(input) {
+            return None;
+        }
+        self.committed(input.id)
+    }
+
+    /// Called only for a matched initial admission with a failed terminal
+    /// result. Recovery still pauses and retains the original receipt.
+    pub fn retain_failed_initial(&mut self, id: u64) {
+        if self.has_initial_receipt(id) {
+            if let Some(item) = self.steering.get_mut(&id) {
+                item.input.retry_peer_turn();
+            }
+        }
+    }
+
     pub fn committed(&mut self, id: u64) -> Option<R> {
         self.initial.remove(&id);
         self.steering.remove(&id).and_then(|input| input.receipt)
@@ -426,6 +458,17 @@ impl<R> TurnInputCoordinator<R> {
     #[must_use]
     pub fn is_initial(&self, id: u64) -> bool {
         self.initial.contains(&id)
+    }
+
+    /// When true, preserve both the initial input and its receipt until
+    /// terminal handling. On failure normal queue recovery can then pause it.
+    #[must_use]
+    pub fn has_initial_receipt(&self, id: u64) -> bool {
+        self.is_initial(id)
+            && self
+                .steering
+                .get(&id)
+                .is_some_and(|item| item.receipt.is_some())
     }
 
     /// Return only a machine decision's transient delivery lease. Its durable
@@ -556,11 +599,12 @@ impl<R> TurnInputCoordinator<R> {
         if self.queue.front().is_none_or(|item| item.is_command) {
             return None;
         }
-        // Keep each durable decision in its own initial admission. If another
-        // context has consumed it, retiring that receipt cannot discard human
-        // text or attachments from the same batch. Ordinary chat still batches.
+        // A recovered peer record or interaction can end without a model
+        // call. Never let that retire unrelated text or attachments.
         let count = match self.queue.iter().position(|item| {
-            item.is_command || matches!(item.input.source, QueuedKind::Interaction(_))
+            item.is_command
+                || item.input.isolate_peer()
+                || matches!(item.input.source, QueuedKind::Interaction(_))
         }) {
             Some(0) => 1,
             Some(index) => index,

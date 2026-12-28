@@ -66,6 +66,29 @@ export function requireScodeNodeIdentity(connection: ScodeConnection, result: Sc
   return audit;
 }
 
+/** Verify the owned session independently of presence and model tool output.
+ * Old hosts require the original audited list. A capable host cannot downgrade
+ * on missing, malformed, failed or mismatched evidence. */
+export async function verifyScodeNodeIdentity(connection: ScodeConnection, actor: string): Promise<void> {
+  const capability = directCapability(connection);
+  if (capability?.nodeBinding === undefined) {
+    requireScodeNodeIdentity(connection, await listScodeAgents(connection), actor);
+    return;
+  }
+  const proof = record(connection.nodeBinding);
+  const binding = record(proof?.binding);
+  if (connection.closed || capability.version !== 1 || capability.hostAudit !== 1
+      || capability.nodeBinding !== 1 || proof?.version !== 1 || proof.sessionId !== connection.sessionId) {
+    throw new Error('Invalid Node binding for the loaded ACP session');
+  }
+  if (proof.error !== undefined) {
+    throw new Error(`Owned Node identity query failed: ${String(proof.error)}`, {cause: proof});
+  }
+  if (!actor || !binding || binding.actor !== actor || binding.namespaceRoot !== '') {
+    throw new Error('Loaded ACP actor/session does not match its authenticated Node context');
+  }
+}
+
 function frame(hash: Hash, bytes: Buffer): void {
   const length = Buffer.alloc(8);
   length.writeBigUInt64BE(BigInt(bytes.length));
@@ -89,8 +112,9 @@ function inputDigest(tool: string, input: Record<string, string | boolean>): str
 function checkNativeAudit(connection: ScodeConnection, method: string, params: Record<string, unknown>, result: ScodeA2aResult): void {
   if (directCapability(connection)?.hostAudit !== 1) return;
   const audit = scodeNativeA2aAudit(result);
+  const binding = record(record(connection.nodeBinding)?.binding);
   const tool = method === SCODE_A2A_METHODS.send ? 'send' : 'agent_list';
-  const input = (tool === 'send' ? params : params.activeOnly === undefined ? {} : { active_only: params.activeOnly }) as Record<string, string | boolean>;
+  const input = params as Record<string, string | boolean>;
   const hash = createHash('sha256').update('sudocode.direct-a2a.result.v1\0')
     .update(Buffer.from([Number(result.isError)]));
   frame(hash, Buffer.from(result.content));
@@ -98,6 +122,7 @@ function checkNativeAudit(connection: ScodeConnection, method: string, params: R
       || audit.tool !== tool
       || typeof audit.actor !== 'string' || !audit.actor.trim()
       || typeof audit.namespaceRoot !== 'string'
+      || (binding && (audit.actor !== binding.actor || audit.namespaceRoot !== binding.namespaceRoot))
       || typeof audit.commandId !== 'string' || !/^external-a2a-[0-9a-f-]{36}$/.test(audit.commandId)
       || audit.requestedInputSha256 !== inputDigest(tool, input)
       || (audit.effectiveInputSha256 !== undefined && (typeof audit.effectiveInputSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(audit.effectiveInputSha256)))
@@ -160,9 +185,9 @@ export async function sendScodeMessage(
   connection: ScodeConnection, message: ScodeMessage, timeoutMs = 60000,
 ): Promise<ScodeA2aResult> {
   const input = validateKeys(message, ['to', 'message', 'summary', 'delivery']);
-  if (typeof input.to !== 'string' || !input.to.trim() || typeof input.message !== 'string'
+  if (typeof input.to !== 'string' || !input.to.trim() || typeof input.message !== 'string' || !input.message.length
       || typeof input.summary !== 'string' || !input.summary.trim()) {
-    throw new ScodeA2aError('send requires a target, plain text message and nonempty summary', 'not_submitted');
+    throw new ScodeA2aError('send requires a target, nonempty plain text message and nonempty summary', 'not_submitted');
   }
   if (input.delivery !== undefined && input.delivery !== 'steer' && input.delivery !== 'queue') {
     throw new ScodeA2aError('delivery must be steer or queue', 'not_submitted');
@@ -176,14 +201,10 @@ export async function sendScodeMessage(
   }, timeoutMs);
 }
 
-/** Directory visibility is addressability, not evidence that a peer is online. */
+/** A pure directory query. Presence is observed independently of receiver ownership. */
 export async function listScodeAgents(
-  connection: ScodeConnection, options: { activeOnly?: boolean } = {}, timeoutMs = 60000,
+  connection: ScodeConnection, options: Record<string, never> = {}, timeoutMs = 60000,
 ): Promise<ScodeA2aResult> {
-  const input = validateKeys(options, ['activeOnly']);
-  if (input.activeOnly !== undefined && typeof input.activeOnly !== 'boolean') {
-    throw new ScodeA2aError('activeOnly must be a boolean', 'not_submitted');
-  }
-  return directRequest(connection, SCODE_A2A_METHODS.agentList,
-    input.activeOnly === undefined ? {} : { activeOnly: input.activeOnly }, timeoutMs);
+  validateKeys(options, []);
+  return directRequest(connection, SCODE_A2A_METHODS.agentList, {}, timeoutMs);
 }

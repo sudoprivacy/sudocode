@@ -80,6 +80,7 @@ async fn submit(
             text: job.prompt.clone(),
             display: job.prompt.clone(),
             source: InputSource::Scheduled,
+            peer_delivery: None,
             pasted: Vec::new(),
             attachments: Vec::new(),
         },

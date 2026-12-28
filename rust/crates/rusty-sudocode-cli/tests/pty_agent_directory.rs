@@ -120,9 +120,15 @@ fn discovered_agent_list_address_delivers_to_the_peer() {
             .as_array()
             .unwrap()
             .iter()
-            .find(|row| row["kind"] == "peer" && row["name"] == UNIFIED_SEND_RECIPIENT)
+            .find(|row| row["name"] == UNIFIED_SEND_RECIPIENT)
             .expect("discovery must return the fixture peer");
-        let address = peer_row["send_to"].as_str().unwrap();
+        assert!(peer_row["active"].is_boolean());
+        assert!(peer_row
+            .as_object()
+            .unwrap()
+            .keys()
+            .all(|key| matches!(key.as_str(), "name" | "active" | "description")));
+        let address = peer_row["name"].as_str().unwrap();
         assert_eq!(address, UNIFIED_SEND_RECIPIENT);
         complete_turn(
             &mut cli,
@@ -139,7 +145,7 @@ fn discovered_agent_list_address_delivers_to_the_peer() {
         // fixture supplying either the address or the tool calls.
         complete_turn(
             &mut cli,
-            &format!("Discover the reachable Agents using agent_list. Copy the send_to address returned for {UNIFIED_SEND_RECIPIENT} and use send to send it exactly this message: {BODY}. Use summary: directory address roundtrip. Do not use a shell or create files."),
+            &format!("Discover the reachable Agents using agent_list. Copy the name returned for {UNIFIED_SEND_RECIPIENT} and use send to send it exactly this message: {BODY}. Use summary: directory address roundtrip. Do not use a shell or create files."),
         );
     }
     assert_cards(&cli, env.timeout());
@@ -232,7 +238,7 @@ fn assert_cards(cli: &pty_expect::PtySession, timeout: Duration) {
         "discovery and delivery cards",
     );
     for expected in [
-        "peer  ",
+        "agent  ",
         UNIFIED_SEND_RECIPIENT,
         &format!("Send → {UNIFIED_SEND_RECIPIENT} · Sent to inbox"),
         "Summary: directory address roundtrip",

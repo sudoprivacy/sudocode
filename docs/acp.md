@@ -179,6 +179,12 @@ Replies carry `state`, with a monotonic `revision`, nullable `activeTurnId`,
 `subagent`), and delivery intent. Submission replies also carry `id`; recall
 replies carry `recalled`; flush replies carry `cancelled`.
 
+A session scopes `clientId` to the input source. Wire submissions always
+use `human`. Reusing a peer's ID in a human request cannot recall or retire
+the peer input. Hosts correlate updates by session, source and client ID.
+A retry of the same source and ID returns its original admission while the
+session lives, unless that admission was recalled or returned.
+
 `_sudocode/session/input_update` notifications contain `sessionId` and `update`:
 
 - `state` publishes the revisioned projection. Ignore older snapshots, including
@@ -307,6 +313,20 @@ not, so its `from` is self-reported. The model input marks verified senders
 with `verified="true"` on the `<mailbox-message>` block; a sender cannot set it. The full summary also accompanies the body in the persisted model
 input. Clients can use this metadata for their own message presentation.
 
+When the engine owns peer delivery, it uses `peer:<deliveryId>` as the
+input's client ID. The mailbox supplies the same record identity described
+below. Treat it as opaque. Queue updates wake the adapter to check the
+engine's receipt for that source, client ID and admission ID. Only a matching
+durable input callback permits retirement. A rejected prompt can resume with
+the original admission.
+
+On a cold load of the same session the engine can confirm an already stored
+peer input from its own transcript. It checks the mailbox identity, session,
+origin and complete text before acknowledging, without calling the model again.
+A fork or fresh session cannot borrow the parent's receipt. Missing history
+can cause redelivery. A recovery notification can repeat and does not imply
+that the agent replied or completed a task.
+
 ### Client-owned peer input (`clientCapabilities._meta.sudocode.peerInput`)
 
 A durable client declares `clientCapabilities._meta.sudocode.peerInput =
@@ -337,16 +357,33 @@ Version 1 remains available to notification-only clients: its cursor advances
 when the notification is written to the transport, with no durable downstream
 acceptance guarantee. Hosted sessions do not offer client-owned peer input.
 
-Version 3 has the client read the mailbox itself. scode sends
-`_sudocode/session/peer_unread` with the session's unread count whenever it
-changes, and the client calls `_sudocode/session/peer_offer` to commit the
-tokens its model acknowledged and read the next offer: the text the model
-reads, rendered by scode within the request's `maxBytes` of JSON-encoded
-text (echoed as `peerInput.textBytes: "json"`), with each conversation's
+Version 3 uses the same exclusive Agent receiver as native delivery. The
+client declares `{"version":3,"ackEncoding":"scode-ack-v2"}` in
+`clientCapabilities._meta.sudocode.peerInput`. Both parties must confirm
+the same encoding during initialization. Earlier v3 implementations bound
+only the rendered body and range within a binding. Current frame tokens also
+cover the ordered delivery IDs. A missing or incompatible encoding stops the
+attachment before any session is opened or resumed. The
+selected session receives `_sudocode/session/peer_unread` on acquisition
+and whenever the count or a first unread frame changes. A standby process
+cannot offer mail until it acquires the seat. The selected client calls
+`_sudocode/session/peer_offer` to commit
+acknowledged tokens and read the next offer. A whole frame may carry an
+`ackToken` and a `body` span for host receipt handling. The span gives the
+start byte in decoded UTF-8 text and the SHA-256 of the original frame body.
+The existing `bytes` gives its length. Automatic delivery passes only the
+verified bodies and host provenance into native input. The explicit inbox
+keeps the renderer's instructions and uses the same commit path. scode renders the offer
+within the request's `maxBytes` of JSON-encoded text (echoed as
+`peerInput.textBytes: "json"`), with each conversation's
 unread frames in windows cut on character boundaries and a token bound to each
 frame's exact content. A frame stays unread until its token comes back, and a
 large frame is read in further windows. The SDK's Codex and Claude Code bridges
-require version 3 and refuse a scode without it.
+require this v3 contract. A bounded inventory can
+name the first omitted peer in `nextConversation`. The next automatic
+inspection can prefer that peer with `firstConversation`. Both fields are
+optional. They leave sender selection, frame order within each conversation
+and the commit rules unchanged.
 [Peer reception](design/peer-mailbox-delivery.md#scode-peerinput-version-3)
 is the contract.
 
@@ -358,11 +395,33 @@ model turn. `directA2a.errorOutcomes == 1` means every failure carries a typed
 outcome, described below.
 
 - `_sudocode/a2a/send` with `{ "sessionId", "to", "message", "summary" }`
-  runs the `send` tool. `message` and `summary` are plain text. The session's agent is the
-  sender: a `sender` field, a structured message or any other unknown field is
-  refused as invalid params.
-- `_sudocode/a2a/agent_list` with `{ "sessionId", "activeOnly"? }` runs the
-  `agent_list` tool.
+  runs the `send` tool. Use named parameters. Supply nonempty text in
+  `message` and a short preview in `summary`. The session binds the sender.
+  A sender override, structured message, positional array or unknown field
+  produces an invalid-parameters error before tool submission. Embedded
+  JSON text has no control semantics. Use `session/prompt` to drive a
+  model and the owning session's controls to cancel work.
+- `_sudocode/a2a/agent_list` takes only the routing `sessionId` and optional
+  protocol `_meta`. It runs `agent_list({})`. Both spellings of the former
+  activity filter are rejected before submission. Filter the returned rows
+  locally. A successful result contains only `agents`. Each row has a unique
+  routable `name`, an optional `description` and a boolean `active`. Listing
+  never polls attention or consumes pending send outcomes. The field limit
+  applies to the directory in `content`. Preserve the response's separate
+  `_meta.sudocode.directA2a.audit` across reconnects and tool adapters.
+  [Queued outcomes](usage.md) travel with a subsequent send result.
+
+An owned client can request a Node binding when the host advertises
+`directA2a.nodeBinding == 1` and `hostAudit == 1`. On `session/new` or
+`session/load`, set `_meta.sudocode.nodeBinding` to `{"version":1}`.
+The host checks the actual executor's authenticated mailbox and reads the
+actor's own conversation index. It returns the SID even if the check fails.
+The response at the same metadata key carries `version`, `sessionId` and
+either `binding: {actor, namespaceRoot}` or `error`. Require an exact SID,
+the expected actor and the empty Node root. An absent or failed proof on a
+capable host blocks admission. An older host still requires its original
+successful audited list. A later discovery error leaves a verified binding
+intact. Every audited call must still match the bound identity.
 
 Both answer `{ "content": "...", "isError": false }` with the tool's own result,
 verbatim. They pass the same gates a model's call does: hooks, the session's
@@ -434,9 +493,9 @@ result: ASCII("sudocode.direct-a2a.result.v1") || NUL
         || one byte (isError ? 1 : 0) || frame(content)
 ```
 
-Input fields use native tool names: `to`, `message`, `summary`, or
-optional `active_only`. Omitted and false are distinct. No audit field or RPC
-`sessionId` participates in those hashes; native session/actor remain separate
+The native input for a list has zero fields. A send uses `to`, `message`,
+`summary` and optional `delivery`. The hash excludes audit metadata and the
+RPC `sessionId`. The native session and actor remain separate
 audit fields. The public schemas bound the field count and types. A hook's
 effective hash does not disclose its body; the real envelope is needed to
 verify the final recipient and text.
@@ -492,12 +551,15 @@ error. Disconnects or unsupported hosts do not establish that an Agent is
 offline. Counts and foreground state are observations of independently moving
 work, not a grant of human control; use the pause/fence protocol for takeover.
 
-`agent_list` gives each row one `active` bit: a peer seen online in the zone,
-or a running subagent task. `activeOnly` keeps the active rows. A peer is
-online while one of its instances keeps its registration fresh, and every
-member of the zone may read that bit, as it may list the zone's Agents; no
-other runtime fact is shared with peers. `active: false` means not seen
-online, which includes a node that did not answer.
+A peer is active when its zone reports at least one fresh registration.
+A subagent task needs a live message endpoint. A saved task with no endpoint
+cannot receive. An offline peer can still receive durable mail. A failed
+presence lookup makes discovery fail without returning false activity bits.
+The Node client sends `{"require_complete":true}` to the existing
+`runtime_directory.presence_v1`. Upgrade the Node service first. A legacy
+service rejects the field and the client never silently retries a partial
+lookup. Older callers can still request best-effort presence by omitting
+the field. Hosts with only a filesystem mailbox have no observed online peers.
 
 A selected Nexus node answers presence from its registry and its zone's
 peers, through its existing authenticated client. Standalone hosts answer it
@@ -1238,9 +1300,10 @@ keys under the update's own `_meta.sudocode` tell them apart:
   `session/prompt` response; they go out on the connection that last prompted
   the session, and stop once the session is closed.
 - `_sudocode/agent/cancel {sessionId, agentId}` stops one running agent this
-  session reported `started` for (the same abort a
-  `SendMessage(shutdown_request)` fires; it does not cascade to agents it
-  spawned) and answers `{cancelled}`; its `finished` then says `cancelled`.
+  session reported `started` for and answers `{cancelled}`. Its `finished`
+  then says `cancelled`. Cancellation does not cascade to agents it spawned.
+  Peer messages cannot request this operation. Even historical shutdown or
+  approval envelopes are displayed as ordinary peer text.
   Any other agent id, or a session without the opt-in, is `invalid_params`.
 - Sub-agents inherit the parent's permission mode. A child tool that requires
   approval sends `session/request_permission` through the parent's controller
@@ -1317,9 +1380,12 @@ If a provider ends after tool use without final text, the notification explicitl
 says no final assistant response was produced and references the saved child
 transcript when available. `pid_output` keeps `result` absent, reports
 `result_status: "empty"`, and exposes `session_file` only after a successful
-save. Tool output and earlier progress text are never relabeled as a final
-answer. Normal results report `result_status: "available"`; unfinished retrieval
-reports `"pending"`.
+initial checkpoint. The worker uses the same session writer for subsequent
+input. A failed write or cancelled turn leaves its pending batch available
+for replay. A crash between storing the input and committing its read position
+may repeat it. Tool output and earlier progress text are never relabeled as
+a final answer. Normal results report `result_status: "available"`. Unfinished
+retrieval reports `"pending"`.
 
 The controller replies only after committing its durable receipt:
 `{"completionId":"…","disposition":"stored"}`. A previously verified binding

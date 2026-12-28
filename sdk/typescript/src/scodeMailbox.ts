@@ -1,6 +1,10 @@
+import { createHash } from 'node:crypto';
+import { RequestError } from '@agentclientprotocol/sdk';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
+import { CLAUDE_MAILBOX_SUBMISSION_BYTES, CODEX_MAILBOX_SUBMISSION_BYTES, hostText } from './mailboxPresentation';
 import { PEER_INPUT_VERSION, type ScodeConnection } from './scodeAcp';
+import { requirePeerInput } from './peerInput';
 
 const nonempty = z.string().min(1).refine(value => !value.includes('\0'));
 const offset = z.number().int().nonnegative().safe();
@@ -28,40 +32,74 @@ const commit = z.object({ conversation: nonempty, from: offset, to: offset, stat
     ctx.addIssue({ code: 'custom', message: 'Invalid mailbox commit outcome' });
   }
 });
+// A matched RPC failure ends this call, even if only some conversations
+// committed. Its reports are diagnostic. Only a new inventory may unblock
+// subsequent work. An arbitrary error or broken reply cannot do that.
+const unavailable = z.object({
+  reason: z.literal('mailbox_unavailable'),
+  phase: z.enum(['prepare', 'read', 'commit', 'refresh', 'present']),
+  commits: z.array(commit).optional(),
+});
 const offer = z.object({
   text: z.string(),
+  nextConversation: nonempty.optional(),
   commits: z.array(commit),
   frames: z.array(z.object({
     frameId: nonempty, conversation: nonempty, deliveryIds: z.array(nonempty), bytes: offset,
     window: z.object({ index: offset, count: z.number().int().positive().safe() }).nullable(),
-    complete: z.boolean(), redelivery: z.boolean(),
+    complete: z.boolean(), redelivery: z.boolean(), ackToken: nonempty.optional(),
+    fragment: z.object({start: offset, bytes:offset.positive(), offset, token:nonempty,
+      sha256:z.string().regex(/^[a-f0-9]{64}$/)}).optional(),
+    body: z.object({start: offset, sha256: z.string().regex(/^[a-f0-9]{64}$/)}).optional(),
   }).superRefine((frame, ctx) => {
-    if ((!frame.window && !frame.complete) || (frame.window && (frame.window.index >= frame.window.count
+    if ((frame.fragment && (!frame.window || frame.window.count > frame.bytes))
+        || (frame.body && (!frame.ackToken || !frame.bytes))
+        || (frame.window && frame.ackToken !== undefined) || (!frame.window && !frame.complete)
+        || (frame.window && (frame.window.index >= frame.window.count
         || frame.complete !== (frame.window.index === frame.window.count - 1)))) {
       ctx.addIssue({ code: 'custom', message: 'Invalid mailbox window' });
     }
   })),
   unread: offset,
 });
-export type ScodeMailboxOffer = z.infer<typeof offer>;
+type Fragment = NonNullable<z.infer<typeof offer>['frames'][number]['fragment']>;
+export type ScodeMailboxOffer = z.infer<typeof offer> & {
+  readonly hostText?: string;
+  readonly fragments?: () => AsyncIterable<{text:string; index:number; count:number; part:Fragment; last:boolean}>;
+};
+
+function sameFrame(frame: ScodeMailboxOffer['frames'][number], offer: ScodeMailboxOffer) {
+  const next = offer.frames[0];
+  return offer.frames.length === 1 && next && offer.unread > 0 && !offer.commits.length
+    && next.frameId === frame.frameId && next.conversation === frame.conversation && next.bytes === frame.bytes
+    && next.deliveryIds.length === frame.deliveryIds.length
+    && next.deliveryIds.every((id, i) => id === frame.deliveryIds[i]);
+}
 
 /** A conversation's first unread frame: the peer, the frame's start offset and
  * its first record's `deliveryId`. Budget keys are made of heads. */
 export interface ScodeMailboxHead { conversation: string; start: number; deliveryId: string }
 
-/** Each conversation's head in an offer. Refuses a frame whose identity does
- * not carry its conversation, its original range and a delivery identity. */
-export function scodeMailboxHeads(offer: ScodeMailboxOffer): ScodeMailboxHead[] {
-  const heads = new Map<string, ScodeMailboxHead>();
-  for (const frame of offer.frames) {
+/** Check stream order before scheduling a wake and on the fresh commit read.
+ * Offsets are local to a conversation. Filtered records can leave gaps. */
+export function scodeMailboxRanges(offer: ScodeMailboxOffer) {
+  const ends = new Map<string, number>();
+  return offer.frames.map(frame => {
     if (!frame.frameId.startsWith(frame.conversation + ':')) throw new Error('Mailbox frame conversation differs');
     const offsets = /^:(0|[1-9][0-9]*)-(0|[1-9][0-9]*)$/.exec(frame.frameId.slice(frame.conversation.length));
     const start = Number(offsets?.[1]), end = Number(offsets?.[2]);
     if (!offsets || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end <= start
         || !frame.deliveryIds.length) throw new Error('Mailbox frame lacks its original range or delivery identity');
-    const previous = heads.get(frame.conversation);
-    if (!previous || start < previous.start) heads.set(frame.conversation,
-      { conversation: frame.conversation, start, deliveryId: frame.deliveryIds[0] });
+    if (start < (ends.get(frame.conversation) ?? 0)) throw new Error('Overlapping ACP frame ranges');
+    ends.set(frame.conversation, end);
+    return { ...frame, start, end };
+  });
+}
+
+export function scodeMailboxHeads(offer: ScodeMailboxOffer): ScodeMailboxHead[] {
+  const heads = new Map<string, ScodeMailboxHead>();
+  for (const {conversation, start, deliveryIds} of scodeMailboxRanges(offer)) {
+    if (!heads.has(conversation)) heads.set(conversation, { conversation, start, deliveryId: deliveryIds[0] });
   }
   return [...heads.values()];
 }
@@ -100,44 +138,64 @@ export interface ScodeMailbox {
 
 /** The explicit mailbox transport: no native queue operation, implicit
  * acknowledgement, reconnect or private message spool. The caller owns one
- * mailbox per binding and qualifies its native presentation budget. */
+ * mailbox per binding. Only a host with a qualified native input budget
+ * should opt into whole-frame reads. MCP and ACP always count JSON bytes. */
 export function openScodeMailbox(connection: ScodeConnection, threadId: string, encodedResultBytes: number,
-  maxTextBytes = mailboxTextBudget(encodedResultBytes)): ScodeMailbox {
+  maxTextBytes = mailboxTextBudget(encodedResultBytes), wholeTextBytes?: number,
+  nativeEncoding: 'json' | 'utf8' = 'json'): ScodeMailbox & {
+    inspectDelivery(phase?: 'inventory' | 'submission', begin?: boolean): Promise<ScodeMailboxOffer>;
+    commit(tokens: string[], sameServer: () => boolean): Promise<Pick<ScodeMailboxOffer, 'commits' | 'unread'>>;
+  } {
   nonempty.parse(threadId);
-  const capability = (connection.initialized._meta?.sudocode as
-    { peerInput?: { version?: number; textBytes?: unknown } } | undefined)?.peerInput;
-  if (capability?.version !== PEER_INPUT_VERSION || connection.receiveHealth.inputOwner !== 'client') {
+  if (connection.receiveHealth.inputOwner !== 'client') {
     throw new Error(`Mailbox reception requires negotiated client-owned peerInput version ${PEER_INPUT_VERSION}`);
   }
+  const capability = requirePeerInput(connection.initialized);
   if (capability.textBytes !== 'json') {
     throw new Error('Mailbox reception requires a scode that bounds offer text by its JSON-encoded size; update scode');
   }
   if (!Number.isSafeInteger(maxTextBytes) || maxTextBytes < 1 || maxTextBytes > mailboxTextBudget(encodedResultBytes)) {
     throw new Error('Mailbox text budget exceeds its qualified tool-result budget');
   }
-  const maxBytes = maxTextBytes;
+  const nativeLimit = nativeEncoding === 'json' ? CODEX_MAILBOX_SUBMISSION_BYTES : CLAUDE_MAILBOX_SUBMISSION_BYTES;
+  if ((nativeEncoding !== 'json' && nativeEncoding !== 'utf8') || (wholeTextBytes !== undefined &&
+      (!Number.isSafeInteger(wholeTextBytes) || wholeTextBytes < maxTextBytes || wholeTextBytes > nativeLimit))) {
+    throw new Error('Invalid mailbox whole-frame budget');
+  }
   let chain: Promise<unknown> = Promise.resolve();
   let closed = false;
-  let blocked: ScodeMailboxError | undefined;
-  const read = (input: ScodeInboxInput): Promise<ScodeMailboxOffer> => {
+  let gate: ScodeMailboxError | 'rescan' | undefined;
+  const read = (input: ScodeInboxInput, sameServer?: () => boolean, maxBytes = maxTextBytes,
+    firstConversation?: string): Promise<ScodeMailboxOffer> => {
     // Copy and validate now so a queued caller cannot mutate a later ACK.
     let validated: ScodeInboxInput;
     try { validated = scodeInboxInput.parse(input); }
     catch (error) { return Promise.reject(error); }
     const task = chain.then(async () => {
       if (closed || connection.closed) throw new Error('Mailbox owner is closed');
-      if (blocked) throw blocked;
+      if (gate instanceof ScodeMailboxError) throw gate;
+      const recovering = gate === 'rescan';
+      const hasAck = Boolean(validated.ack?.length);
+      if (recovering && (hasAck || validated.read)) {
+        throw new ScodeMailboxError('ACK outcome unknown. Read the current mailbox before continuing.');
+      }
+      if (sameServer && !sameServer()) throw new Error('Native connection changed before mailbox confirmation');
       const request = connection.request('_sudocode/session/peer_offer', {
         sessionId: connection.sessionId, threadId, maxBytes,
+        ...(firstConversation && { firstConversation }),
         ...(validated.ack ? { ack: validated.ack } : {}),
         ...(validated.read ? { read: { frameId: validated.read, window: validated.window ?? 0,
           ...(validated.after ? { after: validated.after } : {}) } } : {}),
       });
-      const hasAck = Boolean(validated.ack?.length);
       const verified = request.then(raw => {
         const response = offer.parse(raw);
         if (encodedTextBytes(response.text) > maxBytes) throw new Error('scode mailbox text exceeded its requested budget');
-        return response;
+        if (recovering) {
+          if (response.commits.length || response.unread < response.frames.length
+              || (response.unread && !response.frames.length)) throw new Error('Invalid mailbox recovery inventory');
+          scodeMailboxRanges(response);
+        }
+        return { ...response, hostText: hostText(response) };
       }, error => {
         const remote = error as { code?: unknown; data?: unknown } | null;
         throw new ScodeMailboxError(String(error), typeof remote?.code === 'number'
@@ -145,20 +203,25 @@ export function openScodeMailbox(connection: ScodeConnection, threadId: string, 
       });
       return new Promise<ScodeMailboxOffer>((resolve, reject) => {
         const timer = setTimeout(() => {
-          blocked = new ScodeMailboxError(hasAck
+          gate = new ScodeMailboxError(hasAck
             ? 'Mailbox request timed out after 15000ms; ACK outcome unknown. Waiting for the original response'
             : 'Mailbox read timed out after 15000ms; waiting for the outstanding read to settle');
-          reject(blocked);
+          reject(gate);
         }, 15000);
         verified.then(response => {
           clearTimeout(timer);
           // The original RPC finished with a verified result, so a later call
           // reads current state. The timed-out caller keeps its error.
-          blocked = undefined;
+          gate = undefined;
           resolve(response);
         }, error => {
           clearTimeout(timer);
-          if (!hasAck) blocked = undefined;
+          if (!hasAck) {
+            gate = recovering ? 'rescan' : undefined;
+          } else if (error instanceof ScodeMailboxError && error.cause instanceof RequestError
+              && error.cause.code === -32603 && unavailable.safeParse(error.cause.data).success) {
+            gate = 'rescan';
+          }
           reject(error);
         });
       });
@@ -166,9 +229,88 @@ export function openScodeMailbox(connection: ScodeConnection, threadId: string, 
     chain = task.catch(() => {});
     return task;
   };
+  /** A fresh, lazy walk. Window cuts are tied to the private read budget.
+   * Never reuse the display continuation or trust tokens in peer text. */
+  async function* fragments(initial: ScodeMailboxOffer, budget: number) {
+    const frame = initial.frames[0];
+    const count = frame.window!.count, sha = frame.fragment!.sha256;
+    const digest = createHash('sha256');
+    let offset = 0, response = initial;
+    for (let index = 0; index < count; index++) {
+      const row = response.frames[0], part = row?.fragment;
+      if (!row || !part || !sameFrame(frame, response) || row.window?.index !== index
+          || row.window.count !== count || part.sha256 !== sha || part.offset !== offset
+          || part.bytes > frame.bytes - offset) throw new Error('Mailbox fragment identity or range changed');
+      const raw = Buffer.from(response.text);
+      if (raw.toString() !== response.text || part.start > raw.length - part.bytes) {
+        throw new Error('Invalid mailbox fragment span');
+      }
+      const slice = raw.subarray(part.start, part.start + part.bytes);
+      const text = new TextDecoder('utf-8', { fatal:true, ignoreBOM:true }).decode(slice);
+      digest.update(slice);
+      offset += slice.length;
+      if ((offset === frame.bytes) !== row.complete || (row.complete && digest.digest('hex') !== sha)) {
+        throw new Error('Mailbox fragment sequence does not match the original body');
+      }
+      yield { text, index, count, part, last:row.complete };
+      if (!row.complete) response = await read({read:frame.frameId, window:index + 1, after:part.token}, undefined, budget);
+    }
+  }
+  // One serialized automatic evaluation per owner. Hold its choice through
+  // every recheck. Manual reads, continuation tokens and ACKs stay independent.
+  // Only a server returning a hint will ever receive the optional field.
+  let firstConversation: string | undefined, nextConversation: string | undefined;
   return {
     async inbox(input) { return { content: [{ type: 'text', text: (await read(input)).text }] }; },
     inspect: () => read({}),
+    async inspectDelivery(phase = 'submission', begin = false) {
+      if (begin) {
+        firstConversation = nextConversation;
+        nextConversation = undefined;
+      }
+      const first = await read({}, undefined, maxTextBytes, firstConversation);
+      if (begin && first.frames.length && first.unread > first.frames.length
+          && !first.frames.some(f => f.conversation === first.nextConversation)) {
+        nextConversation = first.nextConversation;
+      }
+      if (phase === 'inventory' || wholeTextBytes === undefined || first.frames.length !== 1) return first;
+      const frame = first.frames[0];
+      if (frame.window?.index !== 0 || !frame.bytes || (frame.bytes > wholeTextBytes && !frame.fragment)) return first;
+
+      // Ask for exactly this head, without reordering independent conversations.
+      const target = async (budget: number) => {
+        const alone = await read({read: frame.frameId}, undefined, budget);
+        const next = alone.frames[0];
+        if (!sameFrame(frame, alone) || (next.window && next.window.index !== 0)
+            || (frame.fragment && frame.fragment.sha256 !== (next.fragment?.sha256 ?? next.body?.sha256))) {
+          throw new Error('Mailbox frame changed during whole-frame read');
+        }
+        return alone;
+      };
+      const initial = wholeTextBytes === maxTextBytes ? first : await target(wholeTextBytes);
+      let alone = initial;
+      if (alone.frames[0].window && frame.bytes <= wholeTextBytes) {
+        // A successful first window already fits the renderer's worst-case
+        // header, continuation and footer. A JSON string costs at most six
+        // encoded bytes per UTF-8 byte. Only this private read can use that
+        // extra room, once, and only for a body that might fit the host.
+        const bodyBound = nativeEncoding === 'json' ? Math.min(wholeTextBytes, 6 * frame.bytes) : 6 * frame.bytes;
+        const renderBound = maxTextBytes + bodyBound;
+        if (renderBound > wholeTextBytes) alone = await target(renderBound);
+      }
+      if (alone.hostText) {
+        const size = nativeEncoding === 'json' ? encodedTextBytes(alone.hostText) : Buffer.byteLength(alone.hostText);
+        if (size <= wholeTextBytes) return alone;
+      }
+      // Use the native budget, never the expanded rendering budget, for
+      // fragments. The original manual window stays readable on old peers.
+      return frame.fragment && initial.frames[0].fragment
+        ? { ...initial, fragments:() => fragments(initial, wholeTextBytes) } : first;
+    },
+    async commit(ack, sameServer) {
+      const { commits, unread } = await read({ack}, sameServer);
+      return { commits, unread };
+    },
     async close() { closed = true; await chain; },
   };
 }

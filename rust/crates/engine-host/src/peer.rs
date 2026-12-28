@@ -17,9 +17,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
-use runtime::agent_mailbox::MailboxEnvelope;
 use runtime::fs_backend::NexusVfsFsBackend;
-use runtime::mailbox::Mailbox;
+use runtime::mailbox::{Mailbox, MailboxRecord};
 use runtime::nexus_mailbox::Config;
 use runtime::FsBackend;
 use runtime::HookAbortSignal;
@@ -239,7 +238,7 @@ impl Peer {
 
     /// Start the receiver for this session's inbox.
     ///
-    /// The loop is [`runtime::mailbox::spawn_inbox_poller`], shared with the
+    /// The loop is [`runtime::mailbox::spawn_inbox_record_poller`], shared with the
     /// co-hosted agent. Nothing is provisioned first: a conversation is
     /// provisioned by whichever side sends first, and its read position lives
     /// in the conversation, so the same agent reached again resumes where it
@@ -247,23 +246,13 @@ impl Peer {
     pub fn spawn_receiver(
         &self,
         abort: HookAbortSignal,
-        sink: impl Fn(&MailboxEnvelope) -> bool + Send + Sync + 'static,
+        sink: impl Fn(&MailboxRecord) -> bool + Send + Sync + 'static,
     ) -> JoinHandle<()> {
-        match self {
-            Self::Node(node) => runtime::mailbox::spawn_inbox_poller(
-                Arc::clone(&node.mailbox),
-                INBOX_WAIT_MS,
-                "nexus-a2a",
-                abort,
-                sink,
-            ),
-            Self::Disk(name) => runtime::mailbox::spawn_local_poller(
-                &runtime::mailbox::local_pair_root(),
-                name.clone(),
-                abort,
-                sink,
-            ),
-        }
+        let (wait_ms, label) = match self {
+            Self::Node(_) => (INBOX_WAIT_MS, "nexus-a2a"),
+            Self::Disk(_) => (runtime::mailbox::LOCAL_POLL_BLOCK_MS, "local-inbox"),
+        };
+        runtime::mailbox::spawn_inbox_record_poller(self.mailbox(), wait_ms, label, abort, sink)
     }
 }
 

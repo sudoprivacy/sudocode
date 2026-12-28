@@ -34,10 +34,21 @@ fn peer(endpoint: &str, agent: &str, credential: &Path) -> Peer {
         &config,
         &["--permission-mode", "danger-full-access"],
     );
-    acp.request("initialize", &json!({"protocolVersion":1}));
+    let init = acp.request("initialize", &json!({"protocolVersion":1}));
+    assert_eq!(
+        init["result"]["_meta"]["sudocode"]["directA2a"]["nodeBinding"], 1,
+        "{init}"
+    );
     let opened = acp.request(
         "session/new",
-        &json!({"cwd":workspace.path(),"mcpServers":[]}),
+        &json!({"cwd":workspace.path(),"mcpServers":[],"_meta":{"sudocode":{"nodeBinding":{"version":1}}}}),
+    );
+    assert_eq!(
+        opened["result"]["_meta"]["sudocode"]["nodeBinding"],
+        json!({
+            "version":1, "sessionId":opened["result"]["sessionId"], "binding":{"actor":agent,"namespaceRoot":""}
+        }),
+        "{opened}"
     );
     let sid = opened["result"]["sessionId"]
         .as_str()
@@ -60,7 +71,7 @@ fn agent_list(observer: &mut Peer) -> Value {
     serde_json::from_str(response["result"]["content"].as_str().unwrap()).unwrap()
 }
 
-/// Wait until `agent`'s row reads `active`, also through `active_only`.
+/// Wait for a real presence change. Filtering is local to the observer.
 fn wait_active(observer: &mut Peer, agent: &str, active: bool) {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -78,14 +89,25 @@ fn wait_active(observer: &mut Peer, agent: &str, active: bool) {
                 "_sudocode/a2a/agent_list",
                 &json!({"sessionId":observer.sid,"activeOnly":true}),
             );
-            let only: Value =
-                serde_json::from_str(only["result"]["content"].as_str().unwrap()).unwrap();
-            let listed = only["agents"]
-                .as_array()
+            assert_eq!(only["error"]["code"], -32602, "{only}");
+            assert_eq!(
+                only["error"]["data"]["sudocode"]["directA2a"]["outcome"], "not_submitted",
+                "{only}"
+            );
+            assert_eq!(listing.as_object().unwrap().len(), 1);
+            assert!(row
+                .as_object()
                 .unwrap()
-                .iter()
-                .any(|row| row["name"] == agent);
-            assert_eq!(listed, active, "active_only disagrees: {only}");
+                .keys()
+                .all(|key| matches!(key.as_str(), "name" | "active" | "description")));
+            assert_eq!(
+                listing["agents"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["name"] == agent && r["active"] == true),
+                active
+            );
             return;
         }
         assert!(

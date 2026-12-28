@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 
 const root = path.resolve(__dirname, '../..');
@@ -71,8 +71,9 @@ async function setup(target: Home, extra: string[] = [], options: { entry?: stri
 interface Update { ok: boolean; state: string; frontends: Result[]; instructions: string[]; next: Array<{ why: string; argv: string[] }>; error?: string }
 
 /** What `scode a2a update` runs: move what setup attached, attach nothing new. */
-async function update(target: Home, options: { entry?: string; env?: Record<string, string>; unset?: string[]; seams?: boolean; scode?: string } = {}): Promise<Update> {
+async function update(target: Home, options: { entry?: string; env?: Record<string, string>; unset?: string[]; seams?: boolean; scode?: string; codexArgv?: string[] } = {}): Promise<Update> {
   const argv = [options.entry ?? server, '--update-attachments', '--config-root', target.configRoot,
+    ...(options.codexArgv ? ['--codex-argv', JSON.stringify(options.codexArgv)] : []),
     ...(options.seams === false ? [] : ['--claude-argv', JSON.stringify(claudeArgv)]), ...(options.scode ? ['--scode', options.scode] : [])];
   const env: Record<string, string> = { ...target.env, ...options.env };
   for (const name of options.unset ?? []) delete env[name];
@@ -97,7 +98,7 @@ const hooksOf = (target: Home): Record<string, Array<{ hooks: Hook[] }>> =>
 
 function assertInstalled(target: Home, entry: string): void {
   const configFile = path.join(target.configRoot, 'claude', 'autojoin.json');
-  assert.deepEqual(JSON.parse(fs.readFileSync(configFile, 'utf8')), { version: 1, mode: 'claude-autojoin',
+  assert.deepEqual(JSON.parse(fs.readFileSync(configFile, 'utf8')), { version: 2, mode: 'claude-autojoin',
     stateDirectory: path.join(target.configRoot, 'claude', 'sessions'), auditLog: path.join(target.configRoot, 'claude', 'network.jsonl'),
     enrollmentArgv: [process.execPath, entry, '--enroll-codex', '--config', path.join(target.configRoot, 'operator', 'operator.json')],
     peerPolicy: 'node-namespace' });
@@ -148,6 +149,7 @@ async function main(): Promise<void> {
     const first = await setup(fresh, ['--issuer', 'https://founder.example:2126']);
     assert.equal(first.result.state, 'installed', JSON.stringify(first.result));
     assert.equal(first.result.frontend, 'claude');
+    assert(first.result.verified.includes('configured mailbox profile 2 (scode_send, scode_agent_list)'));
     assert.equal(first.result.changed.length, 5, 'grant, operator record, bridge config, MCP entry, hooks');
     assert.match(first.result.instructions[0], /Start a new Claude Code session/);
     assert.match(first.result.notVerified.join(' '), /No Claude Code session was started/);
@@ -171,6 +173,15 @@ async function main(): Promise<void> {
     assert.deepEqual([fresh.global, fresh.settings, path.join(fresh.configRoot, 'claude', 'autojoin.json')].map(digest), before);
     assert.equal(calls(fresh).length, 1);
 
+    // Updating a recovery installation retains the original tool and tokens.
+    const profilePath = path.join(fresh.configRoot, 'claude', 'autojoin.json');
+    const freshBytes = fs.readFileSync(profilePath);
+    const recovery = { ...JSON.parse(freshBytes.toString()), version: 1 };
+    fs.writeFileSync(profilePath, JSON.stringify(recovery));
+    assert.equal((await setup(fresh)).result.state, 'already_installed');
+    assert.deepEqual(JSON.parse(fs.readFileSync(profilePath, 'utf8')), recovery);
+    fs.writeFileSync(profilePath, freshBytes);
+
     // A different issuer for the same config root is refused, not rewritten.
     const otherIssuer = await setup(fresh, ['--issuer', 'https://elsewhere.example:2126']);
     assert.equal(otherIssuer.result.state, 'refused');
@@ -182,6 +193,88 @@ async function main(): Promise<void> {
     fs.mkdirSync(newer, { recursive: true });
     for (const name of ['server.cjs', 'index.cjs']) fs.copyFileSync(path.join(root, 'dist', name), path.join(newer, name));
     const newerServer = path.join(newer, 'server.cjs');
+    // A matching registration alone cannot identify the mailbox. Exercise
+    // both setup and a package move with a different binding or issuer.
+    const guarded = home(base, 'guarded');
+    assert.equal((await setup(guarded, ['--issuer', 'https://founder.example:2126'])).result.state, 'installed');
+    const guardedFile = path.join(guarded.configRoot, 'claude', 'autojoin.json');
+    const guardedProfile = JSON.parse(fs.readFileSync(guardedFile, 'utf8'));
+    const elsewhere = path.join(guarded.home, 'original sessions');
+    fs.mkdirSync(path.join(elsewhere, 'bindings'), { recursive: true });
+    const bindingFile = path.join(elsewhere, 'bindings', 'kept.json');
+    fs.writeFileSync(bindingFile, '{"actor":"claude-original"}');
+    const guardedFiles = [guardedFile, guarded.global, guarded.settings, bindingFile,
+      path.join(guarded.configRoot, 'setup.jsonl'), path.join(guarded.configRoot, 'claude', 'attachment.json')];
+    for (const drift of [
+      { stateDirectory: elsewhere, version: 1 }, { stateDirectory: elsewhere },
+      { enrollmentArgv: [...guardedProfile.enrollmentArgv.slice(0, -1), path.join(guarded.home, 'different operator.json')] },
+      { mode: 'codex-autojoin' }, { peerPolicy: 'allowlist' },
+    ]) {
+      fs.writeFileSync(guardedFile, JSON.stringify({ ...guardedProfile, ...drift }));
+      const untouched = guardedFiles.map(digest);
+      const attempted = await setup(guarded);
+      assert.equal(attempted.result.state, 'refused', 'setup must preserve a different mailbox binding: ' + JSON.stringify(attempted.result));
+      assert.equal(attempted.result.changedAnything, false);
+      assert.deepEqual(guardedFiles.map(digest), untouched);
+      const moving = await update(guarded, { entry: newerServer });
+      assert.equal(moving.state, 'needs_action');
+      assert.equal(moving.frontends[0].state, 'refused');
+      assert.equal(moving.frontends[0].changedAnything, false);
+      assert.deepEqual(guardedFiles.map(digest), untouched);
+      assert.equal(calls(guarded).length, 1);
+    }
+    console.log('PASS Claude setup and update preserve foreign mailbox bindings, operator and policy');
+    // A valid move replaces the launching programs only. In particular an
+    // existing v1 recovery profile must not silently turn into a v2 profile.
+    const retainedProfile = { ...guardedProfile, version: 1, auditLog: path.join(guarded.home, 'private-audit.jsonl') };
+    fs.writeFileSync(guardedFile, JSON.stringify(retainedProfile));
+    const migrated = await update(guarded, { entry: newerServer });
+    assert.equal(migrated.state, 'moved');
+    assert(migrated.frontends[0].verified.includes('configured mailbox profile 1 (scode_inbox, scode_send, scode_agent_list)'));
+    assert.deepEqual(JSON.parse(fs.readFileSync(guardedFile, 'utf8')),
+      { ...retainedProfile, enrollmentArgv: [process.execPath, newerServer, ...retainedProfile.enrollmentArgv.slice(2)] });
+
+    // Recreating a missing grant awaits a child. A concurrent change of
+    // mailbox profile in that interval wins over setup's initial snapshot.
+    const concurrent = JSON.stringify({ ...retainedProfile, version: 2 });
+    const grantWriter = path.join(guarded.home, 'during-enrollment.mjs');
+    fs.writeFileSync(grantWriter, "import fs from 'node:fs';\n"
+      + "fs.writeFileSync(" + JSON.stringify(guardedFile) + ", " + JSON.stringify(concurrent) + ");\n"
+      + "fs.writeFileSync(process.argv[process.argv.indexOf('--grant') + 1], '{}', { flag: 'wx' });\n");
+    fs.renameSync(path.join(guarded.configRoot, 'operator', 'node-grant.json'), path.join(guarded.home, 'saved-grant'));
+    const racing = await setup(guarded, ['--issuer', 'https://founder.example:2126',
+      '--nexus-enroll-argv', JSON.stringify([process.execPath, grantWriter]), '--scode', process.execPath,
+      '--claude-argv', JSON.stringify(claudeArgv)], { seams: false });
+    assert.equal(racing.result.state, 'refused');
+    assert.match(racing.result.error!, /profile changed during setup/);
+    assert.equal(fs.readFileSync(guardedFile, 'utf8'), concurrent);
+    assert.equal(racing.result.changed.length, 1);
+    assert.match(racing.result.changed[0], /created enrollment grant/);
+    assert.equal(calls(guarded).length, 3);
+    console.log('PASS package move preserves the recovery profile and concurrent profile changes stop the next setup');
+
+    // Both attachments use the same operator check. A hand-made Codex
+    // profile under a setup path must not be adopted by a package update.
+    // No grant or running owner is needed for this preflight.
+    const foreignCodex = home(base, 'foreign-codex');
+    const codexFile = path.join(foreignCodex.configRoot, 'codex', 'runtime.json');
+    const codexArgv = [process.execPath, path.join(root, 'test/fixtures/codex-a2a-setup-cli.mjs')];
+    const codexHome = path.join(foreignCodex.home, 'codex-home');
+    fs.mkdirSync(codexHome);
+    const env = { ...foreignCodex.env, CODEX_HOME: codexHome };
+    execFileSync(process.execPath, [server, '--init-codex', '--config', codexFile, '--native-argv', JSON.stringify(codexArgv),
+      '--enrollment', JSON.stringify(retainedProfile.enrollmentArgv), '--peers', '[]'], { env, windowsHide: true });
+    execFileSync(process.execPath, [...codexArgv.slice(1), 'mcp', 'add', 'nexus_scode', '--env', 'CODEX_HOME=' + codexHome,
+      '--', process.execPath, server, '--codex', '--config', codexFile], { env, windowsHide: true });
+    const codexFiles = [codexFile, path.join(codexHome, 'config.toml'), path.join(codexHome, 'codex-cli.log')];
+    const ownedElsewhere = codexFiles.map(digest);
+    const wrongOwner = await update(foreignCodex, { env, entry: newerServer, codexArgv });
+    assert.equal(wrongOwner.state, 'needs_action');
+    assert.equal(wrongOwner.frontends[0].state, 'refused');
+    assert.match(wrongOwner.frontends[0].error!, /different attachment/);
+    assert.deepEqual(codexFiles.map(digest), ownedElsewhere);
+    assert(!fs.existsSync(path.join(foreignCodex.configRoot, 'setup.jsonl')));
+    console.log('PASS Codex update refused a different enrollment operator before changing the attachment');
     const moved = await setup(fresh, [], { entry: newerServer });
     assert.equal(moved.result.state, 'moved_to_this_sdk', JSON.stringify(moved.result));
     assert.match(moved.result.changed.join('\n'), /moved the "nexus_scode" MCP entry[^\n]*\nmoved the three A2A hooks in /, 'a move is not reported as an addition');

@@ -348,12 +348,18 @@ fn read_routing_payload(path: &Path) -> io::Result<IndexEntry> {
     Ok(entry)
 }
 
-/// The online Agents of every process in this directory. A process that does
-/// not answer contributes no names: its Agents were not seen online.
+/// A held route with a failed probe makes the snapshot incomplete. Retired
+/// routes are excluded by the ownership check in `read_entry`.
 fn online_agents(root: &Path, runtime: &tokio::runtime::Handle) -> io::Result<OnlineAgents> {
     let mut routes = BTreeSet::new();
-    for path in std::fs::read_dir(root)?.take(MAX_INDEX).flatten() {
-        let path = path.path();
+    for (index, path) in std::fs::read_dir(root)?.enumerate() {
+        if index >= MAX_INDEX {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "runtime routing index exceeds the discovery limit",
+            ));
+        }
+        let path = path?.path();
         if path.extension().and_then(|extension| extension.to_str()) == Some("json") {
             routes.insert(path);
         } else if let Some(identity) = path
@@ -364,10 +370,12 @@ fn online_agents(root: &Path, runtime: &tokio::runtime::Handle) -> io::Result<On
             routes.insert(root.join(format!("{identity}.json")));
         }
     }
-    let entries: Vec<_> = routes
-        .iter()
-        .filter_map(|path| read_entry(path).ok().flatten())
-        .collect();
+    let mut entries = Vec::new();
+    for path in routes {
+        if let Some(entry) = read_entry(&path)? {
+            entries.push(entry);
+        }
+    }
     let mut online = BTreeSet::new();
     lib::rt::block_on_via(runtime, async {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
@@ -383,13 +391,22 @@ fn online_agents(root: &Path, runtime: &tokio::runtime::Handle) -> io::Result<On
             })
             .buffer_unordered(4);
         while let Some(response) = responses.next().await {
-            if let Ok(Ok(answer)) = response {
-                if answer.version == 1 && answer.zone_id == ZONE {
-                    online.extend(answer.online);
-                }
+            let answer = response.map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "runtime presence deadline exceeded",
+                )
+            })??;
+            if answer.version != 1 || answer.zone_id != ZONE {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid runtime presence response",
+                ));
             }
+            online.extend(answer.online);
         }
-    });
+        Ok::<(), io::Error>(())
+    })?;
     Ok(OnlineAgents {
         version: 1,
         zone_id: ZONE.into(),

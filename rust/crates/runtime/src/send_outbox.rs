@@ -4,8 +4,9 @@
 //! A framed append that times out can still commit, so its sender cannot tell
 //! whether the peer has the message, and during the outage it cannot look. A
 //! send queued here is retried with its original `send_id` once the link is
-//! back; a receiver drops a send it has already delivered, so retrying one that
-//! did land costs a duplicate frame and nothing more. Host-local files rather
+//! back. Legacy sends rely on receiver deduplication. A keyed send must keep
+//! its exact request bytes through restarts and must never become an ordinary
+//! append on rollback. Host-local files rather
 //! than the mailbox backend, because the backend is what is unreachable.
 //!
 //! The background retrier backs off ([`QueuedSend::due`]), so a long outage
@@ -28,11 +29,97 @@ pub const MAX_RETRY_DELAY: std::time::Duration = std::time::Duration::from_hours
 /// Sends one agent may have queued at once.
 pub const MAX_QUEUED: usize = 256;
 
+/// The original request, kept even if a future envelope encoder changes.
+/// No extra file, second ID or local table of successful sends.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StreamRequest {
+    pub(crate) path: String,
+    pub(crate) frame: String,
+}
+
+impl StreamRequest {
+    pub(crate) fn submit(
+        &self,
+        appender: &dyn crate::fs_backend::StreamAppender,
+        id: &str,
+    ) -> Result<u64, kernel::kernel::conditional_content::ConditionalContentError> {
+        appender.write_stream_once(&self.path, self.frame.as_bytes(), id.as_bytes())
+    }
+
+    pub(crate) fn new(path: &str, envelope: &MailboxEnvelope) -> Result<Self, String> {
+        if envelope.send_id.as_deref().is_none_or(str::is_empty) {
+            return Err("a keyed append requires a send id".into());
+        }
+        let frame = String::from_utf8(envelope.to_bytes()).map_err(|error| error.to_string())?;
+        if frame.is_empty() {
+            return Err("could not encode queued stream frame".into());
+        }
+        Ok(Self {
+            path: path.to_owned(),
+            frame,
+        })
+    }
+}
+
+// Exactly one payload. Old readers require "envelope", so they skip a
+// stream_once record instead of resending it through their unkeyed writer.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    envelope: Option<MailboxEnvelope>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_once: Option<StreamRequest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unresolved: Option<MailboxEnvelope>,
+    attempts: u32,
+    first_attempt_secs: u64,
+}
+
+impl TryFrom<Record> for QueuedSend {
+    type Error = String;
+
+    fn try_from(record: Record) -> Result<Self, String> {
+        let envelope = match (record.envelope, &record.stream_once, record.unresolved) {
+            (None, None, Some(env)) if record.attempts == 0 => env,
+            (Some(env), None, None) if record.attempts > 0 => env,
+            (None, Some(request), None) if record.attempts > 0 => {
+                MailboxEnvelope::from_bytes(request.frame.as_bytes())
+                    .ok_or("invalid queued stream frame")?
+            }
+            _ => return Err("expected exactly one queued payload".into()),
+        };
+        validate_id(&envelope)?;
+        Ok(Self {
+            envelope,
+            stream_once: record.stream_once,
+            attempts: record.attempts,
+            first_attempt_secs: record.first_attempt_secs,
+        })
+    }
+}
+
+impl From<QueuedSend> for Record {
+    fn from(send: QueuedSend) -> Self {
+        Self {
+            unresolved: (send.attempts == 0).then(|| send.envelope.clone()),
+            envelope: (send.attempts > 0 && send.stream_once.is_none()).then_some(send.envelope),
+            stream_once: send.stream_once,
+            attempts: send.attempts,
+            first_attempt_secs: send.first_attempt_secs,
+        }
+    }
+}
+
 /// One send waiting for a retry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Record", into = "Record")]
 pub struct QueuedSend {
     pub envelope: MailboxEnvelope,
+    pub stream_once: Option<StreamRequest>,
     /// Appends made for this send so far, the original included.
+    /// Zero is reserved for never having resolved a backend.
     pub attempts: u32,
     /// When the original append was made, in Unix seconds.
     pub first_attempt_secs: u64,
@@ -77,6 +164,8 @@ impl QueuedSend {
 pub enum SendOutcome {
     Delivered,
     Abandoned,
+    /// Retries stopped without authoritative evidence of delivery or refusal.
+    Unknown,
 }
 
 /// A queued send that has ended, kept until it is reported.
@@ -105,6 +194,10 @@ impl std::fmt::Display for SettledSend {
             SendOutcome::Delivered => write!(
                 f,
                 "Earlier queued send {send_id} to {to}: delivered after retry ({attempts} attempts)"
+            ),
+            SendOutcome::Unknown => write!(
+                f,
+                "Earlier queued send {send_id} to {to}: delivery unknown after {attempts} attempts. Check delivery before any new send."
             ),
             SendOutcome::Abandoned => write!(
                 f,
@@ -150,18 +243,43 @@ impl SendOutbox {
     /// The envelope's `send_id` cannot name a file, the outbox already holds
     /// [`MAX_QUEUED`] sends, or the record cannot be written.
     pub fn queue(&self, envelope: &MailboxEnvelope) -> Result<(), String> {
-        let send_id = envelope.send_id.as_deref().unwrap_or_default();
-        // The id names a host file, and a caller may have chosen it.
-        if send_id.is_empty()
-            || send_id.len() > 128
-            || !send_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            return Err(format!("send id {send_id:?} cannot name a queued send"));
+        self.enqueue(envelope, None, 1)
+    }
+
+    /// Bind a previously unresolved request before any writer can see it.
+    /// Old outbox entries always had at least one attempt.
+    pub(crate) fn bind(
+        &self,
+        entry: &mut QueuedSend,
+        request: Option<StreamRequest>,
+    ) -> Result<(), String> {
+        if entry.attempts != 0 {
+            return Err("cannot rebind a submitted request".into());
         }
+        let path = self.entry_path(validate_id(&entry.envelope)?);
+        if read_json::<QueuedSend>(&path)? != *entry {
+            return Err("pending send changed before binding".into());
+        }
+        entry.stream_once = request;
+        entry.attempts = 1;
+        write_json(&path, entry)
+    }
+
+    pub(crate) fn enqueue(
+        &self,
+        envelope: &MailboxEnvelope,
+        stream_once: Option<StreamRequest>,
+        attempts: u32,
+    ) -> Result<(), String> {
+        let send_id = validate_id(envelope)?;
         let path = self.entry_path(send_id);
-        if path.exists() {
+        if path.try_exists().map_err(|error| error.to_string())? {
+            let old = read_json::<QueuedSend>(&path)?;
+            if old.envelope != *envelope || old.stream_once != stream_once {
+                return Err(format!(
+                    "different request already queued for send {send_id}"
+                ));
+            }
             return Ok(());
         }
         let queued = json_files(&self.dir)?.len();
@@ -175,7 +293,8 @@ impl SendOutbox {
             &path,
             &QueuedSend {
                 envelope: envelope.clone(),
-                attempts: 1,
+                stream_once,
+                attempts,
                 first_attempt_secs: crate::agent_mailbox::now_secs(),
             },
         )
@@ -190,7 +309,10 @@ impl SendOutbox {
         let mut queued = Vec::new();
         for path in json_files(&self.dir)? {
             match read_json::<QueuedSend>(&path) {
-                Ok(entry) => queued.push(entry),
+                Ok(entry) if self.entry_path(entry.send_id()) == path => queued.push(entry),
+                Ok(_) => {
+                    tracing::warn!(path = %path.display(), "queued send filename and id differ; skipped")
+                }
                 Err(error) => {
                     tracing::warn!(path = %path.display(), %error, "queued send unreadable; skipped");
                 }
@@ -217,11 +339,22 @@ impl SendOutbox {
             ..entry.clone()
         };
         if bumped.past_limits(now_secs) {
-            self.settle(&bumped, SendOutcome::Abandoned)?;
+            self.expire(&bumped)?;
             return Ok(true);
         }
         write_json(&self.entry_path(bumped.send_id()), &bumped)?;
         Ok(false)
+    }
+
+    pub(crate) fn expire(&self, entry: &QueuedSend) -> Result<(), String> {
+        self.settle(
+            entry,
+            if entry.stream_once.is_some() {
+                SendOutcome::Unknown
+            } else {
+                SendOutcome::Abandoned
+            },
+        )
     }
 
     /// End `entry` with `outcome` after its `attempts`: record the outcome for
@@ -298,6 +431,19 @@ fn json_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
         }
     }
     Ok(files)
+}
+
+fn validate_id(envelope: &MailboxEnvelope) -> Result<&str, String> {
+    let id = envelope.send_id.as_deref().unwrap_or_default();
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!("send id {id:?} cannot name a queued send"));
+    }
+    Ok(id)
 }
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, String> {

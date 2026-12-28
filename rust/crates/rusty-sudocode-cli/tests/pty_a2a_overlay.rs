@@ -335,8 +335,383 @@ fn provider_rejection_leaves_peer_pending_without_a_busy_retry_loop() {
         assert_eq!(reader_offset(&env, &receiver, "failed-peer"), Some(0));
         std::thread::sleep(Duration::from_millis(20));
     }
+    // The old test stopped before the poller's first 1s retry. Observe
+    // beyond both the first retry and the following 2s backoff, with no
+    // extra input. A screen alone cannot detect a replay into scrollback.
+    expect_paused_delivery(&env, &sess);
+    let held_until = Instant::now() + Duration::from_millis(3300);
+    while Instant::now() < held_until {
+        assert_eq!(reader_offset(&env, &receiver, "failed-peer"), Some(0));
+        std::thread::sleep(Duration::from_millis(50));
+    }
     exit(&mut sess);
     assert_eq!(reader_offset(&env, &receiver, "failed-peer"), Some(0));
+    let path = common::find_session_transcript(&env.workspace_root().join(".scode/sessions"))
+        .expect("the failed turn must retain its input");
+    let saved = runtime::Session::load_from_path(&path).unwrap();
+    let copies = saved
+        .messages()
+        .iter()
+        .filter(|message| {
+            message.role == runtime::MessageRole::User && message.blocks.iter().any(|block|
+            matches!(block, runtime::ContentBlock::Text { text } if text.contains(marker)))
+        })
+        .count();
+    assert_eq!(
+        copies, 1,
+        "a rejected input must not start another turn by itself"
+    );
+    assert!(!saved
+        .messages()
+        .iter()
+        .any(|message| message.is_unanswered_turn_boundary()));
+}
+
+fn expect_paused_delivery(env: &TestEnv, sess: &PtySession) {
+    common::expect_screen(
+        sess,
+        |screen| {
+            screen.contains("Peer input paused after failure")
+                && has_chip(screen, "Message from failed-peer")
+        },
+        env.timeout(),
+        "the receiver must hold one retry in the normal paused queue",
+    );
+}
+
+// Inspect what the provider received. A renderer can hide both a repeated
+// input and a synthetic boundary while the model still sees each copy.
+fn assert_single_peer_per_attempt(
+    env: &TestEnv,
+    marker: &str,
+    human: &str,
+    supplement: Option<(usize, &str)>,
+) {
+    let requests = env.captured_message_bodies();
+    assert!(!requests.is_empty());
+    for (index, request) in requests.iter().enumerate() {
+        let body: serde_json::Value = serde_json::from_str(request).unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        let content = messages
+            .iter()
+            .filter(|message| message["role"] == "user")
+            .map(|message| message["content"].to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            content.matches(marker).count(),
+            1,
+            "peer in attempt {index}"
+        );
+        assert_eq!(
+            content.matches(human).count(),
+            usize::from(index + 1 == requests.len()),
+            "human in attempt {index}"
+        );
+        if let Some((first_attempt, text)) = supplement {
+            assert_eq!(
+                content.matches(text).count(),
+                usize::from(index + 1 >= first_attempt),
+                "supplement in attempt {}",
+                index + 1
+            );
+        }
+        assert!(
+            !messages.iter().any(|message| message["role"] == "assistant"
+                && message["content"]
+                    .to_string()
+                    .contains("No response requested.")),
+            "retry inserted a synthetic assistant response"
+        );
+    }
+}
+
+#[test]
+fn paused_peer_receipt_retires_only_after_successful_resume() {
+    let env = TestEnv::new("a2a-provider-recovery");
+    if env.is_live() {
+        eprintln!("Recovery uses the deterministic transport's HTTP 400 fault.");
+        return;
+    }
+    let (mut sess, receiver) = peer_receiver(&env);
+    inject(&env, &receiver, "failed-peer", "RECOVER-THIS-PEER");
+    expect_paused_delivery(&env, &sess);
+    assert_eq!(reader_offset(&env, &receiver, "failed-peer"), Some(0));
+    let calls = env.captured_message_count();
+    // A human submission explicitly resumes the queue. The scenario
+    // marker makes the previously rejecting provider answer this time.
+    let prompt = env.prompt("Continue the queued request.", "single_turn_text");
+    sess.send(&format!("{prompt}\r"))
+        .expect("resume held queue");
+    common::expect_screen(
+        &sess,
+        |_| reader_offset(&env, &receiver, "failed-peer").is_some_and(|offset| offset > 0),
+        env.timeout(),
+        "the successful resumed turn must commit the original receipt",
+    );
+    assert_eq!(env.captured_message_count(), calls + 1);
+    exit(&mut sess);
+    assert_single_peer_per_attempt(
+        &env,
+        "RECOVER-THIS-PEER",
+        "Continue the queued request.",
+        None,
+    );
+    assert!(reader_offset(&env, &receiver, "failed-peer").is_some_and(|offset| offset > 0));
+}
+
+fn retry_unanswered_tail(history: &str) {
+    let env = TestEnv::new("a2a-provider-retry-tail");
+    if env.is_live() {
+        eprintln!("Esc recovery requires the deterministic HTTP 400 scenario.");
+        return;
+    }
+    let mut sess = env.spawn_with_env(
+        &["--permission-mode", "read-only"],
+        &[
+            ("SUDOCODE_EXPERIMENT_SHARED_SESSION_HISTORY", history),
+            ("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue"),
+        ],
+    );
+    sess.resize(60, 110).unwrap();
+    common::expect_input_line_cleared(&sess, BUDGET, "peer receiver ready");
+    let agent = wait_for_receiver(&env);
+    let peer = "failed-peer";
+    let marker = "SAME-UNANSWERED-PEER";
+    inject(&env, &agent, peer, marker);
+    expect_paused_delivery(&env, &sess);
+    assert_eq!(env.captured_message_count(), 1);
+    // Attempt four also fails. Its human input becomes the durable tail,
+    // but the peer is still the same unanswered admission.
+    let supplement = "Keep this failed human retry.";
+    let retry = format!("{supplement}\r");
+    for (index, input) in ["\x1b", "\x1b", retry.as_str(), "\x1b"]
+        .into_iter()
+        .enumerate()
+    {
+        let attempt = index + 2;
+        assert_eq!(reader_offset(&env, &agent, peer), Some(0));
+        sess.send(input).expect("explicit retry");
+        common::expect_screen_settled(
+            &sess,
+            |screen| {
+                env.captured_message_count() == attempt
+                    && screen.contains("Peer input paused after failure")
+                    && has_chip(screen, "Message from failed-peer")
+            },
+            env.timeout(),
+            "retry must pause with the original receipt",
+        );
+    }
+    assert_eq!(reader_offset(&env, &agent, peer), Some(0));
+    let human = "Keep this new human input.";
+    let prompt = env.prompt(human, "single_turn_text");
+    sess.send(&format!("{prompt}\r")).unwrap();
+    common::expect_screen(
+        &sess,
+        |_| reader_offset(&env, &agent, peer).is_some_and(|value| value > 0),
+        env.timeout(),
+        "successful retry retired the peer",
+    );
+    exit(&mut sess);
+    assert_eq!(env.captured_message_count(), 6);
+    assert_single_peer_per_attempt(&env, marker, human, Some((4, supplement)));
+    let path = common::find_session_transcript(&env.workspace_root().join(".scode/sessions"))
+        .expect("durable retry transcript");
+    let saved = runtime::Session::load_from_path(&path).unwrap();
+    for text in [marker, supplement, human] {
+        let copies = saved.messages().iter()
+            .filter(|m| m.role == runtime::MessageRole::User)
+            .flat_map(|m| &m.blocks)
+            .filter(|block| matches!(block, runtime::ContentBlock::Text { text: body } if body.contains(text)))
+            .count();
+        assert_eq!(copies, 1, "durable retries must preserve a single {text}");
+    }
+    assert!(!saved
+        .messages()
+        .iter()
+        .any(|m| m.is_unanswered_turn_boundary()));
+}
+
+#[test]
+fn explicit_peer_retries_keep_one_legacy_prompt() {
+    retry_unanswered_tail("0");
+}
+
+#[test]
+fn explicit_peer_retries_keep_one_shared_prompt() {
+    retry_unanswered_tail("1");
+}
+
+fn terminal_frame(env: &TestEnv, agent: &str, peer: &str, reject_first: bool) -> MailboxEnvelope {
+    MailboxEnvelope {
+        send_id: Some("413fcc92-4bc3-42d6-920d-61778bfd047d".into()),
+        timestamp: 1_798_001_003,
+        delivery: engine_events::InputDelivery::Queue,
+        from: peer.into(),
+        to: agent.to_owned(),
+        body: if reject_first {
+            "REPLAY-TERMINAL-91".to_owned()
+        } else {
+            env.prompt("REPLAY-TERMINAL-91", "single_turn_text")
+        },
+        summary: None,
+        color: None,
+        kind: agent_mailbox::kinds::MESSAGE.into(),
+        request_id: None,
+    }
+}
+
+const RETRY_MODEL: &str = "claude-opus-4-6";
+
+fn resume_terminal_peer(env: &TestEnv, vars: &[(&str, &str)], switch_model: bool) -> PtySession {
+    let mut backend = env.backend_args();
+    if switch_model {
+        // The first retry adds only a model reminder, then fails too.
+        // A second retry must still find the original unanswered input.
+        let [_, _, _, model] = &mut backend;
+        RETRY_MODEL.clone_into(model);
+    }
+    let mut args = backend.iter().map(String::as_str).collect::<Vec<_>>();
+    args.extend(["--resume", "latest", "--permission-mode", "read-only"]);
+    let mut sess = env.spawn_binary_with_env(&env.binary_path(), &args, vars);
+    sess.resize(60, 110).unwrap();
+    sess
+}
+
+fn assert_model_switch_retry(env: &TestEnv) {
+    assert_single_peer_per_attempt(
+        env,
+        "REPLAY-TERMINAL-91",
+        "Retry pending input.",
+        Some((2, "The active model has changed")),
+    );
+    for (index, body) in env.captured_message_bodies().iter().enumerate() {
+        let request: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(request["model"] == RETRY_MODEL, index > 0);
+    }
+}
+
+// Lose only the mailbox acknowledgement in a private fixture. Restoring the
+// complete envelope in a fresh pair root keeps the delivery ID, without
+// sharing the old receiver's cursor or its transport-side deduplication.
+fn replay_terminal_peer(history: &str, reject_first: bool) {
+    let env = TestEnv::new("a2a-terminal-replay");
+    if env.is_live() {
+        eprintln!("Terminal replay requires deterministic provider calls.");
+        return;
+    }
+    let vars = [
+        ("SUDOCODE_EXPERIMENT_SHARED_SESSION_HISTORY", history),
+        ("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue"),
+    ];
+    let resume = || resume_terminal_peer(&env, &vars, reject_first);
+    let mut first = env.spawn_with_env(&["--permission-mode", "read-only"], &vars);
+    first.resize(60, 110).unwrap();
+    common::expect_input_line_cleared(&first, BUDGET, "peer receiver ready");
+    let agent = wait_for_receiver(&env);
+    let peer = "failed-peer";
+    let root = local_pair_root_in(env.config_home());
+    let frame = terminal_frame(&env, &agent, peer, reject_first);
+    let deliver = || {
+        Mailbox::workspace_local(&root, peer.into())
+            .send(frame.clone())
+            .unwrap();
+    };
+    let position = || {
+        Mailbox::workspace_local(&root, agent.clone())
+            .read_position(peer)
+            .unwrap()
+            .unwrap_or(0)
+    };
+    let wait_for_commit = |sess: &PtySession| {
+        common::expect_screen(sess, |_| position() > 0, BUDGET, "receipt retired");
+    };
+    deliver();
+    if reject_first {
+        expect_paused_delivery(&env, &first);
+        assert_eq!(position(), 0);
+        exit(&mut first);
+        let calls = env.captured_message_count();
+        first = resume();
+        expect_paused_delivery(&env, &first);
+        assert_eq!(position(), 0, "a failed turn is not a terminal receipt");
+        assert_eq!(env.captured_message_count(), calls + 1);
+        let retry = env.prompt("Retry pending input.", "single_turn_text");
+        first
+            .send(&format!("{retry}\r"))
+            .expect("resume failed delivery");
+    }
+    wait_for_commit(&first);
+    exit(&mut first);
+    let calls = env.captured_message_count();
+    assert_eq!(calls, if reject_first { 3 } else { 1 });
+    if reject_first {
+        assert_model_switch_retry(&env);
+    }
+    let path = common::find_session_transcript(&env.workspace_root().join(".scode/sessions"))
+        .expect("persisted CLI input");
+    let transcript = || std::fs::read_to_string(&path).unwrap();
+    let before = transcript();
+    assert!(before.contains("peer_turn") && before.contains("peer_delivery"));
+    if history == "0" {
+        assert!(before.contains("completed_peer_turn"));
+    }
+    std::fs::rename(&root, env.workspace_root().join("acknowledged-pair-root")).unwrap();
+    deliver();
+    assert_eq!(position(), 0);
+    let mut recovered = resume();
+    wait_for_commit(&recovered);
+    assert_eq!(
+        env.captured_message_count(),
+        calls,
+        "replay called the model"
+    );
+    assert_eq!(
+        transcript().matches("REPLAY-TERMINAL-91").count(),
+        before.matches("REPLAY-TERMINAL-91").count(),
+        "duplicate peer history"
+    );
+    if !reject_first {
+        // A new logical send with identical display text must still be admitted.
+        let old_position = position();
+        let mut another = frame;
+        another.send_id = Some("c9f99327-f977-4b28-8985-75ffd70aded3".into());
+        Mailbox::workspace_local(&root, peer.into())
+            .send(another)
+            .unwrap();
+        common::expect_screen(
+            &recovered,
+            |_| position() > old_position,
+            BUDGET,
+            "new logical send was consumed",
+        );
+    }
+    exit(&mut recovered);
+    assert_eq!(
+        env.captured_message_count(),
+        calls + usize::from(!reject_first)
+    );
+}
+
+#[test]
+fn terminal_peer_replay_legacy() {
+    replay_terminal_peer("0", false);
+}
+
+#[test]
+fn terminal_peer_replay_shared() {
+    replay_terminal_peer("1", false);
+}
+
+#[test]
+fn failed_peer_replay_legacy() {
+    replay_terminal_peer("0", true);
+}
+
+#[test]
+fn failed_peer_replay_shared() {
+    replay_terminal_peer("1", true);
 }
 
 /// Kill the real CLI with a peer input still behind an active turn. The next

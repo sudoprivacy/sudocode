@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import * as path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { connectScode, type ScodeAcpConfig } from './scodeAcp';
-import { listScodeAgents, requireScodeNodeIdentity } from './scodeA2a';
+import { verifyScodeNodeIdentity } from './scodeA2a';
 import { CodexEnrollmentError, type CodexAgentProfile } from './codexAutojoin';
 import { canonicalWorkspace, ENROLLED_ACTOR, identifier, type CodexAgentClaim } from './codexBindings';
 import { runEnrollmentCommand } from './enrollmentCommand';
@@ -325,12 +325,11 @@ async function completeEnrollment(grant: OperatorGrant, claim: CodexAgentClaim, 
   if(saved && (saved.workspace!==workspace || typeof saved.sessionId!=='string' || !saved.sessionId)){
     throw new CodexEnrollmentError('unknown','Persisted ACP session belongs to another operation; operator recovery required');
   }
-  const connection=await connectScode(saved ? {...profile,acpSessionId:saved.sessionId} : profile);
+  const connection=await connectScode({...profile, ...(saved ? {acpSessionId:saved.sessionId} : {}), verifyNodeBinding:true});
   try {
     // Persist the actual native SID before any subsequent validation/close.
     if(!saved)createRecord(sessionFile,{sessionId:connection.sessionId,workspace});
-    const listed=await listScodeAgents(connection);
-    requireScodeNodeIdentity(connection,listed,claim.actor);
+    await verifyScodeNodeIdentity(connection,claim.actor);
     const configFile=path.join(actorDirectory,'profile.json');
     settleProfile(configFile,{...profile,acpSessionId:connection.sessionId});
     await connection.close();

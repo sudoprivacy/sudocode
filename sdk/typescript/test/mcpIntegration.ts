@@ -6,9 +6,11 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { CODEX_MAILBOX_DELIVERY_PROVENANCE } from '../src/codexMailboxWake';
+import { MAILBOX_DELIVERY_PROVENANCE, MAILBOX_HOST_RECEIPT } from '../src/mailboxPresentation';
+import { beforeClaudeSubmission, claudeStoredInputs, claudeSubmission } from '../src/claudeTranscript';
+import { journalHash } from '../src/codexJournal';
 const root = path.resolve(__dirname, '../..');
-const { connectScode, sendScodeMessage, scodeNativeA2aAudit } = require(path.join(root, 'dist/index.cjs')) as typeof import('../src/index');
+const { BRIDGE_STATUS_URI, readBridgeStatus, connectScode, verifyScodeNodeIdentity, listScodeAgents, sendScodeMessage, scodeNativeA2aAudit } = require(path.join(root, 'dist/index.cjs')) as typeof import('../src/index');
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'scode-acp-mcp-'));
 const fixture = path.join(root, 'test/fixtures/scode-direct-a2a-agent.mjs');
 const journal = (file: string) => fs.existsSync(file)
@@ -17,8 +19,7 @@ const journal = (file: string) => fs.existsSync(file)
 async function ready(client: Client): Promise<void> {
   const deadline = Date.now() + 12000;
   while (Date.now() < deadline) {
-    const result = await client.callTool({ name: 'scode_status', arguments: {} });
-    if (JSON.parse((result.content as Array<{text: string}>)[0].text).closed === false) return;
+    if ((await readBridgeStatus(client)).closed === false) return;
     await new Promise(resolve => setTimeout(resolve, 30));
   }
   throw new Error('Original ACP session did not become ready');
@@ -46,7 +47,11 @@ async function checkMcp(scenario: string): Promise<void> {
   try {
     await client.connect(transport, { timeout: 5000 });
     const tools = (await client.listTools()).tools.map(tool => tool.name).sort();
-    assert.deepEqual(tools, ['scode_agent_list', 'scode_prompt', 'scode_send', 'scode_status']);
+    assert.deepEqual(tools, ['scode_agent_list', 'scode_send']);
+    assert.deepEqual((await client.listResources()).resources.map(item => item.uri), [BRIDGE_STATUS_URI]);
+    const removed = await client.callTool({ name: 'scode_status', arguments: {} });
+    assert.equal(removed.isError, true);
+    assert.match(JSON.stringify(removed), /Tool scode_status not found/);
     if (['delayed-initialize', 'closing-initialize'].includes(scenario)) {
       const deadline = Date.now() + 5000;
       while (!journal(log).some(row => row.method === 'initialize-pending') && Date.now() < deadline)
@@ -74,16 +79,16 @@ async function checkMcp(scenario: string): Promise<void> {
     if (scenario !== 'cold-recovery') await ready(client);
     if (['normal', 'legacy', 'legacy-delivery', 'loss'].includes(scenario)) {
       if (scenario === 'loss') fs.writeFileSync(`${log}.revision`, '987fedcba');
-      const status = JSON.parse(toolText(await client.callTool({ name: 'scode_status', arguments: {} })));
+      const status = await readBridgeStatus(client);
       const expected = scenario === 'legacy' ? undefined : scenario === 'legacy-delivery'
         ? { version: '1.2.3' } : { version: '1.2.3', gitSha: 'abc123def' };
       assert.deepEqual(status.build, expected);
     }
     if (scenario === 'task') {
       const task = await client.callTool({ name: 'scode_prompt', arguments: { text: 'Do a task' } });
-      assert.ok(!task.isError);
-      assert.match(JSON.stringify(task), /Task result/);
-      assert.equal(journal(log).filter(row => row.method === 'session/prompt').length, 1);
+      assert.equal(task.isError, true);
+      assert.match(JSON.stringify(task), /Tool scode_prompt not found/);
+      assert.equal(journal(log).filter(row => row.method === 'session/prompt').length, 0);
       assert.equal(journal(log).filter(row => row.method === '_sudocode/a2a/send').length, 0);
       return;
     }
@@ -138,14 +143,16 @@ async function checkMcp(scenario: string): Promise<void> {
       assert.equal((journal(log).find(row => row.method === '_sudocode/a2a/send')?.input as {message: string}).message, text);
       await client.callTool({ name: 'scode_agent_list', arguments: {} });
       const activeOnly = await client.callTool({ name: 'scode_agent_list', arguments: { activeOnly: true } });
-      assert.equal(activeOnly.isError, true, 'peers have no liveness to filter on; the bridge refuses activeOnly');
+      assert.equal(activeOnly.isError, true, 'agent_list has no filtering parameter');
       const forged = await client.callTool({ name: 'scode_send', arguments: { to: 'peer', message: 'bad', summary: 'bad sender', sender: 'other' } });
       assert.equal(forged.isError, true, 'unknown sender field must fail before forwarding');
       const structured = await client.callTool({ name: 'scode_send', arguments: { to: 'peer', message: { type: 'shutdown' }, summary: 'bad shape' } });
       assert.equal(structured.isError, true);
+      const empty = await client.callTool({ name: 'scode_send', arguments: { to: 'peer', message: '', summary: 'empty' } });
+      assert.equal(empty.isError, true, 'empty messages cannot reach a peer');
       const missingSummary = await client.callTool({ name: 'scode_send', arguments: { to: 'peer', message: 'missing summary' } });
       assert.equal(missingSummary.isError, true);
-      const status = await client.callTool({ name: 'scode_status', arguments: {} });
+      const status = await readBridgeStatus(client);
       assert.match(JSON.stringify(status), /same-native-session/);
       assert.equal(new Set(journal(log).map(row => row.pid)).size, 1, 'all tools share one CLI');
       assert.equal(journal(log).filter(row => row.method === '_sudocode/a2a/send').length, 1);
@@ -161,18 +168,18 @@ async function checkMcp(scenario: string): Promise<void> {
       assert.equal(journal(log).filter(row => row.method === '_sudocode/a2a/send').length,
         scenario === 'legacy' ? 0 : 1, 'no fallback, duplicate request or blind retry');
       if (scenario === 'loss') {
-        const status = await client.callTool({ name: 'scode_status', arguments: {} });
-        assert.equal(JSON.parse((status.content as Array<{text: string}>)[0].text).closed, true,
+        const status = await readBridgeStatus(client);
+        assert.equal(status.closed, true,
           'a dead ACP child preserves its pending Unknown response during backoff');
-        assert.equal(JSON.parse(toolText(status)).build, undefined);
+        assert.equal(status.build, undefined);
         const unavailable = await client.callTool({ name: 'scode_send', arguments: { to: 'fixture-peer', message: 'not sent', summary: 'offline' } });
         assert.match(JSON.stringify(unavailable), /not_submitted/);
         // The child journals session/load before its reply reaches the MCP
         // supervisor. Wait for public readiness, under the same 12 s bound.
         await ready(client);
-        const recovered = await client.callTool({ name: 'scode_status', arguments: {} });
-        assert.equal(JSON.parse((recovered.content as Array<{text: string}>)[0].text).closed, false);
-        assert.deepEqual(JSON.parse(toolText(recovered)).build, { version: '1.2.3', gitSha: '987fedcba' });
+        const recovered = await readBridgeStatus(client);
+        assert.equal(recovered.closed, false);
+        assert.deepEqual(recovered.build, { version: '1.2.3', gitSha: '987fedcba' });
         assert.equal(journal(log).filter(row => row.method === '_sudocode/a2a/send').length, 1, 'recovery never retries the ambiguous send');
         assert.equal(journal(log).filter(row => row.method === 'session/new').length, 0);
       }
@@ -202,9 +209,9 @@ async function checkMcp(scenario: string): Promise<void> {
 }
 
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-async function until(predicate: () => boolean, ms: number, failure: string): Promise<void> {
+async function until(predicate: () => boolean | Promise<boolean>, ms: number, failure: string): Promise<void> {
   const deadline = Date.now() + ms;
-  while (!predicate()) {
+  while (!await predicate()) {
     if (Date.now() > deadline) throw new assert.AssertionError({ message: failure });
     await pause(20);
   }
@@ -215,19 +222,20 @@ interface Delivery { delivery: string; heads: unknown[]; text: string }
 /** One Claude Code autojoin installation over the mailbox fixture: its bridges
  * are real `--claude` processes and its hooks real hook processes. Bridges run
  * on a test monotonic clock, so ten minutes pass without waiting. */
-function claudeInstallation(name: string) {
+function claudeInstallation(name: string, structured = false, version = 1) {
+  const native = path.join(directory, name + '-native');
   const state = path.join(directory, `${name}-state`), issuer = path.join(directory, `${name}-issuer`);
   fs.mkdirSync(issuer, { mode: 0o700 });
   const config = path.join(directory, `${name}.json`);
-  fs.writeFileSync(config, JSON.stringify({ version: 1, mode: 'claude-autojoin', stateDirectory: state,
+  fs.writeFileSync(config, JSON.stringify({ version, mode: 'claude-autojoin', stateDirectory: state,
     auditLog: path.join(directory, `${name}-audit.jsonl`), peerPolicy: 'node-namespace',
-    enrollmentArgv: [process.execPath, path.join(root, 'test/fixtures/codexAgentEnrollment.cjs'), issuer, 'mailbox'],
+    enrollmentArgv: [process.execPath, path.join(root, 'test/fixtures/codexAgentEnrollment.cjs'), issuer, structured ? 'mailbox-receipt' : 'mailbox'],
   }), { mode: 0o600 });
   const server = process.argv[2] ?? path.join(root, 'dist/server.cjs');
   const unread = path.join(issuer, 'unread'), clock = path.join(issuer, 'clock');
   fs.writeFileSync(clock, '0');
   return {
-    state, issuer, config,
+    state, issuer, config, native,
     spool: (sessionId: string) => path.join(state, `${sessionId}.wake.jsonl`),
     deliveries: (sessionId: string) => journal(path.join(state, `${sessionId}.wake.jsonl`)) as unknown as Delivery[],
     claims: () => journal(path.join(issuer, 'claims.jsonl')) as Array<{ actor: string; threadId: string; workspace: string }>,
@@ -241,13 +249,13 @@ function claudeInstallation(name: string) {
       const transport = new StdioClientTransport({ command: process.execPath,
         args: ['--require', path.join(root, 'test/fixtures/monotonicClock.cjs'), server, '--claude', '--config', config],
         env: { ...process.env, NODE_PATH: '', CLAUDE_CODE_ENTRYPOINT: entrypoint, CLAUDE_CODE_SESSION_ID: sessionId,
-          CLAUDE_PROJECT_DIR: directory, SCODE_FIXTURE_CLOCK: clock, SCODE_DIRECT_FIXTURE_UNREAD: unread } as Record<string, string>,
+          CLAUDE_CONFIG_DIR: native, CLAUDE_PROJECT_DIR: directory, SCODE_FIXTURE_CLOCK: clock, SCODE_DIRECT_FIXTURE_UNREAD: unread } as Record<string, string>,
         stderr: 'pipe' });
       let stderr = ''; transport.stderr?.on('data', bytes => { stderr += String(bytes); });
       const client = new Client({ name: `claude-${name}`, version: '1' });
       await client.connect(transport);
       return { client, transport, stderr: () => stderr,
-        status: async () => JSON.parse(toolText(await client.callTool({ name: 'scode_status', arguments: {} }))) };
+        status: async (): Promise<Record<string, any>> => readBridgeStatus(client) };
     },
     hook: (flag: '--claude-watch' | '--claude-deliver', input: object, entrypoint = 'cli') =>
       new Promise<{ code: number | null; stdout: string; stderr: string }>(resolve => {
@@ -260,6 +268,581 @@ function claudeInstallation(name: string) {
         child.stdin!.end(JSON.stringify(input));
       }),
   };
+}
+
+/** An older bridge may have written a manual offer before its hook was
+ * restarted on the host-receipt profile. Do not spend the claim on it. */
+async function checkClaudePendingRecovery(): Promise<void> {
+  const cc = claudeInstallation('claude-pending-profile'), sessionId = randomUUID();
+  const legacy = await cc.bridge(sessionId);
+  try {
+    await ready(legacy.client);
+    await until(() => cc.deliveries(sessionId).length === 1, 6000, 'legacy owner must issue a manual wake');
+  } finally { await legacy.client.close(); }
+  const spool = cc.spool(sessionId);
+  const hook = () => cc.hook('--claude-deliver', { session_id:sessionId, hook_event_name:'FileChanged', event:'change', file_path:spool });
+  const legacyBytes = fs.readFileSync(cc.config);
+  const wake = fs.readFileSync(spool);
+  const entry = cc.deliveries(sessionId)[0];
+  assert.match(entry.text, /Acknowledge with scode_inbox/);
+  fs.writeFileSync(cc.config, JSON.stringify({...JSON.parse(legacyBytes.toString()), version:2}));
+  const outcome = await hook();
+  assert.equal(outcome.code, 1, 'a host-only hook must refuse a pending manual wake before claiming it');
+  assert.match(outcome.stderr, /mailbox_recovery_required/);
+  assert.doesNotMatch(outcome.stderr, /fixture-ack|Acknowledge with scode_inbox/);
+  assert.equal(outcome.stdout, '');
+  assert.deepEqual(fs.readFileSync(spool), wake);
+  assert.ok(!fs.existsSync(spool + '.cursor') && !fs.existsSync(path.join(spool + '.delivered','0')));
+  fs.writeFileSync(cc.config, legacyBytes);
+  assert.deepEqual(await hook(), { code:2, stdout:'', stderr:entry.text + '\n' });
+  assert.deepEqual(await hook(), { code:0, stdout:'', stderr:'' });
+  assert.equal(cc.acp().filter(row => row.method === 'peer_offer' && row.params.ack?.length).length, 0);
+  assert.equal(cc.claims().length, 1);
+  console.log('PASS Claude profile transition: pending manual offer withheld, original hook recovered once without an ACK');
+}
+
+async function checkClaudeNativeProfile(): Promise<void> {
+  const cc = claudeInstallation('claude-needs-recovery', false, 2), sessionId = randomUUID();
+  const bridge = await cc.bridge(sessionId);
+  try {
+    await ready(bridge.client);
+    await until(async () => (await bridge.status()).delivery?.state === 'blocked', 6000, 'unstructured input must block');
+    assert.match((await bridge.status()).delivery.error, /mailbox_recovery_required/);
+    assert.deepEqual((await bridge.client.listTools()).tools.map(t => t.name).sort(), ['scode_agent_list','scode_send']);
+    const offers = () => cc.acp().filter(entry => entry.method === 'peer_offer');
+    const before = offers().length;
+    assert.ok(before > 0);
+    assert.equal((await bridge.client.callTool({name:'scode_inbox', arguments:{ack:['fixture-ack']}})).isError, true);
+    assert.equal(offers().length, before);
+    assert.ok(offers().every(entry => !entry.params.ack?.length));
+    assert.deepEqual(cc.deliveries(sessionId), []);
+    assert.equal(journal(path.join(cc.state, sessionId + '.delivery.jsonl')).length, 0);
+  } finally { await bridge.client.close(); }
+  // Same binding and same unread offer can still be handled by a recovery client.
+  const runtime = JSON.parse(fs.readFileSync(cc.config,'utf8'));
+  fs.writeFileSync(cc.config, JSON.stringify({...runtime, version:1}));
+  const legacy = await cc.bridge(sessionId);
+  try {
+    await ready(legacy.client);
+    const read = await legacy.client.callTool({name:'scode_inbox', arguments:{}});
+    assert.match(toolText(read), /fixture-ack/);
+    assert.equal(toolText(await legacy.client.callTool({name:'scode_inbox',arguments:{ack:['fixture-ack']}})), 'No unread mailbox frames');
+    assert.equal(cc.acp().filter(r => r.method === 'peer_offer' && r.params.ack?.length).length, 1);
+    assert.equal(cc.claims().length, 1);
+    console.log('PASS Claude two tools: unprovable input kept unread, zero submissions, original binding recovered once');
+  } finally { await legacy.client.close(); }
+}
+
+async function checkClaudeRanges(): Promise<void> {
+  const cc = claudeInstallation('claude-ranges', true, 2), sessionId = randomUUID();
+  const marker = path.join(cc.issuer, 'acp.jsonl');
+  fs.writeFileSync(marker + '.two', '');
+  fs.writeFileSync(marker + '.range', '199');
+  const bridge = await cc.bridge(sessionId);
+  try {
+    await ready(bridge.client);
+    cc.unread();
+    await until(async () => ['submitted', 'blocked'].includes((await bridge.status()).delivery?.state), 5000, 'interleaved ranges');
+    const blocked = (await bridge.status()).delivery;
+    assert.equal(blocked.state, 'blocked', 'invalid interleaved range reached Claude');
+    assert.match(blocked.error, /Overlapping ACP frame ranges/);
+    assert.deepEqual(cc.deliveries(sessionId), []);
+    assert.deepEqual(journal(path.join(cc.state, sessionId + '.delivery.jsonl')), []);
+    fs.writeFileSync(marker + '.range', '225');
+    cc.unread();
+    await until(() => cc.deliveries(sessionId).length > 0, 5000, 'corrected stream positions');
+    const [first] = cc.deliveries(sessionId);
+    assert.ok(first.delivery.endsWith(':1'), 'no attempt spent on malformed input');
+    assert.match(first.text, /first-only[\s\S]*third-only/);
+    assert.doesNotMatch(first.text, /second-only/);
+    assert.ok(cc.acp().every(r => !r.params?.ack?.length));
+    console.log('PASS Claude interleaved ranges: overlap withheld before spool, corrected offer used first submission');
+  } finally { await bridge.client.close(); }
+}
+
+async function checkClaudeProgress(scenario: 'independent' | 'unstable' | 'early' | 'burst' | 'windowed' | 'fragments' | 'torn' | 'split-peers' | 'late-refresh'): Promise<void> {
+  const cc = claudeInstallation('claude-' + scenario, true, scenario === 'windowed' ? 1 : 2), sessionId = randomUUID();
+  const watched = path.join(cc.native, 'projects', 'owner', sessionId + '.jsonl');
+  fs.mkdirSync(path.dirname(watched), {recursive:true, mode:0o700});
+  fs.writeFileSync(path.join(cc.issuer, 'acp.jsonl.two'), '');
+  if (scenario === 'fragments') fs.writeFileSync(path.join(cc.issuer, 'acp.jsonl.parts'), '');
+  if (scenario === 'windowed') fs.writeFileSync(path.join(cc.issuer, 'acp.jsonl.windowed'), '');
+  if (scenario === 'burst') fs.writeFileSync(path.join(cc.issuer, 'acp.jsonl.burst'), '');
+  if (scenario === 'split-peers') fs.writeFileSync(path.join(cc.issuer, 'acp.jsonl.split-peers'), '');
+  const presented = () => cc.deliveries(sessionId);
+  const acks = () => cc.acp().filter(r => r.method === 'peer_offer' && r.params.ack?.length).map(r => r.params.ack);
+  const claim = async (index: number, included: string, excluded: string) => {
+    const entry = presented()[index];
+    assert.ok(entry.text.includes(included) && !entry.text.includes(excluded), 'one conversation per hook');
+    assert.equal(entry.heads.length, 1);
+    const result = await cc.hook('--claude-deliver', { session_id:sessionId, hook_event_name:'FileChanged',
+      file_path:cc.spool(sessionId), event:'change' });
+    assert.deepEqual(result, {code:2, stdout:'', stderr:entry.text + '\n'});
+    return { sessionId, isSidechain:false, uuid:randomUUID(), type:'user',
+      origin:{kind:'task-notification', producer:'session-task'},
+      message:{role:'user', content:'<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n'
+        + '<system-reminder>\nStop hook blocking error from command "FileChanged": ' + result.stderr + '\n</system-reminder>'} };
+  };
+  let bridge = await cc.bridge(sessionId);
+  try {
+    await ready(bridge.client);
+    cc.unread();
+    await until(() => presented().length > 0, 5000, 'first independent delivery');
+    assert.ok(!presented()[0].text.includes('second-only'), 'do not spend another head on the first delivery');
+    if (scenario === 'late-refresh') {
+      const barrier = path.join(cc.issuer, 'acp.jsonl.hold-refresh');
+      fs.writeFileSync(barrier, '');
+      const a = await claim(0, 'first-only', 'second-only');
+      fs.writeFileSync(watched, JSON.stringify(a) + '\n');
+      cc.unread();
+      await until(() => cc.acp().some(row => row.method === 'held-refresh'), 5000, 'A retired before refresh');
+      const offers = () => cc.acp().filter(row => row.method === 'peer_offer');
+      const before = offers().length;
+      await until(async () => (await bridge.status()).delivery.state === 'blocked', 20000, 'ACK deadline');
+      assert.match((await bridge.status()).delivery.error, /ACK outcome unknown/);
+      assert.equal(offers().length, before, 'no request overtook the outstanding ACK');
+      assert.deepEqual(acks(), [['trusted-one']]);
+      assert.equal(presented().length, 1);
+      fs.unlinkSync(barrier);
+      await until(() => cc.acp().some(row => row.method === 'failed-refresh'), 5000, 'late refresh reply');
+      cc.unread();
+      await until(() => presented().length >= 2, 5000, 'B follows a fresh read on the same bridge');
+      assert.equal(offers()[before].params.ack, undefined);
+      assert.deepEqual(acks(), [['trusted-one']], 'never resend a retired ACK');
+      const b = await claim(1, 'second-only', 'first-only');
+      fs.appendFileSync(watched, JSON.stringify(b) + '\n');
+      cc.unread();
+      await until(async () => (await bridge.status()).delivery.state === 'idle', 5000, 'B retired');
+      assert.deepEqual(acks(), [['trusted-one'], ['trusted-two']]);
+      assert.equal(presented().length, 2);
+      assert.equal(cc.claims().length, 1);
+      console.log('PASS Claude late ACK: A already retired, fresh read, only B submitted and committed');
+      return;
+    }
+    if (scenario === 'split-peers') {
+      const reads = () => cc.acp().filter(row => row.method === 'peer_offer_result').length;
+      const advance = async () => {
+        const before = reads();
+        cc.unread();
+        await until(() => reads() > before, 5000, 'fresh partial inventory');
+      };
+      await advance();
+      await until(async () => (await bridge.status()).delivery.state === 'waiting', 5000, 'keep unclaimed hook');
+      assert.equal(presented().length, 1);
+      const a = await claim(0, 'first-only', 'second-only');
+      fs.writeFileSync(watched, JSON.stringify(a) + '\n' + JSON.stringify({...a, uuid:randomUUID()}) + '\n');
+      for (let pass=0; pass<2 && presented().length === 1; pass++) await advance();
+      await until(() => presented().length > 1, 5000, 'Claude held first head hid the other conversation');
+      assert.deepEqual(acks(), []);
+      const b = await claim(1, 'second-only', 'first-only');
+      fs.appendFileSync(watched, JSON.stringify(b) + '\n');
+      for (let pass=0; pass<2 && !acks().length; pass++) await advance();
+      await until(() => acks().length > 0, 5000, 'commit B only');
+      assert.deepEqual(acks(), [['trusted-two']]);
+      fs.writeFileSync(watched, JSON.stringify(a) + '\n' + JSON.stringify(b) + '\n');
+      await advance();
+      await until(() => acks().length === 2, 5000, 'recover A');
+      assert.deepEqual(acks(), [['trusted-two'], ['trusted-one']]);
+      assert.equal(presented().length, 2);
+      console.log('PASS Claude split peers: unclaimed hook protected, duplicate A held, B alone consumed then recovered A');
+      return;
+    }
+    if (scenario === 'torn') {
+      const spool = cc.spool(sessionId), log = path.join(cc.state, sessionId + '.delivery.jsonl');
+      const a = await claim(0, 'first-only', 'second-only');
+      const prefix = fs.readFileSync(spool), presentedFirst = presented()[0];
+      fs.writeFileSync(watched, JSON.stringify(a) + '\n');
+      cc.unread();
+      await until(() => presented().length === 2, 5000, 'next conversation after the complete input');
+      await bridge.client.close();
+      const old = presented()[1], original = fs.readFileSync(spool);
+      const bytes = original.subarray(prefix.length);
+      const cut = bytes.indexOf(Buffer.from('\u{1f9ea}'));
+      assert.ok(cut > 0 && old.delivery.endsWith(':1'));
+      // Simulate a stopped writer after its budget sync and in the middle of
+      // a UTF-8 character. Only the private, disposable spool is interrupted.
+      const incomplete = original.subarray(0, prefix.length + cut + 2);
+      fs.writeFileSync(spool, incomplete);
+      const hook = () => cc.hook('--claude-deliver', {session_id:sessionId, hook_event_name:'FileChanged',
+        file_path:spool, event:'change'});
+      const nothing = {code:0, stdout:'', stderr:''};
+      assert.deepEqual(await hook(), nothing);
+      assert.deepEqual(fs.readFileSync(spool), incomplete, 'the reader never repairs a live write');
+      const oldLog = fs.readFileSync(log);
+      const reopen = async () => {
+        bridge = await cc.bridge(sessionId);
+        await ready(bridge.client);
+        cc.unread();
+        await until(async () => journal(log).length > 2 || (await bridge.status()).delivery.state === 'blocked',
+          5000, 'reconcile the interrupted delivery');
+      };
+      // Recovery must not alter a different submission, a completed
+      // malformed line, a linked file, or the synced budget journal.
+      const refuse = async (damaged: Buffer, reason: RegExp) => {
+        fs.writeFileSync(spool, damaged);
+        await reopen();
+        const status = (await bridge.status()).delivery;
+        await bridge.client.close();
+        assert.equal(status.state, 'blocked');
+        assert.match(status.error, reason);
+        assert.deepEqual(fs.readFileSync(log), oldLog);
+        assert.deepEqual(fs.readFileSync(spool), damaged);
+        assert.deepEqual(acks(), [['trusted-one']]);
+      };
+      await refuse(Buffer.concat([prefix, Buffer.from('{"delivery":"' + presentedFirst.delivery + '","heads":[')]),
+        /differs from the last logged delivery/);
+      await refuse(Buffer.concat([incomplete, Buffer.from('\n')]), /SyntaxError/);
+      const other = path.join(cc.state, 'linked-spool');
+      fs.writeFileSync(spool, incomplete);
+      fs.linkSync(spool, other);
+      try { await refuse(incomplete, /one regular spool file/); }
+      finally { fs.unlinkSync(other); }
+      console.log('PASS Claude spool recovery refuses foreign identity, malformed complete row and multiple links without charging a slot');
+      await reopen();
+      assert.equal(journal(log).length, 3);
+      const delivered = await hook();
+      assert.equal(delivered.code, 2, 'the new hook must not parse a torn row joined to its retry: ' + delivered.stderr.slice(0, 120));
+      assert.deepEqual(fs.readFileSync(spool).subarray(0, prefix.length), prefix);
+      assert.deepEqual(fs.readFileSync(log).subarray(0, oldLog.length), oldLog);
+      assert.deepEqual(journal(log).map(row => (row.value as {n:number}).n), [1,1,2]);
+      assert.equal(presented().length, 2);
+      const retry = presented()[1];
+      assert.equal(retry.delivery, old.delivery.replace(/:1$/, ':2'));
+      assert.notEqual(retry.text, old.text, 'retry uses a fresh presentation ID');
+      assert.equal(delivered.stderr, retry.text + '\n');
+      assert.deepEqual(await hook(), nothing);
+      assert.deepEqual(acks(), [['trusted-one']], 'repair and hook claim do not confirm B');
+      const b = {...a, uuid:randomUUID(), message:{...a.message, content:a.message.content.replace(presented()[0].text, retry.text)}};
+      fs.appendFileSync(watched, JSON.stringify(b) + '\n');
+      cc.unread();
+      await until(() => acks().length === 2, 5000, 'only complete persisted retry can retire B');
+      assert.deepEqual(acks(), [['trusted-one'], ['trusted-two']]);
+      assert.equal(journal(log).length, 3);
+      assert.equal(cc.claims().length, 1);
+      console.log('PASS Claude torn spool: UTF-8 cut, first prefix intact, slot 2, one durable receipt per head');
+      return;
+    }
+    if (scenario === 'fragments') {
+      assert.deepEqual((await bridge.client.listTools()).tools.map(t => t.name).sort(), ['scode_agent_list','scode_send']);
+      assert.equal((await bridge.client.callTool({name:'scode_inbox',arguments:{ack:['trusted-parts']}})).isError, true);
+      for (let i = 0; i < 4; i++) {
+        await until(() => presented().length === i + 1, 9000, 'fragment ' + i);
+        assert.deepEqual(acks(), []);
+        const entry = presented()[i];
+        assert.ok(entry.text.includes('part ' + (i+1) + '/4'));
+        assert.ok(entry.text.endsWith('part-body-' + i + ':' + 'p'.repeat(70000) + 'end-' + i));
+        assert.ok(Buffer.byteLength(entry.text) + 1 <= 98304);
+        assert.doesNotMatch(entry.text, /trusted-parts|next-[0-9]|scode_inbox/);
+        const item = await claim(i, 'part-body-' + i, 'part-body-' + (i+1));
+        fs.appendFileSync(watched, JSON.stringify(item) + '\n');
+      }
+      await until(() => acks().length > 0, 9000, 'fragment completion');
+      assert.deepEqual(acks(), [['trusted-parts']]);
+      assert.equal(presented().length, 4);
+      console.log('PASS Claude fragments: four persisted hook inputs and one frame commit');
+      return;
+    }
+    if (scenario === 'windowed') {
+      assert.ok(presented()[0].text.includes('first-window'));
+      fs.writeFileSync(path.join(cc.issuer, 'acp.jsonl.short'), '');
+      cc.unread();
+      await until(async () => presented().length > 1 || (await bridge.status()).delivery.state === 'waiting',
+        5000, 'a partial inventory must preserve the outstanding hook');
+      assert.equal(presented().length, 1, 'omitted pending input overwritten');
+      await claim(0, 'first-window', 'second-only');
+      cc.unread();
+      await until(() => presented().length === 2, 5000, 'a different conversation can progress');
+      const b = await claim(1, 'second-only', 'first-only');
+      fs.writeFileSync(watched, JSON.stringify(b) + '\n');
+      await until(() => acks().length > 0, 9000, 'only the complete conversation can commit');
+      assert.deepEqual(acks(), [['trusted-two']]);
+      assert.equal(presented().length, 2);
+      assert.match(toolText(await bridge.client.callTool({name:'scode_inbox', arguments:{}})), /first-window/);
+      assert.deepEqual(acks(), [['trusted-two']]);
+      console.log('PASS Claude window: pending input preserved, independent receipt, first window recoverable');
+      return;
+    }
+    if (scenario === 'burst') {
+      const expected: string[][] = [];
+      for (let part = 0; part < 5; part++) {
+        await until(() => presented().length === part + 1, 9000, 'next same-conversation frame after commit ' + part);
+        assert.deepEqual(acks(), expected);
+        const item = await claim(part, 'part-' + part + ':' + 'x'.repeat(5300), 'trusted-part-');
+        assert.deepEqual(presented()[part].heads, [
+          {conversation: 'conversation', start: part * 100, deliveryId: 'delivery-part-' + part},
+        ]);
+        fs.appendFileSync(watched, JSON.stringify(item) + '\n');
+        expected.push(['trusted-part-' + part]);
+      }
+      await until(() => acks().length === 5, 9000, 'last burst receipt');
+      assert.deepEqual(acks(), expected);
+      assert.equal(presented().length, 5);
+      const counts = cc.acp().filter(r => r.method === 'peer_offer_result' && r.response.commits.length)
+        .map(r => r.response.unread);
+      assert.deepEqual(counts, [4,3,2,1,0]);
+      console.log('PASS Claude same conversation: five bounded inputs and commits, one initial hint');
+      return;
+    }
+    if (scenario === 'unstable') {
+      const a = await claim(0, 'first-only', 'second-only');
+      const log = () => journal(path.join(cc.state, sessionId + '.delivery.jsonl'));
+      // A really reached the original native session. An interrupted write of
+      // an unrelated record prevents a complete duplicate check after reopen.
+      fs.writeFileSync(watched, JSON.stringify(a) + '\n' + JSON.stringify({type:'system', sessionId}));
+      await bridge.client.close();
+      bridge = await cc.bridge(sessionId);
+      await ready(bridge.client);
+      cc.unread();
+      await until(() => presented().length >= 2, 5000, 'fresh conversation during partial native history');
+      assert.ok(presented()[1].text.includes('second-only'), 'unstable history must not replay the first hook on reopen');
+      await claim(1, 'second-only', 'first-only');
+      assert.deepEqual(acks(), [], 'partial history cannot prove any input');
+      cc.advance(10 * 60_000);
+      cc.unread();
+      await until(async () => presented().length > 2 || /history/.test((await bridge.status()).delivery.detail ?? ''),
+        5000, 'report the pending history check');
+      assert.equal(presented().length, 2);
+      assert.equal(log().length, 2, 'unknown history spends no retry slot');
+      assert.deepEqual(acks(), []);
+      // The second hook was claimed but never stored. Once the read is
+      // stable only that attempt can be retried, on its original budget.
+      fs.appendFileSync(watched, '\n');
+      cc.unread();
+      await until(() => presented().length >= 3, 5000, 'retry after a complete negative observation');
+      assert.deepEqual(acks(), [['trusted-one']]);
+      assert.equal(presented()[2].delivery, presented()[1].delivery.replace(/:1$/, ':2'));
+      const b = await claim(2, 'second-only', 'first-only');
+      fs.appendFileSync(watched, JSON.stringify(b) + '\n');
+      cc.unread();
+      await until(() => acks().length >= 2, 5000, 'complete second input after recovery');
+      assert.deepEqual(acks(), [['trusted-one'], ['trusted-two']]);
+      assert.equal(log().length, 3);
+      assert.equal(presented().length, 3);
+      assert.equal(cc.claims().length, 1, 'resume kept the original binding');
+      console.log('PASS Claude restart: unstable history holds A, B advances, only the absent input retries');
+      return;
+    }
+    if (scenario === 'early') {
+      const a = await claim(0, 'first-only', 'second-only');
+      // The first early check has no native evidence. It must never spend
+      // another slot on a hook claim. Use a real unread signal to recover.
+      await until(async () => (await bridge.status()).delivery.state === 'waiting',
+        9000, 'receipt-only pass after a claimed hook');
+      assert.deepEqual(acks(), []);
+      assert.equal(presented().length, 1, 'no native proof, no short-interval resubmission');
+      fs.writeFileSync(watched, JSON.stringify(a) + '\n');
+      cc.unread();
+      await until(() => presented().length === 2, 5000, 'fresh pass after first commit');
+      assert.deepEqual(acks(), [['trusted-one']]);
+      const b = await claim(1, 'second-only', 'first-only');
+      fs.appendFileSync(watched, JSON.stringify(b) + '\n');
+      await until(() => acks().length === 2, 9000, 'automatic confirmation without a further hint');
+      assert.deepEqual(acks(), [['trusted-one'], ['trusted-two']]);
+      assert.equal(presented().length, 2);
+      console.log('PASS Claude early receipt: no new slot on claim alone, second commit without new input');
+      return;
+    }
+    cc.unread();
+    await until(async () => presented().length > 1 || (await bridge.status()).delivery.state === 'waiting',
+      5000, 'a second hint cannot supersede a pending hook');
+    assert.equal(presented().length, 1);
+    const a = await claim(0, 'first-only', 'second-only');
+    fs.writeFileSync(watched, JSON.stringify(a) + '\n' + JSON.stringify({...a, uuid:randomUUID()}) + '\n');
+    cc.unread();
+    await until(() => presented().length > 1, 5000, 'the duplicate must not stall the other conversation');
+    assert.deepEqual(acks(), []);
+    const b = await claim(1, 'second-only', 'first-only');
+    fs.appendFileSync(watched, JSON.stringify(b) + '\n');
+    cc.unread();
+    await until(() => acks().length > 0, 5000, 'independent commit despite duplicate');
+    assert.deepEqual(acks(), [['trusted-two']]);
+    cc.unread();
+    await until(async () => (await bridge.status()).delivery.state === 'blocked', 5000, 'only duplicate remains');
+    assert.equal(presented().length, 2);
+    assert.deepEqual(acks(), [['trusted-two']]);
+    console.log('PASS Claude independent conversations: pending hook preserved, duplicate A, B alone committed');
+  } finally { await bridge.client.close(); }
+}
+
+/** Exercise persistent native-input evidence separately from the legacy,
+ * explicit-inbox fixture. No hook result or peer string alone can commit. */
+async function checkClaudeConsumption(wide = false, escaped = false, long?: 'duplicate' | 'buried', hookBytes?: number): Promise<void> {
+  const cc = claudeInstallation(hookBytes ? 'claude-hook-' + hookBytes : long ? 'claude-long-' + long : escaped ? 'claude-escaped-receipt' : wide ? 'claude-wide-receipt' : 'claude-receipt', true);
+  if (escaped) fs.writeFileSync(path.join(cc.issuer, 'acp.jsonl.escaped'), '');
+  if (wide) fs.writeFileSync(path.join(cc.issuer, 'acp.jsonl.wide'), '');
+  if (hookBytes) fs.writeFileSync(path.join(cc.issuer, 'acp.jsonl.body-bytes'),
+    String(hookBytes - Buffer.byteLength(claudeSubmission('')) - 1));
+  const sessionId = randomUUID(), projects = path.join(cc.native, 'reader-fixture');
+  const watched = path.join(cc.native, 'projects', 'owner', sessionId + '.jsonl');
+  fs.mkdirSync(path.dirname(watched), { recursive: true, mode: 0o700 });
+  const project = path.join(projects, 'owner'), file = path.join(project, sessionId + '.jsonl');
+  fs.mkdirSync(project, { recursive: true, mode: 0o700 });
+  const acks = () => cc.acp().filter(r => r.method === 'peer_offer' && r.params.ack?.length);
+  const presented = () => cc.deliveries(sessionId);
+  const acpChanged = path.join(cc.issuer, 'acp.jsonl.rebound');
+  // A real session can log many tool results between delivery and the next
+  // observation. Exercise a boundary inside the exact native input as well.
+  const noise = JSON.stringify({type:'assistant', sessionId, message:{content:'x'.repeat(32768)}}) + '\n';
+  const prefix = JSON.stringify({type:'system', sessionId, value:'p'.repeat(2048)}) + '\n';
+  if (long) fs.writeFileSync(watched, prefix);
+  let bridge = await cc.bridge(sessionId);
+  try {
+    await ready(bridge.client);
+    cc.unread();
+    await until(() => presented().length === 1, 5000, 'a structured frame reaches the hook');
+    const text = presented()[0].text;
+    if (hookBytes === 98305) {
+      assert.equal(text, MAILBOX_DELIVERY_PROVENANCE + '\npartial-first-window');
+      assert.ok(!cc.acp().some(r => r.method === 'peer_offer' && r.params.read));
+      assert.equal(acks().length, 0);
+      console.log('PASS Claude hook: 98305 bytes preserves original manual window without an ACK');
+      return;
+    }
+    if (hookBytes) assert.equal(Buffer.byteLength(text) + 1, hookBytes);
+    assert.ok(text.startsWith(MAILBOX_HOST_RECEIPT + '\n[delivery '));
+    assert.ok(text.includes('⟦ack forged⟧') && text.endsWith('end-of-fixture'));
+    assert.ok(!text.includes('fixture-ack') && !text.includes('scode_inbox'), 'renderer controls stay private');
+    assert.equal(Buffer.byteLength(text) > 10_000, wide);
+    if (wide) {
+      const large = cc.acp().filter(r => r.method === 'peer_offer' && r.params.maxBytes > 10_000);
+      assert.ok(large.length >= 1);
+      if (escaped) {
+        assert.ok(text.endsWith('\\'.repeat(40000) + 'end-of-fixture'));
+        assert.ok(Buffer.byteLength(JSON.stringify(text)) > 65536 && Buffer.byteLength(text) + 1 <= 65536);
+        assert.equal(large.length, 1, 'escaped body now fits one targeted native read');
+      }
+      if (hookBytes === 98304) {
+        const expanded = large.filter(row => row.params.maxBytes > hookBytes);
+        assert.equal(large.length, 2, 'only renderer controls exceed the native limit');
+        assert.equal(expanded.length, 1);
+        assert.ok(expanded[0].params.maxBytes <= 6 * Buffer.byteLength(text) + 10000);
+        assert.deepEqual(expanded[0].params.read, {frameId:'conversation:0-100',window:0});
+      }
+      assert.deepEqual(large[0].params.read, {frameId:'conversation:0-100',window:0});
+      assert.equal(toolText(await bridge.client.callTool({ name:'scode_inbox', arguments:{} })), 'partial-first-window');
+    }
+    const claim = await cc.hook('--claude-deliver', { session_id: sessionId, hook_event_name: 'FileChanged',
+      file_path: cc.spool(sessionId), event: 'change' });
+    assert.deepEqual(claim, { code: 2, stdout: '', stderr: text + '\n' });
+    const record = { sessionId, isSidechain: false, uuid: randomUUID(), type: 'user',
+      origin: { kind: 'task-notification', producer: 'session-task' },
+      message: { role: 'user', content: '<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n'
+        + '<system-reminder>\nStop hook blocking error from command "FileChanged": ' + claim.stderr + '\n</system-reminder>' } };
+    const key = journalHash(text);
+    let beforeInput: Awaited<ReturnType<typeof beforeClaudeSubmission>>;
+    const seen = async () => (await claudeStoredInputs(projects, sessionId,
+      new Set([{textHash:key, before:beforeInput}]), () => true))?.matches.has(key) ?? false;
+    const write = (value: unknown) => fs.writeFileSync(file, JSON.stringify(value) + '\n', { mode: 0o600 });
+    assert.equal(await seen(), false, 'a claimed spool and successful hook do not attest consumption');
+    const body = record.message.content;
+    const busy = { type: 'attachment', sessionId, isSidechain: false, uuid: randomUUID(),
+      attachment: { type: 'queued_command', commandMode: 'task-notification', prompt: body.slice(body.indexOf('<system-reminder>')) } };
+    for (const row of [
+      { ...record, type: 'queue-operation' }, { ...record, type: 'api-request-blob' }, { ...record, type: 'assistant' },
+      { ...record, sessionId: randomUUID() }, { ...record, agentId: 'other' }, { ...record, isSidechain: true },
+      { ...record, teamName: 'group' }, { ...record, agentName: 'another' }, { ...record, agentId: null },
+      { ...record, uuid: '' }, { ...record, origin: undefined }, { ...record, origin: { kind: 'prompt' } },
+      { ...record, origin: { ...record.origin, producer: 'other' } },
+      ...[body.slice(0, -1), body.replace('end-of-fixture', ''), body.replace('FileChanged', 'Stop'),
+        body.slice(0, 600) + body.slice(625), // both ends survive a clipped middle
+        body.replace(/\[delivery [^\]]+\]/, '[delivery another]'), body + 'extra'].map(content => ({
+        ...record, message: { role: 'user', content } })),
+      { ...busy, attachment: { ...busy.attachment, commandMode: 'prompt' } },
+    ]) {
+      write(row); assert.equal(await seen(), false);
+    }
+    write(busy); assert.equal(await seen(), true);
+    write(record); assert.equal(await seen(), true);
+    fs.linkSync(file, file + '.link');
+    assert.equal(await seen(), false, 'a linked session file');
+    fs.unlinkSync(file + '.link');
+    beforeInput = await beforeClaudeSubmission(projects, sessionId);
+    assert.equal(beforeInput?.offset, fs.statSync(file).size);
+    fs.appendFileSync(file, 'x'.repeat(2 * 1024 * 1024) + '\n');
+    assert.equal(await seen(), false, 'outside the bounded tail');
+    fs.appendFileSync(file, JSON.stringify(record) + '\n');
+    assert.equal(await seen(), true, 'complete record following a partial first line');
+    // Replace the original at the same path and original boundary size.
+    // The previous file's hint must never hide a match in its replacement.
+    fs.renameSync(file, file + '.previous');
+    write(record);
+    assert.equal(await seen(), true, 'replacement requires inspecting from the beginning');
+    fs.appendFileSync(file, JSON.stringify({type:'assistant', data:'x'.repeat(3 * 1024 * 1024)}) + '\n');
+    assert.equal(await seen(), true, 'multi-page unrelated record does not hide the input');
+    const escapedDuplicate = JSON.stringify({...record, uuid:randomUUID()}).replace('[scode mailbox', '\\u005bscode mailbox');
+    fs.appendFileSync(file, escapedDuplicate + '\n');
+    assert.equal(await seen(), false, 'escaped duplicate invalidates the first match');
+    write(record);
+    const proof = new Set([{textHash:key, before:beforeInput}]);
+    let checked = false;
+    const unstable = await claudeStoredInputs(projects, sessionId, proof, () => {
+      if (!checked) fs.appendFileSync(file, noise);
+      checked = true; return true;
+    });
+    assert.ok(checked && !unstable, 'append during inspection cannot produce a receipt');
+    assert.equal(await claudeStoredInputs(projects, sessionId, proof, () => false), undefined, 'owner lost during scan');
+    fs.appendFileSync(file, JSON.stringify({data:'x'.repeat(2 * 1024 * 1024 + 32768) + MAILBOX_HOST_RECEIPT}) + '\n');
+    assert.equal(await seen(), false, 'unreadable potential receipt anywhere in a large record');
+    beforeInput = undefined;
+    write(record);
+    const other = path.join(projects, 'duplicate'); fs.mkdirSync(other);
+    fs.copyFileSync(file, path.join(other, path.basename(file)));
+    assert.equal(await seen(), false, 'two possible roots');
+    fs.renameSync(path.join(other, path.basename(file)), path.join(other, 'other.jsonl'));
+    fs.appendFileSync(file, JSON.stringify(record) + '\n');
+    assert.equal(await seen(), false, 'duplicate input identity');
+    fs.writeFileSync(file, JSON.stringify(record));
+    assert.equal(await seen(), false, 'unterminated record');
+    fs.copyFileSync(file, watched);
+    const before = cc.acp().length;
+    cc.unread();
+    await until(() => cc.acp().length > before, 5000, 'inspect after hook');
+    await bridge.client.close();
+    assert.equal(acks().length, 0);
+    write(record);
+    fs.copyFileSync(file, watched);
+    fs.writeFileSync(acpChanged, '');
+    bridge = await cc.bridge(sessionId);
+    await ready(bridge.client);
+    await until(() => presented().length === 2, 5000, 'a changed proof cannot consume the original');
+    assert.notEqual(presented()[1].text, text, 'every native submission has its own identity');
+    assert.equal(acks().length, 0);
+    if (long) {
+      const original = journal(path.join(cc.state, sessionId + '.delivery.jsonl'))[0].value as any;
+      assert.equal(original.delivery.before.offset, Buffer.byteLength(prefix));
+      assert.match(original.delivery.before.stamp, /^[0-9a-f]{64}$/);
+      const line = JSON.stringify(record) + '\n';
+      const fill = 256 * 1024 - 60;
+      const head = JSON.stringify({type:'system', value:''});
+      const pad = JSON.stringify({type:'system', value:'y'.repeat(fill - head.length - 1)}) + '\n';
+      assert.equal(Buffer.byteLength(pad), fill);
+      fs.writeFileSync(watched, prefix + pad + line + noise.repeat(83)
+        + (long === 'duplicate' ? JSON.stringify({...record,uuid:randomUUID()}) + '\n' : ''));
+    }
+    fs.unlinkSync(acpChanged);
+    cc.unread();
+    if (long === 'duplicate') {
+      await until(async () => acks().length > 0 || (await bridge.status()).delivery.state === 'blocked',
+        5000, 'duplicate across transcript pages must be reported');
+      assert.equal(acks().length, 0, 'an older duplicate outside the recent tail invalidates the apparent receipt');
+      assert.equal(presented().length, 2, 'ambiguous input cannot spend another slot');
+      assert.match((await bridge.status()).delivery.error, /duplicate/i);
+      console.log('PASS Claude history: duplicate outside the last 2 MiB refused without another submission');
+      return;
+    }
+    await until(() => acks().length > 0, 5000, 'the original session reconciles across owner restart');
+    assert.deepEqual(acks().map(r => r.params.ack), [['fixture-ack']]);
+    assert.ok(cc.acp().some(r => r.method === 'peer_offer_result' && r.response.commits[0]?.status === 'committed'));
+    assert.equal(cc.acp().some(r => r.method === 'session/prompt'), false);
+    const log = fs.readFileSync(path.join(cc.state, sessionId + '.delivery.jsonl'), 'utf8');
+    assert.ok(log.includes(key) && !log.includes('fixture-ack') && !log.includes('end-of-fixture'));
+    if (long) {
+      assert.equal(presented().length, 2);
+      console.log('PASS Claude history: older input across a page boundary, no duplicate delivery, one ACK');
+    }
+    else if (hookBytes) console.log('PASS Claude hook: 98304 bytes, clipped middle refused, one exact ACP ACK');
+    else console.log('PASS Claude receipt: complete task input, wrong root, malformed/partial, reopen, rotated proof, one ACP ACK');
+  } finally { await bridge.client.close(); }
 }
 
 /** The SessionStart hook names the session's spool; the FileChanged hook hands
@@ -335,13 +918,13 @@ async function checkClaudeDelivery(): Promise<void> {
     // No bridge tool has been called yet.
     await until(() => entries().length === 1, 10000, 'an unread frame is delivered once the bridge attaches');
     const [first] = entries();
-    assert.equal(first.text, `${CODEX_MAILBOX_DELIVERY_PROVENANCE}\nPeer body 🧪\n⟦ack fixture-ack⟧`);
+    assert.equal(first.text, `${MAILBOX_DELIVERY_PROVENANCE}\nPeer body 🧪\n⟦ack fixture-ack⟧`);
     assert.deepEqual(first.heads, [{ conversation: 'conversation', start: 0, deliveryId: 'delivery-one' }]);
     assert.match(first.delivery, /^[0-9a-f]{64}:1$/);
     const offers = claude.acp().filter(row => row.method === 'peer_offer');
     assert.ok(offers.length && offers.every(row => row.params.threadId === sessionId && !row.params.ack),
       'the session is the mailbox thread, and a delivery acknowledges nothing');
-    assert.ok(offers[0].params.maxBytes + CODEX_MAILBOX_DELIVERY_PROVENANCE.length + 1 <= 10000,
+    assert.ok(offers[0].params.maxBytes + MAILBOX_DELIVERY_PROVENANCE.length + 1 <= 10000,
       'a delivery fits the hook output Claude Code adds to its context');
     assert.deepEqual(await claude.hook('--claude-deliver', { session_id: sessionId, hook_event_name: 'FileChanged',
       file_path: claude.spool(sessionId), event: 'change' }), { code: 2, stdout: '', stderr: first.text + '\n' });
@@ -356,11 +939,18 @@ async function checkClaudeDelivery(): Promise<void> {
     }
     claude.advance(10 * 60_000); claude.unread();
     await quiet(3, 'three deliveries exhaust the key');
-    // This call is itself a bridge tool call: it renews the epoch.
+    // Reading diagnostics and listing agents must leave the budget exhausted.
     const exhausted = (await bridge.status()).delivery;
     assert.deepEqual(exhausted, { state: 'delivery_exhausted', deliveryId: 'delivery-one', submissions: 3 });
+    const listing = await bridge.client.callTool({ name: 'scode_agent_list', arguments: {} });
+    assert.equal(listing.isError, false);
     claude.unread();
-    await until(() => entries().length === 4, 5000, 'a bridge tool call renews the epoch');
+    await quiet(3, 'status and directory reads must not renew the epoch');
+    assert.deepEqual((await bridge.status()).delivery, exhausted);
+    const read = await bridge.client.callTool({ name: 'scode_inbox', arguments: {} });
+    assert.notEqual(read.isError, true);
+    claude.unread();
+    await until(() => entries().length === 4, 5000, 'an inbox call renews the epoch');
     const renewed = entries()[3];
     assert.match(renewed.delivery, /^[0-9a-f]{64}:1$/);
     assert.notEqual(renewed.delivery.split(':')[0], first.delivery.split(':')[0], 'a new epoch makes a new key');
@@ -455,14 +1045,14 @@ async function checkClaudeAutojoin(): Promise<void> {
   fs.writeFileSync(path.join(claude.issuer, 'outage'), '');
   const outage = await claude.bridge(outaged);
   try {
-    const refused = JSON.stringify(await outage.client.callTool({ name: 'scode_status', arguments: {} }));
+    const refused = JSON.stringify(await readBridgeStatus(outage.client));
     assert.match(refused, /not_submitted/);
     assert.match(refused, /Not attached to the agent network yet/);
     assert.equal(claude.claims().length, 2, 'an unreachable Node issues nothing');
     fs.rmSync(path.join(claude.issuer, 'outage'));
     await until(() => claude.deliveries(outaged).length === 1, 10000, 'the session attaches in the background and receives its frame');
     assert.equal(claude.claims().length, 3, 'the retried operation issues exactly once');
-    assert.match(JSON.stringify(await outage.client.callTool({ name: 'scode_status', arguments: {} })), /fixture-/);
+    assert.match(JSON.stringify(await readBridgeStatus(outage.client)), /fixture-/);
   } catch (error) { throw new Error(`${String(error)}\n${outage.stderr()}`); }
   finally { await outage.client.close(); }
   assert.ok(!fs.readdirSync(claude.state).some(file => file.endsWith('.mcp.json')), 'no derived session config is persisted');
@@ -499,17 +1089,108 @@ async function checkUnsupportedConfigKey(): Promise<void> {
   assert.ok(!fs.existsSync(auditLog) && !fs.existsSync(log), 'a refused config starts no owner and no scode');
 }
 
+async function checkNodeBinding(): Promise<void> {
+  const actor = 'bound-fixture-actor';
+  for (const suffix of ['ok', 'session', 'actor', 'local', 'absent', 'error', 'drift']) {
+    const log = path.join(directory, `node-binding-${suffix}.jsonl`);
+    const connect = (acpSessionId?: string) => connectScode({
+      scodeArgv: [process.execPath, fixture, `node-binding-${suffix}`],
+      workspace: directory, acpSessionId, verifyNodeBinding: true,
+      env: { HYDRA_DIRECT_FIXTURE_JOURNAL: log },
+    });
+    const first = await connect();
+    try {
+      if (suffix === 'drift') {
+        await verifyScodeNodeIdentity(first, actor);
+        await assert.rejects(listScodeAgents(first), /Invalid advertised native A2A audit/);
+        assert.equal(journal(log).filter(row => row.method === '_sudocode/a2a/agent_list').length, 1);
+        continue;
+      }
+      if (suffix !== 'ok') {
+        await assert.rejects(verifyScodeNodeIdentity(first, suffix === 'actor' ? 'other' : actor),
+          suffix === 'error' ? /credential refused/ : /Node binding|authenticated Node context/);
+      } else {
+        await verifyScodeNodeIdentity(first, actor);
+      }
+      assert.equal(journal(log).filter(row => row.method === 'binding').length, 1);
+      assert.ok(!journal(log).some(row => row.method === '_sudocode/a2a/agent_list'));
+    } finally { await first.close(); }
+    if (suffix !== 'ok') continue;
+    const loaded = await connect(first.sessionId);
+    try {
+      await verifyScodeNodeIdentity(loaded, actor);
+      const proofs = journal(log).filter(row => row.method === 'binding');
+      assert.equal(proofs.length, 2);
+      assert.ok(proofs.every(row => row.sessionId === first.sessionId));
+      assert.deepEqual(proofs[1].request, { version: 1 });
+      for (const extra of [{ activeOnly: true }, { activeOnly: false }, { active_only: true }]) {
+        await assert.rejects(listScodeAgents(loaded, extra as never), /Unknown/);
+      }
+      assert.ok(!journal(log).some(row => row.method === '_sudocode/a2a/agent_list'));
+      const listing = await listScodeAgents(loaded);
+      assert.ok(listing.isError);
+      assert.equal(listing.content, 'presence unavailable');
+      await verifyScodeNodeIdentity(loaded, actor);
+      assert.deepEqual(journal(log).filter(row => row.method === '_sudocode/a2a/agent_list')
+        .map(row => row.input), [{ sessionId: first.sessionId }]);
+      assert.equal(loaded.closed, false);
+      assert.ok(!journal(log).some(row => ['session/prompt','_sudocode/a2a/send'].includes(String(row.method))));
+    } finally { await loaded.close(); }
+  }
+}
+
 async function main(): Promise<void> {
+  const sample = {uri: BRIDGE_STATUS_URI, mimeType: 'application/json', text: '{"closed":false}'};
+  for (const contents of [[], [sample, sample], [{...sample, uri: 'scode://other/status'}],
+      [{...sample, mimeType: 'text/plain'}], [{...sample, blob: 'e30='}],
+      [{...sample, text: '[]'}], [{...sample, text: 'null'}]]) {
+    await assert.rejects(readBridgeStatus({readResource: async () => ({contents})}), /Invalid bridge status/);
+  }
   // A focused regression control can supply the previous bridge executable.
   // Normal source and portable-package acceptance still run every case below.
   if (process.argv[3] !== undefined) {
+    if (process.argv[3] === '--case=ranges') { await checkClaudeRanges(); return; }
+    if (process.argv[3] === '--case=split-peers') { await checkClaudeProgress('split-peers'); return; }
+    if (process.argv[3] === '--case=late-refresh') { await checkClaudeProgress('late-refresh'); return; }
+    if (process.argv[3] === '--case=host-profile') { await checkClaudeNativeProfile(); return; }
+    if (process.argv[3] === '--case=torn') { await checkClaudeProgress('torn'); return; }
+    if (process.argv[3] === '--case=fragments') { await checkClaudeProgress('fragments'); return; }
+    if (process.argv[3] === '--case=windowed') { await checkClaudeProgress('windowed'); return; }
+    if (process.argv[3] === '--case=burst') { await checkClaudeProgress('burst'); return; }
+    if (process.argv[3] === '--case=unstable') { await checkClaudeProgress('unstable'); return; }
+    if (process.argv[3] === '--case=early') { await checkClaudeProgress('early'); return; }
+    if (process.argv[3] === '--case=independent') { await checkClaudeProgress('independent'); return; }
+    if (process.argv[3] === '--case=duplicate' || process.argv[3] === '--case=buried') {
+      await checkClaudeConsumption(false, false, process.argv[3] === '--case=duplicate' ? 'duplicate' : 'buried');
+      return;
+    }
     assert.equal(process.argv[3], '--case=delayed-initialize');
     await checkMcp('delayed-initialize');
     return;
   }
+  await checkNodeBinding();
   await checkUnsupportedConfigKey();
   await checkClaudeHooks();
   await checkClaudeDelivery();
+  await checkClaudePendingRecovery();
+  await checkClaudeNativeProfile();
+  await checkClaudeRanges();
+  await checkClaudeProgress('independent');
+  await checkClaudeProgress('split-peers');
+  await checkClaudeProgress('late-refresh');
+  await checkClaudeProgress('unstable');
+  await checkClaudeProgress('early');
+  await checkClaudeProgress('burst');
+  await checkClaudeProgress('windowed');
+  await checkClaudeProgress('fragments');
+  await checkClaudeProgress('torn');
+  await checkClaudeConsumption();
+  await checkClaudeConsumption(true);
+  await checkClaudeConsumption(true, true);
+  await checkClaudeConsumption(true, false, undefined, 98304);
+  await checkClaudeConsumption(true, false, undefined, 98305);
+  await checkClaudeConsumption(false, false, 'duplicate');
+  await checkClaudeConsumption(false, false, 'buried');
   await checkClaudeOwners();
   await checkClaudeAutojoin();
   for (const scenario of ['normal', 'packaged', 'delivery', 'legacy-delivery', 'task', 'legacy', 'missing-method', 'remote-invalid-params',
@@ -522,6 +1203,7 @@ async function main(): Promise<void> {
   try {
     await assert.rejects(sendScodeMessage(connection, { to: 'peer', message: 'text', sender: 'other' } as never), /Unknown/);
     await assert.rejects(sendScodeMessage(connection, { to: 'peer', message: 'text' } as never), /summary/);
+    await assert.rejects(sendScodeMessage(connection, { to: 'peer', message: '', summary: 'empty' }), /nonempty/);
     assert.equal(journal(log).filter(row => row.method === '_sudocode/a2a/send').length, 0);
     const first = await sendScodeMessage(connection, { to: 'framed-peer', message: '零模型 🧪\0\n', summary: 'unicode' });
     const second = await sendScodeMessage(connection, { summary: 'unicode', message: '零模型 🧪\0\n', to: 'framed-peer' });

@@ -83,11 +83,12 @@ description.
 Reattaching preserves the last task and its timestamp. A later compaction
 updates the task and retains the attachment.
 
-`agent_list` reads these records and returns optional `attachment`,
-`description` and `description_updated_at` fields. Terminal cards show the description and its
-age. Missing or unreadable metadata never removes an otherwise reachable peer.
-The timestamp records the last description refresh and does not assert that a
-peer is running. Descriptions persist until replaced or explicitly removed.
+Call `agent_list` with an empty object. Each row in `agents` contains
+`name`, `active` and optionally `description`. Copy `name` unchanged into
+`send.to`. A subagent uses its task handle so two workers can share a display
+label. A peer and a task sharing a routing key produce an explicit error.
+The terminal navigator retains the attachment, display label and refresh time.
+Descriptions are optional and persist until replaced or removed.
 
 An agent's name is its identity: the `agentName` setting, or by default the
 workspace folder name plus a short hash of its path. For a long-lived role, set
@@ -97,9 +98,29 @@ agent gives it a new identity and leaves its conversations under the old name.
 Standalone workspaces can have spaces, Unicode characters, and percent signs in
 their names. Local file tools and peer messaging use the same workspace spelling.
 
-Liveness is separate from these stored descriptions. Each `agent_list` row
-carries one `active` bit: a peer seen online in the zone, or a running subagent
-task. `active_only` keeps those rows. `active: false` means not seen online.
+Filter the rows locally if you want only active agents. The flag reports
+observed peer presence or a running task endpoint. A failed lookup reports an
+error. Listing does not acknowledge input, inspect outstanding permissions or
+drain earlier send results.
+
+When a send is queued, keep its `send_id`. The next ordinary `send` that
+reaches the sender's mailbox reports settled outcomes in
+`earlier_queued_sends` on a JSON receipt or in appended lines on a text
+result. Match the original ID. A missing result does not prove failure.
+There is no read-only result lookup in these two tools. Do not send a
+probe or repeat the original message just to check delivery. A delivery
+receipt cannot establish that the peer woke or replied.
+
+Use `send` for a nonempty text message. Supply a short `summary` for a
+direct message. The runtime uses the sender bound to the current session.
+A message can ask a worker to change direction, but cannot cancel a task,
+approve a plan or grant a permission. A JSON object as the message is rejected.
+A string containing JSON is delivered as text. To cancel a worker, use the
+owning session's cancellation control.
+
+A successful send records a handoff. It gives no assurance that a host has
+consumed the input or that a peer will reply. Reading or acknowledging mail
+does not send a response. A reply is a new message.
 
 Stored descriptions are not injected into ordinary system prompts or compacted
 continuations. Description instructions and a bounded hint of the latest

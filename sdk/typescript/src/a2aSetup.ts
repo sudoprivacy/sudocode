@@ -6,6 +6,8 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
 import { prepareCodexEnrollment } from './codexEnrollment';
+import { usesManualInbox, type MailboxProfileVersion } from './mailboxPresentation';
+import { mcpToolNames } from './mcpTools';
 
 const execute = promisify(execFile);
 
@@ -194,6 +196,41 @@ export function operatorRecord(root: string): string {
   return path.join(root, 'operator', 'operator.json');
 }
 
+/** Whether two command lines are the same, word by word; a path may differ the way `samePath` allows. */
+export function sameWords(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((word, index) => word === b[index]
+    || (typeof word === 'string' && path.isAbsolute(word) && path.isAbsolute(b[index]) && samePath(word, b[index])));
+}
+
+function enrollmentArgs(root: string): string[] {
+  return ['--enroll-codex', '--config', operatorRecord(root)];
+}
+
+/** A package move may replace Node and the bridge entry. It must never
+ * select a different set of session bindings or a different operator. */
+export function requireSetupBinding(root: string, frontend: 'claude' | 'codex', file: string, state: string,
+  current: { mode: string; stateDirectory: string; enrollmentArgv: string[] }): void {
+  const absolute = (word: unknown): word is string => typeof word === 'string' && path.isAbsolute(word);
+  const args = current?.enrollmentArgv;
+  if (current?.mode === frontend + '-autojoin' && absolute(current.stateDirectory) && samePath(current.stateDirectory, state)
+      && Array.isArray(args) && absolute(args[0]) && absolute(args[1]) && sameWords(args.slice(2), enrollmentArgs(root))) return;
+  throw new SetupStop('refused', 'The bridge configuration belongs to a different attachment or is incomplete', [
+    `${file} must bind the ${frontend} sessions in ${state} to ${operatorRecord(root)} through the setup enrollment command.`,
+    'Check --config-root and restore the original attachment configuration before retrying. Keep its bindings and delivery records together.']);
+}
+
+/** Stop if the profile changed during an external setup step. Keep the
+ * selected tools in the setup report separate from a live session check. */
+export function checkSetupProfile(file: string, expected: Buffer | undefined): void {
+  if (expected === undefined ? !existsSync(file) : existsSync(file) && readFileSync(file).equals(expected)) return;
+  throw new SetupStop('refused', 'The mailbox profile changed during setup', [
+    `Check the current bindings in ${file} and wait for the other setup to finish before retrying.`]);
+}
+
+export function configuredMailbox(version: MailboxProfileVersion): string {
+  return `configured mailbox profile ${version} (${mcpToolNames(usesManualInbox(version)).join(', ')})`;
+}
+
 export function setupConfigRoot(options: Pick<SetupOptions, 'configRoot'>): string {
   const root = options.configRoot ?? path.join(os.homedir(), '.config', 'sudocode', 'acp', 'a2a');
   if (!path.isAbsolute(root)) throw new SetupStop('needs_input', '--config-root must be an absolute path', [
@@ -323,6 +360,7 @@ export async function prepareSharedSetup(options: SetupOptions, frontend: 'claud
   const root = setupConfigRoot(options);
   const journal = path.join(root, 'setup.jsonl');
   const operatorFile = operatorRecord(root);
+  const enrollmentArgv = [process.execPath, options.entry, ...enrollmentArgs(root)];
   const operatorDirectory = path.dirname(operatorFile);
   const grantFile = path.join(operatorDirectory, 'node-grant.json');
   const changed: string[] = [];
@@ -351,7 +389,7 @@ export async function prepareSharedSetup(options: SetupOptions, frontend: 'claud
         'Omit --issuer to keep it, or choose another folder with --config-root for a different cluster.']);
     }
     verified.push(`enrollment grant ${grantFile} (issuer ${String(issuer)})`, `operator record ${operatorFile} (scode ${String(scodeArgv[0])})`);
-    return { root, journal, enrollmentArgv: [process.execPath, options.entry, '--enroll-codex', '--config', operatorFile], changed, verified };
+    return { root, journal, enrollmentArgv, changed, verified };
   }
 
   if (options.update) {
@@ -396,7 +434,7 @@ export async function prepareSharedSetup(options: SetupOptions, frontend: 'claud
     changed.push(`created operator record ${operatorFile}`);
   }
   verified.push(`enrollment grant ${grantFile} (issuer ${issuer})`, `operator record ${operatorFile} (scode ${scode})`);
-  return { root, journal, enrollmentArgv: [process.execPath, options.entry, '--enroll-codex', '--config', operatorFile], changed, verified };
+  return { root, journal, enrollmentArgv, changed, verified };
 }
 
 /** Turn whatever setup threw into the result the caller reads. */

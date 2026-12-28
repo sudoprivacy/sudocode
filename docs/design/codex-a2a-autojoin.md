@@ -55,13 +55,13 @@ a frontend. This does not establish whether a TUI window is currently visible.
 An unloaded root closes its owned scode; loading it again uses the saved profile.
 After a native transport loss the owner retains each receiver and its ACP SID.
 It reconnects to the configured server after the old proxy and its stdio have
-closed. If cleanup exceeds the termination grace period, `scode_status`
+closed. If cleanup exceeds the termination grace period, the owner observer
 reports `waiting_for_proxy_exit` with the old PID. Calls refused while waiting
 are `not_sent`; an RPC already in flight retains its unknown outcome.
 On Windows each proxy starts in a private Job. Recovery requires confirmation
 that the Job has no live processes. Owner shutdown joins the same cleanup.
 
-After the last MCP connection closes, the shared owner refreshes inventory and exits
+After the last MCP frontend closes, the shared owner refreshes inventory and exits
 only when no qualified root remains. Unavailable inventory keeps the owner
 alive and tools unavailable; it does not establish that roots have exited.
 It never stops the native server or the Nexus Node.
@@ -134,11 +134,13 @@ directory visibility as proof of successful issuance. Credential files remain
 in the existing Agent credential store; the bridge persists only binding and
 profile references.
 
-Before accepting a binding, the bridge executes the real `agent_list` helper
-and requires native audit to match the intended Agent and ACP session, with the
-Node namespace root (`""`). A copied profile or workspace-disk namespace fails
-before any send. The same native identity guard is shared by provisioning and
-attachment; hostAudit version 1 is required.
+Provisioning and attachment use one identity check. Require native host audit
+v1, the intended Agent and ACP session, and the Node namespace root (`""`).
+When advertised, `directA2a.nodeBinding` v1 supplies this evidence on session
+creation or load by checking the actual executor against the Node. Failed or
+absent evidence prevents admission. Only a legacy host uses a successful
+audited `agent_list` as its identity check. The binding survives later directory
+errors. A direct response with a mismatched actor or root fails audit.
 
 Peer reception defaults to the configured exact-name allowlist, including when
 the list is empty. For an explicitly selected network-wide installation,
@@ -207,8 +209,8 @@ register global MCP configuration or restart Codex.
 
 At runtime, the adapter reserves the original actor/op/grant before invoking
 the Node client, creates an actor-private workspace with its own `agentName`,
-creates and persists one real ACP SID, checks `agent_list`'s native actor/SID/
-Node-namespace audit, and closes that creator before returning its profile.
+creates and persists one real ACP SID, verifies the actor, SID and Node
+namespace, and closes that creator before returning its profile.
 The original native project's `agentName` is never overwritten. No native
 project directory is added to the ACP session by default. Any delegated
 project access needs a separate explicit owner policy.
@@ -302,7 +304,11 @@ wake ID is never sent again.
 
 Operators can sample an already listening owner with
 `scode-acp-bridge --observe-codex-owner --config FILE`. The command authenticates
-with the registered configuration and reads `scode_status` once. Its JSON names
+with the registered configuration and reads `scode://bridge/status` once.
+The local handshake binds both sides to a frontend or observer role. An observer
+has no tools and cannot hold the owner open. A frontend cannot read the shared
+inventory. Old handshakes are rejected, so use the running owner's package
+for diagnosis during a migration. The observation names
 each actor, thread, delivery state, verified receiver attachment, input owner and
 running build when available. A stopped owner causes the command to exit with an
 error. A receiver on an older owner can have unknown attachment or build.
@@ -347,16 +353,20 @@ separate operator verification; import never repairs or overwrites it.
 
 Offline preparation does not prove the actor's current credentials or retire a
 legacy receiver. At the coordinated window, let the previous fixed owner exit
-naturally before the global owner loads its profile. The normal authenticated
-`agent_list` audit then verifies actor/SID/Node namespace before sends become
-available. Merely installing the global entry does not retire a private
+naturally before the global owner loads its profile. The owner verifies the
+actor, SID and Node namespace before allowing sends. Installing the global
+entry by itself cannot retire a private
 launch-time override or old receiver.
 
 ## Mailbox reception
 
-Each owned scode session negotiates scode
-`peerInput` version 3. scode retains unread frames and accepts only model ACK tokens;
-the SDK forwards its bounded presentation unchanged through `scode_inbox`.
+Each owned scode negotiates [peer input version 3](peer-mailbox-delivery.md#scode-peerinput-version-3)
+with delivery-bound frame receipts. A new attachment uses
+[profile 2](peer-mailbox-delivery.md#attachment-profiles) and exposes only
+`scode_agent_list` and `scode_send`. The SDK confirms a frame only after
+matching complete, durable input in the bound native thread. A queued item
+or an idle event alone leaves the frame unread. Existing profile 1 installations
+also retain explicit recovery through `scode_inbox`.
 The elected owner journals each wake slot before one ordinary native
 `thread/queue/add` request. Complete queue/history observations, the unresolved
 delay and the three-slot limit bound resubmission. It never starts an interrupted
@@ -374,12 +384,13 @@ peer policy admits the names in `--peers`. The SDK checks that scode confirmed
 those names before opening the session. An empty list leaves every conversation
 pending.
 
-The owner admits each thread with `codexMailboxAdmission`, with one 8192-byte bound for MCP results and queue
-submissions, and a check that the thread's actual server answers its mailbox
-methods, as [Native admission](peer-mailbox-delivery.md#native-admission)
-describes. This path uses the stock app-server queue, so its installer
-preflight connects to the server and
-reports `checkedAt: "attach"`.
+The installer checks connectivity to the stock app server and reports
+`checkedAt: "attach"` and `a2aJourneyVerified: false`. At attachment,
+`codexMailboxAdmission` checks the mailbox methods on that thread's
+actual server. [Native admission](peer-mailbox-delivery.md#native-admission)
+defines separate byte limits for MCP results and native queue submissions.
+A long message can fit in one native input even when a manual inbox read
+requires several windows.
 
 The [native mailbox fixture](../../sdk/typescript/README.md#native-mailbox-presentation-fixture)
 records actual PTY, native and scode evidence using a deterministic loopback

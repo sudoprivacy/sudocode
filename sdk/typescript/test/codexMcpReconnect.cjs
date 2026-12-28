@@ -23,9 +23,27 @@ async function main() {
     readline.createInterface({ input: socket }).on('line', line => {
       const msg = JSON.parse(line);
       if (hello) {
-        assert.deepEqual(msg, { token, configSha256: digest, registrationId });
+        if (number > 6) {
+          // Old owners expect top-level credentials and close immediately.
+          // Neither an old welcome without a role nor arbitrary bytes from a
+          // different service on that port can be treated as a welcome.
+          assert.deepEqual(msg, {profile: {token, sha256: digest}, role: 'frontend', registrationId});
+          hello = false;
+          if (number === 7) socket.end();
+          else if (number === 8) socket.end(JSON.stringify({ready: true, registrationId}) + '\n');
+          else socket.end('invalid-' + token + '\n');
+          return;
+        }
+        if (number > 4) {
+          assert.deepEqual(msg, { profile: { token, sha256: digest }, role: 'observer' });
+          // A stale owner or a frontend must not masquerade as a diagnostic connection.
+          hello = false;
+          socket.write(JSON.stringify({ ready: true, ...(number === 6 ? {role: 'frontend'} : {}) }) + '\n');
+          return;
+        }
+        assert.deepEqual(msg, { profile: { token, sha256: digest }, role: 'frontend', registrationId });
         hello = false;
-        socket.write(JSON.stringify({ ready: true, registrationId }) + '\n');
+        socket.write(JSON.stringify({ ready: true, registrationId, role: 'frontend' }) + '\n');
         return;
       }
       ownerEvents.push({ number, line, ...msg });
@@ -104,6 +122,7 @@ async function main() {
     await releaseAfterInput(3);
     const refused = await response(5);
     assert.equal(JSON.parse(refused.result.content[0].text).outcome, 'not_submitted');
+    assert.match(JSON.parse(refused.result.content[0].text).error, /initialization changed.*scode a2a update/);
     assert.ok(!ownerEvents.some(msg => msg.id === 5));
     send({ id: 6, method: 'tools/list', params: {} });
     assert.ok((await response(6)).result);
@@ -111,7 +130,28 @@ async function main() {
     assert.equal(ownerEvents.filter(msg => msg.method === 'tools/call').length, 1);
     frontend.stdin.end();
     assert.deepEqual(await exited, [0, null]);
-    console.log('PASS stdio owner redial: handshake replay, original bytes, cancellation, ambiguous submission and incompatible capabilities');
+    const { readCodexOwnerStatus } = require('../dist/index.cjs');
+    for (let i = 0; i < 2; i++)
+      await assert.rejects(readCodexOwnerStatus(config), /Invalid local MCP owner, connection role or registration/);
+    assert.equal(sockets.length, 6);
+    const run = require('node:util').promisify(require('node:child_process').execFile);
+    for (const reason of ['closed before authentication', 'Invalid local MCP owner', 'owner handshake failed']) {
+      const before = sockets.length;
+      await assert.rejects(run(process.execPath, [path.resolve(__dirname, '../dist/server.cjs'),
+        '--codex', '--config', config, '--registration-id', registrationId],
+        {windowsHide: true, timeout: 7000}), error => {
+        assert.equal(error.code, 1);
+        assert.equal(error.stdout, '');
+        assert.ok(error.stderr.includes(reason));
+        assert.match(error.stderr, /same package and configuration.*scode a2a update/);
+        assert.ok(!error.stderr.includes(token) && !error.stderr.includes(digest));
+        return true;
+      });
+      assert.equal(sockets.length, before + 1, 'no fallback to a legacy handshake');
+      assert.equal(createHash('sha256').update(fs.readFileSync(config)).digest('hex'), digest);
+    }
+    assert(!ownerEvents.some(event => event.number > 4), 'A failed handshake cannot submit any MCP message');
+    console.log('PASS stdio owner redial: refused missing and mismatched observer echoes, handshake replay, original bytes, cancellation, ambiguous submission and incompatible capabilities');
   } finally {
     if (frontend && frontend.exitCode === null && frontend.signalCode === null) { frontend.kill(); await exited; }
     for (const socket of sockets) socket.destroy();

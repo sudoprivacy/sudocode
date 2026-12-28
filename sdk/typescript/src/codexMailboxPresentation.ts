@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { identifier } from './codexBindings';
+import { MCP_TOOL } from './mcpTools';
 import type { CodexConnection } from './codexConnection';
 import type { ScodeInboxInput } from './scodeMailbox';
 
@@ -57,7 +58,7 @@ export class CodexMailboxPresentation {
     if (page?.nextCursor !== null || !Array.isArray(page.data) || page.data.length !== 1 || server?.name !== 'nexus_scode'
         || server.runtimeStatus !== 'connected' || server.serverInfo?.name !== 'nexus-scode'
         || server.serverInfo.description !== 'SCode registration ' + registrationId || server.toolsError != null
-        || !Object.hasOwn(server.tools ?? {}, 'scode_inbox') || observed?.version !== 1 || !connectionId
+        || !Object.hasOwn(server.tools ?? {}, MCP_TOOL.inbox) || observed?.version !== 1 || !connectionId
         || !client || client.registrationId !== registrationId || (client.boundThread && client.boundThread !== threadId)) {
       throw new Error('Native thread has no matching live mailbox presentation connection');
     }

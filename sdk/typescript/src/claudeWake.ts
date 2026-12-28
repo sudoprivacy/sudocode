@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { ScodeMailboxHead } from './scodeMailbox';
+import { MAILBOX_HOST_RECEIPT, requireReceiptPath } from './mailboxPresentation';
 
 /**
  * Claude Code takes input from outside the terminal through a command hook
@@ -80,45 +81,91 @@ function undelivered(spool: string): number {
   }
 }
 
+type SpoolWriter = { last: string | undefined; owns: () => boolean };
+
+// Only the elected writer can recover an interrupted append. The synced
+// journal owns the attempt number even if this spool entry never completed.
+// Keep every LF-terminated entry and all hook claims at their original offsets.
+function recoverAppend(spool: string, fd: number, next: number, tail: Buffer,
+  observed: fs.BigIntStats, writer: SpoolWriter) {
+  const prefix = Buffer.from(JSON.stringify({ delivery: writer.last }).slice(0, -1) + ',"heads":[');
+  const boundary = Buffer.alloc(1);
+  if (!writer.last || !prefix.subarray(0, tail.length).equals(tail.subarray(0, prefix.length))
+      || (next && (fs.readSync(fd, boundary, 0, 1, next - 1) !== 1 || boundary[0] !== 10))) {
+    throw new Error('Incomplete Claude spool entry differs from the last logged delivery; recovery required');
+  }
+  const current = fs.lstatSync(spool, {bigint:true});
+  if (!current.isFile() || current.nlink !== 1n || current.dev !== observed.dev || current.ino !== observed.ino
+      || current.size !== observed.size || current.ctimeNs !== observed.ctimeNs || current.mtimeNs !== observed.mtimeNs
+      || !writer.owns()) {
+    throw new Error('Claude delivery spool or writer changed during recovery');
+  }
+  fs.ftruncateSync(fd, next);
+  fs.fsyncSync(fd);
+}
+
 /** Complete lines after `offset`, and the offset after the last complete one.
  * Reads only what follows `offset`, so a run costs the new entries alone. */
-function pending(spool: string, offset: number): { entries: ClaudeDeliveryEntry[]; next: number } {
+function pending(spool: string, offset: number, writer?: SpoolWriter): { entries: ClaudeDeliveryEntry[]; next: number } {
   const replaced = () => new Error('The delivery spool is shorter than what was delivered from it; it was replaced');
   let fd: number;
-  try { fd = fs.openSync(spool, 'r'); } catch (error) {
+  try { fd = fs.openSync(spool, (writer ? fs.constants.O_RDWR : fs.constants.O_RDONLY) | (fs.constants.O_NOFOLLOW ?? 0)); } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     if (offset > 0) throw replaced();
     return { entries: [], next: offset };
   }
   try {
-    const size = fs.fstatSync(fd).size;
+    const stat = fs.fstatSync(fd, {bigint:true});
+    if (!stat.isFile() || stat.nlink !== 1n || stat.size > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new Error('Claude delivery requires one regular spool file');
+    }
+    const size = Number(stat.size);
     if (offset > size) throw replaced();
     const bytes = Buffer.alloc(size - offset);
     let length = 0;
     while (length < bytes.length) {
       const read = fs.readSync(fd, bytes, length, bytes.length - length, offset + length);
-      if (!read) break;
+      if (!read) throw replaced();
       length += read;
     }
-    const end = bytes.subarray(0, length).lastIndexOf(0x0a) + 1;
-    if (!end) return { entries: [], next: offset };
+    const end = bytes.lastIndexOf(0x0a) + 1;
     const entries = bytes.subarray(0, end).toString('utf8').split('\n').filter(Boolean)
       .map(line => JSON.parse(line) as ClaudeDeliveryEntry);
-    return { entries, next: offset + end };
+    const next = offset + end;
+    if (writer && end < bytes.length) recoverAppend(spool, fd, next, bytes.subarray(end), stat, writer);
+    return { entries, next };
   } finally { fs.closeSync(fd); }
 }
 
+/** The hook prints only the newest complete entry. Do not supersede a
+ * different, still unread conversation before the hook claims it. */
+export function prepareClaudeDelivery(spool: string, current: readonly ScodeMailboxHead[], next: ScodeMailboxHead,
+  partial: boolean, writer: SpoolWriter) {
+  const latest = pending(spool, undelivered(spool), writer).entries.at(-1);
+  return !latest?.heads.some(previous => {
+    if (previous.conversation === next.conversation) return false;
+    const head = current.find(row => row.conversation === previous.conversation);
+    // A bounded presentation can omit a still-unread conversation. Only
+    // a complete inventory or a newer head can establish its retirement.
+    return head ? head.start === previous.start && head.deliveryId === previous.deliveryId : partial;
+  });
+}
+
 /** Claim every unclaimed complete entry and return the newest one's text for
- * Claude, or nothing when no entry is new. Each entry is the whole offer at
- * its time, so the newest supersedes the others, and one entry is within
- * Claude Code's hook output cap where several together may not be. */
-export function takeClaudeDeliveries(spool: string): string | undefined {
+ * Claude. The writer protects outstanding independent heads. Joining several
+ * entries would exceed the hook output cap and invalidate their proofs. */
+export function takeClaudeDeliveries(spool: string, manualInbox: boolean): string | undefined {
   if (!path.isAbsolute(spool)) throw new Error('The delivery spool must be an absolute path');
   fs.mkdirSync(spool + '.delivered', { recursive: true, mode: 0o700 });
   for (;;) {
     const start = undelivered(spool);
     const { entries, next } = pending(spool, start);
     if (!entries.length) return undefined;
+    // An older owner can leave a manual presentation across a profile
+    // change. Inspect only the writer's first line, never the peer body.
+    // This gates the hook output. Only durable native history can prove it.
+    const text = entries[entries.length - 1].text;
+    requireReceiptPath(text.startsWith(MAILBOX_HOST_RECEIPT + '\n'), manualInbox);
     if (claim(spool, start, next)) {
       // Only a shortcut: a failed update costs a longer walk, never a delivery.
       try {
@@ -126,7 +173,7 @@ export function takeClaudeDeliveries(spool: string): string | undefined {
         fs.writeFileSync(temporary, String(next), { flag: 'wx', mode: 0o600 });
         replace(temporary, spool + '.cursor');
       } catch { /* the claims stay authoritative */ }
-      return entries[entries.length - 1].text + '\n';
+      return text + '\n';
     }
     // A concurrent run claimed that range; continue after it.
   }

@@ -215,6 +215,21 @@ pub fn prompt_workspace<'a>(fs: &dyn FsBackend, root: &'a str) -> &'a str {
     }
 }
 
+/// A migrated stream binds a producer's request ID to one exact frame.
+/// An error, including Unsupported, never permits an ordinary append.
+pub trait StreamAppender: Send + Sync {
+    /// Return the original frame offset, including zero on a fresh stream.
+    ///
+    /// # Errors
+    /// The request was refused, or its commit could not be confirmed.
+    fn write_stream_once(
+        &self,
+        path: &str,
+        data: &[u8],
+        request_id: &[u8],
+    ) -> Result<u64, ConditionalContentError>;
+}
+
 /// Unified filesystem abstraction.
 ///
 /// Every method mirrors a common `std::fs` operation. Implementations must be
@@ -287,6 +302,10 @@ pub trait FsBackend: Send + Sync + std::any::Any {
     }
     fn write(&self, path: &str, data: &[u8]) -> io::Result<()>;
     fn append(&self, path: &str, data: &[u8]) -> io::Result<()>;
+    /// Selected locally by a migrated backend, never by probing a live writer.
+    fn stream_appender(&self) -> Option<&dyn StreamAppender> {
+        None
+    }
     fn delete(&self, path: &str) -> io::Result<()>;
     /// Remove an owned directory tree without following links to other objects.
     fn remove_dir_all(&self, _path: &str) -> io::Result<()> {
@@ -612,6 +631,9 @@ fn lexical_join(root: &str, path: &str) -> io::Result<String> {
 
 // Blanket impl: Arc<dyn FsBackend> delegates to the inner backend.
 impl FsBackend for Arc<dyn FsBackend> {
+    fn stream_appender(&self) -> Option<&dyn StreamAppender> {
+        (**self).stream_appender()
+    }
     fn record_log(&self, path: &str, mode: RecordLogMode) -> io::Result<Arc<dyn RecordLog>> {
         (**self).record_log(path, mode)
     }

@@ -481,6 +481,7 @@ impl SessionInteractions {
                 text,
                 display: format!("Answered request {}", interaction.id),
                 source: InputSource::Interaction(receipt),
+                peer_delivery: None,
                 pasted: Vec::new(),
                 attachments: Vec::new(),
             };

@@ -1,11 +1,6 @@
-//! Integration test for the process-wide agent abort-signal registry
-//! used by `SendMessage(shutdown_request)` for live abort delivery.
-//!
-//! Mirrors CC-fork's `SendMessageTool.ts:357` behavior —
-//! `task.abortController.abort()` on an in-process teammate. In
-//! sudocode the equivalent lookup is
-//! `tools::abort_registered_agent(agent_id)`, which flips the
-//! subagent's [`runtime::HookAbortSignal`].
+//! Integration tests for the host's process-wide cancellation registry.
+//! Only explicit cancellation may signal an agent. The cohost store tests
+//! verify that sending text or replaying a control object cannot signal it.
 //!
 //! The registry is deliberately global (one per process) because agent
 //! IDs are globally unique within a process. Tests here pick
@@ -36,7 +31,7 @@ fn abort_registered_agent_flips_signal_and_returns_true() {
     // sanity: signal starts un-aborted
     assert!(!signal.is_aborted(), "fresh signal must not be aborted");
 
-    // when — SendMessage(shutdown_request) target lookup
+    // Host cancellation by registered agent ID.
     let hit = abort_registered_agent(&agent_id);
 
     // then — signal is aborted and lookup reports success
@@ -73,7 +68,7 @@ fn unregister_prevents_subsequent_abort() {
     // completion — the entry is removed from the registry.
     unregister_agent_abort_signal(&agent_id);
 
-    // A `SendMessage(shutdown_request)` racing the completion now
+    // A cancellation racing the completion now
     // returns false. The already-terminated signal doesn't get flipped
     // (though even if it did it would be inert — this test proves the
     // lookup path is clean).
@@ -89,8 +84,7 @@ fn unregister_prevents_subsequent_abort() {
 fn re_registering_overwrites_prior_signal() {
     // A recycled agent name (fresh agent gets the same id as one that
     // just finished) MUST bind the NEW signal, not the stale one.
-    // This is the invariant that stops a `SendMessage(shutdown_request)`
-    // from silently aborting the wrong agent when ids are recycled.
+    // A cancellation must not reach an earlier registration.
     let old_signal = HookAbortSignal::default();
     let new_signal = HookAbortSignal::default();
     let agent_id = unique_agent_id("recycled-id");

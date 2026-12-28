@@ -18,7 +18,9 @@
 use std::sync::Arc;
 
 use crate::agent_mailbox::MailboxEnvelope;
-use crate::fs_backend::FsBackend;
+use crate::fs_backend::{FsBackend, StreamAppender};
+use crate::send_outbox::StreamRequest;
+use kernel::kernel::conditional_content::ConditionalContentError;
 
 /// Whether `path` is a log a send APPENDS to — a conversation's transcript.
 ///
@@ -108,6 +110,23 @@ fn strip_windows_verbatim_prefix(path: &str) -> std::borrow::Cow<'_, str> {
     } else {
         std::borrow::Cow::Borrowed(path)
     }
+}
+
+/// Check an exact routing key before addressing one mailbox. The sender
+/// handles the broadcast selector separately.
+///
+/// # Errors
+/// Returns an error for qualified, unsafe or ambiguous path segments.
+pub fn validate_recipient(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name != name.trim()
+        || name.ends_with('.')
+        || name.contains(['@', ':', '/', '\\', '*'])
+        || name.chars().any(char::is_control)
+    {
+        return Err("invalid agent name for direct delivery".into());
+    }
+    Ok(())
 }
 
 /// Where a pair's conversation lives.
@@ -400,6 +419,70 @@ impl UnreadFrames {
     }
 }
 
+/// The right to deliver and commit for one mailbox. Keep this alive across
+/// notification, presentation and acknowledgement, including the time the
+/// host spends consuming the input. Dropping it releases the agent's seat.
+pub struct MailboxReceiver {
+    mailbox: Arc<Mailbox>,
+    seat: Arc<HeldLease>,
+}
+
+impl MailboxReceiver {
+    /// A failed or overdue renewal ends this receiver permanently.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.seat.is_valid()
+    }
+
+    // Do not lend an unguarded mailbox to a dispatcher. Reads may block
+    // through a failed renewal, so fence both sides of each operation.
+    fn checked<T>(&self, op: impl FnOnce(&Mailbox) -> Result<T, String>) -> Result<T, String> {
+        if !self.is_valid() {
+            return Err("receiver seat lost".into());
+        }
+        let result = op(&self.mailbox)?;
+        self.is_valid()
+            .then_some(result)
+            .ok_or_else(|| "receiver seat lost".into())
+    }
+
+    /// Whether the host authenticates the sender of each input.
+    #[must_use]
+    pub fn authenticates_senders(&self) -> bool {
+        self.mailbox.authenticates_senders()
+    }
+
+    /// Discover only the contacts visible to this receiving instance.
+    ///
+    /// # Errors
+    /// Returns an error on discovery failure or loss of ownership.
+    pub fn list_conversations(&self) -> Result<Vec<String>, String> {
+        self.checked(Mailbox::list_conversations)
+    }
+
+    /// Read a delivery snapshot under the seat used for its later commit.
+    ///
+    /// # Errors
+    /// Returns an error on a failed read or loss of ownership.
+    pub fn unread_frames(&self, peer: &str) -> Result<UnreadFrames, String> {
+        self.checked(|mailbox| mailbox.unread_frames(peer))
+    }
+
+    /// Apply the same conditional commit as [`Mailbox::commit_through`]
+    /// without acquiring a second receiver seat.
+    ///
+    /// # Errors
+    /// Returns an error on a storage failure while ownership still holds.
+    pub fn commit_through(
+        &self,
+        peer: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<CommitOutcome, String> {
+        self.mailbox.commit_seated(&self.seat, peer, start, end)
+    }
+}
+
 /// What [`Mailbox::commit_through`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommitOutcome {
@@ -612,7 +695,7 @@ impl Mailbox {
     /// read    -> StreamNotFound            the recipient can never see it
     /// ensure  -> entry_type immutable      and can never repair its own inbox
     /// ```
-    fn ensure_provisioned(&self, recipient: &str) -> Result<(), Unsent> {
+    fn ensure_provisioned(&self, backend: &dyn FsBackend, recipient: &str) -> Result<(), Unsent> {
         {
             let seen = self
                 .provisioned
@@ -622,7 +705,7 @@ impl Mailbox {
                 return Ok(());
             }
         }
-        self.build_conversation(recipient)?;
+        self.build_conversation(backend, recipient)?;
         self.provisioned
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -638,13 +721,12 @@ impl Mailbox {
     /// through `tail_read` within that operation's wait budget.
     #[inline]
     fn backend_frames(&self, path: &str) -> Result<bool, String> {
-        Ok(self.classify(path)?)
+        Ok(Self::classify(self.backend.resolve()?.as_ref(), path)?)
     }
 
     /// [`Self::backend_frames`], keeping what kind of failure stopped it.
-    fn classify(&self, path: &str) -> Result<bool, Unsent> {
-        self.backend
-            .resolve()?
+    fn classify(backend: &dyn FsBackend, path: &str) -> Result<bool, Unsent> {
+        backend
             .is_append_stream(path)
             .map_err(|error| Unsent::io(format_args!("classify mailbox {path}"), &error))
     }
@@ -869,12 +951,23 @@ impl Mailbox {
         }))
     }
 
+    /// Acquire this agent's single receiver for a long-lived delivery worker.
+    /// Returns `None` while another instance owns the seat.
+    ///
+    /// # Errors
+    /// Returns an error when the backend cannot acquire the seat.
+    pub fn try_receive(self: &Arc<Self>) -> Result<Option<MailboxReceiver>, String> {
+        Ok(self.claim_receiver()?.map(|seat| MailboxReceiver {
+            mailbox: Arc::clone(self),
+            seat,
+        }))
+    }
+
     /// The delivery frames after this agent's register in the conversation with
     /// `peer`, read without claiming the reader or moving anything.
     ///
-    /// Offering is separate from committing: a consumer presents these frames
-    /// and later commits the run it was given back with
-    /// [`Self::commit_through`], which claims the reader only for that write.
+    /// This snapshot does not authorize delivery. A host delivering the frames
+    /// must hold a [`MailboxReceiver`] from before the scan through commit.
     /// Session-control records are left out, as for every peer consumer; a
     /// frame left with no delivery record is not offered, and a commit to a
     /// later frame's end passes over it.
@@ -886,7 +979,19 @@ impl Mailbox {
             .conversation_reader(peer)
             .load()?
             .map_or(0, |register| register.read_offset);
-        let (frames, _next) = self.poll_tail_frames(&self.transcript_path(peer), start, 0)?;
+        let (frames, _) = self.delivery_frames(peer, start, 0)?;
+        Ok(UnreadFrames { start, frames })
+    }
+
+    /// The same peer data, with the same frame boundaries, for native and ACP
+    /// consumers. Session control has its own generation-aware codec and reader.
+    fn delivery_frames(
+        &self,
+        peer: &str,
+        start: u64,
+        block_ms: u64,
+    ) -> Result<(Vec<MailboxFrame>, u64), String> {
+        let (frames, next) = self.poll_tail_frames(&self.transcript_path(peer), start, block_ms)?;
         let frames = frames
             .into_iter()
             .filter_map(|mut frame| {
@@ -896,7 +1001,7 @@ impl Mailbox {
                 (!frame.records.is_empty()).then_some(frame)
             })
             .collect();
-        Ok(UnreadFrames { start, frames })
+        Ok((frames, next))
     }
 
     /// Move this agent's register in the conversation with `peer` from `start`
@@ -916,12 +1021,20 @@ impl Mailbox {
         start: u64,
         end: u64,
     ) -> Result<CommitOutcome, String> {
-        let Some(mut reader) = self
-            .claim_receiver()?
-            .map(|seat| self.conversation_reader(peer).acquire(seat))
-            .transpose()?
-            .flatten()
-        else {
+        let Some(seat) = self.claim_receiver()? else {
+            return Ok(CommitOutcome::Refused(CommitRefusalReason::LeaseLost));
+        };
+        self.commit_seated(&seat, peer, start, end)
+    }
+
+    fn commit_seated(
+        &self,
+        seat: &Arc<HeldLease>,
+        peer: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<CommitOutcome, String> {
+        let Some(mut reader) = self.conversation_reader(peer).acquire(Arc::clone(seat))? else {
             return Ok(CommitOutcome::Refused(CommitRefusalReason::LeaseLost));
         };
         if reader.offset >= end {
@@ -988,11 +1101,11 @@ impl Mailbox {
     /// sentinel — a conversation half-built by an interrupted send is finished
     /// by the next one rather than being mistaken for done.
     pub fn ensure_conversation(&self, peer: &str) -> Result<(), String> {
-        Ok(self.build_conversation(peer)?)
+        Ok(self.build_conversation(self.backend.resolve()?.as_ref(), peer)?)
     }
 
     /// [`Self::ensure_conversation`], keeping what kind of failure stopped it.
-    fn build_conversation(&self, peer: &str) -> Result<(), Unsent> {
+    fn build_conversation(&self, backend: &dyn FsBackend, peer: &str) -> Result<(), Unsent> {
         // A conversation is addressed by its pair, so a nameless side has no
         // conversation to be in. Refused rather than tolerated: an empty name
         // still produces a cid and still composes a path, just a degenerate one
@@ -1007,7 +1120,6 @@ impl Mailbox {
                 refused: true,
             });
         }
-        let backend = self.backend.resolve()?;
         let root = self.convention.conversation_root(&self.self_id, peer);
         for (owner, other) in [(self.self_id.as_str(), peer), (peer, self.self_id.as_str())] {
             let dir = self.convention.chat_list_dir(owner);
@@ -1097,11 +1209,22 @@ impl Mailbox {
         }
         let path = self.transcript_path(&envelope.to);
 
+        // Pin the backend for provisioning, classification and writing.
+        // Never choose a different protocol based on an RPC error.
+        let backend = match self.backend.resolve() {
+            Ok(backend) => backend,
+            Err(error) => return Err(self.persist_unsent(&envelope, error, 0)),
+        };
+        let prepared = self.prepare(backend.as_ref(), &envelope.to, &path);
+        if let Some(appender) = self.peer_writer(backend.as_ref(), &envelope) {
+            return self.send_once(appender, &path, &envelope, prepared);
+        }
+
         // Provision on BOTH branches. It used to happen only on the framed one,
         // so over a host FS the conversation was never indexed: the recipient
         // had nothing to discover and heard nothing, while every send reported
         // success.
-        let framed = match self.prepare(&envelope.to, &path) {
+        let framed = match prepared {
             Ok(framed) => framed,
             Err(unsent) => return Err(self.queue_unsent(&envelope, unsent)),
         };
@@ -1111,7 +1234,6 @@ impl Mailbox {
             if let Err(error) = self.retry_outbox(Some(&envelope.to)) {
                 tracing::warn!(%path, %error, "mailbox retry of queued sends failed");
             }
-            let backend = self.backend.resolve()?;
             let bytes = envelope.to_bytes();
             return match backend.append(&path, &bytes) {
                 Ok(()) => Ok(()),
@@ -1145,14 +1267,64 @@ impl Mailbox {
         // that variant was describing a conversation (both parties reading and
         // writing one log) as if it were a special case, and with conventions
         // collapsed there is exactly one shape to write.
-        crate::agent_mailbox::append_envelope_via(self.backend.resolve()?.as_ref(), &path, envelope)
+        crate::agent_mailbox::append_envelope_via(backend.as_ref(), &path, envelope)
+    }
+
+    fn peer_writer<'a>(
+        &self,
+        backend: &'a dyn FsBackend,
+        envelope: &MailboxEnvelope,
+    ) -> Option<&'a dyn StreamAppender> {
+        if matches!(
+            envelope.kind.as_str(),
+            "" | crate::agent_mailbox::kinds::MESSAGE
+        ) && envelope.from == self.self_id
+            && !envelope.to.is_empty()
+            && envelope.to != self.self_id
+        {
+            backend.stream_appender()
+        } else {
+            None
+        }
+    }
+
+    fn send_once(
+        &self,
+        appender: &dyn StreamAppender,
+        path: &str,
+        envelope: &MailboxEnvelope,
+        prepared: Result<bool, Unsent>,
+    ) -> Result<(), String> {
+        let request = StreamRequest::new(path, envelope)?;
+        let id = envelope.send_id.as_deref().unwrap_or_default();
+        let uncertain = match prepared {
+            Err(error) if error.refused => return Err(error.message),
+            Err(error) => format!("not sent yet: {}", error.message),
+            Ok(false) => return Err(format!("expected a durable stream at {path}")),
+            Ok(true) => {
+                self.retry_outbox(Some(&envelope.to))?;
+                match request.submit(appender, id) {
+                    Ok(_) => return Ok(()),
+                    Err(ConditionalContentError::Unknown(reason)) => {
+                        format!("delivery unknown: {reason}")
+                    }
+                    Err(error) => return Err(format!("keyed append to {path} failed: {error}")),
+                }
+            }
+        };
+        // Only the writer's receipt proves this specific payload committed.
+        // A transcript lookup by id would miss a collision with different bytes.
+        Err(match self.outbox.enqueue(envelope, Some(request), 1) {
+            Ok(()) => format!("{uncertain}, queued as send {id} for automatic retry with the same id. Do not resend it yourself."),
+            Err(error) => format!("{uncertain}, retry could not be queued for send {id}: {error}. Check delivery before any new send."),
+        })
     }
 
     /// Provision the conversation with `to` and say whether its transcript at
     /// `path` is framed: everything a send does before its append.
-    fn prepare(&self, to: &str, path: &str) -> Result<bool, Unsent> {
-        self.ensure_provisioned(to)?;
-        self.classify(path)
+    fn prepare(&self, backend: &dyn FsBackend, to: &str, path: &str) -> Result<bool, Unsent> {
+        self.ensure_provisioned(backend, to)?;
+        Self::classify(backend, path)
     }
 
     /// What `send` reports for a send that stopped before its append, or whose
@@ -1172,9 +1344,12 @@ impl Mailbox {
         if !retried {
             return unsent.message;
         }
-        let Unsent { message, .. } = unsent;
+        self.persist_unsent(envelope, unsent.message, 1)
+    }
+
+    fn persist_unsent(&self, envelope: &MailboxEnvelope, message: String, attempts: u32) -> String {
         let send_id = envelope.send_id.as_deref().unwrap_or_default();
-        match self.outbox.queue(envelope) {
+        match self.outbox.enqueue(envelope, None, attempts) {
             Ok(()) => format!(
                 "not sent yet: {message}; it is queued as send {send_id} and will be retried \
                  automatically with the same id — do not resend it yourself"
@@ -1352,74 +1527,104 @@ impl Mailbox {
             return Ok(());
         }
         let backend = self.backend.resolve()?;
-        for entry in queued {
+        for mut entry in queued {
             if stalled.contains(&entry.envelope.to) {
                 continue;
             }
             let now = crate::agent_mailbox::now_secs();
             let path = self.transcript_path(&entry.envelope.to);
-            // A send queued before its conversation existed still needs one.
-            // Stopping here is not an attempt, since nothing was appended, so
-            // only its age can end it.
-            let framed = match self.prepare(&entry.envelope.to, &path) {
-                Ok(framed) => framed,
-                Err(unsent) => {
+            let writer = self.peer_writer(backend.as_ref(), &entry.envelope);
+            let first_submission = entry.attempts == 0;
+            if first_submission {
+                if entry.past_limits(now) {
+                    self.outbox.expire(&entry)?;
+                    continue;
+                }
+                let request = writer
+                    .map(|_| StreamRequest::new(&path, &entry.envelope))
+                    .transpose()?;
+                self.outbox.bind(&mut entry, request)?;
+            }
+            let envelope = &entry.envelope;
+            // A downgrade must not replay an unknown keyed write as an
+            // ordinary append. An old timeout cannot be promoted without
+            // evidence that its identity was imported into this stream.
+            let replay = match (&entry.stream_once, writer) {
+                (Some(request), Some(writer)) if request.path == path => Some((request, writer)),
+                (None, None) => None,
+                _ => {
+                    tracing::warn!(%path, send_id = entry.send_id(), "queued send held across stream protocol or identity change");
                     if entry.past_limits(now) {
-                        self.outbox.settle(&entry, SendOutcome::Abandoned)?;
+                        self.outbox.settle(&entry, SendOutcome::Unknown)?;
                     } else {
-                        tracing::info!(%path, error = %unsent.message, send_id = entry.send_id(), "queued mailbox send still cannot start");
                         stalled.push(entry.envelope.to);
                     }
                     continue;
                 }
             };
-            // A raw frame appended to a byte-addressed transcript would
-            // corrupt it.
-            if !framed {
+            // No attempt before the stream exists. Never write a raw frame
+            // to a byte-addressed transcript.
+            if !matches!(
+                self.prepare(backend.as_ref(), &envelope.to, &path),
+                Ok(true)
+            ) {
                 if entry.past_limits(now) {
-                    self.outbox.settle(&entry, SendOutcome::Abandoned)?;
+                    self.outbox.expire(&entry)?;
+                } else {
+                    stalled.push(entry.envelope.to);
                 }
                 continue;
             }
-            let envelope = &entry.envelope;
-            if matches!(
-                self.find_send(backend.as_ref(), &path, envelope, std::time::Duration::ZERO),
-                SendSearch::Found
-            ) {
+            if replay.is_none()
+                && matches!(
+                    self.find_send(backend.as_ref(), &path, envelope, std::time::Duration::ZERO),
+                    SendSearch::Found
+                )
+            {
                 self.outbox.settle(&entry, SendOutcome::Delivered)?;
                 log_queued_send_delivered(&entry, now);
                 continue;
             }
             if entry.past_limits(now) {
-                self.outbox.settle(&entry, SendOutcome::Abandoned)?;
+                self.outbox.expire(&entry)?;
                 continue;
             }
-            let delivered = match backend.append(&path, &envelope.to_bytes()) {
-                Ok(()) => true,
-                // Nothing was appended, so this was not an attempt: as with a
-                // send that could not start, only its age can end it.
-                Err(error) if append_wrote_nothing(&error) => {
-                    tracing::info!(%path, %error, send_id = entry.send_id(), "queued mailbox send was not appended");
-                    stalled.push(entry.envelope.to);
-                    continue;
+            let delivered = if let Some((request, writer)) = replay {
+                match request.submit(writer, entry.send_id()) {
+                    Ok(_) => true,
+                    Err(error) => {
+                        tracing::info!(%path, %error, send_id = entry.send_id(), "keyed send still unconfirmed");
+                        false
+                    }
                 }
-                Err(error) => {
-                    tracing::info!(%path, %error, send_id = entry.send_id(), "queued mailbox send failed again");
-                    matches!(
-                        self.find_send(backend.as_ref(), &path, envelope, RECONCILE_DEADLINE),
-                        SendSearch::Found
-                    )
+            } else {
+                match backend.append(&path, &envelope.to_bytes()) {
+                    Ok(()) => true,
+                    Err(error) if append_wrote_nothing(&error) => {
+                        tracing::info!(%path, %error, send_id = entry.send_id(), "queued mailbox send was not appended");
+                        stalled.push(entry.envelope.to);
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::info!(%path, %error, send_id = entry.send_id(), "queued mailbox send failed again");
+                        matches!(
+                            self.find_send(backend.as_ref(), &path, envelope, RECONCILE_DEADLINE),
+                            SendSearch::Found
+                        )
+                    }
                 }
             };
             if delivered {
                 let attempted = QueuedSend {
-                    attempts: entry.attempts.saturating_add(1),
+                    attempts: entry.attempts.saturating_add(u32::from(!first_submission)),
                     ..entry
                 };
                 self.outbox.settle(&attempted, SendOutcome::Delivered)?;
                 log_queued_send_delivered(&attempted, now);
             } else {
-                self.outbox.bump(&entry, now)?;
+                if !first_submission {
+                    self.outbox.bump(&entry, now)?;
+                }
                 stalled.push(entry.envelope.to);
             }
         }
@@ -1503,12 +1708,11 @@ impl Mailbox {
         cursor: u64,
         block_ms: u64,
     ) -> Result<(Vec<MailboxRecord>, u64), String> {
-        let path = self.transcript_path(peer);
-        let (mut messages, next) = self.poll_tail_records(&path, cursor, block_ms)?;
-        // Session control has its own generation-aware codec and consumer.
-        // All peer consumers skip those frames while advancing past them.
-        messages.retain(|record| record.envelope.kind != a2a::session::SESSION_KIND);
-        Ok((messages, next))
+        let (frames, next) = self.delivery_frames(peer, cursor, block_ms)?;
+        Ok((
+            frames.into_iter().flat_map(|frame| frame.records).collect(),
+            next,
+        ))
     }
 
     /// Whether `env` is for this reader rather than an echo of its own write.
@@ -1658,6 +1862,23 @@ impl Mailbox {
         }
     }
 
+    /// Check one exact address without enumerating other peers. This is the
+    /// same durable registration test used for broadcast and discovery.
+    ///
+    /// # Errors
+    /// Returns an error on an invalid name or an unavailable registration.
+    pub fn has_recipient(&self, name: &str) -> Result<bool, String> {
+        validate_recipient(name)?;
+        self.recipient_exists(self.backend.resolve()?.as_ref(), name)
+    }
+
+    fn recipient_exists(&self, backend: &dyn FsBackend, name: &str) -> Result<bool, String> {
+        let chat_list = self.convention.chat_list_dir(name);
+        backend.exists(&chat_list).map_err(|e| {
+            format!("list recipients at {}: cannot tell whether {name} announced presence ({chat_list}): {e}", self.convention.agents_dir())
+        })
+    }
+
     /// Every agent with a presence in this namespace — who a broadcast reaches.
     ///
     /// # Errors
@@ -1694,14 +1915,8 @@ impl Mailbox {
             if !entry.is_dir {
                 continue;
             }
-            let chat_list = self.convention.chat_list_dir(&entry.name);
-            if backend.exists(&chat_list).map_err(|e| {
-                format!(
-                    "list recipients at {dir}: cannot tell whether {} announced presence \
-                     ({chat_list}): {e}",
-                    entry.name
-                )
-            })? {
+            if self.recipient_exists(backend.as_ref(), &entry.name)? {
+                validate_recipient(&entry.name)?;
                 names.push(entry.name);
             }
         }
@@ -1832,7 +2047,7 @@ const CONVERSATION_DISCOVERY_MS: u64 = 1_000;
 const TAIL_STOP_GRACE_MS: u64 = 300;
 const TAIL_STOP_STEP_MS: u64 = 20;
 
-const LOCAL_POLL_BLOCK_MS: u64 = 1000;
+pub const LOCAL_POLL_BLOCK_MS: u64 = 1000;
 
 /// Refused inputs stay unread and retry with backoff, capped at the renewal
 /// interval so a fast consumer failure cannot spin or defer lease renewal.
@@ -1877,6 +2092,10 @@ impl ConversationReader {
     /// only reader. `None` when another claimer won the register this round.
     fn acquire(self, seat: Arc<HeldLease>) -> Result<Option<OwnedReader>, String> {
         let backend = self.backend.resolve()?;
+        // Claiming a cursor can itself write a fence.
+        if !seat.is_valid() {
+            return Ok(None);
+        }
         let Some((cursor, offset)) =
             crate::cursor_fence::RegisterCursor::claim(backend, self.path, self.holder)?
         else {
@@ -2668,7 +2887,7 @@ impl Drop for ReceiverStateEntry {
 /// receiving from all conversations, not one per peer.
 ///
 /// An agent has one receiver at a time, wherever it runs. The receiver tails
-/// nothing until it holds the agent's receiver seat ([`Mailbox::claim_receiver`]);
+/// nothing until it holds the agent's receiver seat ([`Mailbox::try_receive`]);
 /// until then it stands by and retries, so a second instance of the agent takes
 /// over when the first stops. The seat is the only lease: every tail reads and
 /// commits under it, and each conversation's register is fenced by its own
@@ -2779,8 +2998,8 @@ pub fn spawn_inbox_record_poller_with_notices(
                     announced = true;
                     diagnostics.succeeded("presence announcement");
                 }
-                let seat = match mailbox.claim_receiver() {
-                    Ok(Some(seat)) => seat,
+                let receiver = match mailbox.try_receive() {
+                    Ok(Some(receiver)) => Arc::new(receiver),
                     Ok(None) => {
                         state.set(ReceiverState::Standby);
                         diagnostics.succeeded("receiver seat");
@@ -2796,8 +3015,7 @@ pub fn spawn_inbox_record_poller_with_notices(
                 diagnostics.succeeded("receiver seat");
                 state.set(ReceiverState::Receiving);
                 held.extend(receive_while_seated(
-                    &mailbox,
-                    &seat,
+                    &receiver,
                     block_ms,
                     &diagnostics,
                     &abort,
@@ -2860,44 +3078,68 @@ fn log_queued_send_delivered(entry: &crate::send_outbox::QueuedSend, now_secs: u
 /// the tails that are still running are returned: each is inside its consumer,
 /// which can hold a record for a whole turn, and the agent must not go without
 /// a receiver that long. Such a tail hands over nothing more and cannot commit:
-/// its seat is invalid. What it is still offering reaches the consumer once,
-/// because the next seat's tail waits for that offer's answer ([`Handovers`]).
+/// its seat is invalid. The next seat's tail waits for the answer and reuses
+/// an acceptance. An interruption before acceptance permits retry ([`Handovers`]).
 fn receive_while_seated(
-    mailbox: &Arc<Mailbox>,
-    seat: &Arc<HeldLease>,
+    receiver: &Arc<MailboxReceiver>,
     block_ms: u64,
     diagnostics: &Arc<telemetry::RetryDiagnostics>,
     abort: &crate::HookAbortSignal,
     sink: &Arc<RecordSink>,
 ) -> Vec<std::thread::JoinHandle<()>> {
+    let mailbox = &receiver.mailbox;
     let tails_stop = crate::HookAbortSignal::new();
     let mut tailing: std::collections::HashMap<String, std::thread::JoinHandle<()>> =
         std::collections::HashMap::new();
-    while !abort.is_aborted() && seat.is_valid() {
-        match mailbox.list_conversations() {
+    while !abort.is_aborted() && receiver.is_valid() {
+        // A consumer can unwind without ending the receiver. Only a finished
+        // worker may be replaced. A slow handoff still owns its conversation.
+        tailing.retain(|peer, tail| {
+            if !tail.is_finished() {
+                return true;
+            }
+            report_receiver_error(
+                mailbox,
+                diagnostics.component(),
+                format!("conversation worker for {peer} exited before receiver shutdown"),
+            );
+            false
+        });
+        match receiver.list_conversations() {
             Ok(peers) => {
                 diagnostics.succeeded("conversation discovery");
                 for peer in peers {
                     if tailing.contains_key(&peer) {
                         continue;
                     }
-                    let tail = spawn_conversation_tail(
-                        Arc::clone(mailbox),
-                        Arc::clone(seat),
+                    if abort.is_aborted() || !receiver.is_valid() {
+                        break;
+                    }
+                    match spawn_conversation_tail(
+                        Arc::clone(receiver),
                         peer.clone(),
                         block_ms,
                         Arc::clone(diagnostics),
                         tails_stop.clone(),
                         Arc::clone(sink),
-                    );
-                    tailing.insert(peer, tail);
+                    ) {
+                        Ok(tail) => {
+                            tailing.insert(peer, tail);
+                        }
+                        Err(error) => observe_receiver_failure(
+                            mailbox,
+                            diagnostics,
+                            &format!("conversation with {peer}"),
+                            &format!("could not start conversation worker: {error}"),
+                        ),
+                    }
                 }
             }
             Err(e) => observe_receiver_failure(mailbox, diagnostics, "conversation discovery", &e),
         }
         sleep_unless_aborted(abort, CONVERSATION_DISCOVERY_MS);
     }
-    if let Some(loss) = seat.loss() {
+    if let Some(loss) = receiver.seat.loss() {
         report_receiver_error(
             mailbox,
             diagnostics.component(),
@@ -2919,7 +3161,7 @@ fn receive_while_seated(
         }
         return Vec::new();
     }
-    seat.release();
+    receiver.seat.release();
     tails.retain(|tail| !tail.is_finished());
     tails
 }
@@ -3158,17 +3400,15 @@ pub fn delivery_events() -> Vec<DeliveryEvent> {
 }
 
 fn spawn_conversation_tail(
-    mailbox: Arc<Mailbox>,
-    seat: Arc<HeldLease>,
+    receiver: Arc<MailboxReceiver>,
     peer: String,
     block_ms: u64,
     diagnostics: Arc<telemetry::RetryDiagnostics>,
     abort: crate::HookAbortSignal,
     sink: Arc<RecordSink>,
-) -> std::thread::JoinHandle<()> {
+) -> std::io::Result<std::thread::JoinHandle<()>> {
     let tail = ConversationTail {
-        mailbox,
-        seat,
+        receiver,
         peer,
         block_ms,
         diagnostics,
@@ -3178,12 +3418,10 @@ fn spawn_conversation_tail(
     std::thread::Builder::new()
         .name(format!("{}-tail", tail.diagnostics.component()))
         .spawn(move || tail.run())
-        .expect("spawn conversation tail thread")
 }
 
 struct ConversationTail {
-    mailbox: Arc<Mailbox>,
-    seat: Arc<HeldLease>,
+    receiver: Arc<MailboxReceiver>,
     peer: String,
     block_ms: u64,
     diagnostics: Arc<telemetry::RetryDiagnostics>,
@@ -3193,24 +3431,24 @@ struct ConversationTail {
 
 impl ConversationTail {
     fn run(&self) {
-        let mailbox = self.mailbox.as_ref();
+        let mailbox = self.receiver.mailbox.as_ref();
         let peer = self.peer.as_str();
         let block_ms = self.block_ms;
         let diagnostics = self.diagnostics.as_ref();
         let abort = &self.abort;
         let scope = format!("conversation with {peer}");
         let mut reclaiming = false;
-        while !abort.is_aborted() && self.seat.is_valid() {
+        while !abort.is_aborted() && self.receiver.is_valid() {
             // A reader this tail gave up means its commit was refused, which
             // another claimer's fence also causes. Only a seat the backend
             // confirms now may fence the register again.
-            if reclaiming && !matches!(self.seat.confirm(), Ok(true)) {
+            if reclaiming && !matches!(self.receiver.seat.confirm(), Ok(true)) {
                 break;
             }
             reclaiming = true;
             let mut reader = match mailbox
                 .conversation_reader(peer)
-                .acquire(Arc::clone(&self.seat))
+                .acquire(Arc::clone(&self.receiver.seat))
             {
                 Ok(Some(reader)) => reader,
                 Ok(None) => {
@@ -3228,12 +3466,7 @@ impl ConversationTail {
         }
     }
     /// Offer `records` in order, and say how that ended.
-    fn offer_batch(
-        &self,
-        reader: &OwnedReader,
-        seen: &SeenSends,
-        records: &[MailboxRecord],
-    ) -> BatchEnd {
+    fn offer_batch(&self, seen: &SeenSends, records: &[MailboxRecord]) -> BatchEnd {
         for record in records {
             loop {
                 // Record which step failed as it happens. Asking
@@ -3242,10 +3475,16 @@ impl ConversationTail {
                 // under a held lease, followed by the lease lapsing
                 // before the check, would be filed as `LeaseLost` when
                 // the consumer was the actual cause.
-                if !reader.is_valid() {
+                if !self.receiver.is_valid() {
                     return BatchEnd::LeaseLost;
                 }
+                // A blocking read or waiting on a prior offer can outlive
+                // this tail. Do not start a new handoff after shutdown.
+                if self.abort.is_aborted() {
+                    return BatchEnd::Stopped;
+                }
                 match self
+                    .receiver
                     .mailbox
                     .handovers
                     .offer(seen, record, self.sink.as_ref())
@@ -3263,7 +3502,7 @@ impl ConversationTail {
     }
 
     fn poll_reader(&self, reader: &mut OwnedReader, scope: &str) {
-        let mailbox = self.mailbox.as_ref();
+        let mailbox = self.receiver.mailbox.as_ref();
         let peer = self.peer.as_str();
         let block_ms = self.block_ms;
         let diagnostics = self.diagnostics.as_ref();
@@ -3274,7 +3513,7 @@ impl ConversationTail {
         // conversation since this one last held it.
         let mut seen = mailbox.load_seen_sends(peer);
         let mut poll_failed = false;
-        while !abort.is_aborted() && reader.is_valid() {
+        while !abort.is_aborted() && self.receiver.is_valid() {
             let (msgs, next) =
                 match mailbox.poll_conversation_records(peer, reader.offset, block_ms) {
                     Ok(batch) => batch,
@@ -3294,7 +3533,7 @@ impl ConversationTail {
                         continue;
                     }
                 };
-            let ended = self.offer_batch(reader, &seen, &msgs);
+            let ended = self.offer_batch(&seen, &msgs);
             if ended == BatchEnd::Taken {
                 retry_delay_ms = DELIVERY_RETRY_INITIAL_MS;
                 stall_repeats = 0;
@@ -3334,7 +3573,7 @@ impl ConversationTail {
                     // rather than re-derived here. Only a lost lease carries
                     // the lease's loss; see `DeliveryEvent::loss`.
                     let (stall, loss) = if ended == BatchEnd::LeaseLost {
-                        (DeliveryStall::LeaseLost, reader.lease.loss())
+                        (DeliveryStall::LeaseLost, self.receiver.seat.loss())
                     } else {
                         (DeliveryStall::ConsumerRefused, None)
                     };
@@ -3429,7 +3668,7 @@ enum BatchEnd {
     LeaseLost,
     /// The consumer refused a record.
     Refused,
-    /// The tail was told to stop while another tail's offer was unanswered.
+    /// The tail stopped before handing the next record to the consumer.
     Stopped,
 }
 
@@ -3461,6 +3700,29 @@ struct Handovers {
     /// unanswered.
     open: std::sync::Mutex<std::collections::HashMap<Delivery, bool>>,
     answered: std::sync::Condvar,
+}
+
+/// Own the unanswered entry while the consumer runs outside the lock.
+/// If it unwinds, there is no acceptance to share with the next reader.
+struct PendingHandover<'a> {
+    owner: &'a Handovers,
+    delivery: &'a Delivery,
+    accepted: bool,
+}
+
+impl Drop for PendingHandover<'_> {
+    fn drop(&mut self) {
+        let mut open = self.owner.open();
+        if self.accepted {
+            if let Some(answer) = open.get_mut(self.delivery) {
+                *answer = true;
+            }
+        } else {
+            open.remove(self.delivery);
+        }
+        drop(open);
+        self.owner.answered.notify_all();
+    }
 }
 
 impl Handovers {
@@ -3498,16 +3760,13 @@ impl Handovers {
             }
         }
         // Not under the lock: a consumer can hold a record for a whole turn.
-        let accepted = sink(record);
-        let mut open = self.open();
-        if accepted {
-            open.insert(delivery, true);
-        } else {
-            open.remove(&delivery);
-        }
-        drop(open);
-        self.answered.notify_all();
-        if accepted {
+        let mut handover = PendingHandover {
+            owner: self,
+            delivery: &delivery,
+            accepted: false,
+        };
+        handover.accepted = sink(record);
+        if handover.accepted {
             Offered::Taken
         } else {
             Offered::Refused

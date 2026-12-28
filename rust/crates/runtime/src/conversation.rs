@@ -2266,13 +2266,13 @@ where
         let (blocks, pending_notifications) = Self::prepend_pending_task_notifications(blocks)?;
         let turn_id = format!("turn-{}", uuid::Uuid::new_v4());
         let started = std::time::Instant::now();
-        let mut input_reconciled = false;
+        let mut admission = crate::turn_input::PromptAdmission::Append;
         let turn = self.run_turn_with_blocks_inner(
             blocks,
             prompter,
             observer,
             turn_id.clone(),
-            &mut input_reconciled,
+            &mut admission,
         );
         let summary = if let Some(catalog) = catalog {
             catalog.refresh_in_background();
@@ -2298,13 +2298,22 @@ where
         // turn leaves the session as the close-time save finds it, rather than
         // committing a half-turn as though it completed.
         let task_turn = self.task_turn.take();
+        let input_reconciled = admission == crate::turn_input::PromptAdmission::Reconciled;
         if summary.is_ok() && !input_reconciled {
             self.ensure_session_persistence_allowed().map_err(|error| {
                 RuntimeError::new(format!(
                     "refusing to persist a stale session; durable history preserved: {error}"
                 ))
             })?;
-            self.session.finish_turn(&turn_id).map_err(|error| {
+            // Retrying an unanswered prompt seals its original admission.
+            // Model attempts, task accounting and file tracking keep fresh IDs.
+            let terminal = match &admission {
+                crate::turn_input::PromptAdmission::ResumePeer(original) => original
+                    .pending_turn()
+                    .ok_or_else(|| RuntimeError::new("missing original peer turn"))?,
+                _ => &turn_id,
+            };
+            self.session.finish_turn(terminal).map_err(|error| {
                 RuntimeError::new(format!("failed to complete durable session turn: {error}"))
             })?;
             pending_notifications

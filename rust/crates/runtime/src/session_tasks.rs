@@ -292,6 +292,7 @@ impl TaskStore {
             text: "<system-reminder>Automatic goal continuation. Check the current goal, previous work and new user direction. Make concrete progress on the next unfinished step. Verify existing results before repeating an action. If finished, report evidence and mark complete. If awaiting a decision or background result, yield. After three attempts at the same external blocker, report it with update_goal.</system-reminder>".to_owned(),
             display: String::new(),
             source: crate::turn_input::InputSource::Goal(ticket),
+            peer_delivery: None,
             pasted: Vec::new(), attachments: Vec::new(),
         }))
     }

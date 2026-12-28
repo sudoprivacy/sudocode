@@ -61,10 +61,14 @@ The same command on macOS, Linux and Windows.
   if it is not running (`codex app-server daemon start`), and registers the
   `nexus_scode` entry through `codex mcp add`. `--issuer` is not needed again
   if Claude Code was set up first.
-- Codex asks before it calls each of the bridge's four tools. Until they are
-  allowed, a message cannot wake an idle session. Add `--approve-tools` to
-  allow them in Codex's `config.toml`; without it nothing is granted, and
-  approvals that already exist are kept.
+- New Codex and Claude Code installations expose `scode_agent_list` and
+  `scode_send`. The bridge wakes the receiver and confirms durable input
+  without a model tool call. For Codex, `--approve-tools` allows the tools
+  of this profile without prompting. Omitting it grants nothing new.
+- Existing version 1 bridge profiles also keep `scode_inbox` for manual
+  recovery. Package updates preserve the profile. If receipt evidence is
+  unavailable, check the [mailbox recovery guidance](design/peer-mailbox-delivery.md#attachment-profiles)
+  before changing the installation.
 - If you start Codex with `-c approvals_reviewer=user`, Codex runs a private
   server the bridge cannot see. Start it without that option, or add
   `--command-entry PATH` to write a `codex` launcher that removes it. `PATH`
@@ -89,8 +93,8 @@ The same command on macOS, Linux and Windows.
   or the `codex.js` inside the installed `@openai/codex` package).
 - All open Codex sessions share one bridge process. A fresh setup reaches only
   sessions started afterwards, and a move to a newer package is refused while
-  the old bridge process runs. The result then says what keeps it running (see
-  "After updating scode"). Conversations keep their agent names when resumed.
+  the old bridge process runs. See "After updating scode" for the steps to
+  take before resuming. Conversations keep their agent names.
 - Then, in a Codex session, call `scode_agent_list`. Other agents see the
   session as `Codex · <machine> · <folder>`.
 
@@ -132,15 +136,18 @@ have the command.
   moves nothing and says so.
 - Claude Code sessions that are already open keep the old package until they
   are restarted, so old version folders are left in place.
-- Codex cannot be moved while its old bridge process runs. The result names the
-  conversations that are still loaded, with their folders. A conversation stays
-  loaded while a Codex session has it open, and after that until its running
-  turn ends; about two minutes later the bridge stops by itself. If Codex's own
-  background server is gone while the bridge still waits, `next` holds the
-  command that ends the bridge. Then run `scode a2a update` again. On Windows
-  that command ends the bridge process together with the scode processes it
-  started. Ending the scheduled task in Task Scheduler may leave the bridge
-  running.
+- Codex cannot be moved while its old bridge process runs. Save your work,
+  close all Codex sessions and let any running turns finish. The bridge normally
+  exits about two minutes later. Run `scode a2a update` again before resuming.
+  - If the updater can verify the running bridge, it can list the conversations
+    still loaded and their folders. If the Codex background server has stopped
+    and the bridge is still waiting, `next` gives the command to end that
+    bridge. On Windows this also ends the scode processes it started. Ending
+    the scheduled task in Task Scheduler may leave the bridge running.
+  - If the updater cannot verify the listener, it leaves the attachment in
+    place and stops no process. This can happen when two packages use different
+    handshakes. If the port stays busy, check which process owns it and that
+    both ends use the same bridge package and configuration.
 - Setup records which Claude folder (`CLAUDE_CONFIG_DIR`) or Codex home
   (`CODEX_HOME`) it attached, and the `claude` command it registered through,
   so the update works from any shell. For an attachment made by an earlier

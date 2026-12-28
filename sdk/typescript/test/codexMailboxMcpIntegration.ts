@@ -9,7 +9,7 @@ import { execFileSync } from 'node:child_process';
 import { WebSocketServer } from 'ws';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { CODEX_MAILBOX_DELIVERY_PROVENANCE } from '../src/codexMailboxWake';
+import { MAILBOX_DELIVERY_PROVENANCE } from '../src/mailboxPresentation';
 import { CODEX_MAILBOX_PRESENTATION_BYTES } from '../src/codexMailboxAdmission';
 
 // The production path end to end: runtime JSON `peerInputVersion: 3`, the
@@ -80,7 +80,8 @@ async function main(): Promise<void> {
   }
   mcp = new Client({ name: 'codex-mailbox-mcp', version: '1' }, { capabilities: {} });
   await mcp.connect(new StdioClientTransport({ command: process.execPath, args: [entry, '--codex', '--config', config], stderr: 'inherit' }));
-  const status = async () => JSON.parse(text(await mcp!.callTool({ name: 'scode_status', arguments: {} })));
+  const { readCodexOwnerStatus } = require(path.join(root, 'dist/index.cjs')) as typeof import('../src/index');
+  const status = () => readCodexOwnerStatus(config);
   await until(async () => (await status()).state === 'observing', 10000, 'MCP owner did not attach its native observer');
   assert.ok((await mcp.listTools()).tools.some(tool => tool.name === 'scode_inbox'), 'the bridge presents scode_inbox');
 
@@ -92,7 +93,7 @@ async function main(): Promise<void> {
   assert.equal(adds.length, 1);
   assert.equal(adds[0].params.threadId, threadId);
   assert.match(adds[0].params.clientUserMessageId, /^scode-wake:/);
-  assert.ok(adds[0].params.input[0].text.startsWith(CODEX_MAILBOX_DELIVERY_PROVENANCE + '\n'));
+  assert.ok(adds[0].params.input[0].text.startsWith(MAILBOX_DELIVERY_PROVENANCE + '\n'));
   assert.match(adds[0].params.input[0].text, /Peer body/);
   assert.ok(Buffer.byteLength(JSON.stringify(adds[0].params)) <= CODEX_MAILBOX_PRESENTATION_BYTES);
   const agent = (await status()).agents.find((row: { threadId: string }) => row.threadId === threadId);

@@ -20,12 +20,10 @@
 //! - An envelope written with extras is ignored by old readers that
 //!   use `a2a::MailboxEnvelope` (which silently drops unknown fields).
 //!
-//! ## Structured messages
+//! ## Legacy envelopes
 //!
-//! For structured messages (`shutdown_request`,
-//! `shutdown_response`, `plan_approval_response`), `body` is the
-//! JSON-encoded structured payload and `kind` is that message type.
-//! Recipients parse `kind` before deciding how to interpret `body`.
+//! Old shutdown and approval records remain readable as peer text. Their
+//! kind and request ID never authorize an action or change a worker's state.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -94,10 +92,9 @@ pub fn a2a_prompt_section(self_id: &str) -> String {
 /// Its own function so [`a2a_prompt_section`] reads as the three things it composes.
 #[must_use]
 pub fn a2a_discovery_contract() -> &'static str {
-    "To discover who you can reach, call `agent_list`: each row is an agent name (the \
-     address) with an `active` flag — active agents receive immediately, inactive ones \
-     still take a message into their durable inbox until they next run. Copy a name \
-     exactly as it prints to address it."
+    "Call `agent_list` with no arguments. Copy a row's `name` exactly into `send.to`. \
+     `active` reports observed presence or a running task endpoint. It does not confirm \
+     consumption. Offline peers accept durable messages. Inactive tasks cannot receive."
 }
 
 /// How an inbound message looks to the model. It names the harness's framing
@@ -152,8 +149,7 @@ pub struct MailboxEnvelope {
     pub timestamp: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
-    /// Envelope kind: `message` (default) | `shutdown_request` |
-    /// `shutdown_response` | `plan_approval_response` | `task_notification`.
+    /// Wire kind. Historical control labels are retained for decoding only.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub kind: String,
     /// Correlator for shutdown/plan-approval request/response pairs.
@@ -195,9 +191,6 @@ impl MailboxEnvelope {
         let body = neutralize_untrusted_markup(&self.body);
         let summary = self.summary.as_deref().filter(|s| !s.trim().is_empty());
         let tag = match self.kind.as_str() {
-            kinds::SHUTDOWN_REQUEST => "shutdown-request",
-            kinds::SHUTDOWN_RESPONSE => "shutdown-response",
-            kinds::PLAN_APPROVAL_RESPONSE => "plan-approval-response",
             kinds::SCHEDULED => "scheduled-message",
             _ => "mailbox-message",
         };
@@ -313,6 +306,7 @@ pub const DEFAULT_STREAM_CAPACITY: u64 = 65_536;
 pub mod kinds {
     pub use a2a::session::SESSION_KIND as SESSION;
     pub const MESSAGE: &str = "message";
+    // Historical wire values. Never dispatch these as control requests.
     pub const SHUTDOWN_REQUEST: &str = "shutdown_request";
     pub const SHUTDOWN_RESPONSE: &str = "shutdown_response";
     pub const PLAN_APPROVAL_RESPONSE: &str = "plan_approval_response";

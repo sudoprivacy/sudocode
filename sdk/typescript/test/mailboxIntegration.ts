@@ -13,7 +13,8 @@ import { connectScode, type ScodePeerUnread } from '../src/scodeAcp';
 import { openScodeMailbox, mailboxTextBudget } from '../src/scodeMailbox';
 import { registerScodeMcpTools } from '../src/mcpTools';
 import { connectCodex, type CodexConnectionConfig } from '../src/codexConnection';
-import { CODEX_MAILBOX_DELIVERY_PROVENANCE, openCodexMailboxWake, readCodexMailboxSnapshot, type CodexMailboxHead } from '../src/codexMailboxWake';
+import { MAILBOX_DELIVERY_PROVENANCE } from '../src/mailboxPresentation';
+import { openCodexMailboxWake, readCodexMailboxSnapshot, type CodexMailboxHead } from '../src/codexMailboxWake';
 
 const root = path.resolve(__dirname, '../..');
 const fixture = path.join(root, 'test/fixtures/scode-mailbox-agent.mjs');
@@ -29,7 +30,7 @@ async function mcpChild(directory: string): Promise<void> {
   registerScodeMcpTools(server, extra => {
     if (extra._meta?.threadId !== 'root-thread') throw new Error('Host thread binding missing or mismatched');
     return { connection: wire, nativeThreadId: 'root-thread', mailbox, auditLog: path.join(directory, 'audit.jsonl') };
-  }, undefined, undefined, true);
+  }, true);
   const transport = new StdioServerTransport();
   let closing: Promise<void> | undefined;
   const close = () => closing ??= (async () => {
@@ -124,7 +125,7 @@ async function main(): Promise<void> {
         const slots = rows(path.join(directory, 'wake.jsonl'));
         assert.equal(slots.at(-1).value.clientId, call.params.clientUserMessageId);
         assert.equal(call.params.threadId, 'root-thread');
-        assert.equal(call.params.input[0].text, CODEX_MAILBOX_DELIVERY_PROVENANCE + '\n' + deliveryText,
+        assert.equal(call.params.input[0].text, MAILBOX_DELIVERY_PROVENANCE + '\n' + deliveryText,
           'queue receives the fresh offer verbatim, including Unicode and opaque tokens');
         assert.ok(Buffer.byteLength(JSON.stringify(call.params)) <= 8192);
         const submission = { id: `native-item-${nativeCalls().length}`, clientUserMessageId: call.params.clientUserMessageId };
@@ -172,7 +173,28 @@ async function main(): Promise<void> {
       await direct.request('_fixture/unread', { sessionId: 'other-session' });
       assert.deepEqual(notifications, [{ sessionId: 'acp-session', unread: 2 }]);
       assert.equal(errors.length, 1, 'another session cannot wake this binding');
+      // A caller supplying its own connection must pass the same check.
+      const initialized = { ...direct.initialized, _meta: { sudocode: {
+        peerInput: { version: 3, textBytes: 'json', ackEncoding: 'scode-ack-v1' },
+      } } };
+      assert.throws(() => openScodeMailbox({ ...direct, initialized }, 'root-thread', 8192),
+        /scode-ack-v2.*update scode/);
     } finally { await direct.close(); }
+    // Older scode also speaks v3 and counts JSON bytes. It cannot bind an
+    // ACK to a particular send when two messages render identically.
+    for (const scenario of ['unbound-ack', 'wrong-ack']) {
+      for (const resume of [true, false]) {
+        const log = path.join(directory, scenario + '-' + resume + '.jsonl');
+        await assert.rejects(async () => {
+          const incompatible = await connectScode({ scodeArgv:[process.execPath, fixture, log, scenario],
+            workspace:directory, ...(resume && {acpSessionId:'original'}), onPeerUnread() {} });
+          await incompatible.close();
+        }, /scode-ack-v2.*update scode/);
+        assert.deepEqual(rows(log).map(row => [row.method, row.version, row.ackEncoding]),
+          [['initialize', 3, 'scode-ack-v2']], 'incompatible producer cannot create or load a session');
+      }
+    }
+    console.log('PASS refusing a v3 server without ordered receipt identity before session/new and session/load');
     const oldLog = path.join(directory, 'older.jsonl');
     await assert.rejects(connectScode({ scodeArgv: [process.execPath, fixture, oldLog, 'older'], workspace: directory,
       acpSessionId: 'acp-session', onPeerUnread() {} }), /requires peerInput version 3 and this scode answered version \d+; update scode/);
@@ -202,7 +224,8 @@ async function main(): Promise<void> {
       name: 'scode_inbox', arguments: input as Record<string, unknown>, ...(threadId === undefined ? {} : { _meta: { threadId } }),
     });
     await session(async client => {
-      assert.ok((await client.listTools()).tools.some(tool => tool.name === 'scode_inbox'));
+      assert.deepEqual((await client.listTools()).tools.map(tool => tool.name).sort(),
+        ['scode_agent_list', 'scode_inbox', 'scode_send']);
       assert.equal((await call(client, {}, 'wrong-root')).isError, true);
       assert.equal((await client.callTool({ name: 'scode_inbox', arguments: {} })).isError, true);
       assert.equal((await call(client, { actor: 'injected' })).isError, true);
@@ -236,7 +259,8 @@ async function main(): Promise<void> {
 
     // Hold the original ACP response beyond its deadline, then settle that same
     // request. An independently issued read must never replay its ACK.
-    const lateOffers = await Promise.allSettled((['read', 'ack', 'refused', 'invalid', 'closed'] as const).map(async scenario => {
+    const lateOffers = await Promise.allSettled((['read', 'ack', 'refused', 'invalid', 'closed',
+      'commit-error', 'refresh-error', 'unrelated-error'] as const).map(async scenario => {
       const log = path.join(directory, `late-${scenario}.jsonl`);
       const wire = await connectScode({ scodeArgv: [process.execPath, fixture, log, 'hold-first-offer'],
         workspace: directory, acpSessionId: 'acp-session', onPeerUnread() {} });
@@ -244,8 +268,9 @@ async function main(): Promise<void> {
       try {
         const expected = scenario === 'read' ? /read timed out/ : /ACK outcome unknown/;
         const ack = scenario === 'refused' ? ['refuse'] : ['fixture-ack'];
+        const target = scenario === 'invalid' ? 'oversize' : scenario.endsWith('-error') ? scenario : undefined;
         const original = scenario === 'read' ? mailbox.inspect()
-          : mailbox.inbox({ ack, ...(scenario === 'invalid' ? {read:'oversize'} : {}) });
+          : mailbox.inbox({ ack, ...(target && {read:target}) });
         await assert.rejects(original, expected);
         await assert.rejects(mailbox.inspect(), expected);
         assert.equal(rows(log).filter(row => row.method === 'offer-start').length, 1);
@@ -259,15 +284,29 @@ async function main(): Promise<void> {
         // The ACP round trip orders the assertions after the original reply.
         await wire.request('_fixture/unread', {});
         assert.equal(rows(log).filter(row => row.method === 'offer-start').length, 1);
-        if (scenario === 'invalid' || scenario === 'closed') {
+        if (scenario === 'invalid' || scenario === 'closed' || scenario === 'unrelated-error') {
           await assert.rejects(mailbox.inspect(), scenario === 'closed' ? /closed/ : expected);
           assert.equal(rows(log).filter(row => row.method === 'offer-start').length, 1);
         } else {
+          if (scenario === 'commit-error' || scenario === 'refresh-error') {
+            // The original error can include a partial commit. Nothing
+            // besides a new unfiltered read may leave the bridge first.
+            await assert.rejects(mailbox.inbox({ack}), /read the current mailbox/i);
+            await assert.rejects(mailbox.inbox({read:'window'}), /read the current mailbox/i);
+          }
+          if (scenario === 'commit-error') {
+            // A malformed inventory must not allow a stale ACK to escape.
+            await assert.rejects(mailbox.inspect(), /Invalid mailbox recovery inventory/);
+            await assert.rejects(mailbox.inbox({ack}), /read the current mailbox/i);
+          }
           const offer = await mailbox.inspect();
           const requests = rows(log).filter(row => row.method === 'offer-start');
-          assert.equal(requests.length, 2);
-          assert.equal(requests[1].params.ack, undefined);
-          assert.equal(offer.frames.length, scenario === 'ack' ? 0 : 1);
+          assert.equal(requests.length, scenario === 'commit-error' ? 3 : 2);
+          for (const {params} of requests.slice(1)) {
+            assert.equal(params.ack, undefined);
+            assert.equal(params.read, undefined);
+          }
+          assert.equal(offer.frames.length, scenario === 'ack' || scenario === 'refresh-error' ? 0 : 1);
         }
       } finally { await mailbox.close(); await wire.close(); }
     }));

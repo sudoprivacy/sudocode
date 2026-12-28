@@ -346,8 +346,6 @@ struct DirectSendRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DirectAgentListRequest {
     session_id: String,
-    #[serde(default)]
-    active_only: Option<bool>,
     #[serde(rename = "_meta", default)]
     _meta: Option<serde::de::IgnoredAny>,
 }
@@ -1007,7 +1005,7 @@ async fn ensure_a2a_receiver(
     registry: &SharedSessionRegistry,
     cx: &ConnectionTo<Client>,
     session_id: &str,
-    offers: &Arc<PeerOffers>,
+    offers: &Arc<PeerConnection>,
 ) {
     let Some(agent) = registry.agent_of(session_id) else {
         return;
@@ -1019,28 +1017,59 @@ async fn ensure_a2a_receiver(
         let firing = Arc::clone(&mailbox);
         runtime::cron_scheduler::start_once(|| runtime::cron_scheduler::Firing::new(firing));
     }
-    let client_owned = offers.input.get().map_or(0, |input| input.version);
-    if client_owned >= PEER_INPUT_OFFERS {
-        // The client reads offers and acknowledges what its model handled;
-        // nothing is pushed. scode only reports when the unread set changes.
-        offers.open(session_id);
+    let route = Arc::new(PeerRoute {
+        connection: Arc::clone(offers),
+        cx: cx.clone(),
+        runtime: tokio::runtime::Handle::current(),
+        mailbox,
+    });
+    {
+        let mut sessions = registry.lock_sessions();
+        let Some(entry) = sessions.get_mut(session_id) else {
+            return;
+        };
+        if entry.agent != agent || offers.closed.load(Ordering::Acquire) {
+            return;
+        }
+        entry.peer_route = Some(Arc::clone(&route));
+    }
+    start_bound_receiver(registry, agent, session_id, &route).await;
+}
+
+async fn start_bound_receiver(
+    registry: &SharedSessionRegistry,
+    agent: String,
+    session_id: &str,
+    route: &Arc<PeerRoute>,
+) {
+    let mailbox = &route.mailbox;
+    if route.uses_offers() {
         let watcher = (
-            Arc::clone(&mailbox),
+            Arc::clone(mailbox),
             Arc::clone(registry),
-            cx.clone(),
             agent.clone(),
             session_id.to_owned(),
         );
-        let offers = Arc::clone(offers);
-        admit_peer_worker(registry, &agent, session_id, &mailbox, move |stop| {
-            let (mailbox, registry, cx, agent, session_id) = watcher;
-            spawn_peer_unread_watcher(mailbox, registry, cx, agent, session_id, stop, offers)
+        admit_peer_worker(registry, &agent, session_id, mailbox, route, move |stop| {
+            let (mailbox, registry, agent, session_id) = watcher;
+            let owner = Arc::new(Mutex::new(OfferReceiver {
+                mailbox: Arc::clone(&mailbox),
+                session: session_id,
+                route: std::sync::Weak::new(),
+                thread: None,
+                offered: std::collections::HashSet::new(),
+                receiver: None,
+                reported: None,
+            }));
+            let worker =
+                spawn_peer_unread_watcher(mailbox, registry, agent, stop, Arc::clone(&owner));
+            (worker, Some(owner))
         })
         .await;
         return;
     }
     let verified = mailbox.authenticates_senders();
-    let Some((receiver, rx)) = admit_peer_receiver(registry, &agent, &mailbox, session_id).await
+    let Some((receiver, rx)) = admit_peer_receiver(registry, &agent, route, session_id).await
     else {
         return;
     };
@@ -1048,13 +1077,9 @@ async fn ensure_a2a_receiver(
         receiver,
         rx,
         Arc::clone(registry),
-        cx.clone(),
         agent,
         session_id.to_owned(),
-        PeerRoute {
-            client_owned,
-            verified,
-        },
+        verified,
     ));
 }
 
@@ -1063,15 +1088,6 @@ type PeerDelivery = (
     std::sync::mpsc::SyncSender<bool>,
 );
 type PeerInbox = tokio::sync::mpsc::UnboundedReceiver<PeerDelivery>;
-
-/// Where a session's peer messages go, and what is known about their senders.
-#[derive(Clone, Copy)]
-struct PeerRoute {
-    /// The client owns peer input (`peerInput`): deliver to it, start no turn.
-    client_owned: u64,
-    /// The session's mailbox authenticates every writer.
-    verified: bool,
-}
 
 /// The mailbox `agent`'s session tools send through: the hosted agent's,
 /// else the peer namespace the session build attached this agent to.
@@ -1088,21 +1104,23 @@ fn agent_mailbox(
 async fn admit_peer_receiver(
     registry: &SharedSessionRegistry,
     agent: &str,
-    mailbox: &Arc<runtime::mailbox::Mailbox>,
+    route: &Arc<PeerRoute>,
     session_id: &str,
 ) -> Option<(Arc<PeerReceiver>, PeerInbox)> {
+    let mailbox = &route.mailbox;
     let mut inbox = None;
-    let receiver = admit_peer_worker(registry, agent, session_id, mailbox, |stop| {
+    let receiver = admit_peer_worker(registry, agent, session_id, mailbox, route, |stop| {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<PeerDelivery>();
         inbox = Some(rx);
         let callback_stop = stop.clone();
-        runtime::mailbox::spawn_inbox_record_poller(
+        let worker = runtime::mailbox::spawn_inbox_record_poller(
             Arc::clone(mailbox),
             200,
             "acp-peer",
             stop,
             move |message| deliver_peer_envelope(message, &tx, &callback_stop),
-        )
+        );
+        (worker, None)
     })
     .await?;
     Some((
@@ -1135,6 +1153,11 @@ fn helper_attachment(
     mailbox.announce_attachment(session, frontend, &info.workspace, stop)
 }
 
+type StartedPeerWorker = (
+    std::thread::JoinHandle<()>,
+    Option<Arc<Mutex<OfferReceiver>>>,
+);
+
 /// Register `agent`'s one peer worker for `session_id`, started by `start`
 /// with the worker's stop signal. A live worker for the agent keeps serving;
 /// a stopped one is joined first, so its receiver seat is released before
@@ -1144,7 +1167,8 @@ async fn admit_peer_worker(
     agent: &str,
     session_id: &str,
     mailbox: &runtime::mailbox::Mailbox,
-    start: impl FnOnce(HookAbortSignal) -> std::thread::JoinHandle<()>,
+    route: &Arc<PeerRoute>,
+    start: impl FnOnce(HookAbortSignal) -> StartedPeerWorker,
 ) -> Option<Arc<PeerReceiver>> {
     let mut start = Some(start);
     loop {
@@ -1154,22 +1178,41 @@ async fn admit_peer_worker(
             // real worker has dropped its locks and finished its remote
             // unlock attempts. A failed unlock still relies on backend TTL.
             let sessions = registry.lock_sessions();
-            if !sessions.contains_key(session_id) {
+            let entry = sessions.get(session_id)?;
+            // A disconnect or a reload may have won while we joined the old
+            // worker. Never recreate a receiver on behalf of a retired route.
+            if entry.agent != agent
+                || !entry
+                    .peer_route
+                    .as_ref()
+                    .is_some_and(|live| Arc::ptr_eq(live, route))
+            {
                 return None;
             }
             let mut receivers = registry.lock_peer_receivers();
             if let Some(previous) = receivers.get(agent) {
                 if !previous.stop.is_aborted() {
-                    return None;
+                    if SessionRegistry::selected_route(
+                        &sessions,
+                        agent,
+                        session_id,
+                        previous.offers.is_some(),
+                    )
+                    .is_some()
+                    {
+                        return None;
+                    }
+                    previous.stop.abort();
                 }
                 Err(Arc::clone(previous))
             } else {
                 let stop = HookAbortSignal::new();
                 let start = start.take().expect("a worker starts once");
-                let worker = start(stop.clone());
+                let (worker, offers) = start(stop.clone());
                 let announcement = helper_attachment(mailbox, agent, session_id, stop.clone());
                 let receiver = Arc::new(PeerReceiver {
                     stop,
+                    offers,
                     worker: Mutex::new(PeerReceiverWorker::Running(worker, announcement)),
                 });
                 receivers.insert(agent.to_owned(), Arc::clone(&receiver));
@@ -1225,15 +1268,10 @@ async fn run_peer_receiver(
     receiver: Arc<PeerReceiver>,
     mut rx: PeerInbox,
     registry: SharedSessionRegistry,
-    cx: ConnectionTo<Client>,
     agent: String,
     mut bound: String,
-    route: PeerRoute,
+    verified: bool,
 ) {
-    let PeerRoute {
-        client_owned,
-        verified,
-    } = route;
     let stop = receiver.stop.clone();
     loop {
         // A retried mailbox cursor must refer to the same still-pending input.
@@ -1250,11 +1288,15 @@ async fn run_peer_receiver(
         // while it lives, else another session of the same agent.
         // A refusal leaves the message unread; the mailbox receiver backs off
         // and hands it over again. The engine owns the operator's pause gate.
-        let Some(session_id) = registry.session_of_agent(&agent, &bound) else {
+        let Some((session_id, route)) =
+            SessionRegistry::selected_route(&registry.lock_sessions(), &agent, &bound, false)
+        else {
             let _ = ack.send(false);
             continue;
         };
         bound.clone_from(&session_id);
+        let client_owned = route.version();
+        let cx = route.cx.clone();
         if client_owned >= 1 {
             // v2 advances the mailbox only after the owner durably accepts.
             // A lost response or disconnected client leaves this exact ID unread.
@@ -1285,25 +1327,14 @@ async fn run_peer_receiver(
             let _ = ack.send(false);
             continue;
         };
-        let text = message.to_prompt(verified);
-        let mut states = driver.input_changes();
-        let action = peer_input_action(message, &text);
-        let receipt = tokio::select! {
+        let (action, text) = peer_input_action(&session_id, &record, verified);
+        let accepted = tokio::select! {
             () = stop.cancelled() => { let _ = ack.send(false); break; },
-            receipt = driver.input(action, cx.clone()) => receipt,
+            result = driver.submit_and_wait(action, Some(cx.clone())) => result.is_ok(),
         };
-        let Ok(receipt) = receipt else {
-            let _ = ack.send(false);
+        let _ = ack.send(accepted);
+        if !accepted {
             continue;
-        };
-        let Some(id) = receipt["id"].as_u64() else {
-            let _ = ack.send(false);
-            continue;
-        };
-        let committed = wait_peer_input_commit(&mut states, id, &stop).await;
-        let _ = ack.send(committed);
-        if !committed {
-            break;
         }
         let mut a2a = json!({"from":message.from,"kind":message.kind,"verified":verified});
         if let Some(summary) = &message.summary {
@@ -1363,101 +1394,288 @@ fn peer_message_payload(
 // peerInput version 3: offers read by the client
 // ---------------------------------------------------------------------------
 
-/// What this connection has offered: its version 3 sessions and, per
-/// session, every frame offered so far, so a frame offered again before it is
-/// acknowledged says `redelivery`.
+/// Negotiation belongs to a transport. The registry owns the live session
+/// routes, including the connection on which to send each unread hint.
 #[derive(Default)]
-pub(crate) struct PeerOffers {
+pub(crate) struct PeerConnection {
     input: std::sync::OnceLock<PeerInput>,
-    sessions: Mutex<HashMap<String, std::collections::HashSet<String>>>,
+    closed: AtomicBool,
 }
 
-impl PeerOffers {
-    fn open(&self, session_id: &str) {
-        self.lock().entry(session_id.to_owned()).or_default();
+struct PeerRoute {
+    connection: Arc<PeerConnection>,
+    cx: ConnectionTo<Client>,
+    runtime: tokio::runtime::Handle,
+    mailbox: Arc<runtime::mailbox::Mailbox>,
+}
+
+impl PeerRoute {
+    fn version(&self) -> u64 {
+        self.connection.input.get().map_or(0, |input| input.version)
     }
 
-    /// The frames already offered to `session_id`, or `None` when the session
-    /// was not opened on this connection with version 3.
-    fn offered(&self, session_id: &str) -> Option<std::collections::HashSet<String>> {
-        self.lock().get(session_id).cloned()
+    fn uses_offers(&self) -> bool {
+        self.version() >= PEER_INPUT_OFFERS
     }
 
-    fn record(&self, session_id: &str, frames: impl IntoIterator<Item = String>) {
-        if let Some(offered) = self.lock().get_mut(session_id) {
-            offered.extend(frames);
+    fn input(&self) -> &PeerInput {
+        self.connection.input.get().expect("v3 negotiated")
+    }
+}
+
+/// WebSocket sessions can outlive their transport. Drop only its own routes,
+/// including on error or cancellation. A later load has a different identity.
+struct PeerTransportGuard(SharedSessionRegistry, Arc<PeerConnection>);
+
+impl Drop for PeerTransportGuard {
+    fn drop(&mut self) {
+        let mut sessions = self.0.lock_sessions();
+        self.1.closed.store(true, Ordering::Release);
+        let mut affected = std::collections::HashSet::new();
+        for entry in sessions.values_mut() {
+            if entry
+                .peer_route
+                .as_ref()
+                .is_some_and(|route| Arc::ptr_eq(&route.connection, &self.1))
+            {
+                entry.peer_route = None;
+                affected.insert(entry.agent.clone());
+            }
+        }
+        drop(sessions);
+        for agent in affected {
+            let _ = self.0.stop_unused_peer_receiver(&agent);
         }
     }
+}
 
-    fn lock(
+/// The count alone misses a new head when a commit and an arrival
+/// cancel out between scans. This hint cache is never a read position.
+#[derive(Default, PartialEq, Eq)]
+struct UnreadHint {
+    count: u64,
+    heads: Vec<(String, u64)>,
+}
+
+/// The existing per-agent worker owns one delivery authority. Unread hints
+/// and offers (including commits) serialize on this agent alone. No registry
+/// mutex is held during mailbox I/O.
+struct OfferReceiver {
+    mailbox: Arc<runtime::mailbox::Mailbox>,
+    session: String,
+    route: std::sync::Weak<PeerRoute>,
+    thread: Option<String>,
+    offered: std::collections::HashSet<String>,
+    receiver: Option<runtime::mailbox::MailboxReceiver>,
+    reported: Option<UnreadHint>,
+}
+
+impl OfferReceiver {
+    fn current(
         &self,
-    ) -> std::sync::MutexGuard<'_, HashMap<String, std::collections::HashSet<String>>> {
-        self.sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        registry: &SessionRegistry,
+        route: &Arc<PeerRoute>,
+        stop: &HookAbortSignal,
+    ) -> bool {
+        !stop.is_aborted()
+            && (route.input().send_only()
+                || self
+                    .receiver
+                    .as_ref()
+                    .is_some_and(runtime::mailbox::MailboxReceiver::is_valid))
+            && registry
+                .lock_sessions()
+                .get(&self.session)
+                .and_then(|s| s.peer_route.as_ref())
+                .is_some_and(|live| Arc::ptr_eq(live, route))
+    }
+
+    fn select(
+        &mut self,
+        registry: &SessionRegistry,
+        agent: &str,
+        stop: &HookAbortSignal,
+    ) -> Option<Arc<PeerRoute>> {
+        if stop.is_aborted() {
+            return None;
+        }
+        let selected =
+            SessionRegistry::selected_route(&registry.lock_sessions(), agent, &self.session, true);
+        let Some((session, route)) = selected else {
+            self.receiver = None;
+            return None;
+        };
+        if !self.route.ptr_eq(&Arc::downgrade(&route)) {
+            self.session = session;
+            self.route = Arc::downgrade(&route);
+            self.thread = None;
+            self.offered.clear();
+            self.reported = None;
+            if route.input().send_only() {
+                self.receiver = None;
+            }
+        }
+        Some(route)
+    }
+
+    fn acquire(&mut self, input: &PeerInput) -> Result<bool, String> {
+        if input.send_only()
+            || self
+                .receiver
+                .as_ref()
+                .is_some_and(runtime::mailbox::MailboxReceiver::is_valid)
+        {
+            return Ok(true);
+        }
+        // Release a lapsed lease before attempting a fresh one. An unchanged
+        // count must still wake the selected client after recovery.
+        self.reported = None;
+        self.receiver = None;
+        self.receiver = self.mailbox.try_receive()?;
+        Ok(self.receiver.is_some())
+    }
+
+    fn notify(
+        &mut self,
+        registry: &SessionRegistry,
+        agent: &str,
+        stop: &HookAbortSignal,
+    ) -> Result<(), String> {
+        let Some(route) = self.select(registry, agent, stop) else {
+            return Ok(());
+        };
+        if !self.acquire(route.input())? {
+            return Ok(());
+        }
+        let mut hint = UnreadHint::default();
+        route
+            .input()
+            .visit_unread(self.receiver.as_ref(), |peer, _, frames, _| {
+                if let Some(first) = frames.first() {
+                    hint.heads.push((peer, first.start()));
+                    hint.count = hint
+                        .count
+                        .saturating_add(u64::try_from(frames.len()).unwrap_or(u64::MAX));
+                }
+            })?;
+        if self.reported.as_ref() != Some(&hint) && self.current(registry, &route, stop) {
+            route
+                .cx
+                .send_notification(peer_unread_notification(&self.session, hint.count))
+                .map_err(|_| "unread notification failed".to_owned())?;
+            self.reported = Some(hint);
+        }
+        Ok(())
+    }
+
+    fn serve(
+        &mut self,
+        registry: &SessionRegistry,
+        caller: &Arc<PeerRoute>,
+        binding: &crate::peer_offer::AckBinding,
+        request: &crate::peer_offer::PeerOfferRequest,
+        stop: &HookAbortSignal,
+    ) -> Result<crate::peer_offer::PeerOfferResponse, Error> {
+        use crate::peer_offer::PeerOfferError;
+        let prepare = |e| peer_offer_error(&e, Some(OfferPhase::Prepare), &[]);
+        let route = self
+            .select(registry, &binding.actor, stop)
+            .ok_or_else(|| prepare(PeerOfferError::BindingMismatch))?;
+        if !Arc::ptr_eq(caller, &route)
+            || self.session != binding.session
+            || self
+                .thread
+                .as_ref()
+                .is_some_and(|thread| thread != &binding.thread)
+        {
+            return Err(prepare(PeerOfferError::BindingMismatch));
+        }
+        let input = route.input();
+        input
+            .check_legacy(&request.legacy, &binding.session)
+            .map_err(prepare)?;
+        let unavailable = |e| {
+            let phase = if request.ack.is_empty() {
+                OfferPhase::Read
+            } else {
+                OfferPhase::Commit
+            };
+            peer_offer_error(&PeerOfferError::MailboxUnavailable(e), Some(phase), &[])
+        };
+        if !self.acquire(input).map_err(unavailable)? || !self.current(registry, &route, stop) {
+            return Err(unavailable("receiver seat unavailable".into()));
+        }
+        let key = agent_ack_key(&binding.actor)
+            .map_err(|e| prepare(PeerOfferError::MailboxUnavailable(e)))?;
+        let response = offer_from_mailbox(
+            self.receiver.as_ref(),
+            &key,
+            binding,
+            request,
+            &self.offered,
+            input,
+        )?;
+        if !self.current(registry, &route, stop) {
+            // Only conversation commits have happened. Legacy entries remain
+            // the client's responsibility until a successful response.
+            let mut commits = response.commits;
+            commits.retain(|c| matches!(c, crate::peer_offer::CommitReport::Conversation(_)));
+            return Err(peer_offer_error(
+                &PeerOfferError::MailboxUnavailable("receiver lost during offer".into()),
+                Some(OfferPhase::Refresh),
+                &commits,
+            ));
+        }
+        self.thread.get_or_insert_with(|| binding.thread.clone());
+        self.offered
+            .extend(response.frames.iter().map(|frame| frame.frame_id.clone()));
+        Ok(response)
     }
 }
 
 /// How often the unread watcher re-counts.
 const PEER_UNREAD_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Report `agent`'s unread frame count to its session whenever the count
-/// changes, and once at start. The notification is a hint for the client's
-/// wake: the count itself is re-read on every offer.
+/// Report the unread count on ownership changes and on a change in count
+/// or unread heads. Each offer re-reads the authoritative mailbox.
 fn spawn_peer_unread_watcher(
     mailbox: Arc<runtime::mailbox::Mailbox>,
     registry: SharedSessionRegistry,
-    cx: ConnectionTo<Client>,
     agent: String,
-    session_id: String,
     stop: HookAbortSignal,
-    offers: Arc<PeerOffers>,
+    owner: Arc<Mutex<OfferReceiver>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("acp-peer-unread".into())
         .spawn(move || {
-            // No receiver runs for this session, so nothing else would retry
-            // its queued sends. Stopped with the watcher, however it ends.
+            // The native push poller does not run in offer mode.
             let retry_stop = HookAbortSignal::new();
             let retrier =
                 runtime::mailbox::spawn_outbox_retrier(Arc::clone(&mailbox), retry_stop.clone());
-            let mut bound = session_id;
-            let mut reported: Option<(String, u64)> = None;
             while !stop.is_aborted() {
-                if let Some(session) = registry.session_of_agent(&agent, &bound) {
-                    bound = session;
-                    match count_unread(&mailbox, offers.input.get().expect("v3 negotiated")) {
-                        Ok(unread) if reported.as_ref() != Some(&(bound.clone(), unread)) => {
-                            if cx
-                                .send_notification(peer_unread_notification(&bound, unread))
-                                .is_err()
-                            {
-                                break;
-                            }
-                            reported = Some((bound.clone(), unread));
-                        }
-                        Ok(_) => {}
-                        Err(error) => eprintln!("[acp-peer] unread count for {agent}: {error}"),
-                    }
+                let Ok(mut receiver) = owner.lock() else {
+                    break;
+                };
+                if let Err(error) = receiver.notify(&registry, &agent, &stop) {
+                    eprintln!("[acp-peer] unread count for {agent}: {error}");
+                    receiver.reported = None;
                 }
-                let deadline = std::time::Instant::now() + PEER_UNREAD_POLL;
-                while !stop.is_aborted() && std::time::Instant::now() < deadline {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+                drop(receiver);
+                if stop.wait_timeout(PEER_UNREAD_POLL) {
+                    break;
                 }
             }
+            stop.abort();
+            // Wait out any in-flight offer and release before the registry
+            // allows a replacement. Late requests see the stopped worker.
+            owner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .receiver = None;
             retry_stop.abort();
             let _ = retrier.join();
         })
         .expect("spawn the peer unread watcher")
-}
-
-/// Count the same admissible prefixes that the connection can offer.
-fn count_unread(mailbox: &runtime::mailbox::Mailbox, input: &PeerInput) -> Result<u64, String> {
-    let mut unread = 0u64;
-    input.visit_unread(mailbox, |_, _, frames| {
-        unread = unread.saturating_add(u64::try_from(frames.len()).unwrap_or(u64::MAX));
-    })?;
-    Ok(unread)
 }
 
 fn peer_unread_notification(session_id: &str, unread: u64) -> AgentNotification {
@@ -1559,37 +1777,46 @@ fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), String
 /// offer the next frames, or read the one `read` names.
 async fn serve_peer_offer(
     registry: &SharedSessionRegistry,
-    offers: &Arc<PeerOffers>,
+    offers: &Arc<PeerConnection>,
     request: crate::peer_offer::PeerOfferRequest,
 ) -> Result<crate::peer_offer::PeerOfferResponse, Error> {
     use crate::peer_offer::PeerOfferError;
     let prepare = |e| peer_offer_error(&e, Some(OfferPhase::Prepare), &[]);
     request.validate().map_err(prepare)?;
-    let offered = offers
-        .offered(&request.session_id)
-        .ok_or_else(|| prepare(PeerOfferError::BindingMismatch))?;
-    let agent = registry
-        .agent_of(&request.session_id)
-        .ok_or_else(|| prepare(PeerOfferError::BindingMismatch))?;
-    let mailbox = agent_mailbox(registry, &agent).ok_or_else(|| {
-        prepare(PeerOfferError::MailboxUnavailable(
-            "no mailbox for this agent".into(),
-        ))
-    })?;
-    let key = agent_ack_key(&agent).map_err(|e| prepare(PeerOfferError::MailboxUnavailable(e)))?;
-    let binding = crate::peer_offer::AckBinding {
-        actor: agent,
-        session: request.session_id.clone(),
-        thread: request.thread_id.clone(),
-    };
-    let session_id = request.session_id.clone();
-    let connection = Arc::clone(offers);
-    let response = tokio::task::spawn_blocking(move || {
-        let input = connection
-            .input
-            .get()
+    let (agent, caller) = {
+        let sessions = registry.lock_sessions();
+        let entry = sessions
+            .get(&request.session_id)
             .ok_or_else(|| prepare(PeerOfferError::BindingMismatch))?;
-        offer_from_mailbox(&mailbox, &key, &binding, &request, &offered, input)
+        let route = entry
+            .peer_route
+            .as_ref()
+            .filter(|r| r.uses_offers() && Arc::ptr_eq(&r.connection, offers))
+            .ok_or_else(|| prepare(PeerOfferError::BindingMismatch))?;
+        (entry.agent.clone(), Arc::clone(route))
+    };
+    let worker = registry
+        .lock_peer_receivers()
+        .get(&agent)
+        .cloned()
+        .ok_or_else(|| prepare(PeerOfferError::BindingMismatch))?;
+    let registry = Arc::clone(registry);
+    tokio::task::spawn_blocking(move || {
+        let owner = worker
+            .offers
+            .as_ref()
+            .ok_or_else(|| prepare(PeerOfferError::BindingMismatch))?;
+        let mut receiver = owner.lock().map_err(|_| {
+            prepare(PeerOfferError::MailboxUnavailable(
+                "receiver stopped".into(),
+            ))
+        })?;
+        let binding = crate::peer_offer::AckBinding {
+            actor: agent,
+            session: request.session_id.clone(),
+            thread: request.thread_id.clone(),
+        };
+        receiver.serve(&registry, &caller, &binding, &request, &worker.stop)
     })
     .await
     .map_err(|e| {
@@ -1598,24 +1825,18 @@ async fn serve_peer_offer(
             None,
             &[],
         )
-    })??;
-    offers.record(
-        &session_id,
-        response.frames.iter().map(|frame| frame.frame_id.clone()),
-    );
-    Ok(response)
+    })?
 }
 
 /// Every conversation's unread frames, rendered as the session model reads
 /// its records, with `redelivery` for frames this session was offered before.
 fn unread_offer_frames(
-    mailbox: &runtime::mailbox::Mailbox,
+    receiver: Option<&runtime::mailbox::MailboxReceiver>,
     offered: &std::collections::HashSet<String>,
     input: &PeerInput,
 ) -> Result<Vec<(String, u64, Vec<crate::peer_offer::OfferFrame>)>, String> {
-    let verified = mailbox.authenticates_senders();
     let mut conversations = Vec::new();
-    input.visit_unread(mailbox, |peer, start, frames| {
+    input.visit_unread(receiver, |peer, start, frames, verified| {
         let frames = frames
             .iter()
             .map(|frame| {
@@ -1646,7 +1867,7 @@ fn unread_offer_frames(
 
 /// Commit, per conversation, the run of unread frames `acks` acknowledges.
 fn commit_acknowledged(
-    mailbox: &runtime::mailbox::Mailbox,
+    receiver: Option<&runtime::mailbox::MailboxReceiver>,
     key: &crate::peer_offer::AckKey,
     binding: &crate::peer_offer::AckBinding,
     conversations: &[(String, u64, Vec<crate::peer_offer::OfferFrame>)],
@@ -1666,13 +1887,16 @@ fn commit_acknowledged(
         else {
             continue;
         };
-        let (status, reason) = match mailbox.commit_through(peer, from, to).map_err(|e| {
-            peer_offer_error(
-                &PeerOfferError::MailboxUnavailable(e),
-                Some(OfferPhase::Commit),
-                &commits,
-            )
-        })? {
+        let (status, reason) = match receiver
+            .ok_or_else(|| "missing receiver".to_owned())
+            .and_then(|owner| owner.commit_through(peer, from, to))
+            .map_err(|e| {
+                peer_offer_error(
+                    &PeerOfferError::MailboxUnavailable(e),
+                    Some(OfferPhase::Commit),
+                    &commits,
+                )
+            })? {
             CommitOutcome::Committed => (CommitStatus::Committed, None),
             CommitOutcome::Already => (CommitStatus::Already, None),
             CommitOutcome::Refused(CommitRefusalReason::LeaseLost) => {
@@ -1694,7 +1918,7 @@ fn commit_acknowledged(
 }
 
 fn offer_from_mailbox(
-    mailbox: &runtime::mailbox::Mailbox,
+    receiver: Option<&runtime::mailbox::MailboxReceiver>,
     key: &crate::peer_offer::AckKey,
     binding: &crate::peer_offer::AckBinding,
     request: &crate::peer_offer::PeerOfferRequest,
@@ -1703,17 +1927,14 @@ fn offer_from_mailbox(
 ) -> Result<crate::peer_offer::PeerOfferResponse, Error> {
     use crate::peer_offer::{CommitReport, CommitStatus, LegacyCommit, PeerOfferError};
     let acks: std::collections::HashSet<String> = request.ack.iter().cloned().collect();
-    input
-        .check_legacy(&request.legacy, &binding.session)
-        .map_err(|e| peer_offer_error(&e, Some(OfferPhase::Prepare), &[]))?;
-    let before = unread_offer_frames(mailbox, offered, input).map_err(|e| {
+    let before = unread_offer_frames(receiver, offered, input).map_err(|e| {
         peer_offer_error(
             &PeerOfferError::MailboxUnavailable(e),
             Some(OfferPhase::Read),
             &[],
         )
     })?;
-    let mut commits = commit_acknowledged(mailbox, key, binding, &before, &acks)?;
+    let mut commits = commit_acknowledged(receiver, key, binding, &before, &acks)?;
     let committed_legacy =
         crate::peer_offer::acknowledged_legacy(key, binding, &request.legacy, &acks);
     let all_before: Vec<&crate::peer_offer::OfferFrame> = before
@@ -1726,7 +1947,7 @@ fn offer_from_mailbox(
     let after = if acks.is_empty() {
         before
     } else {
-        unread_offer_frames(mailbox, offered, input).map_err(|e| {
+        unread_offer_frames(receiver, offered, input).map_err(|e| {
             peer_offer_error(
                 &PeerOfferError::MailboxUnavailable(e),
                 Some(OfferPhase::Refresh),
@@ -1748,6 +1969,7 @@ fn offer_from_mailbox(
         .cloned()
         .collect();
     let present = |e| peer_offer_error(&e, Some(OfferPhase::Present), &commits);
+    let mut next_conversation = None;
     let presentation = match &request.read {
         Some(read) => crate::peer_offer::read_target(&read.frame_id, &frames, &legacy, &positions)
             .and_then(|target| {
@@ -1761,6 +1983,19 @@ fn offer_from_mailbox(
                     request.max_bytes,
                 )
             }),
+        None if request.ack.is_empty() && request.legacy.is_empty() => {
+            let (inventory, next) = crate::peer_offer::inventory(
+                key,
+                binding,
+                &mut frames,
+                unread,
+                request.max_bytes,
+                request.first_conversation.as_deref(),
+            )
+            .map_err(present)?;
+            next_conversation = next;
+            Ok(inventory)
+        }
         None => crate::peer_offer::build_offer(
             key,
             binding,
@@ -1789,6 +2024,7 @@ fn offer_from_mailbox(
         commits,
         frames: presentation.frames,
         unread,
+        next_conversation,
     })
 }
 
@@ -1823,50 +2059,21 @@ fn peer_offer_error(
     }
 }
 
-async fn wait_peer_input_commit(
-    states: &mut tokio::sync::watch::Receiver<Option<engine_core::engine_events::InputState>>,
-    id: u64,
-    stop: &HookAbortSignal,
-) -> bool {
-    loop {
-        let consumed = states
-            .borrow()
-            .as_ref()
-            .is_some_and(|state| !state.pending.iter().any(|input| input.id == id));
-        if consumed {
-            return true;
-        }
-        tokio::select! {
-            () = stop.cancelled() => return false,
-            changed = states.changed() => { if changed.is_err() { return false; } },
-        }
-    }
-}
-
 fn peer_input_action(
-    message: &runtime::agent_mailbox::MailboxEnvelope,
-    text: &str,
-) -> engine_core::engine_events::InputAction {
-    use std::hash::{Hash, Hasher};
-    let mut digest = std::collections::hash_map::DefaultHasher::new();
-    serde_json::to_string(&message)
-        .unwrap_or_default()
-        .hash(&mut digest);
-    let client_id = format!("peer:{:016x}", digest.finish());
-    engine_core::engine_events::InputAction::Submit {
-        client_id,
+    session_id: &str,
+    record: &runtime::mailbox::MailboxRecord,
+    verified: bool,
+) -> (engine_core::engine_events::InputAction, String) {
+    let input = engine_core::engine_events::TurnInput::from_peer(session_id, record, verified);
+    let text = input.text.clone();
+    let action = engine_core::engine_events::InputAction::Submit {
+        client_id: format!("peer:{}", record.delivery_id()),
         draft: None,
-        input: engine_core::engine_events::TurnInput {
-            id: 0,
-            text: text.to_owned(),
-            display: text.to_owned(),
-            source: engine_core::engine_events::InputSource::Peer,
-            pasted: Vec::new(),
-            attachments: Vec::new(),
-        },
-        delivery: message.delivery,
+        input,
+        delivery: record.envelope().delivery,
         context: None,
-    }
+    };
+    (action, text)
 }
 
 /// The `session/update` notification advertising `specs` to the client
@@ -1925,6 +2132,7 @@ fn initialize_meta(subagent_events: Option<u64>) -> Map<String, serde_json::Valu
         "directA2a".to_string(),
         json!({
             "version": 1, "errorOutcomes": 1, "hostAudit": 1, "delivery": 1,
+            "nodeBinding": 1,
         }),
     );
     // `session/new` accepts `_meta.sudocode.forkFrom` (see
@@ -1946,6 +2154,46 @@ fn initialize_meta(subagent_events: Option<u64>) -> Map<String, serde_json::Valu
     let mut meta = Map::new();
     meta.insert("sudocode".to_string(), json!(sudocode_ns));
     meta
+}
+
+/// Only an explicit session request pays for a Node credential check. The
+/// caller cannot supply the actor or namespace of the proof.
+fn wants_node_binding(meta: Option<&agent_client_protocol_schema::Meta>) -> bool {
+    meta.and_then(|m| m.get("sudocode"))
+        .and_then(|m| m.get("nodeBinding"))
+        .is_some_and(|v| v == &json!({"version": 1}))
+}
+
+async fn register_client_session(
+    registry: &SharedSessionRegistry,
+    session_id: &str,
+    engine: Arc<SessionEngine>,
+    cwd: PathBuf,
+    subagents: Option<Arc<SessionSubagents>>,
+    verify_node: bool,
+) -> Result<Map<String, serde_json::Value>, AcpError> {
+    let registry = Arc::clone(registry);
+    let session_id = session_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut meta = Map::new();
+        if verify_node {
+            // A failed probe must still return the real SID for recovery.
+            // Validate the executor before publishing it to other requests.
+            let proof = match engine.verified_node_binding() {
+                Ok(binding) => json!({
+                    "version": 1, "sessionId": session_id, "binding": binding,
+                }),
+                Err(error) => json!({
+                    "version": 1, "sessionId": session_id, "error": error,
+                }),
+            };
+            meta.insert("nodeBinding".into(), proof);
+        }
+        registry.register(session_id, engine, cwd, subagents)?;
+        Ok(meta)
+    })
+    .await
+    .unwrap_or_else(|error| Err(AcpError::internal(error.to_string())))
 }
 
 /// The running host owns both path spellings. Clients must not derive its
@@ -2432,6 +2680,7 @@ pub struct SessionRegistry {
 
 struct PeerReceiver {
     stop: HookAbortSignal,
+    offers: Option<Arc<Mutex<OfferReceiver>>>,
     worker: Mutex<PeerReceiverWorker>,
 }
 
@@ -2487,6 +2736,7 @@ pub trait HostedSessionFactory: Send + Sync {
 }
 
 struct SessionEntry {
+    peer_route: Option<Arc<PeerRoute>>,
     tasks: Option<runtime::session_tasks::TaskReader>,
     /// The single-session engine this ACP session wraps — `Arc` so a turn in
     /// flight keeps it alive across a concurrent `session/close`.
@@ -2751,19 +3001,32 @@ impl SessionRegistry {
         }
     }
 
-    /// Stop `agent`'s receiver once no session of that agent is left, so its
-    /// receiver seat passes to another instance instead of being held by a
-    /// process that has nowhere to deliver.
-    fn stop_unused_peer_receiver(&self, agent: &str) -> Option<Arc<PeerReceiver>> {
-        let sessions = self.lock_sessions();
-        let in_use = sessions.values().any(|entry| entry.agent == agent);
-        if !in_use {
-            if let Some(receiver) = self.lock_peer_receivers().get(agent) {
-                receiver.stop.abort();
-                return Some(Arc::clone(receiver));
+    /// Reuse the worker while it can deliver. A change between push and
+    /// offers joins the retired worker before starting the surviving route.
+    fn stop_unused_peer_receiver(self: &Arc<Self>, agent: &str) -> Option<Arc<PeerReceiver>> {
+        let (retired, successor) = {
+            let sessions = self.lock_sessions();
+            let receivers = self.lock_peer_receivers();
+            let receiver = receivers.get(agent)?;
+            let mode = receiver.offers.is_some();
+            if Self::selected_route(&sessions, agent, "", mode).is_some() {
+                return None;
             }
+            receiver.stop.abort();
+            (
+                Arc::clone(receiver),
+                Self::selected_route(&sessions, agent, "", !mode),
+            )
+        };
+        if let Some((session_id, route)) = successor {
+            let registry = Arc::clone(self);
+            let agent = agent.to_owned();
+            // Disconnect can drop the transport outside its runtime.
+            route.runtime.clone().spawn(async move {
+                start_bound_receiver(&registry, agent, &session_id, &route).await;
+            });
         }
-        None
+        Some(retired)
     }
 
     /// The agent `session_id` answers as.
@@ -2773,21 +3036,35 @@ impl SessionRegistry {
             .map(|entry| entry.agent.clone())
     }
 
-    /// The session `agent`'s peer messages go to: `preferred` while it is still
-    /// a session of that agent, else the longest-running other one.
-    fn session_of_agent(&self, agent: &str, preferred: &str) -> Option<String> {
-        let sessions = self.lock_sessions();
-        if sessions
-            .get(preferred)
-            .is_some_and(|entry| entry.agent == agent)
-        {
-            return Some(preferred.to_string());
+    /// Prefer the bound live session, then the oldest eligible one. Never
+    /// route a push through a v3 connection or a hint through a push client.
+    fn selected_route(
+        sessions: &HashMap<String, SessionEntry>,
+        agent: &str,
+        preferred: &str,
+        offers: bool,
+    ) -> Option<(String, Arc<PeerRoute>)> {
+        let routes = || {
+            sessions
+                .iter()
+                .filter(|(_, entry)| entry.agent == agent)
+                .filter_map(|(id, entry)| Some((id, entry.started_at, entry.peer_route.as_ref()?)))
+        };
+        let (id, _, route) = routes()
+            .filter(|(_, _, route)| route.uses_offers() == offers)
+            .min_by_key(|(id, started, route)| {
+                (
+                    offers && route.input().send_only(),
+                    id.as_str() != preferred,
+                    *started,
+                )
+            })?;
+        // A send-only v3 connection may run the outbox while alone, but
+        // never blocks an arriving receiver that needs the push worker.
+        if offers && route.input().send_only() && routes().any(|(_, _, r)| !r.uses_offers()) {
+            return None;
         }
-        sessions
-            .iter()
-            .filter(|(_, entry)| entry.agent == agent)
-            .min_by_key(|(_, entry)| entry.started_at)
-            .map(|(id, _)| id.clone())
+        Some((id.clone(), Arc::clone(route)))
     }
 
     /// Register (or re-register) a session's engine after `session/new` /
@@ -2835,6 +3112,7 @@ impl SessionRegistry {
         self.lock_sessions().insert(
             session_id,
             SessionEntry {
+                peer_route: None,
                 tasks,
                 engine,
                 agent,
@@ -2888,7 +3166,7 @@ impl SessionRegistry {
     /// Remove a session after `session/close`, returning its engine + the time
     /// it was registered so the caller can record the close telemetry before the
     /// last `Arc` drops.
-    fn take(&self, session_id: &str) -> Option<ClosedSession> {
+    fn take(self: &Arc<Self>, session_id: &str) -> Option<ClosedSession> {
         let taken = self.lock_sessions().remove(session_id)?;
         let receiver = self.stop_unused_peer_receiver(&taken.agent);
         Some((taken.engine, taken.started_at, taken.driver, receiver))
@@ -3246,9 +3524,17 @@ fn direct_a2a_call(
     message: agent_client_protocol::UntypedMessage,
 ) -> Result<(String, &'static str, serde_json::Value), DirectToolError> {
     let (method, params) = message.into_parts();
+    // serde also accepts positional structs. ACP names every parameter.
+    if !params.is_object() {
+        return Err(DirectToolError::Refused(
+            "expected named A2A parameters".into(),
+        ));
+    }
     let invalid = |error: serde_json::Error| DirectToolError::Refused(error.to_string());
     if method == DIRECT_SEND_METHOD {
         let request: DirectSendRequest = serde_json::from_value(params).map_err(invalid)?;
+        tools::validate_send(&request.to, &request.message, Some(&request.summary))
+            .map_err(DirectToolError::Refused)?;
         let mut input = json!({
             "to": request.to,
             "message": request.message,
@@ -3260,11 +3546,7 @@ fn direct_a2a_call(
         Ok((request.session_id, "send", input))
     } else {
         let request: DirectAgentListRequest = serde_json::from_value(params).map_err(invalid)?;
-        let input = request.active_only.map_or_else(
-            || json!({}),
-            |active_only| json!({ "active_only": active_only }),
-        );
-        Ok((request.session_id, "agent_list", input))
+        Ok((request.session_id, "agent_list", json!({})))
     }
 }
 
@@ -3487,8 +3769,8 @@ pub(crate) async fn run_acp_on_transport(
     // Per connection: whether this client opted into sub-agent events at
     // `initialize`. Sessions it creates or loads get a sub-agent route.
     let subagent_events = Arc::new(AtomicBool::new(false));
-    // Per connection: its peerInput version 3 sessions and what they were offered.
-    let peer_offers = Arc::new(PeerOffers::default());
+    let peer_offers = Arc::new(PeerConnection::default());
+    let _peer_transport = PeerTransportGuard(Arc::clone(&registry), Arc::clone(&peer_offers));
     let subagent_completions = Arc::new(AtomicBool::new(false));
     let task_completions = Arc::new(AtomicBool::new(false));
     let capabilities = Arc::new(Mutex::new(ConnectionCapabilities::default()));
@@ -3621,6 +3903,7 @@ pub(crate) async fn run_acp_on_transport(
                 async move |req: NewSessionRequest,
                             responder: Responder<NewSessionResponse>,
                             cx: ConnectionTo<Client>| {
+                    let verify_node = wants_node_binding(req.meta.as_ref());
                     let host_context = match host_context_from_meta(req.meta.as_ref()) {
                         Ok(value) => value,
                         Err(error) => {
@@ -3750,18 +4033,22 @@ pub(crate) async fn run_acp_on_transport(
                                         return Ok(());
                                     }
                                 }
-                                let register = Arc::clone(&registry);
-                                let registered_id = session_id.clone();
-                                if let Err(error) = tokio::task::spawn_blocking(move || {
-                                    register.register(registered_id, engine, cwd, subagents)
-                                })
+                                let mut sudocode = match register_client_session(
+                                    &registry,
+                                    &session_id,
+                                    engine,
+                                    cwd,
+                                    subagents,
+                                    verify_node,
+                                )
                                 .await
-                                .unwrap_or_else(|error| Err(AcpError::internal(error.to_string())))
                                 {
-                                    responder.respond_with_error(acp_error_to_sdk(&error))?;
-                                    return Ok(());
-                                }
-                                let mut sudocode = Map::new();
+                                    Ok(meta) => meta,
+                                    Err(error) => {
+                                        responder.respond_with_error(acp_error_to_sdk(&error))?;
+                                        return Ok(());
+                                    }
+                                };
                                 if tasks_enabled {
                                     sudocode.insert("storageRef".into(), json!(storage_ref));
                                 }
@@ -4005,6 +4292,7 @@ pub(crate) async fn run_acp_on_transport(
                 async move |req: LoadSessionRequest,
                             responder: Responder<LoadSessionResponse>,
                             cx: ConnectionTo<Client>| {
+                    let verify_node = wants_node_binding(req.meta.as_ref());
                     let host_context = match host_context_from_meta(req.meta.as_ref()) {
                         Ok(value) => value,
                         Err(error) => {
@@ -4162,18 +4450,22 @@ pub(crate) async fn run_acp_on_transport(
                                         return Ok(());
                                     }
                                 }
-                                let register = Arc::clone(&registry);
-                                let registered_id = session_id.clone();
-                                if let Err(error) = tokio::task::spawn_blocking(move || {
-                                    register.register(registered_id, engine, cwd, subagents)
-                                })
+                                let mut sudocode = match register_client_session(
+                                    &registry,
+                                    &session_id,
+                                    engine,
+                                    cwd,
+                                    subagents,
+                                    verify_node,
+                                )
                                 .await
-                                .unwrap_or_else(|error| Err(AcpError::internal(error.to_string())))
                                 {
-                                    responder.respond_with_error(acp_error_to_sdk(&error))?;
-                                    return Ok(());
-                                }
-                                let mut sudocode = Map::new();
+                                    Ok(meta) => meta,
+                                    Err(error) => {
+                                        responder.respond_with_error(acp_error_to_sdk(&error))?;
+                                        return Ok(());
+                                    }
+                                };
                                 if completions_enabled {
                                     sudocode.insert("contextRef".into(), json!(context));
                                     sudocode.insert("storageRef".into(), json!(storage_ref));

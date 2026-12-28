@@ -140,31 +140,21 @@ fn compose_single_message_envelope() {
 }
 
 #[test]
-fn compose_shutdown_request_uses_correct_tag() {
-    let envs = vec![envelope(kinds::SHUTDOWN_REQUEST, "team-lead", "stop now")];
-    let text = agent_mailbox::compose_next_turn_from_envelopes(&envs, false);
-    assert!(text.contains("<shutdown-request from=\"team-lead\">"));
-    assert!(text.contains("</shutdown-request>"));
-}
-
-#[test]
-fn compose_shutdown_response_uses_correct_tag() {
-    let envs = vec![envelope(kinds::SHUTDOWN_RESPONSE, "worker", "acknowledged")];
-    let text = agent_mailbox::compose_next_turn_from_envelopes(&envs, false);
-    assert!(text.contains("<shutdown-response from=\"worker\">"));
-    assert!(text.contains("</shutdown-response>"));
-}
-
-#[test]
-fn compose_plan_approval_response_uses_correct_tag() {
-    let envs = vec![envelope(
-        kinds::PLAN_APPROVAL_RESPONSE,
-        "team-lead",
-        "approved",
-    )];
-    let text = agent_mailbox::compose_next_turn_from_envelopes(&envs, false);
-    assert!(text.contains("<plan-approval-response from=\"team-lead\">"));
-    assert!(text.contains("</plan-approval-response>"));
+fn legacy_control_kinds_keep_the_body_but_have_no_control_markup() {
+    for (kind, sender, body) in [
+        (kinds::SHUTDOWN_REQUEST, "team-lead", "stop now"),
+        (kinds::SHUTDOWN_RESPONSE, "worker", "acknowledged"),
+        (kinds::PLAN_APPROVAL_RESPONSE, "team-lead", "approved"),
+    ] {
+        let envs = [envelope(kind, sender, body)];
+        for verified in [false, true] {
+            let text = agent_mailbox::compose_next_turn_from_envelopes(&envs, verified);
+            let attr = if verified { " verified=\"true\"" } else { "" };
+            assert!(text.contains(&format!(
+                "<mailbox-message from=\"{sender}\"{attr}>\n{body}\n</mailbox-message>"
+            )));
+        }
+    }
 }
 
 #[test]
@@ -483,10 +473,9 @@ fn full_send_receive_compose_inject_cycle() {
 // 5. MULTI-TURN LOOP: MIXED ENVELOPE KINDS
 // ═══════════════════════════════════════════════════════════════════════
 
-/// Verifies that a message envelope triggers a resume turn but a
-/// `shutdown_request` envelope causes immediate exit WITHOUT another turn.
+/// Replaying a legacy shutdown record cannot stop delivery.
 #[test]
-fn mixed_message_then_shutdown_exits_after_message_turn() {
+fn mixed_message_then_shutdown_runs_both_message_turns() {
     let ws = unique_workspace("mixed-kinds");
     let agent_id = "agent-mixed";
     let abort = HookAbortSignal::default();
@@ -501,11 +490,11 @@ fn mixed_message_then_shutdown_exits_after_message_turn() {
         &abort,
         String::from("hello"),
         16,
-        move |_prompt| {
+        move |prompt| {
             let idx = turn_count_cb.fetch_add(1, Ordering::SeqCst);
             match idx {
                 0 => {
-                    // Turn 1: write a message envelope → should trigger turn 2
+                    assert_eq!(prompt, "hello");
                     send_to_agent(
                         &ws_cb,
                         agent_id,
@@ -514,26 +503,28 @@ fn mixed_message_then_shutdown_exits_after_message_turn() {
                     Ok(String::from("turn 1 done"))
                 }
                 1 => {
-                    // Turn 2: write a shutdown_request → should exit after this turn
+                    assert!(prompt.contains("do more work"));
                     send_to_agent(
                         &ws_cb,
                         agent_id,
                         envelope(kinds::SHUTDOWN_REQUEST, "team-lead", "stop now"),
                     );
-                    Ok(String::from("turn 2 done, about to shutdown"))
+                    Ok(String::from("turn 2 done"))
                 }
-                _ => panic!("shutdown_request must prevent turn 3"),
+                2 => {
+                    assert!(prompt.contains("stop now"));
+                    assert!(!prompt.contains("do more work"));
+                    Ok(String::from("turn 3 done"))
+                }
+                _ => panic!("unexpected redelivery"),
             }
         },
     )
     .expect("should exit cleanly");
 
-    assert_eq!(
-        turn_count.load(Ordering::SeqCst),
-        2,
-        "message triggers turn 2, shutdown after turn 2 prevents turn 3"
-    );
-    assert_eq!(final_text, "turn 2 done, about to shutdown");
+    assert_eq!(turn_count.load(Ordering::SeqCst), 3);
+    assert_eq!(final_text, "turn 3 done");
+    assert!(!abort.is_aborted());
 
     let _ = std::fs::remove_dir_all(&ws);
 }

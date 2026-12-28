@@ -9,6 +9,7 @@ use super::{
     MAX_TURN_COMPACTIONS, STREAM_INTERRUPTED_REMINDER,
 };
 use crate::session::MaintenanceUsageReceipt;
+use crate::turn_input::PromptAdmission;
 
 #[derive(Default)]
 struct StepProgress {
@@ -55,15 +56,15 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         mut prompter: Option<&mut dyn PermissionPrompter>,
         mut observer: Option<&mut dyn RuntimeObserver>,
         turn_id: String,
-        input_reconciled: &mut bool,
+        admission: &mut PromptAdmission,
     ) -> Result<TurnSummary, RuntimeError> {
         let started = self
-            .begin_turn_input(blocks, &mut observer, &mut prompter, turn_id)
+            .begin_turn_input(blocks, &mut observer, &mut prompter, turn_id, admission)
             .await?;
         let Some(started) = started else {
             // This context did not consume a new input. Do not call a model,
             // compact, or advance the latest completed conversation projection.
-            *input_reconciled = true;
+            *admission = PromptAdmission::Reconciled;
             self.finish_current_turn_tracking();
             return Ok(TurnSummary {
                 assistant_messages: Vec::new(),
@@ -157,24 +158,15 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
 
     async fn begin_turn_input(
         &mut self,
-        blocks: Vec<ContentBlock>,
+        mut blocks: Vec<ContentBlock>,
         observer: &mut Option<&mut dyn RuntimeObserver>,
         prompter: &mut Option<&mut dyn PermissionPrompter>,
         turn_id: String,
+        admission: &mut PromptAdmission,
     ) -> Result<Option<std::time::Instant>, RuntimeError> {
-        let echoes = observer
+        let mut echoes = observer
             .as_deref()
             .map_or_else(Vec::new, RuntimeObserver::prompt_echoes);
-        if Self::prompt_already_committed(&echoes, observer)? {
-            if let Some(observer) = observer.as_deref_mut() {
-                observer.on_prompt_committed();
-            }
-            return Ok(None);
-        }
-        if let Some(reason) = Self::waiting_interaction(&echoes, observer)? {
-            Self::return_interaction_input(&echoes, &reason, observer)?;
-            return Ok(None);
-        }
         // The label is what the caller handed in. Taken after the injectors, a
         // turn that carried a reminder analysed the reminder for file intent
         // and traced it as the user's input.
@@ -185,6 +177,23 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                 _ => None,
             })
             .unwrap_or_default();
+        *admission = self
+            .session
+            .peer_admission(&mut echoes, &mut blocks, Some(&turn_id))
+            .map_err(|error| RuntimeError::new(error.to_string()))?;
+        if *admission == PromptAdmission::Reconciled
+            || Self::prompt_already_committed(&echoes, observer)?
+        {
+            if let Some(observer) = observer.as_deref_mut() {
+                observer.on_prompt_committed();
+            }
+            return Ok(None);
+        }
+        if let Some(reason) = Self::waiting_interaction(&echoes, observer)? {
+            Self::return_interaction_input(&echoes, &reason, observer)?;
+            return Ok(None);
+        }
+        let resumed = matches!(admission, PromptAdmission::ResumePeer(_));
         let blocks = self.inject_date_context(blocks);
         let blocks = self.inject_model_context(blocks);
         let ticket = echoes.iter().find_map(|echo| match echo.source {
@@ -237,13 +246,16 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         // Match CC's resume sentinel: an unanswered prompt or tool result must
         // not merge with a new user turn. Append it only at this outer turn
         // boundary, never between a tool result and its in-flight continuation.
-        if self
-            .session
-            .messages
-            .iter()
-            .rev()
-            .find(|message| message.role != MessageRole::System)
-            .is_some_and(|message| matches!(message.role, MessageRole::User | MessageRole::Tool))
+        if !resumed
+            && self
+                .session
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.role != MessageRole::System)
+                .is_some_and(|message| {
+                    matches!(message.role, MessageRole::User | MessageRole::Tool)
+                })
         {
             self.session
                 .push_message(ConversationMessage::unanswered_turn_boundary())
@@ -264,9 +276,15 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         self.api_client
             .set_retry_sink(observer.as_deref().and_then(RuntimeObserver::retry_sink));
 
-        let committed = self
-            .commit_prompt_input(prepared_blocks, echoes, observer, prompter)
-            .await?;
+        let committed = if resumed && prepared_blocks.is_empty() && echoes.is_empty() {
+            // The pending prompt itself is already durable. Keep running
+            // the model and release the receipt only at terminal handling.
+            super::tool_context::PromptInputCommit::Committed
+        } else {
+            admission.annotate_retry_context(&mut echoes);
+            self.commit_prompt_input(prepared_blocks, echoes, observer, prompter)
+                .await?
+        };
         if committed.is_consumed() {
             if let Some(observer) = observer.as_deref_mut() {
                 observer.on_prompt_committed();
@@ -300,9 +318,19 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             if self.hook_abort_signal.is_aborted() {
                 break;
             }
-            let committed = self
-                .commit_prompt_input(prepared?, vec![view.echo()], observer, prompter)
-                .await?;
+            let mut blocks = prepared?;
+            let mut inputs = vec![view.echo()];
+            let committed = if self
+                .session
+                .peer_admission(&mut inputs, &mut blocks, None)
+                .map_err(|error| RuntimeError::new(error.to_string()))?
+                == PromptAdmission::Reconciled
+            {
+                super::tool_context::PromptInputCommit::PreviouslyCommitted
+            } else {
+                self.commit_prompt_input(blocks, inputs, observer, prompter)
+                    .await?
+            };
             // The durable journal owns a returned decision. Remove only the
             // transient steering lease; never acknowledge it as a consumed input.
             self.turn_inputs.committed(input.id);

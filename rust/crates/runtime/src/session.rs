@@ -14,6 +14,7 @@ use crate::prompt::SessionPromptSnapshot;
 use crate::usage::{parse_usage_cost_currency, TokenUsage};
 
 pub mod history;
+mod peer_input;
 pub(crate) mod transcript;
 use transcript::{Format, Transcript};
 
@@ -465,6 +466,8 @@ pub struct Session {
     /// Digest of the history as replayed from `restored_history_head`; see
     /// [`Session::ensure_context_persisted`].
     restored_digest: Option<[u8; 32]>,
+    // Rebuilt from the selected ancestry of a legacy transcript only.
+    pub(crate) legacy_peer_turns: BTreeSet<String>,
     view_revision: u64,
 }
 
@@ -570,6 +573,7 @@ impl Session {
             persistence: None,
             restored_history_head: None,
             restored_digest: None,
+            legacy_peer_turns: BTreeSet::new(),
             view_revision: 0,
         }
     }
@@ -1476,6 +1480,15 @@ impl Session {
         path: &Path,
         writer: &crate::session_writer::SessionWriter,
     ) -> Result<(), SessionError> {
+        self.save_snapshot_for_turn(path, writer, None)
+    }
+
+    fn save_snapshot_for_turn(
+        &self,
+        path: &Path,
+        writer: &crate::session_writer::SessionWriter,
+        terminal: Option<&str>,
+    ) -> Result<(), SessionError> {
         if writer
             .save_history(self, self.view_revision)
             .map_err(SessionError::Format)?
@@ -1491,8 +1504,18 @@ impl Session {
         } else {
             None
         };
-        let frame = self.history_checkpoint_with_writer(path, Some(writer))?;
-        if self.checkpoint_unchanged(path, &frame)? {
+        let mut frame = self.history_checkpoint_with_writer(path, Some(writer))?;
+        let peer_turn = terminal.filter(|turn| {
+            self.messages.iter().rev().any(|message| {
+                message.peer_claim().and_then(|peer| peer.pending_turn()) == Some(*turn)
+            })
+        });
+        if let (Some(turn), JsonValue::Object(fields)) = (peer_turn, &mut frame) {
+            fields.insert(
+                "completed_peer_turn".into(),
+                JsonValue::String(turn.to_owned()),
+            );
+        } else if self.checkpoint_unchanged(path, &frame)? {
             return Ok(());
         }
         backend.create_append_log(&path_str, TRANSCRIPT_RETENTION_BYTES)?;
@@ -2029,6 +2052,7 @@ impl Session {
             persistence: None,
             restored_history_head: None,
             restored_digest: None,
+            legacy_peer_turns: BTreeSet::new(),
             view_revision: 0,
         };
         crate::session_history::rebase(&mut fork.messages);
@@ -2176,6 +2200,7 @@ impl Session {
             persistence: None,
             restored_history_head: None,
             restored_digest: None,
+            legacy_peer_turns: BTreeSet::new(),
             view_revision: 0,
         })
     }
@@ -2379,6 +2404,7 @@ impl Session {
             persistence: None,
             restored_history_head: None,
             restored_digest: None,
+            legacy_peer_turns: BTreeSet::new(),
             view_revision: 0,
         })
     }
@@ -2634,7 +2660,7 @@ impl Session {
         };
         let writer = self.writer_for(path)?;
         let _write = writer.write().map_err(SessionError::Format)?;
-        self.save_snapshot(path, &writer)?;
+        self.save_snapshot_for_turn(path, &writer, Some(turn_id))?;
         writer.finish_history(turn_id).map_err(SessionError::Format)
     }
 

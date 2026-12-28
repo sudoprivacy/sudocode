@@ -778,6 +778,33 @@ impl TailPayload {
     }
 }
 
+/// The Read RPC has no bit distinguishing older whole-file DT_REG replies
+/// from newer ones already sliced at the requested offset. Resolve that
+/// ambiguity only on the byte-log fallback. Read those from zero and let
+/// read_tail_with apply the cursor once. Streams keep one read per frame.
+fn read_vfs_tail_with(
+    cursor: u64,
+    block_ms: u64,
+    mut read: impl FnMut(u64, u64) -> io::Result<TailPayload>,
+) -> io::Result<(Vec<u8>, u64, bool)> {
+    let mut offset = cursor;
+    read_tail_with(cursor, block_ms, |wait_ms| loop {
+        match read(offset, if offset == cursor { wait_ms } else { 0 }) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(TailPayload::Bytes(Vec::new()))
+            }
+            Ok(TailPayload::Bytes(_)) if offset != 0 => offset = 0,
+            Ok(TailPayload::Frame(..)) if offset != cursor => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "byte log became a stream during tail read",
+                ))
+            }
+            result => return result,
+        }
+    })
+}
+
 /// Byte logs poll within one wait budget; framed reads carry their own cursor.
 fn read_tail_with(
     cursor: u64,
@@ -1913,22 +1940,15 @@ impl<K: KernelConvenience + KernelFsAccess + Send + Sync + 'static> FsBackend
     ) -> io::Result<(Vec<u8>, u64, bool)> {
         self.authorize_target(path, ResourceAccessKind::Read)?;
         let path = &self.to_kernel(path)?;
-        read_tail_with(cursor, block_ms, |wait_ms| {
-            let result = match self
+        read_vfs_tail_with(cursor, block_ms, |offset, wait_ms| {
+            let result = self
                 .kernel
-                .sys_read(path, &self.ctx, wait_ms, cursor)
-                .map_err(kernel_err)
-            {
-                Ok(result) => result,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    return Ok(TailPayload::Bytes(Vec::new()))
-                }
-                Err(error) => return Err(error),
-            };
+                .sys_read(path, &self.ctx, wait_ms, offset)
+                .map_err(kernel_err)?;
             TailPayload::from_entry(
                 i32::from(result.entry_type),
                 result.data.unwrap_or_default(),
-                result.stream_next_offset.map_or(cursor, |next| next as u64),
+                result.stream_next_offset.map_or(offset, |next| next as u64),
             )
         })
     }
@@ -2963,21 +2983,14 @@ impl FsBackend for NexusVfsFsBackend {
         block_ms: u64,
     ) -> io::Result<(Vec<u8>, u64, bool)> {
         let path = &self.authorize_target(path, ResourceAccessKind::Read)?;
-        read_tail_with(cursor, block_ms, |wait_ms| {
-            let result = match self
+        read_vfs_tail_with(cursor, block_ms, |offset, wait_ms| {
+            let result = self
                 .client
-                .read_entry_wait(path, cursor, wait_ms, &self.auth_token)
-            {
-                Ok(result) => result,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    return Ok(TailPayload::Bytes(Vec::new()));
-                }
-                Err(error) => return Err(error),
-            };
+                .read_entry_wait(path, offset, wait_ms, &self.auth_token)?;
             TailPayload::from_entry(
                 result.entry_type,
                 result.data,
-                result.next_offset.unwrap_or(cursor),
+                result.next_offset.unwrap_or(offset),
             )
         })
     }

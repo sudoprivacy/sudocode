@@ -70,7 +70,7 @@ jobs:
           import difflib, os, subprocess, tempfile
           paths = [
               "engine-host/src/peer.rs", "runtime/src/config_schema.rs", "runtime/src/experiments.rs",
-              "runtime/src/mailbox.rs", "runtime/src/nexus_mailbox.rs",
+              "runtime/src/fs_backend.rs", "runtime/src/mailbox.rs", "runtime/src/nexus_mailbox.rs",
               "runtime/src/send_outbox.rs", "runtime/tests/mailbox_nexus_live.rs",
               "rusty-sudocode-cli/src/main.rs",
               "rusty-sudocode-cli/tests/pty_agent_duet.rs",
@@ -145,16 +145,30 @@ jobs:
           PY
           sha256sum rust/Cargo.toml rust/Cargo.lock ../.ci-vfs/Cargo.lock
           (cd rust && cargo tree --locked -i oid-registry)
-      - name: Build the paired client and check ACP
+      - name: Build the paired client and inventory live checks
         id: client
         working-directory: scode/rust
         run: |
           set -euo pipefail
           cargo test --locked -p runtime --test mailbox_nexus_live -- --ignored --list | grep -F 'live_migrated_peer_receipt: test'
-          cargo test --locked -p runtime --test receiver_single_lease --test mailbox_delivery --test mailbox_append_reconcile
-          cargo test --locked -p engine-acp --features mailbox --lib
+          cargo test --locked -p runtime --test mailbox_nexus_live -- --ignored --list | grep -F 'live_filesystem_stream_read_and_append_preserve_all_frames: test'
           cargo test --locked -p rusty-sudocode-cli --test pty_agent_duet --no-run
           cargo test --locked -p rusty-sudocode-cli --test acp_integration --no-run
+      - name: Exercise byte logs and streams through kernel aliases
+        working-directory: scode/rust
+        run: |
+          cargo test --locked -p runtime --test fs_backend_vfs -- --exact regular_file_aliases_retain_byte_tail_cursors dt_stream_append_frames_read_back_deframed stream_links_preserve_complete_reads_and_append_payloads
+      - name: Check lease, delivery and append reconciliation
+        if: ${{ !cancelled() && steps.client.outcome == 'success' }}
+        working-directory: scode/rust
+        run: |
+          cargo test --locked --no-fail-fast -p runtime --test receiver_single_lease --test mailbox_delivery --test mailbox_append_reconcile
+      - name: Check ACP, REPL and pending node bindings
+        if: ${{ !cancelled() && steps.client.outcome == 'success' }}
+        working-directory: scode/rust
+        run: |
+          set -euo pipefail
+          cargo test --locked -p engine-acp --features mailbox --lib
           cargo test --locked -p rusty-sudocode-cli --test pty_a2a_overlay --test pty_node_record -- --test-threads=1
           cargo test --locked -p rusty-sudocode-cli --test acp_integration node_binding:: -- --test-threads=1
       - name: Build the real VFS daemon for a fresh fixture

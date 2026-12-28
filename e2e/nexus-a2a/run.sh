@@ -197,11 +197,13 @@ NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$CLIENT_BUNDLE" \
 # Use independent actors so the incompatible legacy contact cannot affect
 # another fixture's inbox. Exercise the upgraded WAL immediately after restart.
 echo "== [deterministic] one durable receiver with authenticated native and ACP readers =="
+stream_migration_status=0
 SCODE_GLOBAL_CONFIG_DIR="$(native_path "$AUTHON_DATA_DIR/migrated-receiver-config")" \
   NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$STREAM_SENDER_BUNDLE" \
   NEXUS_A2A_STREAM_LEGACY_BUNDLE="$STREAM_LEGACY_BUNDLE" \
   NEXUS_A2A_STREAM_PEER_BUNDLE="$STREAM_RECEIVER_BUNDLE" \
-  "${CARGO_TEST[@]}" live_migrated_peer_receipt -- --ignored --exact --nocapture
+  "${CARGO_TEST[@]}" live_migrated_peer_receipt -- --ignored --exact --nocapture \
+  || stream_migration_status=$?
 
 # These actors have never used the legacy format. Each journey starts the
 # shipped host with its own node record and verifies progress after handoff.
@@ -222,8 +224,13 @@ SCODE_GLOBAL_CONFIG_DIR="$(native_path "$AUTHON_DATA_DIR/stream-acp-config")" \
   cargo_in_workspace test --manifest-path "$RUST_DIR/Cargo.toml" --locked -q -p rusty-sudocode-cli \
   --test acp_integration node_binding::live_streams_acp_pending_offer_and_handoff \
   -- --ignored --exact --nocapture || stream_acp_status=$?
-if (( stream_repl_status || stream_acp_status )); then
-  echo "stream host failures (REPL=$stream_repl_status, ACP=$stream_acp_status)" >&2
+echo "== [deterministic] regular file and framed stream tails over the authenticated Read RPC =="
+stream_tail_status=0
+NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$CLIENT_BUNDLE" \
+  "${CARGO_TEST[@]}" live_filesystem_stream_read_and_append_preserve_all_frames -- --ignored --exact --nocapture \
+  || stream_tail_status=$?
+if (( stream_migration_status || stream_repl_status || stream_acp_status || stream_tail_status )); then
+  echo "stream failures (migration=$stream_migration_status, REPL=$stream_repl_status, ACP=$stream_acp_status, tails=$stream_tail_status)" >&2
   exit 1
 fi
 

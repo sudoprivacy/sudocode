@@ -534,7 +534,9 @@ async fn crash_before_commit(
         assert_eq!(record.envelope().body, body);
         assert_eq!(record.delivery_id() == id, start == 3);
         assert_eq!(
-            owner.commit_through(&peer.name, start, frame.end()).unwrap(),
+            owner
+                .commit_through(&peer.name, start, frame.end())
+                .unwrap(),
             runtime::mailbox::CommitOutcome::Committed
         );
     }

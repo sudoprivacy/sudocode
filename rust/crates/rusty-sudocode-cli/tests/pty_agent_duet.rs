@@ -158,7 +158,7 @@ fn a_message_sent_before_the_receiver_starts_survives_on_every_transport() {
 #[ignore = "fresh authenticated peer streams from e2e/nexus-a2a/run.sh"]
 fn live_streams_repl_consumes_offline_frame() {
     let recipient = node_home::StreamActor::fixture("NEXUS_A2A_TEST_RECEIVER_CREDENTIAL");
-    let sender = node_home::StreamActor::fixture("NEXUS_A2A_TEST_SENDER_CREDENTIAL");
+    let sender = node_home::StreamActor::peer_fixture("NEXUS_A2A_TEST_SENDER_CREDENTIAL");
     assert_ne!(sender.name, recipient.name);
     let env = TestEnv::new("stream-repl");
     assert!(env.is_mock(), "isolated mock-backed REPL");
@@ -202,7 +202,7 @@ fn live_streams_repl_consumes_offline_frame() {
     common::expect_turn_complete_after(&receiver, "", BUDGET, "offline peer turn");
     receiver.send("/exit\r").unwrap();
     assert_eq!(receiver.expect_eof().unwrap(), 0);
-    recipient.assert_handoff(&sender.name, 1);
+    recipient.assert_handoff(&sender, 1);
     node_home::assert_no_disk_mailboxes_below(workspace);
     eprintln!("VFS_STREAM_REPL_HANDOFF_OK");
 }

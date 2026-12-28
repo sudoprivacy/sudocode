@@ -305,7 +305,7 @@ async fn live_pending_node_recovers_send_and_the_original_receiver() {
 #[ignore = "fresh authenticated peer streams from e2e/nexus-a2a/run.sh"]
 async fn live_streams_acp_pending_offer_and_handoff() {
     let actor = node_home::StreamActor::fixture("NEXUS_A2A_TEST_PENDING_CREDENTIAL");
-    let peer = node_home::StreamActor::fixture("NEXUS_A2A_TEST_CERT_DIR");
+    let peer = node_home::StreamActor::peer_fixture("NEXUS_A2A_TEST_CERT_DIR");
     assert_ne!(actor.name, peer.name);
     let model = MockAnthropicService::spawn().await.unwrap();
     let host = actor
@@ -412,7 +412,7 @@ async fn live_streams_acp_pending_offer_and_handoff() {
     assert_eq!(committed["result"]["unread"], 0);
     let (_, closed) = client.send_request("session/close", directory).await;
     assert!(closed.get("error").is_none(), "{closed}");
-    actor.assert_handoff(&peer.name, 2);
+    actor.assert_handoff(&peer, 2);
     assert!(model
         .captured_requests()
         .await

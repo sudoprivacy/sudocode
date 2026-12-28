@@ -115,6 +115,13 @@ ownership. They verify the exact durable position and absence of legacy
 reader files. The ACP case stops at the client protocol. Codex and Claude
 Code wakeups on separate machines require their own host evidence.
 
+The two-node run repeats both host cases with the receiving process on
+the joiner and the peer on the founder. While the joiner holds the receiver
+lease, the same identity must fail to acquire it through the founder.
+After release a fresh connection through the founder must observe exactly
+the same consumed position and an empty pending prefix. Both daemons run
+on the same Windows runner.
+
 ## Prereqs
 
 - Rust toolchain and Bash. The harness runs Rust integration tests and real PTYs

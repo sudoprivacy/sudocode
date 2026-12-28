@@ -81,10 +81,7 @@ DIRECT_RECEIVER_BUNDLE="$(authon_mint "direct-receiver")" || { daemon_logs; exit
 STREAM_RECEIVER_BUNDLE="$(authon_mint "stream-receiver")" || { daemon_logs; exit 1; }
 STREAM_SENDER_BUNDLE="$(authon_mint "stream-sender")" || { daemon_logs; exit 1; }
 STREAM_LEGACY_BUNDLE="$(authon_mint "stream-legacy")" || { daemon_logs; exit 1; }
-REPL_IN="$(authon_mint "stream-repl-in")" || { daemon_logs; exit 1; }
-REPL_OUT="$(authon_mint "stream-repl-out")" || { daemon_logs; exit 1; }
-ACP_IN="$(authon_mint "stream-acp-in")" || { daemon_logs; exit 1; }
-ACP_OUT="$(authon_mint "stream-acp-out")" || { daemon_logs; exit 1; }
+mint_stream_hosts || { daemon_logs; exit 1; }
 
 echo "== 4. restart TLS-on =="
 authon_boot
@@ -205,32 +202,15 @@ SCODE_GLOBAL_CONFIG_DIR="$(native_path "$AUTHON_DATA_DIR/migrated-receiver-confi
   "${CARGO_TEST[@]}" live_migrated_peer_receipt -- --ignored --exact --nocapture \
   || stream_migration_status=$?
 
-# These actors have never used the legacy format. Each journey starts the
-# shipped host with its own node record and verifies progress after handoff.
-stream_repl_status=0
-stream_acp_status=0
-echo "== [deterministic] native REPL receives offline peer input from VFS =="
-SCODE_GLOBAL_CONFIG_DIR="$(native_path "$AUTHON_DATA_DIR/stream-repl-config")" \
-  SCODE_TEST_BACKEND=mock NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" \
-  NEXUS_A2A_TEST_RECEIVER_CREDENTIAL="$REPL_IN" NEXUS_A2A_TEST_SENDER_CREDENTIAL="$REPL_OUT" \
-  cargo_in_workspace test --manifest-path "$RUST_DIR/Cargo.toml" --locked -q -p rusty-sudocode-cli \
-  --test pty_agent_duet live_streams_repl_consumes_offline_frame -- --ignored --exact --nocapture \
-  || stream_repl_status=$?
-
-echo "== [deterministic] ACP peer offers after late stream credential publication =="
-SCODE_GLOBAL_CONFIG_DIR="$(native_path "$AUTHON_DATA_DIR/stream-acp-config")" \
-  NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$ACP_OUT" \
-  NEXUS_A2A_TEST_PENDING_CREDENTIAL="$ACP_IN" \
-  cargo_in_workspace test --manifest-path "$RUST_DIR/Cargo.toml" --locked -q -p rusty-sudocode-cli \
-  --test acp_integration node_binding::live_streams_acp_pending_offer_and_handoff \
-  -- --ignored --exact --nocapture || stream_acp_status=$?
+stream_host_status=0
+exercise_stream_hosts "$ENDPOINT" || stream_host_status=$?
 echo "== [deterministic] regular file and framed stream tails over the authenticated Read RPC =="
 stream_tail_status=0
 NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$CLIENT_BUNDLE" \
   "${CARGO_TEST[@]}" live_filesystem_stream_read_and_append_preserve_all_frames -- --ignored --exact --nocapture \
   || stream_tail_status=$?
-if (( stream_migration_status || stream_repl_status || stream_acp_status || stream_tail_status )); then
-  echo "stream failures (migration=$stream_migration_status, REPL=$stream_repl_status, ACP=$stream_acp_status, tails=$stream_tail_status)" >&2
+if (( stream_migration_status || stream_host_status || stream_tail_status )); then
+  echo "stream failures (migration=$stream_migration_status, hosts=$stream_host_status, tails=$stream_tail_status)" >&2
   exit 1
 fi
 

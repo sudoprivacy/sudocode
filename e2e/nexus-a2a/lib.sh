@@ -104,11 +104,6 @@ authon_daemon_env() {
     "RUST_LOG=${RUST_LOG:-info}"
 }
 
-# Run Cargo where the workspace's target and compiler configuration is discovered.
-cargo_in_workspace() {
-  (cd "$RUST_DIR" && cargo "$@")
-}
-
 # Boot the founder in the background, setting AUTHON_DAEMON_PID. Reads the daemon
 # binary from AUTHON_NEXUSD_BIN.
 authon_boot() {
@@ -188,6 +183,40 @@ authon_mint() {
     [ -f "$local_dir/$f" ] || { echo "!! the $agent bundle has no $f" >&2; return 1; }
   done
   printf '%s' "$bundle"
+}
+
+# Mint fresh pairs while the founder is stopped. The single-node and
+# replicated journeys have exactly the same participants and assertions.
+mint_stream_hosts() {
+  REPL_IN="$(authon_mint "stream-repl-in")" || return 1
+  REPL_OUT="$(authon_mint "stream-repl-out")" || return 1
+  ACP_IN="$(authon_mint "stream-acp-in")" || return 1
+  ACP_OUT="$(authon_mint "stream-acp-out")" || return 1
+}
+
+exercise_stream_hosts() {
+  local endpoint="$1" stream_repl_status=0 stream_acp_status=0
+  # These actors have never used the legacy format. Each journey starts the
+  # shipped host with its own node record and verifies progress after handoff.
+  echo "== [deterministic] native REPL receives offline peer input from VFS =="
+  SCODE_GLOBAL_CONFIG_DIR="$(native_path "$AUTHON_DATA_DIR/stream-repl-config")" \
+    SCODE_TEST_BACKEND=mock NEXUS_A2A_TEST_ENDPOINT="$endpoint" \
+    NEXUS_A2A_TEST_RECEIVER_CREDENTIAL="$REPL_IN" NEXUS_A2A_TEST_SENDER_CREDENTIAL="$REPL_OUT" \
+    cargo_in_workspace test --manifest-path "$RUST_DIR/Cargo.toml" --locked -q -p rusty-sudocode-cli \
+    --test pty_agent_duet live_streams_repl_consumes_offline_frame -- --ignored --exact --nocapture \
+    || stream_repl_status=$?
+
+  echo "== [deterministic] ACP peer offers after late stream credential publication =="
+  SCODE_GLOBAL_CONFIG_DIR="$(native_path "$AUTHON_DATA_DIR/stream-acp-config")" \
+    NEXUS_A2A_TEST_ENDPOINT="$endpoint" NEXUS_A2A_TEST_CERT_DIR="$ACP_OUT" \
+    NEXUS_A2A_TEST_PENDING_CREDENTIAL="$ACP_IN" \
+    cargo_in_workspace test --manifest-path "$RUST_DIR/Cargo.toml" --locked -q -p rusty-sudocode-cli \
+    --test acp_integration node_binding::live_streams_acp_pending_offer_and_handoff \
+    -- --ignored --exact --nocapture || stream_acp_status=$?
+  if (( stream_repl_status || stream_acp_status )); then
+    echo "stream host failures (REPL=$stream_repl_status, ACP=$stream_acp_status)" >&2
+    return 1
+  fi
 }
 
 # ── session credentials ─────────────────────────────────────────────────

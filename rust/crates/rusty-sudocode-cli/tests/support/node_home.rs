@@ -104,6 +104,15 @@ impl StreamActor {
         }
     }
 
+    pub fn peer_fixture(variable: &str) -> Self {
+        let mut peer = Self::fixture(variable);
+        if let Ok(other) = std::env::var("NEXUS_A2A_TEST_PEER_ENDPOINT") {
+            assert_ne!(peer.endpoint, other, "cross-node peers must be distinct");
+            peer.endpoint = other;
+        }
+        peer
+    }
+
     fn dial(&self) -> std::sync::Arc<nexus_vfs_client::NexusVfsClient> {
         let credential =
             runtime::nexus_mailbox::AgentCredential::load(&self.bundle.to_string_lossy()).unwrap();
@@ -128,7 +137,28 @@ impl StreamActor {
         )
     }
 
-    pub fn assert_handoff(&self, peer: &str, expected: u64) {
+    pub fn assert_handoff(&self, peer: &Self, expected: u64) {
+        let owner = self.claim_at(&peer.name, expected);
+        if self.endpoint == peer.endpoint {
+            return;
+        }
+        // Keep the same client identity across both nodes. An independent
+        // receiver there must be excluded until the first one releases.
+        let other = Self {
+            name: self.name.clone(),
+            endpoint: peer.endpoint.clone(),
+            bundle: self.bundle.clone(),
+        };
+        assert!(std::sync::Arc::new(other.mailbox())
+            .try_receive()
+            .unwrap()
+            .is_none());
+        drop(owner);
+        drop(other.claim_at(&peer.name, expected));
+        eprintln!("VFS_CROSS_NODE_HANDOFF_OK position={expected}");
+    }
+
+    fn claim_at(&self, peer: &str, expected: u64) -> runtime::mailbox::MailboxReceiver {
         let mailbox = std::sync::Arc::new(self.mailbox());
         let owner = mailbox
             .try_receive()
@@ -147,6 +177,7 @@ impl StreamActor {
                 "unexpected legacy state at {path}"
             );
         }
+        owner
     }
 }
 

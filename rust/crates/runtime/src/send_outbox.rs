@@ -84,10 +84,8 @@ impl TryFrom<Record> for QueuedSend {
         let envelope = match (record.envelope, &record.stream_once, record.unresolved) {
             (None, None, Some(env)) if record.attempts == 0 => env,
             (Some(env), None, None) if record.attempts > 0 => env,
-            (None, Some(request), None) => {
-                MailboxEnvelope::from_bytes(request.frame.as_bytes())
-                    .ok_or("invalid queued stream frame")?
-            }
+            (None, Some(request), None) => MailboxEnvelope::from_bytes(request.frame.as_bytes())
+                .ok_or("invalid queued stream frame")?,
             _ => return Err("expected exactly one queued payload".into()),
         };
         validate_id(&envelope)?;

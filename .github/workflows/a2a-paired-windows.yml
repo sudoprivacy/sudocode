@@ -178,6 +178,24 @@ jobs:
         run: |
           cargo build --locked -p nexus-cluster --bin nexusd-cluster
           sha256sum target/debug/nexusd-cluster.exe
+      - name: Exercise replicated wake and exclusive receiver handoff across two real nodes
+        working-directory: scode
+        if: ${{ !cancelled() && steps.client.outcome == 'success' && steps.daemon.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          export NEXUSD_BIN="$(cd ../.ci-vfs && pwd)/target/debug/nexusd-cluster.exe"
+          export PATH="/usr/bin:$PATH"
+          test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}"
+          test -x "$NEXUSD_BIN"
+          log="$RUNNER_TEMP/paired-cross-node.log"
+          bash e2e/nexus-a2a/run-cross-node.sh 2>&1 | tee "$log"
+          grep -F 'woke a tail parked on' "$log"
+          grep -F 'VFS_CROSS_NODE_HANDOFF_OK position=1' "$log"
+          grep -F 'VFS_CROSS_NODE_HANDOFF_OK position=2' "$log"
+          grep -F 'VFS_STREAM_REPL_HANDOFF_OK' "$log"
+          grep -F 'VFS_STREAM_ACP_HANDOFF_OK' "$log"
+          grep -F 'CROSS-NODE E2E OK' "$log"
+          git -C ../.ci-vfs diff --exit-code
       - name: Exercise the isolated daemon, restart, receiver migration and managed process
         working-directory: scode
         if: ${{ !cancelled() && steps.client.outcome == 'success' && steps.daemon.outcome == 'success' }}

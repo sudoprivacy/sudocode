@@ -618,10 +618,46 @@ fn live_migrated_peer_receipt() {
     };
     let mut control = env.clone();
     control.kind = "session".to_owned();
+    let scratch = tempfile::tempdir().unwrap();
+    let queue = runtime::send_outbox::SendOutbox::new(scratch.path());
+    let waiting = Mailbox::migrated_nexus_resolving(a.clone(), || {
+        Err("fixture is still waiting for the credential".into())
+    })
+    .with_outbox(queue.clone());
+    let refused = waiting.send(control.clone()).unwrap_err();
+    assert!(refused.contains("only ordinary peer messages"), "{refused}");
     assert!(send.send(control).is_err());
     let mut wrong = env.clone();
     wrong.from = b.clone();
+    assert!(waiting.send(wrong.clone()).is_err());
+    assert!(queue.list().unwrap().is_empty());
     assert!(send.send(wrong).is_err());
+
+    // A credential outage must preserve the selected protocol even before
+    // first submission. Reopen under the legacy writer, then restore the
+    // migrated binding. Its actual append and both resends share one offset.
+    let queued = waiting.send(env.clone()).unwrap_err();
+    assert!(queued.contains("queued as send"), "{queued}");
+    drop(waiting);
+    let saved = queue.list().unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].attempts, 0);
+    assert_eq!(saved[0].envelope, env);
+    assert!(saved[0].stream_once.is_some());
+    mailbox(&client, &a, "")
+        .with_outbox(queue.clone())
+        .retry_outbox(None)
+        .unwrap();
+    assert_eq!(queue.list().unwrap(), saved);
+    assert_eq!(mb.poll_conversation(&a, 0, 0).unwrap().1, 1);
+    migrated(Arc::clone(&client), &a, "")
+        .with_outbox(queue.clone())
+        .retry_outbox(None)
+        .unwrap();
+    assert!(queue.list().unwrap().is_empty());
+    let (arrived, tail) = mb.poll_conversation(&a, 0, 0).unwrap();
+    assert_eq!(tail, 2);
+    assert_eq!(arrived, [env.clone()]);
     send.send(env.clone()).unwrap();
     send.send(env.clone()).unwrap();
     env.send_id = Some(format!("b-{}", fresh()));

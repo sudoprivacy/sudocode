@@ -71,6 +71,8 @@ jobs:
           paths = [
               "engine-host/src/peer.rs", "runtime/src/config_schema.rs", "runtime/src/experiments.rs",
               "runtime/src/mailbox.rs", "runtime/src/nexus_mailbox.rs",
+              "runtime/src/send_outbox.rs", "runtime/tests/mailbox_nexus_live.rs",
+              "rusty-sudocode-cli/src/main.rs",
               "rusty-sudocode-cli/tests/pty_agent_duet.rs",
               "rusty-sudocode-cli/tests/support/acp_node_binding.rs",
               "rusty-sudocode-cli/tests/support/node_home.rs",
@@ -149,9 +151,12 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked -p runtime --test mailbox_nexus_live -- --ignored --list | grep -F 'live_migrated_peer_receipt: test'
+          cargo test --locked -p runtime --test receiver_single_lease --test mailbox_delivery --test mailbox_append_reconcile
           cargo test --locked -p engine-acp --features mailbox --lib
           cargo test --locked -p rusty-sudocode-cli --test pty_agent_duet --no-run
           cargo test --locked -p rusty-sudocode-cli --test acp_integration --no-run
+          cargo test --locked -p rusty-sudocode-cli --test pty_a2a_overlay --test pty_node_record -- --test-threads=1
+          cargo test --locked -p rusty-sudocode-cli --test acp_integration node_binding:: -- --test-threads=1
       - name: Build the real VFS daemon for a fresh fixture
         id: daemon
         if: ${{ !cancelled() && steps.source.outcome == 'success' }}

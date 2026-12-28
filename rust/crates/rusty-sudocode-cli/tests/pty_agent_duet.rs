@@ -197,6 +197,9 @@ fn live_streams_repl_consumes_offline_frame() {
     expect_on_screen(&mut receiver, &format!("Message from {}", sender.name));
     expect_on_screen(&mut receiver, "hello from unified send");
     expect_on_screen(&mut receiver, "The answer is 4");
+    // A fresh home has no prior turn. Rendering text can precede the
+    // completed-turn marker, and exit during a turn must leave it unread.
+    common::expect_turn_complete_after(&receiver, "", BUDGET, "offline peer turn");
     receiver.send("/exit\r").unwrap();
     assert_eq!(receiver.expect_eof().unwrap(), 0);
     recipient.assert_handoff(&sender.name, 1);

@@ -84,7 +84,7 @@ impl TryFrom<Record> for QueuedSend {
         let envelope = match (record.envelope, &record.stream_once, record.unresolved) {
             (None, None, Some(env)) if record.attempts == 0 => env,
             (Some(env), None, None) if record.attempts > 0 => env,
-            (None, Some(request), None) if record.attempts > 0 => {
+            (None, Some(request), None) => {
                 MailboxEnvelope::from_bytes(request.frame.as_bytes())
                     .ok_or("invalid queued stream frame")?
             }
@@ -103,7 +103,8 @@ impl TryFrom<Record> for QueuedSend {
 impl From<QueuedSend> for Record {
     fn from(send: QueuedSend) -> Self {
         Self {
-            unresolved: (send.attempts == 0).then(|| send.envelope.clone()),
+            unresolved: (send.attempts == 0 && send.stream_once.is_none())
+                .then(|| send.envelope.clone()),
             envelope: (send.attempts > 0 && send.stream_once.is_none()).then_some(send.envelope),
             stream_once: send.stream_once,
             attempts: send.attempts,
@@ -119,7 +120,8 @@ pub struct QueuedSend {
     pub envelope: MailboxEnvelope,
     pub stream_once: Option<StreamRequest>,
     /// Appends made for this send so far, the original included.
-    /// Zero is reserved for never having resolved a backend.
+    /// Zero means the backend has not resolved. An explicit stream binding
+    /// can already have an immutable request at this point.
     pub attempts: u32,
     /// When the original append was made, in Unix seconds.
     pub first_attempt_secs: u64,
@@ -256,6 +258,9 @@ impl SendOutbox {
         if entry.attempts != 0 {
             return Err("cannot rebind a submitted request".into());
         }
+        if entry.stream_once.is_some() && entry.stream_once != request {
+            return Err("cannot replace a pending stream request".into());
+        }
         let path = self.entry_path(validate_id(&entry.envelope)?);
         if read_json::<QueuedSend>(&path)? != *entry {
             return Err("pending send changed before binding".into());
@@ -349,7 +354,7 @@ impl SendOutbox {
     pub(crate) fn expire(&self, entry: &QueuedSend) -> Result<(), String> {
         self.settle(
             entry,
-            if entry.stream_once.is_some() {
+            if entry.attempts > 0 && entry.stream_once.is_some() {
                 SendOutcome::Unknown
             } else {
                 SendOutcome::Abandoned

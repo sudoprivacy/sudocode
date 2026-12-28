@@ -1392,6 +1392,9 @@ impl Mailbox {
         if envelope.from.is_empty() {
             envelope.from.clone_from(&self.self_id);
         }
+        if !self.admits_peer_send(&envelope) {
+            return Err("only ordinary peer messages are allowed on a migrated stream".into());
+        }
         // Stamp here, above the convention split, because a receiver needs it on
         // BOTH paths and only the JSONL branch used to provide it: the framed
         // branch below serialises the envelope as-is, so every message that ever
@@ -1419,9 +1422,6 @@ impl Mailbox {
             Err(error) => return Err(self.persist_unsent(&envelope, error, 0)),
         };
         let writer = self.peer_writer(backend.as_ref(), streams.as_deref(), &envelope);
-        if writer.is_none() && streams.is_some() {
-            return Err("only ordinary peer messages are allowed on a migrated stream".into());
-        }
         let prepared = self.prepare(backend.as_ref(), &envelope.to, &path);
         if let Some(appender) = writer {
             return self.send_once(appender, &path, &envelope, prepared);
@@ -1477,21 +1477,27 @@ impl Mailbox {
         crate::agent_mailbox::append_envelope_via(backend.as_ref(), &path, envelope)
     }
 
-    fn peer_writer<'a>(
-        &self,
-        backend: &'a dyn FsBackend,
-        streams: Option<&'a dyn StreamAppender>,
-        envelope: &MailboxEnvelope,
-    ) -> Option<&'a dyn StreamAppender> {
-        if let Some(streams) = streams {
-            return (envelope.from == self.self_id
+    // Storage policy is known even while the credential is missing. Check
+    // before queueing and again on recovery of historical entries.
+    fn admits_peer_send(&self, envelope: &MailboxEnvelope) -> bool {
+        !matches!(&self.backend, MailboxBackend::Stream(_))
+            || (envelope.from == self.self_id
                 && a2a::is_peer_message(
                     &envelope.from,
                     &envelope.to,
                     &envelope.kind,
                     &envelope.body,
                 ))
-            .then_some(streams);
+    }
+
+    fn peer_writer<'a>(
+        &self,
+        backend: &'a dyn FsBackend,
+        streams: Option<&'a dyn StreamAppender>,
+        envelope: &MailboxEnvelope,
+    ) -> Option<&'a dyn StreamAppender> {
+        if streams.is_some() {
+            return streams;
         }
         if matches!(
             envelope.kind.as_str(),
@@ -1567,7 +1573,13 @@ impl Mailbox {
 
     fn persist_unsent(&self, envelope: &MailboxEnvelope, message: String, attempts: u32) -> String {
         let send_id = envelope.send_id.as_deref().unwrap_or_default();
-        match self.outbox.enqueue(envelope, None, attempts) {
+        // Preserve the exact encoding and path even on the first failure
+        // to resolve a migrated node. An older client cannot submit this
+        // record as a new unkeyed append after restart.
+        let request = matches!(&self.backend, MailboxBackend::Stream(_))
+            .then(|| StreamRequest::new(&self.transcript_path(&envelope.to), envelope))
+            .transpose();
+        match request.and_then(|request| self.outbox.enqueue(envelope, request, attempts)) {
             Ok(()) => format!(
                 "not sent yet: {message}; it is queued as send {send_id} and will be retried \
                  automatically with the same id — do not resend it yourself"
@@ -1751,8 +1763,7 @@ impl Mailbox {
             }
             let now = crate::agent_mailbox::now_secs();
             let path = self.transcript_path(&entry.envelope.to);
-            let writer = self.peer_writer(backend.as_ref(), streams.as_deref(), &entry.envelope);
-            if writer.is_none() && streams.is_some() {
+            if !self.admits_peer_send(&entry.envelope) {
                 // A queued legacy control or different writer cannot downgrade
                 // to an ordinary append. Keep unknown outcomes explicit.
                 if entry.past_limits(now) {
@@ -1762,15 +1773,23 @@ impl Mailbox {
                 }
                 continue;
             }
+            let writer = self.peer_writer(backend.as_ref(), streams.as_deref(), &entry.envelope);
             let first_submission = entry.attempts == 0;
             if first_submission {
                 if entry.past_limits(now) {
                     self.outbox.expire(&entry)?;
                     continue;
                 }
-                let request = writer
-                    .map(|_| StreamRequest::new(&path, &entry.envelope))
-                    .transpose()?;
+                let request = match &entry.stream_once {
+                    Some(bound) if writer.is_some() && bound.path == path => Some(bound.clone()),
+                    Some(_) => {
+                        stalled.push(entry.envelope.to);
+                        continue;
+                    }
+                    None => writer
+                        .map(|_| StreamRequest::new(&path, &entry.envelope))
+                        .transpose()?,
+                };
                 self.outbox.bind(&mut entry, request)?;
             }
             let envelope = &entry.envelope;

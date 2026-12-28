@@ -2531,21 +2531,21 @@ enum ReplTurnOutcome {
 /// thread here is the point: it is the back-pressure that keeps the cursor and
 /// the consumer in step.
 ///
-/// Refuse delivery when the coordinator drops the receipt or shuts down. In
-/// particular, closing the engine must not acknowledge an interrupted turn.
+/// The coordinator sends only a terminal receipt. Shutdown drops receipts
+/// for unfinished inputs. A later shutdown must not revoke a receipt already
+/// sent to a receiver that has yet to resume.
 ///
 /// `wrap` packs the message and its receipt into the REPL coordinator's event.
 fn peer_turn_sink<E: Send + 'static>(
     tx: mpsc::Sender<E>,
     wrap: impl Fn(runtime::mailbox::MailboxRecord, mpsc::Sender<()>) -> E + Send + Sync,
-    stop: runtime::HookAbortSignal,
 ) -> impl Fn(&runtime::mailbox::MailboxRecord) -> bool + Send + Sync {
     move |msg| {
         let (ack_tx, ack_rx) = mpsc::channel();
         if tx.send(wrap(msg.clone(), ack_tx)).is_err() {
             return false;
         }
-        ack_rx.recv().is_ok() && !stop.is_aborted()
+        ack_rx.recv().is_ok()
     }
 }
 
@@ -3463,11 +3463,7 @@ fn run_repl_iocraft_dispatch(
     let peer_verified = peer.mailbox().authenticates_senders();
     let mailbox_receiver = peer.spawn_receiver(
         mailbox_abort.clone(),
-        peer_turn_sink(
-            coord_tx.clone(),
-            CoordinatorEvent::PeerMessage,
-            mailbox_abort.clone(),
-        ),
+        peer_turn_sink(coord_tx.clone(), CoordinatorEvent::PeerMessage),
     );
     // Coordinator loop on the current thread. All events arrive through
     // `coord_rx` — no timeout-based polling needed.

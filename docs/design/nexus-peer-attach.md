@@ -37,7 +37,8 @@ The node owner's bring-up publishes `<home>/.nexus/run/node.json` atomically onc
 
 | Field | Meaning |
 |---|---|
-| `version` | `1`. Any other value is an error. |
+| `version` | `1` for existing nodes. The isolated VFS peer stream experiment uses `2` with the storage declaration below. |
+| `peer_storage` | Omit for version 1. Version 2 requires exactly `vfs-stream-v1`. |
 | `endpoint` | `host:port` dialled over mTLS; no scheme. |
 | `agents_dir` | Absolute directory holding one credential bundle per agent name. |
 | `role`, `zone` | The node's deployment role and zone; `scode` does not read them. |
@@ -109,6 +110,40 @@ selected disk requires an explicit handoff/restart to select node. The
 [standalone session contract](../usage.md#standalone-sessions-and-the-local-nexus-node)
 documents these limits and receiver status. Cohost keeps its injected services.
 
+### VFS peer streams on an isolated node
+
+The paired integration build links both hosts to the same candidate Nexus
+VFS source. Keep the experiment off for deployed nodes. A version 1 record
+always selects the existing reader registers, even if the experiment is on.
+A version 2 record requires both the owner's storage declaration and the
+client's `experimental.vfsPeerStreams` opt-in. Older clients reject version 2.
+An unsupported combination retains the node namespace and reports an error.
+An unavailable node, a missing register or a newer daemon version cannot
+select a new storage contract.
+
+The host pins the storage choice before resolving the agent credential.
+When a missing credential arrives, the original session can start receiving
+and sending on that same binding. If the storage choice changes while it
+waits, it refuses the new record. Stop all attached processes before any
+planned conversion. A connected client does not watch the record for edits.
+
+On a fresh stream namespace, the native REPL and ACP peer offers use the
+same authenticated receiver. The node holds the consumption position for
+each participant on `/conversations/<cid>/transcript`. Resending an ordinary
+message with the original identity and bytes returns its original append.
+The receiver can offer the same input again until a matching receipt commits.
+Reopening the session can therefore recover from an interrupted presentation.
+An acknowledgement only advances that consumer. A reply needs a separate send.
+
+The node record describes an already prepared namespace. Publishing it does
+not import any history. Never point version 2 at a directory of legacy
+transcripts. A migration needs a frozen source, verified identities, both
+read positions, outstanding send reconciliation and an isolated destination.
+Check every participant and every writer before admitting traffic. After a
+new append or commit, reverting the record alone cannot recover the previous
+store. The release pin, disk-only sessions, daemon-injected cohost mailboxes
+and the attachment profile version are separate from this experiment.
+
 ## Rename (S1)
 
 `KernelFsBackend::rename` and `NexusVfsFsBackend::rename` call the node's own `sys_rename` / gRPC `Rename`.
@@ -118,7 +153,10 @@ documents these limits and receiver status. Cohost keeps its injected services.
 
 ## Receiver ownership
 
-Every receive path uses one loop: `runtime::mailbox::spawn_inbox_poller`. Delivery is at-least-once, and the read position is committed only after the sink accepts a message.
+Native delivery uses the mailbox poller. ACP peer offers read through the
+same `MailboxReceiver` contract. Each host retains unconsumed input for
+redelivery. The register details in this section and S6 describe the
+existing version 1 and disk paths.
 
 - **Disk.** `StdFsBackend::try_lock` takes an OS file lock that is released only when its handle closes. Its renewal always succeeds.
   - A frozen holder keeps the lock, so there is no handoff and the cursor can't move backwards.

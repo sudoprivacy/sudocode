@@ -205,12 +205,15 @@ SCODE_GLOBAL_CONFIG_DIR="$(native_path "$AUTHON_DATA_DIR/migrated-receiver-confi
 
 # These actors have never used the legacy format. Each journey starts the
 # shipped host with its own node record and verifies progress after handoff.
+stream_repl_status=0
+stream_acp_status=0
 echo "== [deterministic] native REPL receives offline peer input from VFS =="
 SCODE_GLOBAL_CONFIG_DIR="$(native_path "$AUTHON_DATA_DIR/stream-repl-config")" \
   SCODE_TEST_BACKEND=mock NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" \
   NEXUS_A2A_TEST_RECEIVER_CREDENTIAL="$REPL_IN" NEXUS_A2A_TEST_SENDER_CREDENTIAL="$REPL_OUT" \
   cargo_in_workspace test --manifest-path "$RUST_DIR/Cargo.toml" --locked -q -p rusty-sudocode-cli \
-  --test pty_agent_duet live_streams_repl_consumes_offline_frame -- --ignored --exact --nocapture
+  --test pty_agent_duet live_streams_repl_consumes_offline_frame -- --ignored --exact --nocapture \
+  || stream_repl_status=$?
 
 echo "== [deterministic] ACP peer offers after late stream credential publication =="
 SCODE_GLOBAL_CONFIG_DIR="$(native_path "$AUTHON_DATA_DIR/stream-acp-config")" \
@@ -218,7 +221,11 @@ SCODE_GLOBAL_CONFIG_DIR="$(native_path "$AUTHON_DATA_DIR/stream-acp-config")" \
   NEXUS_A2A_TEST_PENDING_CREDENTIAL="$ACP_IN" \
   cargo_in_workspace test --manifest-path "$RUST_DIR/Cargo.toml" --locked -q -p rusty-sudocode-cli \
   --test acp_integration node_binding::live_streams_acp_pending_offer_and_handoff \
-  -- --ignored --exact --nocapture
+  -- --ignored --exact --nocapture || stream_acp_status=$?
+if (( stream_repl_status || stream_acp_status )); then
+  echo "stream host failures (REPL=$stream_repl_status, ACP=$stream_acp_status)" >&2
+  exit 1
+fi
 
 # The seam the round-trip above leaves out. That one drives `Mailbox` directly,
 # so it proves the transport while saying nothing about whether the tool reaches

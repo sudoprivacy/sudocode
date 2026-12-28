@@ -122,7 +122,10 @@ impl StreamActor {
             String::new(),
             "root",
         );
-        runtime::mailbox::Mailbox::over_migrated_nexus(std::sync::Arc::new(backend), self.name.clone())
+        runtime::mailbox::Mailbox::over_migrated_nexus(
+            std::sync::Arc::new(backend),
+            self.name.clone(),
+        )
     }
 
     pub fn assert_handoff(&self, peer: &str, expected: u64) {
@@ -134,8 +137,8 @@ impl StreamActor {
         let page = owner.unread_frames(peer).unwrap();
         assert_eq!(page.start(), expected, "durable position after child exit");
         assert!(page.frames().is_empty(), "consumed input must stay retired");
-        let register = runtime::mailbox::InboxConvention::new("")
-            .reader_path(&self.name, peer, &self.name);
+        let register =
+            runtime::mailbox::InboxConvention::new("").reader_path(&self.name, peer, &self.name);
         let inspect = self.dial();
         for path in [&register, &format!("{register}.seen")] {
             assert_eq!(

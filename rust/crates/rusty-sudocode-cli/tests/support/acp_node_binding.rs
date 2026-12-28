@@ -129,7 +129,9 @@ async fn a_configured_agent_loads_without_a_bundle_and_resolves_it_in_the_same_p
         "agent presence unavailable: Call exceeded its transport deadline",
     )
     .await;
-    let (connection, _) = listener.accept().expect("the selected node received a dial");
+    let (connection, _) = listener
+        .accept()
+        .expect("the selected node received a dial");
     // Exercise a real connection failure on the same binding for send.
     drop(listener);
     drop(connection);

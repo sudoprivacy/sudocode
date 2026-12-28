@@ -95,6 +95,26 @@ and verifies that the receiver displays the sender's message. CI runs this
 workflow against the daemon release pinned in Cargo.lock. Failures include
 daemon log tails; set `NEXUS_A2A_KEEP_WORK=1` to retain the temporary data and logs.
 
+## Paired VFS peer stream qualification
+
+The Windows integration branch builds the service and client against one
+exact Nexus VFS revision in disposable checkouts. The release dependency
+declarations remain intact. These cases require the paired source and an
+isolated authenticated daemon. They use fresh identities for each journey.
+
+* `live_migrated_peer_receipt` exercises the receiver directly and checks
+  ownership, replay and delivery across a change of receiving instance.
+* `live_streams_repl_consumes_offline_frame` sends before launching the
+  native terminal and waits for its mock-backed turn to answer and exit.
+* `live_streams_acp_pending_offer_and_handoff` exercises the real ACP stdio
+  server. It checks version refusal, late credential publication, a changed
+  storage declaration, an idempotent send, a long offer, redelivery and commit.
+
+The last two cases open a new authenticated receiver after the child releases
+ownership. They verify the exact durable position and absence of legacy
+reader files. The ACP case stops at the client protocol. Codex and Claude
+Code wakeups on separate machines require their own host evidence.
+
 ## Prereqs
 
 - Rust toolchain and Bash. The harness runs Rust integration tests and real PTYs

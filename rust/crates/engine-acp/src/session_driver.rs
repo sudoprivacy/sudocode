@@ -574,10 +574,7 @@ impl SessionDriver {
             .and_then(|route| route.completion_delivery())
             .or(existing)
             .unwrap_or_else(|| Self::new(EngineSession::deferred(Arc::default()), session_id));
-        *driver
-            .abort
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = engine.abort_signal();
+        driver.bind_engine(&engine);
         driver.owned_attachment()?.attach(engine)?;
         *driver
             .subagents
@@ -599,11 +596,18 @@ impl SessionDriver {
             .lifecycle_observer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(observer);
-        *driver
+        driver.bind_engine(engine);
+        driver
+    }
+
+    /// Bind progress and cancellation before publishing either kind of ACP session.
+    #[inline]
+    fn bind_engine(&self, engine: &SessionEngine) {
+        engine.bind_session_todos();
+        *self
             .abort
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = engine.abort_signal();
-        driver
     }
 
     pub(crate) fn attach_session(

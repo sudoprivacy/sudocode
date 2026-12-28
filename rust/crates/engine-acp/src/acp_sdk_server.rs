@@ -3065,7 +3065,6 @@ impl SessionRegistry {
                     .map(|entry| Arc::clone(&entry.driver)),
             )
         };
-        engine.bind_session_todos();
         let driver = crate::session_driver::SessionDriver::start(
             Arc::clone(&engine),
             subagents.as_ref(),

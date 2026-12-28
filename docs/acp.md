@@ -1749,7 +1749,8 @@ When a host sets `--allowedTools` without `ToolSearch`, the selected tool
 schemas (including `TodoWrite` if allowed) are available on the first model
 request. This does not grant any additional tools or bypass permissions.
 
-Progress belongs to the registered session, even without tasks v1. An ACP
+Progress belongs to the registered session, even without tasks v1. This
+includes a native terminal registered through `scode managed`. An ACP
 session without progress starts empty. Neither a legacy workspace list nor
 the standalone CLI's `SUDOCODE_TODO_STORE` override is a source or destination
 for ACP progress. A temporary worker keeps its own list for the duration of

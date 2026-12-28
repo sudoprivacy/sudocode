@@ -1142,6 +1142,10 @@ fn assert_native_transcript_changes(env: &TestEnv, terminal: &mut pty_expect::Pt
         common::DEFAULT_TIMEOUT,
         "terminal persisted its todos",
     );
+    assert!(
+        !env.workspace_root().join("standalone-todos.json").exists(),
+        "managed TodoWrite must not modify the standalone override"
+    );
     publish_fixture(env.workspace_root().join("native-tasks-written"), "ready");
     let ready = env.workspace_root().join("native-history-revision-ready");
     wait_file(&ready);
@@ -1326,7 +1330,11 @@ fn native_host_fixture() {
             } else {
                 "read-only"
             };
-            let mut child = tokio::process::Command::new(binary)
+            let mut command = tokio::process::Command::new(binary);
+            if ending == "switch" {
+                command.env("SUDOCODE_TODO_STORE", cwd.join("standalone-todos.json"));
+            }
+            let mut child = command
                 .args([
                     "managed",
                     "--controller-agent-name",

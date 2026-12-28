@@ -118,9 +118,11 @@ isolated authenticated daemon. They use fresh identities for each journey.
   exchange messages through the node. The production Codex and Claude adapters
   see scripted native queue/history pages and a fixture Claude transcript.
   Queuing, claiming hook output and storing truncated text must leave the head
-  unread. Only an exact stored input permits progress. Independent receivers
-  then check both durable positions after the children exit. This does not
-  exercise an installed Codex or Claude Code application.
+  unread. Each adapter closes and its ACP child exits before the native
+  fixture records the complete input. A new adapter and child reload the
+  same ACP session, verify the same frame and delivery IDs and commit once
+  without submitting another wake. Independent receivers then check both
+  durable positions. No installed Codex or Claude Code application is used.
 
 Native discovery watches the directory while each tail blocks independently.
 ACP watches that directory together with up to 128 admitted empty streams.
@@ -129,13 +131,13 @@ lock before waiting so the host can acknowledge input and renew its lease.
 Every hint is advisory. The one-second reconciliation interval also covers
 remaining peers, missed events, route changes and legacy backends.
 
-The last two cases open a new authenticated receiver after the child releases
+All three host cases open a new authenticated receiver after the child releases
 ownership. They verify the exact durable position and absence of legacy
-reader files. The ACP case stops at the client protocol. Codex and Claude
-Code wakeups on separate machines require their own host evidence.
+reader files. Codex and Claude Code wakeups on separate machines require
+their own host evidence.
 
-The two-node run repeats both host cases with the receiving process on
-the joiner and the peer on the founder. While the joiner holds the receiver
+The two-node run repeats the host cases with one process on the joiner
+and the peer on the founder. While the joiner holds the receiver
 lease, the same identity must fail to acquire it through the founder.
 After release a fresh connection through the founder must observe exactly
 the same consumed position and an empty pending prefix. Both daemons run

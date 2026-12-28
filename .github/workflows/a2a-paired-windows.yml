@@ -69,7 +69,7 @@ jobs:
         with:
           toolchain-file: scode/rust-toolchain.toml
       - uses: ./scode/.github/actions/setup-protoc
-      - name: Report formatting of the host integration from an isolated copy
+      - name: Check formatting of the host integration from an isolated copy
         working-directory: scode
         run: |
           set -euo pipefail
@@ -86,6 +86,7 @@ jobs:
               "rusty-sudocode-cli/tests/support/acp_node_binding.rs",
               "rusty-sudocode-cli/tests/support/node_home.rs",
           ]
+          changed = []
           with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as tmp:
               for name in paths:
                   path = Path("rust/crates") / name
@@ -93,7 +94,11 @@ jobs:
                   copy.write_bytes(path.read_bytes())
                   subprocess.run(["rustfmt", "--edition", "2021", "--config", "skip_children=true", str(copy)], check=True)
                   left, right = (p.read_text(encoding="utf-8").splitlines(True) for p in (path, copy))
-                  print("".join(difflib.unified_diff(left, right, "a/"+path.as_posix(), "b/"+path.as_posix())), end="")
+                  if left != right:
+                      changed.append(name)
+                      print("".join(difflib.unified_diff(left, right, "a/"+path.as_posix(), "b/"+path.as_posix())), end="")
+          if changed:
+              raise SystemExit("rustfmt differs for " + ", ".join(changed))
           PY
       - name: Prepare the standard Windows supervisor and terminal
         shell: pwsh
@@ -206,6 +211,7 @@ jobs:
           grep -F 'VFS_STREAM_REPL_HANDOFF_OK' "$log"
           grep -F 'VFS_STREAM_ACP_HANDOFF_OK' "$log"
           grep -F 'VFS_STREAM_HOST_CONSUMPTION_OK' "$log"
+          grep -F 'VFS_STREAM_RELOAD_OK owners=2 redispatched=0' "$log"
           grep -F 'CROSS-NODE E2E OK' "$log"
           git -C ../.ci-vfs diff --exit-code
       - name: Exercise the isolated daemon, restart, receiver migration and managed process
@@ -226,6 +232,7 @@ jobs:
           grep -F 'VFS_STREAM_REPL_HANDOFF_OK' "$log"
           grep -F 'VFS_STREAM_ACP_HANDOFF_OK' "$log"
           grep -F 'VFS_STREAM_HOST_CONSUMPTION_OK' "$log"
+          grep -F 'VFS_STREAM_RELOAD_OK owners=2 redispatched=0' "$log"
           grep -F 'E2E OK' "$log"
           grep -F 'VFS_STREAM_PASSIVE_HINT_OK' "$log"
           sha256sum rust/Cargo.toml rust/Cargo.lock ../.ci-vfs/Cargo.lock

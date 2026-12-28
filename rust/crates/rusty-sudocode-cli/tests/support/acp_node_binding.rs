@@ -496,9 +496,7 @@ async fn live_streams_host_consumption() {
     let (flag, value) = node_home::STREAM_EXPERIMENT;
     let status = super::isolated_command(&left, Path::new("node"))
         .arg(script)
-        .arg(
-            json!({"scodeArgv":argv, "codex":codex_config, "claude":claude_config}).to_string(),
-        )
+        .arg(json!({"scodeArgv":argv, "codex":codex_config, "claude":claude_config}).to_string())
         .env(flag, value)
         .status()
         .await

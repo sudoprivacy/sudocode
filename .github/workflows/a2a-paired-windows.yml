@@ -70,7 +70,9 @@ jobs:
               lines[i] = line.replace(pin, f'path = "../.ci-vfs/{paths[package].as_posix()}"')
           assert len(linked) == 11, linked
           manifest.write_text("".join(lines), encoding="utf-8", newline="\n")
-          actual = graph("rust", "--filter-platform", "x86_64-pc-windows-msvc")["packages"]
+          # Include Linux-only dev dependencies and optional daemon features
+          # in the source audit. The build and every test still run on Windows.
+          actual = graph("rust", "--all-features")["packages"]
           for name, base in linked.items():
               assert any(p["name"] == name and Path(p["manifest_path"]).parent == base
                          for p in actual), (name, base)

@@ -1,0 +1,109 @@
+name: Paired Windows A2A integration
+on:
+  push:
+    branches: [ci/a2a-paired-windows-20261228]
+
+permissions:
+  contents: read
+
+jobs:
+  pair:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      VFS_HEAD: '00f6bbb9d664b88eff64571cea852d901aec56d6'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      SCODE_TEST_BACKEND: mock
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: nexi-lab/nexus-vfs
+          ref: ${{ env.VFS_HEAD }}
+          path: .ci-vfs
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: ./.github/actions/rust-toolchain
+      - uses: ./.github/actions/setup-protoc
+      - name: Bind both sides to the same VFS source in the disposable checkout
+        id: source
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD HEAD^{tree}
+          git -C .ci-vfs rev-parse HEAD HEAD^{tree}
+          test "$(git -C .ci-vfs rev-parse HEAD)" = "$VFS_HEAD"
+          git -C .ci-vfs diff --exit-code
+          python - <<'PY'
+          import json, subprocess, tomllib
+          from pathlib import Path
+          def graph(cwd, *flags):
+              return json.loads(subprocess.check_output(
+                  ["cargo", "metadata", "--format-version", "1", *flags], cwd=cwd))
+          root = Path(".ci-vfs").resolve()
+          paths = {p["name"]: Path(p["manifest_path"]).parent.relative_to(root)
+                   for p in graph(root, "--locked", "--no-deps")["packages"]}
+          pin = 'git = "https://github.com/nexi-lab/nexus-vfs", tag = "v0.8.29-rc.21"'
+          manifest = Path("rust/Cargo.toml")
+          text = manifest.read_text(encoding="utf-8")
+          deps = tomllib.loads(text)["workspace"]["dependencies"]
+          linked = {}
+          lines = text.splitlines(keepends=True)
+          for i, line in enumerate(lines):
+              if pin not in line:
+                  continue
+              name = line.partition("=")[0].strip()
+              package = deps[name].get("package", name)
+              assert package not in linked
+              linked[package] = root / paths[package]
+              lines[i] = line.replace(pin, f'path = "../.ci-vfs/{paths[package].as_posix()}"')
+          assert len(linked) == 11, linked
+          manifest.write_text("".join(lines), encoding="utf-8", newline="\n")
+          actual = graph("rust", "--filter-platform", "x86_64-pc-windows-msvc")["packages"]
+          for name, base in linked.items():
+              assert any(p["name"] == name and Path(p["manifest_path"]).parent == base
+                         for p in actual), (name, base)
+          lock = tomllib.loads(Path("rust/Cargo.lock").read_text(encoding="utf-8"))
+          assert not any("nexi-lab/nexus-vfs" in p.get("source", "") for p in lock["package"])
+          print("Bound local VFS crates:", sorted(linked))
+          PY
+          sha256sum rust/Cargo.toml rust/Cargo.lock .ci-vfs/Cargo.lock
+          (cd rust && cargo tree --locked -i oid-registry)
+      - name: Build the paired client and check ACP
+        id: client
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          cargo test --locked -p runtime --test mailbox_nexus_live -- --ignored --list | grep -F 'live_migrated_peer_receipt: test'
+          cargo test --locked -p engine-acp --features mailbox --lib
+      - name: Build the real VFS daemon for a fresh fixture
+        id: daemon
+        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
+        working-directory: .ci-vfs
+        run: |
+          cargo build --locked -p nexus-cluster --bin nexusd-cluster
+          sha256sum target/debug/nexusd-cluster.exe
+      - name: Exercise the isolated daemon, restart, receiver migration and managed process
+        if: ${{ !cancelled() && steps.client.outcome == 'success' && steps.daemon.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          export NEXUSD_BIN="$(pwd)/.ci-vfs/target/debug/nexusd-cluster.exe"
+          test -x "$NEXUSD_BIN"
+          log="$RUNNER_TEMP/paired-e2e.log"
+          bash e2e/nexus-a2a/run.sh 2>&1 | tee "$log"
+          awk '/== .*one durable receiver with authenticated native and ACP readers ==/ {found=1;next}
+               found && /test result:/ {exit !($0 ~ /ok\. 1 passed; 0 failed/)}
+               END {if (!found || $0 !~ /ok\. 1 passed; 0 failed/) exit 1}' "$log"
+          grep -F 'E2E OK' "$log"
+          sha256sum rust/Cargo.toml rust/Cargo.lock .ci-vfs/Cargo.lock

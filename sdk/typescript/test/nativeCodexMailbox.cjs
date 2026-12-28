@@ -15,7 +15,7 @@ const { performance } = require('node:perf_hooks');
 const { socketEntryPresent } = require('./fixtures/nativeSocket.cjs');
 const options = parseArgs({ options: { codex: { type: 'string' }, scode: { type: 'string' }, output: { type: 'string' },
   driver: { type: 'string' }, 'process-probe': { type: 'string' }, 'temp-root': { type: 'string' },
-  'previous-scode': { type: 'string' },
+  'previous-scode': { type: 'string' }, 'explicit-private-socket': { type: 'boolean', default: false },
   case: { type: 'string', default: 'idle' } } }).values;
 assert(['idle', 'active-reply-loss', 'interrupted', 'request-loss-budget', 'owner-crash-budget', 'whole-budget', 'host-receipt', 'host-render', 'host-profile', 'host-late-refresh', 'legacy-input', 'wide-input', 'real-mailbox', 'real-mailbox-restart', 'real-mailbox-burst', 'real-mailbox-truncation', 'native-settings-probe', 'native-settings-warm-resume', 'native-settings-cold-resume'].includes(options.case));
 const realMailboxCase = ['real-mailbox', 'real-mailbox-restart', 'real-mailbox-burst', 'real-mailbox-truncation'].includes(options.case);
@@ -61,7 +61,9 @@ const root = fs.mkdtempSync(path.join(options['temp-root'] ?? os.tmpdir(), 'cx-m
 fs.chmodSync(root, 0o700);
 for (const name of ['home', 'user', 'work']) fs.mkdirSync(path.join(root, name), { mode: 0o700 });
 const home = path.join(root, 'home'), work = path.join(root, 'work');
-const socket = path.join(home, 'app-server-control/app-server-control.sock');
+const socket = path.join(home, 'app-server-control',
+  options['explicit-private-socket'] ? 'mailbox-fixture.sock' : 'app-server-control.sock');
+const listen = options['explicit-private-socket'] ? 'unix://' + socket : 'unix://';
 const driverFiles = driverArgv.filter(file => fs.existsSync(file) && fs.statSync(file).isFile());
 const probeFiles = probeArgv.filter(file => fs.existsSync(file) && fs.statSync(file).isFile());
 const promptGuard = path.join(__dirname, 'fixtures/nativeTuiPrompt.py');
@@ -91,6 +93,7 @@ Object.assign(env, { CODEX_HOME: home, HOME: path.join(root, 'user'), USERPROFIL
   NATIVE_MAILBOX_FIXTURE_KEY: 'isolated-fixture-only' });
 const receipt = { at: new Date().toISOString(), status: 'RUNNING', root,
   case: options.case, platform: process.platform, driverArgv, probeArgv,
+  explicitPrivateSocket: options['explicit-private-socket'],
   scope: 'Actual installed native, isolated server/TUI, deterministic loopback model. Native presentation and clientId correlation only.',
   liveConfigChanged: false, liveEndpointUsed: false, fullMailboxQualified: false,
   sourceCommit: manifest.sourceCommit, buildDirty: manifest.dirty,
@@ -432,7 +435,7 @@ const endpoint = http.createServer((req, res) => {
       '[mcp_servers.mailbox_probe.env]\nNATIVE_MAILBOX_FIXTURE_ROOT = '+JSON.stringify(root)+'\n'), { mode: 0o600, flag: 'wx' });
     receipt.privateConfig = { sha256: sha(path.join(home, 'config.toml')),
       soleFixtureToolApproval: hostProfile ? null : 'approve', approvalPolicy: 'never', sandboxMode: 'read-only' };
-    server = spawn(options.codex, ['app-server', '--listen', 'unix://'], { cwd: work, env, stdio: ['ignore', 'ignore', 'pipe'] });
+    server = spawn(options.codex, ['app-server', '--listen', listen], { cwd: work, env, stdio: ['ignore', 'ignore', 'pipe'] });
     serverExit = once(server, 'close'); server.stderr.on('data', data => { nativeStderr = (nativeStderr+data).slice(-20000); });
     receipt.nativePid = server.pid;
     await wait(() => socketEntryPresent(socket), 10000, 'Private native listener');
@@ -568,7 +571,10 @@ const endpoint = http.createServer((req, res) => {
       }, 5000, 'Packaged SDK owner observes its private native server');
     }
     const tuiAction = settingsProbe || legacyInput ? ['resume', settingsThread] : ['Reply with the isolated fixture seed.'];
-    tui = spawn(driverArgv[0], [...driverArgv.slice(1), options.codex, '--no-alt-screen', '--cd', work, ...tuiAction],
+    // A runner may be ineligible for implicit daemon discovery. Test the
+    // fixture-owned endpoint explicitly, retaining the original PID check.
+    const target = options['explicit-private-socket'] ? ['--remote', listen] : [];
+    tui = spawn(driverArgv[0], [...driverArgv.slice(1), options.codex, ...target, '--no-alt-screen', '--cd', work, ...tuiAction],
       { cwd: work, env: { ...env, NATIVE_LIFECYCLE_PTY_TRACE: path.join(output, 'tui-trace.json') }, stdio: ['pipe', 'pipe', 'pipe'] });
     tuiExit = once(tui, 'close');
     tui.stdout.on('data', data => { tuiBuffer += data; let end; while ((end = tuiBuffer.indexOf('\n')) >= 0) {

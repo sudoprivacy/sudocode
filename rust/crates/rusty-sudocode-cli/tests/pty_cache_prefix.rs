@@ -2052,8 +2052,9 @@ fn acp_progress_is_private_to_the_session_and_each_child() {
     };
     prompt(&mut host, &first, "SAVE_PARENT_LIST");
     prompt(&mut host, &first, "DELEGATE_TODO_PROBE");
+    let delegation = capture.bodies();
     assert!(
-        capture.bodies().iter().any(|body| {
+        delegation.iter().any(|body| {
             let last = body["messages"]
                 .as_array()
                 .unwrap()
@@ -2062,7 +2063,11 @@ fn acp_progress_is_private_to_the_session_and_each_child() {
                 .to_string();
             last.contains("tool_result") && last.contains("CHILD_ONLY")
         }),
-        "child must actually write its own list"
+        "child must actually write its own list, last inputs: {:?}",
+        delegation
+            .iter()
+            .map(|body| body["messages"].as_array().unwrap().last().unwrap())
+            .collect::<Vec<_>>()
     );
     assert_eq!(std::fs::read_to_string(&legacy).unwrap(), original);
     let method = "_sudocode/session/tasks";

@@ -1015,6 +1015,12 @@ connection to its actual native PID through Windows APIs. `--temp-root` selects 
 Windows socket-path limits. The receipt pins the driver and records the host;
 a result on one OS does not qualify another. Windows fixture-server cleanup is
 recorded separately and does not establish graceful shared-daemon shutdown.
+The default journey also exercises implicit daemon discovery. On a runner
+where discovery falls back to embedded execution, `--explicit-private-socket`
+selects the fixture's own app-server with `--remote unix://PATH` under its isolated
+`CODEX_HOME`. The listener, proxy and TUI use the same named socket, separate
+from the managed daemon path. The receipt distinguishes this mode. All process and native
+history checks still apply. This mode does not qualify implicit discovery.
 It starts an isolated native app-server and an ordinary CLI in a real PTY, with a deterministic loopback Responses
 endpoint. The `real-mailbox` case also starts two actual scode processes in a
 private local-pair namespace. It sends a large frame, verifies all UTF-8

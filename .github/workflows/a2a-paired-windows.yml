@@ -16,6 +16,8 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
       SCODE_TEST_BACKEND: mock
+      CODEX_SHA256: 943ad74573ce3d54e8d052600ce1a43e2aeeba8b9622743915ec4505c94409c4
+      PYTHONUTF8: '1'
     defaults:
       run:
         shell: bash
@@ -84,6 +86,7 @@ jobs:
               "runtime/src/send_outbox.rs", "runtime/tests/mailbox_nexus_live.rs",
               "rusty-sudocode-cli/src/main.rs",
               "rusty-sudocode-cli/tests/pty_a2a_overlay.rs",
+              "rusty-sudocode-cli/tests/pty_cache_prefix.rs",
               "rusty-sudocode-cli/tests/pty_agent_duet.rs",
               "rusty-sudocode-cli/tests/support/acp_node_binding.rs",
               "rusty-sudocode-cli/tests/support/node_home.rs",
@@ -195,9 +198,98 @@ jobs:
           cargo test --locked -p engine-core --lib input_queue:: -- --test-threads=1
           cargo test --locked -p tools --test agent_list_discovery --test subagent_multi_turn_loop --test cohost_agent_store -- --test-threads=1
           cargo test --locked -p rusty-sudocode-cli --test pty_cache_prefix -- --exact acp_progress_is_private_to_the_session_and_each_child
+      - name: Verify the published stock Windows executable before running it
+        id: native_cli
+        if: ${{ !cancelled() && steps.client.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $env:RUNNER_TEMP 'codex.exe'
+          Invoke-WebRequest -Uri 'https://github.com/openai/codex/releases/download/rust-v0.174.0/codex-x86_64-pc-windows-msvc.exe' -OutFile $exe
+          $digest = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+          if ($digest -ne $env:CODEX_SHA256) { throw 'Release digest mismatch' }
+          Write-Output "Verified stock CLI $digest"
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $admin = [Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          Write-Output "Windows runner elevated=$admin"
+      - name: Check native applications against loopback model requests and durable input
+        if: ${{ !cancelled() && steps.native_cli.outcome == 'success' }}
+        working-directory: scode/sdk/typescript
+        run: |
+          set -euo pipefail
+          python -u - <<'PY'
+          import hashlib, json, os, re, subprocess, sys
+          from pathlib import Path
+          temp = Path(os.environ['RUNNER_TEMP'])
+          exe = temp / 'codex.exe'
+          scode = Path('../../rust/target/debug/scode.exe').resolve(strict=True)
+          with scode.open('rb') as binary:
+              scode_digest = hashlib.file_digest(binary, 'sha256').hexdigest()
+          print('Built scode', scode_digest)
+          def driver(file):
+              return json.dumps([sys.executable, str(Path('test/fixtures', file).resolve())])
+          expected = {
+              'host-profile': 'PASS_NATIVE_PRIVATE_HOST_PROFILE',
+              'host-late-refresh': 'PASS_NATIVE_PRIVATE_LATE_REFRESH',
+              'host-receipt': 'PASS_NATIVE_RECEIPT_ACP_FIXTURE_ONLY',
+              'host-render': 'PASS_NATIVE_RECEIPT_ACP_FIXTURE_ONLY',
+              'idle': 'PASS_NATIVE_PRESENTATION_ONLY',
+              'active-reply-loss': 'PASS_NATIVE_ACTIVE_REPLY_LOSS_ONLY',
+              'interrupted': 'PASS_NATIVE_INTERRUPTED_QUEUE_ONLY',
+              'real-mailbox': 'PASS_NATIVE_REAL_SCODE_LOCAL_MAILBOX_ONLY',
+              'real-mailbox-restart': 'PASS_NATIVE_REAL_SCODE_RESTART_BEFORE_ACK_ONLY',
+              'real-mailbox-burst': 'PASS_NATIVE_REAL_SCODE_FIVE_FRAME_BURST_ONLY',
+              'real-mailbox-truncation': 'PASS_NATIVE_REAL_SCODE_INTERIOR_TRUNCATION_RECOVERY_ONLY',
+          }
+          failed = []
+          for case, status in expected.items():
+              output = temp / ('receipt-' + case)
+              print('Starting', case)
+              pair = case.startswith('real-mailbox')
+              result = subprocess.run([
+                  'node', 'test/nativeCodexMailbox.cjs', '--case', case, '--codex', str(exe),
+                  *(['--scode', str(scode)] if pair else []),
+                  '--driver', driver('nativeCodexTui.windows.py'),
+                  '--process-probe', driver('nativeWindowsProcess.py'),
+                  '--explicit-private-socket', '--temp-root', str(temp), '--output', str(output)])
+              path = output / 'receipt.json'
+              if not path.is_file():
+                  failed.append(case)
+                  continue
+              raw = path.read_bytes()
+              r = json.loads(raw)
+              summary = {k:r.get(k) for k in (
+                  'case', 'platform', 'nativeVersion', 'status', 'mcp', 'stages',
+                  'nativePid', 'explicitPrivateSocket', 'liveConfigChanged', 'liveEndpointUsed', 'cleanup', 'notProven')}
+              summary['modelPids'] = sorted({r['nativePid'] for r in r['modelRequests'] if r.get('nativePid')})
+              summary['receipt_sha256'] = hashlib.sha256(raw).hexdigest()
+              print('NATIVE_EVIDENCE', json.dumps(summary, separators=(',', ':')))
+              if result.returncode or r['status'] != status or r['case'] != case or (
+                  (pair and r['inputs'].get(str(scode)) != scode_digest) or
+                  not r['explicitPrivateSocket'] or summary['modelPids'] != [r['nativePid']] or
+                  r['platform'] != 'win32' or r['liveConfigChanged'] or r['liveEndpointUsed'] or
+                  r['inputs'][str(exe)] != os.environ['CODEX_SHA256'] or
+                  '0.174.0' not in r['nativeVersion']):
+                  failed.append(case)
+                  print((r.get('firstFailure') or 'Evidence did not match')[:1600])
+                  print('Driver events', [(ev.get('event'), ev.get('returncode')) for ev in r.get('tuiEvents', [])])
+                  trace = output / 'tui-trace.json'
+                  if trace.exists():
+                      tail = json.loads(trace.read_bytes()).get('outputTail', '')
+                      clean = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', tail)
+                      print('Private TUI tail', repr(clean[-1350:]))
+                  print('Private driver error', repr(r.get('tuiStderr', '')[-600:]))
+                  print('Server warnings', [s[-350:] for s in r.get('nativeStderr', '').splitlines()
+                        if 'WARN' in s or 'ERROR' in s][-3:])
+              if not r.get('cleanup') or not all(c.get('joined') for c in r['cleanup']):
+                  raise SystemExit('Incomplete fixture cleanup, stopping after ' + case)
+          if failed:
+              raise SystemExit('Failed cases: ' + ', '.join(failed))
+          print('WINDOWS_STOCK_CODEX_CASES_OK', len(expected))
+          PY
       - name: Build the real VFS daemon for a fresh fixture
         id: daemon
-        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
+        if: ${{ success() && steps.source.outcome == 'success' }}
         working-directory: .ci-vfs
         run: |
           cargo build --locked -p nexus-cluster --bin nexusd-cluster

@@ -808,9 +808,17 @@ fn a_failed_peer_turn_waits_for_resume_and_acknowledges_only_after_success() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    // The mock captures only requests with a valid scenario.
-    assert_eq!(env.captured_message_count(), 1);
     exit(&mut sess);
+    // The provider records rejected requests as well. Only the last
+    // attempt may contain the human prompt that selects a valid scenario.
+    let requests = env.captured_message_bodies();
+    assert_eq!(requests.len(), 3);
+    assert_single_peer_per_attempt(
+        &requests,
+        "WAIT-FOR-OPERATOR",
+        "PARITY_SCENARIO:single_turn_text",
+        None,
+    );
 }
 
 /// Kill the real CLI with a peer input still behind an active turn. The next

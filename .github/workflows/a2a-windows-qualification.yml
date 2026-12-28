@@ -59,6 +59,9 @@ jobs:
       - name: Run native Windows CLI delivery and recovery
         if: ${{ !cancelled() && steps.terminal.outcome == 'success' }}
         run: cargo test --locked --no-fail-fast -p rusty-sudocode-cli --test pty_a2a_overlay --test pty_agent_directory -- --test-threads=1
+      - name: Check pending and unconfirmed ACP node bindings
+        if: ${{ !cancelled() && steps.terminal.outcome == 'success' }}
+        run: cargo test --locked -p rusty-sudocode-cli --test acp_integration node_binding:: -- --test-threads=1
   sdk:
     if: ${{ !startsWith(github.event.head_commit.message, 'Host only:') }}
     runs-on: windows-latest

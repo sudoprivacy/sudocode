@@ -1043,15 +1043,26 @@ fn concurrency_prelude(calls: &[ConcurrencyCall]) -> Option<&str> {
 
 fn detect_scenario(request: &MessageRequest) -> Option<Scenario> {
     // Check messages for explicit PARITY_SCENARIO markers first.
-    let from_marker = request.messages.iter().rev().find_map(|message| {
-        message.content.iter().rev().find_map(|block| match block {
-            InputContentBlock::Text { text } => text
+    let from_marker = request
+        .messages
+        .iter()
+        .rev()
+        .flat_map(|message| message.content.iter().rev())
+        .find_map(|block| {
+            let InputContentBlock::Text { text } = block else {
+                return None;
+            };
+            let name = text
                 .split_whitespace()
-                .find_map(|token| token.strip_prefix(SCENARIO_PREFIX))
-                .and_then(Scenario::parse),
-            _ => None,
+                .find_map(|token| token.strip_prefix(SCENARIO_PREFIX))?;
+            // Explicitly reject a new turn even when an older completed
+            // turn carried a valid marker. A newer valid retry still wins.
+            match name {
+                "missing_scenario" => Some(None),
+                _ => Scenario::parse(name).map(Some),
+            }
         })
-    });
+        .flatten();
     // Keep the deliberate cancellation delay; otherwise a checkpoint request
     // must not replay a task scenario from the history it is summarizing.
     if from_marker != Some(Scenario::DelayedText)

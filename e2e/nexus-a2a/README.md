@@ -120,7 +120,9 @@ the joiner and the peer on the founder. While the joiner holds the receiver
 lease, the same identity must fail to acquire it through the founder.
 After release a fresh connection through the founder must observe exactly
 the same consumed position and an empty pending prefix. Both daemons run
-on the same Windows runner.
+on the same Windows runner. Both admit the new WAL format only on their
+disposable stores. A keyed append requires every member to opt in. Once a
+zone adopts that format, the previous release cannot reopen its data.
 
 ## Prereqs
 

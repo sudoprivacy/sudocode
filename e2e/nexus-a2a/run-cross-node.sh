@@ -112,7 +112,10 @@ mint_stream_hosts || exit 1
 
 echo "== restart the founder =="
 mv "$DATA_DIR/founder.log" "$DATA_DIR/founder-bootstrap.log"
-start_founder
+# The keyed WAL requires every member to admit the new storage format.
+# Both processes use the same binary and private mktemp stores. Scope this
+# permission to their lifetimes, leaving bootstrap and offline mint unchanged.
+NEXUS_ALLOW_STORAGE_UPGRADE=true start_founder
 authon_wait_log_file "$DATA_DIR/founder.log" "VFS data plane ready" 45
 
 # The founder prints a join token (`K10<pw>::server:SHA256:<ca-fp>`) at boot when
@@ -136,6 +139,7 @@ NEXUS_DATA_DIR="$(native_path "$DATA_DIR/b/data")" \
 NEXUS_IDENTITY_DIR="$(native_path "$DATA_DIR/b/id")" \
 NEXUS_ADVERTISE_ADDR="$JOINER" \
 NEXUS_PEERS="$FOUNDER" \
+NEXUS_ALLOW_STORAGE_UPGRADE=true \
 RUST_LOG=info \
   "$NEXUSD_BIN" --bind-addr "0.0.0.0:${JOINER_PORT}" --token "$TOKEN" \
   >"$DATA_DIR/joiner.log" 2>&1 &

@@ -806,6 +806,47 @@ fn assert_parallel_question_progress(
     assert_eq!(terminal["result"]["stopReason"], "end_turn", "{terminal}");
 }
 
+// The isolated kernel cannot create a WAL. Dynamic workers choose their
+// own IDs, so give each one a real framed stream when it creates its output,
+// before the normal session writer opens it. Never replace a stream on an
+// output update or retain the kernel through its own hook.
+struct WorkerStreams {
+    kernel: std::sync::Weak<Kernel>,
+    root: String,
+    provisioned: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+impl kernel::core::dispatch::NativeInterceptHook for WorkerStreams {
+    fn name(&self) -> &'static str {
+        "cohost-worker-streams"
+    }
+
+    fn mutating_path_suffixes(&self) -> &'static [&'static str] {
+        &[".md"]
+    }
+
+    fn on_pre(
+        &self,
+        context: &kernel::core::dispatch::HookContext,
+    ) -> Result<kernel::core::dispatch::HookOutcome, String> {
+        use kernel::core::dispatch::{HookContext, HookOutcome};
+        if let HookContext::Write(write) = context {
+            if let Some(stem) = write.path.strip_suffix(".md") {
+                if stem.rsplit_once('/').is_some_and(|(dir, _)| dir == self.root)
+                    && self.provisioned.lock().unwrap().insert(stem.to_owned())
+                {
+                    self.kernel
+                        .upgrade()
+                        .ok_or("worker kernel dropped")?
+                        .create_stream(&format!("{stem}.session.jsonl"), 1 << 20)
+                        .map_err(|error| error.to_string())?;
+                }
+            }
+        }
+        Ok(HookOutcome::Pass)
+    }
+}
+
 fn assert_child_controller_permissions(
     mailbox: &SessionMailbox<Kernel>,
     kernel: &Arc<Kernel>,
@@ -825,6 +866,15 @@ fn assert_child_controller_permissions(
     );
     let (mode, _) = until(mailbox, |m| m["id"] == "child-mode");
     assert!(mode.get("error").is_none(), "{mode}");
+    let hook = kernel.enlist_hook_only_service("cohost-worker-streams").unwrap();
+    kernel.register_service_hook(
+        &hook,
+        Box::new(WorkerStreams {
+            kernel: Arc::downgrade(kernel),
+            root: fs.managed_root(runtime::ManagedRoot::SubAgents).unwrap(),
+            provisioned: std::sync::Mutex::default(),
+        }),
+    );
     let child_path = mock_anthropic_service::SUBAGENT_CHILD_READ_PATH;
     for (turn, denied) in [("child-denied", true), ("child-approved", false)] {
         let nonce = format!(
@@ -882,11 +932,15 @@ fn assert_child_controller_permissions(
                 if child_read && denied { "reject_once" } else { "allow_once" }}}}),
             );
         }
+        let requests = rt.block_on(service.captured_requests());
         assert_eq!(
             child_approvals, 1,
-            "child approval never reached the controller; turn={turn}"
+            "child approval never reached the controller; turn={turn}, requests={}, storage refused={}",
+            requests.len() - first_request,
+            requests[first_request..].iter().any(|request| request
+                .raw_body
+                .contains("shared_session_requires_atomic_append_storage"))
         );
-        let requests = rt.block_on(service.captured_requests());
         assert_child_approval_results(&requests, first_request, &nonce, denied);
     }
 }

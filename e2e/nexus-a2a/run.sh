@@ -79,6 +79,8 @@ echo "   $CLIENT_BUNDLE"
 DIRECT_SENDER_BUNDLE="$(authon_mint "direct-sender")" || { daemon_logs; exit 1; }
 DIRECT_RECEIVER_BUNDLE="$(authon_mint "direct-receiver")" || { daemon_logs; exit 1; }
 STREAM_RECEIVER_BUNDLE="$(authon_mint "stream-receiver")" || { daemon_logs; exit 1; }
+STREAM_SENDER_BUNDLE="$(authon_mint "stream-sender")" || { daemon_logs; exit 1; }
+STREAM_LEGACY_BUNDLE="$(authon_mint "stream-legacy")" || { daemon_logs; exit 1; }
 
 echo "== 4. restart TLS-on =="
 authon_boot
@@ -187,6 +189,16 @@ NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$CLIENT_BUNDLE" \
 echo "== [deterministic] rename is native: files replace, streams refuse =="
 NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$CLIENT_BUNDLE" \
   "${CARGO_TEST[@]}" live_rename_replaces_files_and_refuses_streams -- --ignored --nocapture
+
+# Use independent actors so the incompatible legacy contact cannot affect
+# another fixture's inbox. Exercise the upgraded WAL immediately after restart.
+echo "== [deterministic] one durable receiver with authenticated native and ACP readers =="
+SCODE_GLOBAL_CONFIG_DIR="$(native_path "$AUTHON_DATA_DIR/migrated-receiver-config")" \
+  NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$STREAM_SENDER_BUNDLE" \
+  NEXUS_A2A_STREAM_LEGACY_BUNDLE="$STREAM_LEGACY_BUNDLE" \
+  NEXUS_A2A_STREAM_PEER_BUNDLE="$STREAM_RECEIVER_BUNDLE" \
+  "${CARGO_TEST[@]}" live_migrated_peer_receipt -- --ignored --exact --nocapture
+
 # The seam the round-trip above leaves out. That one drives `Mailbox` directly,
 # so it proves the transport while saying nothing about whether the tool reaches
 # it, nor whether a receiver surfaces what arrives - and a `send` that wrote a
@@ -276,13 +288,6 @@ if [ -n "${SUDOROUTER_API_KEY:-}" ] && [ -n "${SCODE_BIN:-}" ]; then
 else
   echo "== [skip] LLM duet - set SUDOROUTER_API_KEY + SCODE_BIN to enable =="
 fi
-
-echo "== [deterministic] one durable receiver with authenticated native and ACP readers =="
-SCODE_GLOBAL_CONFIG_DIR="$(native_path "$AUTHON_DATA_DIR/migrated-receiver-config")" \
-  NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$CLIENT_BUNDLE" \
-  NEXUS_A2A_STREAM_LEGACY_BUNDLE="$DIRECT_SENDER_BUNDLE" \
-  NEXUS_A2A_STREAM_PEER_BUNDLE="$STREAM_RECEIVER_BUNDLE" \
-  "${CARGO_TEST[@]}" live_migrated_peer_receipt -- --ignored --exact --nocapture
 
 # The independent process belongs to CLI acceptance. Keep this out of the
 # cohost/search build so CLI-only changes still exercise managed ACP hosting.

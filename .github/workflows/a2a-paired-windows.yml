@@ -40,6 +40,16 @@ jobs:
         with:
           toolchain-file: scode/rust-toolchain.toml
       - uses: ./scode/.github/actions/setup-protoc
+      - name: Prepare the standard Windows supervisor and terminal
+        shell: pwsh
+        working-directory: scode
+        run: |
+          python -m pip install psutil==7.2.2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $target = Join-Path $PWD 'rust/target'
+          python e2e/terminal-resize/setup_windows.py (Join-Path $env:RUNNER_TEMP 'scode-terminal-host') --native-target $target
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          (Join-Path $target 'debug/deps') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Bind both sides to the same VFS source in the disposable checkout
         id: source
         working-directory: scode

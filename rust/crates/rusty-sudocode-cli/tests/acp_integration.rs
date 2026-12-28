@@ -9176,6 +9176,15 @@ async fn acp_peer_offers_wake_on_a_new_head_at_the_same_count() {
 /// Closing just that socket must release the seat without a change in count.
 #[tokio::test]
 async fn acp_peer_offers_release_on_quiet_websocket_disconnect() {
+    check_websocket_receiver_release(true).await;
+}
+
+#[tokio::test]
+async fn acp_peer_offers_release_on_socket_eof_without_close_frame() {
+    check_websocket_receiver_release(false).await;
+}
+
+async fn check_websocket_receiver_release(close_frame: bool) {
     const AGENT: &str = "offer-websocket";
     const PEER: &str = "offer-ws-sender";
     const METHOD: &str = "_sudocode/session/peer_offer";
@@ -9205,10 +9214,14 @@ async fn acp_peer_offers_release_on_quiet_websocket_disconnect() {
     let Transport::WebSocket { ws_stream, .. } = &mut client.transport else {
         unreachable!()
     };
-    ws_stream
-        .send(Message::Close(None))
-        .await
-        .expect("close only the transport");
+    if close_frame {
+        ws_stream
+            .send(Message::Close(None))
+            .await
+            .expect("close only the transport");
+    } else {
+        ws_stream.get_mut().shutdown().await.expect("end TCP input");
+    }
     let seat = timeout(Duration::from_secs(30), async {
         loop {
             if let Some(seat) = mailbox.try_receive().unwrap() {

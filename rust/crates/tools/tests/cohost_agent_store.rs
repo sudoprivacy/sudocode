@@ -59,12 +59,37 @@ fn cohost_fs(workspace_root: impl Into<String>) -> (Arc<Kernel>, Arc<dyn FsBacke
     (kernel, fs)
 }
 
+// This kernel has no federation to provision a WAL. Give the real session
+// writer an atomic DT_STREAM at the path chosen by the job, as in fs_backend_vfs.
+fn prepare_on_stream(
+    kernel: &Kernel,
+    fs: &Arc<dyn FsBackend>,
+    prompt: &str,
+) -> tools::testing::PreparedPaths {
+    tools::testing::prepare_agent_job_on(fs, "general-purpose", prompt, |path| {
+        let path = path.to_str().unwrap();
+        kernel.create_stream(path, 1 << 20).unwrap();
+        assert!(fs.is_append_stream(path).unwrap());
+    })
+    .expect("preparing a sub-agent job should succeed on a co-hosted filesystem")
+}
+
+#[test]
+fn a_regular_file_cannot_back_a_shared_worker_session() {
+    let (_kernel, fs) = cohost_fs("/proc/7/workspace");
+    let result = tools::testing::prepare_agent_job_on(&fs, "general-purpose", "reject", |path| {
+        fs.write(path.to_str().unwrap(), b"").unwrap();
+    });
+    assert_eq!(
+        result.err().as_deref(),
+        Some("shared_session_requires_atomic_append_storage")
+    );
+}
+
 #[test]
 fn a_cohosted_agents_subagent_store_is_written_into_its_own_vfs_subtree() {
-    let (_kernel, fs) = cohost_fs("/proc/7/workspace");
-
-    let manifest = tools::testing::prepare_agent_job_on(&fs, "general-purpose", "do the thing")
-        .expect("preparing a sub-agent job should succeed on a co-hosted filesystem");
+    let (kernel, fs) = cohost_fs("/proc/7/workspace");
+    let manifest = prepare_on_stream(&kernel, &fs, "do the thing");
 
     // The paths the manifest advertises are the agent's own subtree — not a
     // directory derived from the daemon's process directory, which every
@@ -162,8 +187,7 @@ fn a_live_cohost_task_receives_followups_only_through_its_session_filesystem() {
         Arc::clone(&fs),
         AGENT.into(),
     )));
-    let prepared =
-        tools::testing::prepare_agent_job_on(&fs, "general-purpose", "first turn").unwrap();
+    let prepared = prepare_on_stream(&kernel, &fs, "first turn");
     let task = prepared.agent_id;
     let mut session = prepared.session;
     let abort = HookAbortSignal::new();

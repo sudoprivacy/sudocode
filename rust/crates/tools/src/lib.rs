@@ -1265,14 +1265,12 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: "WebSearch",
             description: concat!(
-                "Search the web for current information and verifiable sources. Use it for ",
-                "time-sensitive facts such as prices, product specifications, suppliers, company ",
-                "details, regulations, standards and recent events, or when the user needs ",
-                "reliable references or advice on a significant purchase.\n\n",
+                "Search the web when the user requests a search, when facts may have changed, ",
+                "or when the answer needs external verification or citations.\n\n",
                 "- For complex questions, split distinct information needs into focused searches. ",
                 "Run independent searches in parallel when supported.\n",
-                "- Follow promising leads using alternative terms, product identifiers, entity ",
-                "names or relevant dates. Broaden sparse queries and narrow noisy ones. ",
+                "- Follow leads from earlier results. Try synonyms, exact phrases, names, ",
+                "identifiers or dates. Broaden sparse queries and narrow noisy ones. ",
                 "Preserve the user's requirements and domain restrictions throughout.\n",
                 "- Prefer relevant primary sources. Snippets can be incomplete. When a result ",
                 "has a bodyRef, use read_tool_output to verify key details in the source text. ",

@@ -689,7 +689,10 @@ fn replay_terminal_peer(history: &str, case: ReplayCase) {
     wait_for_commit(&first);
     exit(&mut first);
     let calls = env.captured_message_count();
-    assert_eq!(calls, usize::from(seeded) + if reject_first { 3 } else { 1 });
+    assert_eq!(
+        calls,
+        usize::from(seeded) + if reject_first { 3 } else { 1 }
+    );
     if reject_first {
         let bodies = env.captured_message_bodies();
         if seeded {

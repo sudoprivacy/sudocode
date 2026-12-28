@@ -161,7 +161,8 @@ export async function serveScodeMcp(frame: ScodeMcpFrame, resolve: () => Promise
             // the session proves it is the bound Agent on its Node.
             await verifyScodeNodeIdentity(candidate, claude.actor);
             if (abort.signal.aborted) break;
-            mailbox = claude.attach(candidate);
+            const sessionId = candidate.sessionId;
+            mailbox = claude.attach(candidate, unread => audit({ phase: 'mailbox_committed', sessionId, unread }));
           }
           if (abort.signal.aborted) break;
           audit({ phase: 'connected', sessionId: candidate.sessionId, pid: candidate.pid });

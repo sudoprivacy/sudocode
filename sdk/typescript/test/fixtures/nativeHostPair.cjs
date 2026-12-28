@@ -40,6 +40,8 @@ if (require.main === module) {
   assert(r.explicitPrivateSocket && !r.liveEndpointUsed && !r.liveConfigChanged);
   assert(r.cleanup.length >= 3 && r.cleanup.every(row => row.joined));
   assert(r.pair.claudeJoined && r.pair.codexCommitted && r.pair.claudeToolResult);
+  assert(r.pair.claudeCommitted && Number.isSafeInteger(r.pair.claudeAcpExit));
+  write(process.argv[4], {exitCode:r.pair.claudeAcpExit});
 }
 
 exports.verify = async ({config, root, thread, before, native, receipt, library, internals, wait, bounded, stage, attach}) => {
@@ -81,7 +83,7 @@ exports.verify = async ({config, root, thread, before, native, receipt, library,
     auditLog:path.join(dir, 'audit.jsonl'), peerPolicy:'node-namespace',
     enrollmentArgv:[process.execPath, '-e', 'process.exit(1)']});
   write(path.join(dir, 'launch.json'), {sid, cli:claudeExe, gitbash, node:process.execPath,
-    acpSession:seed.sessionId, forward, reverse, target:codex.actor});
+    acpSession:seed.sessionId, forward, reverse, target:codex.actor, scode:scodeArgv[0]});
   const check = () => {
     if (child?.exitCode != null || child?.signalCode) throw new Error('Claude driver ended before native handoff');
     if (errors.length) throw new Error(errors.join('\n'));
@@ -154,6 +156,8 @@ exports.verify = async ({config, root, thread, before, native, receipt, library,
     pair.completedTurn = stored.newestTurn;
     pair.inputHash = journalHash(text);
     pair.codexCommitted = true;
+    await wait(() => { check(); return output.includes('CLAUDE_NATIVE_COMMITTED'); }, 18000, 'Claude receipt');
+    pair.claudeCommitted = true;
     stage('native-pair-committed-on-native-history');
   } finally {
     pair.owner = owner?.status();
@@ -161,6 +165,8 @@ exports.verify = async ({config, root, thread, before, native, receipt, library,
       if (child) {
         if (child.exitCode == null && !child.signalCode) child.stdin.end('close\n');
         const [code, signal] = await bounded(joined, 42000, 'Claude driver join');
+        const exit = /^CLAUDE_NATIVE_ACP_EXIT (\d+)\r?$/m.exec(output);
+        if (exit) pair.claudeAcpExit = Number(exit[1]);
         pair.claudeJoined = code === 0 && !signal && output.includes('CLAUDE_NATIVE_JOINED');
         if (!pair.claudeJoined && pair.codexCommitted) throw new Error('Claude did not join normally');
       }

@@ -54,7 +54,7 @@ export interface ClaudeDelivery {
   /** An attached session called send or inbox. Diagnostic and directory reads are passive. */
   called(): void;
   /** Open the mailbox of a connection whose Node identity was verified. */
-  attach(connection: ScodeConnection): ScodeMailbox;
+  attach(connection: ScodeConnection, confirmed?: (unread: number) => void): ScodeMailbox;
   /** Stop delivering from the attached mailbox and drain its acknowledgements. */
   detach(): Promise<void>;
   /** scode's unread count changed. */
@@ -101,7 +101,8 @@ export function openClaudeDelivery(options: { manualInbox: boolean; stateDirecto
 
   let generation: number | undefined, holder: number | undefined, failure: string | undefined;
   let log: ReturnType<typeof openCodexJournal> | undefined;
-  let mailbox: { raw: ReturnType<typeof openScodeMailbox>; consumption: ReturnType<typeof bindMailboxConsumption> } | undefined;
+  let mailbox: { raw: ReturnType<typeof openScodeMailbox>; consumption: ReturnType<typeof bindMailboxConsumption>;
+    confirmed?: (unread: number) => void } | undefined;
   type Slot = z.infer<typeof slotSchema>;
   const submissions = new MailboxSubmissions<NonNullable<Slot['delivery']>>();
   const slots = new Map<string, number>(), presented = new Map<string, number>();
@@ -199,6 +200,12 @@ export function openClaudeDelivery(options: { manualInbox: boolean; stateDirecto
         if (canCommit && (offer.fragments || attached.consumption.hasConfirmedHead(offer, confirmed))) {
           const progress = await attached.consumption.commit(confirmed, currentOwner);
           if (!currentOwner()) return;
+          // Only the verified range result is evidence. A reply, spool write
+          // or empty unread hint must never produce this observation.
+          if (progress && attached.confirmed) {
+            try { attached.confirmed(progress.unread); }
+            catch (error) { process.stderr.write(`Could not audit Claude receipt: ${String(error)}\n`); }
+          }
           if (progress || !offer.fragments) {
             if (progress?.unread === 0) cancelEarly();
             status = { state: progress?.unread === 0 ? 'idle' : 'waiting' };
@@ -290,13 +297,13 @@ export function openClaudeDelivery(options: { manualInbox: boolean; stateDirecto
         }
       } catch (error) { process.stderr.write(`Delivery epoch not renewed: ${String(error)}\n`); }
     },
-    attach(connection) {
+    attach(connection, confirmed) {
       const opened = openScodeMailbox(connection, sessionId, RESULT_BYTES, maxTextBytes, wholeTextBytes, 'utf8');
       const consumption = bindMailboxConsumption(opened, { actor, threadId: sessionId, acpSessionId: connection.sessionId },
         async () => {
           if (closed || mailbox?.raw !== opened || !owns() || connection.closed) throw new Error('Claude mailbox owner changed');
         });
-      mailbox = { raw: opened, consumption };
+      mailbox = { raw: opened, consumption, confirmed };
       void evaluate();
       return opened;
     },

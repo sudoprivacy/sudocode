@@ -346,6 +346,8 @@ jobs:
           test -n "$SCODE_NATIVE_PAIR_CONFIG"
           bash e2e/nexus-a2a/run-cross-node.sh 2>&1 | tee "$log"
           grep -F 'CLAUDE_NATIVE_TOOL_OK' "$log"
+          grep -F 'CLAUDE_NATIVE_COMMITTED' "$log"
+          grep -F 'CLAUDE_NATIVE_ACP_EXIT' "$log"
           grep -F 'PASS_NATIVE_PAIR' "$log"
           grep -F 'VFS_NATIVE_HOST_HANDOFF_OK positions=4,4' "$log"
           grep -F 'VFS_CROSS_NODE_HANDOFF_OK position=4' "$log"

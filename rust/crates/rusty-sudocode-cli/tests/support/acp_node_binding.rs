@@ -510,16 +510,39 @@ async fn live_streams_host_consumption() {
     if let Some(config) = std::env::var_os("SCODE_NATIVE_PAIR_CONFIG") {
         let runner = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../sdk/typescript/test/fixtures/nativeHostPair.cjs");
+        let proof = left.root.join("claude-acp-exit.json");
         let status = super::isolated_command(&left, Path::new("node"))
             .arg(runner)
             .arg(config)
             .arg(pair)
+            .arg(&proof)
             .env(flag, value)
             .status()
             .await
             .unwrap();
         assert!(status.success(), "native host pair exited with {status}");
         codex.assert_handoff(&claude, 4);
+        let exit: Value = serde_json::from_slice(&fs::read(proof).unwrap()).unwrap();
+        let code = exit["exitCode"].as_u64().unwrap();
+        if code != 0 {
+            // The frontend can terminate its ACP descendant without a close
+            // handshake. Only a witnessed abnormal process exit permits the
+            // crash path. Never steal the lease or treat an RPC error as busy.
+            let mailbox = std::sync::Arc::new(claude.mailbox());
+            let start = std::time::Instant::now();
+            let mut busy = 0;
+            loop {
+                if let Some(owner) = mailbox.try_receive().unwrap() {
+                    drop(owner);
+                    break;
+                }
+                busy += 1;
+                assert!(start.elapsed() < Duration::from_secs(60), "one lease elapsed");
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            let elapsed = start.elapsed();
+            eprintln!("VFS_NATIVE_CRASH_RECOVERY exit={code} busy={busy} elapsed={elapsed:?}");
+        }
         claude.assert_handoff(&codex, 4);
         eprintln!("VFS_NATIVE_HOST_HANDOFF_OK positions=4,4");
     }

@@ -4,6 +4,7 @@ A loopback Messages endpoint produces a single deterministic tool call only
 after the full unsolicited input is observed. No test appends to the native
 transcript, touches the hook spool or submits a prompt to the resumed TUI.
 """
+import _winapi
 import hashlib
 import http.server
 import json
@@ -186,6 +187,10 @@ def setup(env):
 
 def verify(env):
     history, proc = setup(env)
+    child_handle = None
+
+    def commits():
+        return [r for r in rows(audit) if r['phase'] == 'mailbox_committed']
 
     def until(predicate, seconds, label):
         end = time.monotonic() + seconds
@@ -212,20 +217,37 @@ def verify(env):
     try:
         until(lambda: any(r['phase'] == 'connected' and r['sessionId'] == args['acpSession'] for r in rows(audit))
               and spool.exists() and (work / 'trace.json').exists(), 35, 'Claude MCP startup')
-        assert not rows(spool)
+        connected, = [r for r in rows(audit) if r['phase'] == 'connected']
+        # Hold an observation-only handle to this exact authenticated child.
+        # Neither TUI exit nor a missing PID proves how the child ended.
+        child_handle = _winapi.OpenProcess(0x100000 | 0x1000, False, connected['pid'])
+        assert os.path.samefile(executable(connected['pid']), args['scode'])
+        assert _winapi.WaitForSingleObject(child_handle, 0) == _winapi.WAIT_TIMEOUT
+        assert not rows(spool) and not commits()
         print('CLAUDE_NATIVE_READY', sid, flush=True)
         until(returned.is_set, 40, 'Claude native wake and successful MCP tool result')
         item_id = verify_input()
         print('CLAUDE_NATIVE_TOOL_OK', item_id, json.dumps(events[0]), flush=True)
+        until(commits, 15, 'verified Claude input commit')
+        committed, = commits()
+        assert committed['sessionId'] == args['acpSession'] and committed['unread'] == 0
+        print('CLAUDE_NATIVE_COMMITTED', item_id, flush=True)
         assert sys.stdin.readline().strip() == 'close'
-        assert verify_input() == item_id and not errors
+        assert verify_input() == item_id and not errors and commits() == [committed]
     finally:
         output, _ = proc.communicate(input=b'{"action":"close"}\n', timeout=23)
+        if child_handle is not None:
+            try:
+                assert _winapi.WaitForSingleObject(child_handle, 10000) == _winapi.WAIT_OBJECT_0, 'ACP still running'
+                exit_code = _winapi.GetExitCodeProcess(child_handle)
+                print('CLAUDE_NATIVE_ACP_EXIT', exit_code, flush=True)
+            finally:
+                _winapi.CloseHandle(child_handle)
         lifecycle = re.findall(b'"event": "([^"]+)"', output)
         print('Claude native diagnostics', {'audit': [r['phase'] for r in rows(audit)][-15:],
               'submitted': len(rows(spool)), 'modelCalls': len(events), 'toolResult': returned.is_set(),
               'driver': lifecycle, 'status': proc.returncode}, flush=True)
-        if not returned.is_set():
+        if not returned.is_set() or not commits():
             for row in rows(audit)[-4:]:
                 if row.get('error'):
                     print('Private attach error', str(row['error'])[:320])

@@ -142,7 +142,8 @@ async function main() {
     const left = await connect(codex, notifyCodex);
     const right = await connect(claude, notifyClaude);
     owner = await attachCodex(left.wire);
-    const box = delivery.attach(right.wire);
+    const confirmed: number[] = [];
+    const box = delivery.attach(right.wire, unread => confirmed.push(unread));
     await owner.evaluate('event');
     assert.equal((await owner.mailbox.inspect()).unread, 0);
     assert.equal((await box.inspect()).unread, 0);
@@ -159,6 +160,7 @@ async function main() {
     await until(() => delivery.status().state === 'waiting', snapshot);
     assert.equal((await box.inspect()).unread, 1);
     assert.equal(right.observed.commits, 0);
+    assert.deepEqual(confirmed, []);
     // Lose all adapter memory and close the actual receiver process. Native
     // input becomes durable in the gap, before the owner can acknowledge it.
     await delivery.close();
@@ -166,11 +168,13 @@ async function main() {
     record(hook);
     delivery = attachClaude();
     const resumedClaude = await connect(claude, notifyClaude, right.wire.sessionId);
-    const reattached = delivery.attach(resumedClaude.wire);
+    const reattached = delivery.attach(resumedClaude.wire, unread => confirmed.push(unread));
     await until(() => resumedClaude.observed.commits === 1,
       () => ({...snapshot(), resumedClaude:resumedClaude.observed}));
     assert.equal((await reattached.inspect()).unread, 0);
     assertRecovered(right, resumedClaude);
+    await until(() => confirmed.length > 0, snapshot);
+    assert.deepEqual(confirmed, [0]);
     assert.equal(takeClaudeDeliveries(spool, false), undefined);
     console.log('CLAUDE_STREAM_OK hook=unread truncated=unread stored=committed');
 
@@ -194,6 +198,7 @@ async function main() {
     assert.equal((await owner.mailbox.inspect()).unread, 0);
     assertRecovered(left, resumedCodex);
     assert.equal(resumedClaude.observed.commits, 1);
+    assert.deepEqual(confirmed, [0]);
     assert.equal(history.submissions.length, 1);
     assert.deepEqual(errors, []);
     console.log('CODEX_STREAM_OK queued=unread truncated=unread stored=committed');

@@ -456,7 +456,9 @@ If the endpoint supplies `raw_content`, a persistent session with
 adds a session-local `bodyRef` to that hit. Forks do not inherit the page.
 A missing reference leaves the summary usable. The limits are 128 KiB per
 page, 2 MiB per search and 16 MiB per session. `bodyTruncated` indicates
-whether the stored page was shortened.
+whether the stored page was shortened. Shared storage uses a short
+exclusive lease while saving pages. A busy or lost lease leaves the
+affected hits with summaries only.
 
 The model can use `read_tool_output(id=bodyRef, pattern="...")` to find up
 to 20 matching lines, or pass a byte `offset` and `limit` to read a window

@@ -225,14 +225,28 @@ impl SearchPages {
         let SessionWriterState::Active(writer) = &*state else {
             return Vec::new();
         };
-        // Use the same deletion fence as the transcript. Concurrent searches
-        // must see each other's bytes before checking the session quota.
+        // The transcript guard already serializes native writers across processes.
         let Ok(_guard) = writer.write() else {
             return Vec::new();
         };
         let fs = &self.binding.fs;
         let dir = self.dir.to_string_lossy();
-        let Ok(entries) = fs.create_dir_all(&dir).and_then(|()| fs.readdir(&dir)) else {
+        if fs.create_dir_all(&dir).is_err() {
+            return Vec::new();
+        }
+        // Each stream writer has its own mutex. Share a lease on the page
+        // directory's quota across resumes, and stop if ownership is lost.
+        let lease = if fs.fenced_locks() {
+            None
+        } else {
+            let Ok(Some(lock)) =
+                fs.try_lock(&self.dir.join(".quota.lock").to_string_lossy(), 30_000)
+            else {
+                return Vec::new();
+            };
+            Some(lock)
+        };
+        let Ok(entries) = fs.readdir(&dir) else {
             return Vec::new();
         };
         let mut remaining = SESSION_BYTES;
@@ -252,13 +266,21 @@ impl SearchPages {
                 if end == 0 {
                     return None;
                 }
+                if lease
+                    .as_ref()
+                    .is_some_and(|lock| !matches!(lock.renew(), Ok(true)))
+                {
+                    budget = 0;
+                    return None;
+                }
                 let key = uuid::Uuid::new_v4().simple().to_string();
+                // A lost remote reply may still mean the write committed.
+                budget -= end;
                 fs.write_atomic(
                     &self.dir.join(&key).to_string_lossy(),
                     &body.as_bytes()[..end],
                 )
                 .ok()?;
-                budget -= end;
                 Some((format!("{}{key}", Self::PREFIX), end < body.len()))
             })
             .collect()

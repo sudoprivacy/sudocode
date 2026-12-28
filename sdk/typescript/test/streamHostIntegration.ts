@@ -160,7 +160,7 @@ async function main() {
     await until(() => delivery.status().state === 'waiting', snapshot);
     assert.equal((await box.inspect()).unread, 1);
     assert.equal(right.observed.commits, 0);
-    assert.deepEqual(confirmed, []);
+    assert.equal(confirmed.length, 0);
     // Lose all adapter memory and close the actual receiver process. Native
     // input becomes durable in the gap, before the owner can acknowledge it.
     await delivery.close();

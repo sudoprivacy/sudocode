@@ -20,6 +20,30 @@ jobs:
       run:
         shell: bash
     steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check out the immutable base tool preparer
+        uses: actions/checkout@v4
+        with:
+          ref: ddd01dfd3aa1d59a38fb029ea9850a2cd49016e2
+          path: .trusted-tools
+          sparse-checkout: .github/local-acceptance
+          persist-credentials: false
+      - name: Prepare only the pinned nextest archive before candidate checkout
+        working-directory: .trusted-tools
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python -I - <<'PY'
+          import os, runpy, tempfile
+          from pathlib import Path
+          checks = runpy.run_path(".github/local-acceptance/checks.py")
+          with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as tmp:
+              checks["nextest_binary"](Path(tmp))
+              print((Path(tmp) / "nextest-source.json").read_text())
+          PY
       - uses: actions/checkout@v4
         with:
           path: scode
@@ -30,9 +54,6 @@ jobs:
           ref: ${{ env.VFS_HEAD }}
           path: .ci-vfs
           persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -116,6 +137,9 @@ jobs:
         run: |
           set -euo pipefail
           export NEXUSD_BIN="$(cd ../.ci-vfs && pwd)/target/debug/nexusd-cluster.exe"
+          # Keep the Windows supervisor's Bash child in the same Git Bash installation.
+          export PATH="/usr/bin:$PATH"
+          test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}"
           test -x "$NEXUSD_BIN"
           log="$RUNNER_TEMP/paired-e2e.log"
           bash e2e/nexus-a2a/run.sh 2>&1 | tee "$log"

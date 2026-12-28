@@ -1,0 +1,70 @@
+name: Windows A2A host verification
+on:
+  push:
+    branches: [ci/a2a-windows-20261228]
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      SCODE_TEST_BACKEND: mock
+    defaults:
+      run:
+        working-directory: rust
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: ./.github/actions/rust-toolchain
+      - uses: ./.github/actions/setup-protoc
+      - name: Identify the exact Windows source and dependency
+        run: |
+          git rev-parse HEAD HEAD^{tree}
+          rustc -Vv
+          cargo tree --locked -i oid-registry
+      - name: Check single receiver, handoff and append recovery
+        run: cargo test --locked --no-fail-fast -p runtime --test receiver_single_lease --test mailbox_delivery --test mailbox_append_reconcile
+      - name: Check routing and ordinary messaging
+        run: cargo test --locked --no-fail-fast -p tools -p engine-host --test send_message_routing --test agent_abort_registry --test agent_list_discovery --test cohost_agent_store
+      - name: Exercise the ACP mailbox
+        run: cargo test --locked -p engine-acp --features mailbox --lib
+      - name: Install the pinned terminal host
+        shell: pwsh
+        working-directory: .
+        run: |
+          $target = Join-Path $env:GITHUB_WORKSPACE 'rust/target'
+          python e2e/terminal-resize/setup_windows.py (Join-Path $env:RUNNER_TEMP 'scode-terminal-host') --native-target $target
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "CARGO_TARGET_DIR=$target" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          (Join-Path $target 'debug/deps') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Run native Windows CLI delivery and recovery
+        run: cargo test --locked --no-fail-fast -p rusty-sudocode-cli --test pty_a2a_overlay --test pty_agent_directory -- --test-threads=1
+  sdk:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: sdk/typescript
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - run: npm ci
+      - run: npm test

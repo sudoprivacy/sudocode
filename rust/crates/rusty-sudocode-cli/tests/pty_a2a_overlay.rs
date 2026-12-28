@@ -415,8 +415,9 @@ fn assert_single_peer_per_attempt(
             assert_eq!(
                 content.matches(text).count(),
                 usize::from(index + 1 >= first_attempt),
-                "supplement in attempt {}",
-                index + 1
+                "supplement in attempt {}, wire model={}, user blocks={content}",
+                index + 1,
+                body["model"]
             );
         }
         assert!(

@@ -74,6 +74,7 @@ async fn submit(
     job: &CronEntry,
 ) -> Result<u64, String> {
     let action = InputAction::Submit {
+        ack: engine_core::engine_events::InputAck::Commit,
         client_id: job.last_fire_id.clone().ok_or("missing claim")?,
         input: TurnInput {
             id: 0,

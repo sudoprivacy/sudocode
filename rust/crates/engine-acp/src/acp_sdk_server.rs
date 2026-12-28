@@ -865,6 +865,7 @@ async fn submit_native_prompt(
         driver
             .input(
                 engine_core::engine_events::InputAction::Submit {
+                    ack: engine_core::engine_events::InputAck::Commit,
                     client_id: format!("acp:{}", uuid_v4()),
                     draft: None,
                     input: engine_core::engine_events::TurnInput {
@@ -1461,7 +1462,6 @@ async fn run_peer_receiver(
             continue;
         };
         let text = message.to_prompt(verified);
-        let mut states = driver.input_changes();
         let action = peer_input_action(message, &text);
         let receipt = tokio::select! {
             () = stop.cancelled() => { let _ = ack.send(false); break; },
@@ -1471,11 +1471,11 @@ async fn run_peer_receiver(
             let _ = ack.send(false);
             continue;
         };
-        let Some(id) = receipt["id"].as_u64() else {
-            let _ = ack.send(false);
-            continue;
+        let committed = tokio::select! {
+            biased;
+            released = driver.wait_input_release(&receipt) => released,
+            () = stop.cancelled() => false,
         };
-        let committed = wait_peer_input_commit(&mut states, id, &stop).await;
         let _ = ack.send(committed);
         if !committed {
             break;
@@ -1998,26 +1998,6 @@ fn peer_offer_error(
     }
 }
 
-async fn wait_peer_input_commit(
-    states: &mut tokio::sync::watch::Receiver<Option<engine_core::engine_events::InputState>>,
-    id: u64,
-    stop: &HookAbortSignal,
-) -> bool {
-    loop {
-        let consumed = states
-            .borrow()
-            .as_ref()
-            .is_some_and(|state| !state.pending.iter().any(|input| input.id == id));
-        if consumed {
-            return true;
-        }
-        tokio::select! {
-            () = stop.cancelled() => return false,
-            changed = states.changed() => { if changed.is_err() { return false; } },
-        }
-    }
-}
-
 fn peer_input_action(
     message: &runtime::agent_mailbox::MailboxEnvelope,
     text: &str,
@@ -2029,6 +2009,7 @@ fn peer_input_action(
         .hash(&mut digest);
     let client_id = format!("peer:{:016x}", digest.finish());
     engine_core::engine_events::InputAction::Submit {
+        ack: engine_core::engine_events::InputAck::Commit,
         client_id,
         draft: None,
         input: engine_core::engine_events::TurnInput {

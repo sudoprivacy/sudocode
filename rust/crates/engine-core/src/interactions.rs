@@ -491,6 +491,7 @@ impl SessionInteractions {
                 continue;
             }
             let action = engine_events::InputAction::Submit {
+                ack: engine_events::InputAck::Commit,
                 client_id: format!("interaction:{}:{}", interaction.id, interaction.revision),
                 draft: None,
                 input,

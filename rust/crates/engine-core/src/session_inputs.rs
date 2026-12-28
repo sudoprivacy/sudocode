@@ -3,16 +3,17 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use engine_events::{
-    ContentBlock, EngineCommand, EngineEvent, EscapeAction, InputAction, InputState, PendingInput,
-    PromptContext, TurnInput,
+    ContentBlock, EngineCommand, EngineEvent, EscapeAction, InputAck, InputAction, InputState,
+    PendingInput, PromptContext, TurnInput,
 };
 use runtime::turn_input::TurnInputInbox;
 use serde_json::{json, Value};
 
 use crate::input_queue::{QueuedInput, TurnInputCoordinator};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct Receipt {
+    ack: InputAck,
     client_id: String,
     draft: Option<Value>,
     context: Option<PromptContext>,
@@ -194,9 +195,8 @@ impl State {
             QueuedInput::command(command.text, command.display).with_pasted(command.pasted);
         item.receipt = Some(Receipt {
             client_id: client_id.clone(),
-            draft: None,
-            context: None,
             after_cancel: delivery.is_steer() && self.queue.is_paused(),
+            ..Receipt::default()
         });
         let id = self.queue.enqueue(item).id;
         self.accepted.insert(client_id, id);
@@ -270,20 +270,18 @@ impl State {
 
     fn submit(
         &mut self,
-        client_id: String,
-        draft: Option<Value>,
+        receipt: Receipt,
         mut input: TurnInput,
         delivery: engine_events::InputDelivery,
-        context: Option<PromptContext>,
         inbox: Option<&TurnInputInbox>,
     ) -> Result<(u64, Option<String>), String> {
-        if client_id.is_empty() {
+        if receipt.client_id.is_empty() {
             return Err("clientId must not be empty".into());
         }
         if input.text.trim().is_empty() && input.attachments.is_empty() {
             return Err("input must contain text or an attachment".into());
         }
-        if let Some(id) = self.accepted.get(&client_id) {
+        if let Some(id) = self.accepted.get(&receipt.client_id) {
             Ok((*id, None))
         } else {
             // Prompt recall history records accepted human text once, even if
@@ -293,14 +291,10 @@ impl State {
             self.prompt_history.extend(prompt.iter().cloned());
             // Identity is allocated by the session, never trusted from the wire.
             input.id = 0;
+            let client_id = receipt.client_id.clone();
             let item = QueuedInput {
                 input,
-                receipt: Some(Receipt {
-                    client_id: client_id.clone(),
-                    draft,
-                    context,
-                    after_cancel: false,
-                }),
+                receipt: Some(receipt),
                 is_command: false,
             };
             if item.input.source == engine_events::InputSource::Human && delivery.is_steer() {
@@ -383,8 +377,10 @@ impl State {
             // input, or a queued follow-up while idle/cancelling. Use exactly
             // the same admission/recovery path as human and peer submissions.
             self.submit(
-                client_id,
-                None,
+                Receipt {
+                    client_id,
+                    ..Receipt::default()
+                },
                 TurnInput {
                     id: 0,
                     text,
@@ -394,7 +390,6 @@ impl State {
                     attachments: Vec::new(),
                 },
                 engine_events::InputDelivery::Steer,
-                None,
                 inbox.as_ref(),
             )
             .expect("non-empty engine task completion");
@@ -467,17 +462,22 @@ impl SessionInputs {
             }
             InputAction::Submit {
                 client_id,
+                ack,
                 draft,
                 input,
                 delivery,
                 context,
             } => {
                 let (id, accepted) = state.submit(
-                    client_id,
-                    draft,
+                    Receipt {
+                        client_id,
+                        ack,
+                        draft,
+                        context: context.map(|context| *context),
+                        after_cancel: false,
+                    },
                     input,
                     delivery,
-                    context.map(|context| *context),
                     inbox,
                 )?;
                 receipt["id"] = json!(id);
@@ -718,7 +718,9 @@ impl SessionInputs {
                 let _ = state.queue.turn_started();
             }
             EngineEvent::InputCommitted(input) => {
-                state.queue.committed(input.id);
+                state
+                    .queue
+                    .commit_for_turn(input.id, |receipt| receipt.ack == InputAck::TurnEnd);
             }
             EngineEvent::InteractionDeliveryReturned(receipt) => {
                 for (_, receipt) in state.queue.return_interaction(*receipt) {
@@ -734,6 +736,7 @@ impl SessionInputs {
             }
             EngineEvent::TurnComplete(complete) => {
                 state.active_turn_id = None;
+                state.queue.complete_initial_deliveries();
                 if complete.cancelled {
                     state.queue.finish_failed_turn();
                 } else {

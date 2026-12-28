@@ -371,38 +371,25 @@ impl<R> TurnInputCoordinator<R> {
         !self.queue.is_empty() || !self.steering.is_empty()
     }
 
-    pub fn committed(&mut self, id: u64) -> Option<R> {
-        self.initial.remove(&id);
-        self.steering.remove(&id).and_then(|input| input.receipt)
-    }
-
-    /// The first input's transport can require completed handling, while
-    /// steering receipts transfer ownership when their input is committed.
     #[must_use]
     pub fn is_initial(&self, id: u64) -> bool {
-        self.initial.contains(&id)
+        self.initial.contains(&id) || self.awaiting_completion.contains_key(&id)
     }
 
-    /// The REPL acknowledges steering at input commit, but a message that
-    /// started the turn must remain recoverable until the turn finishes.
-    pub fn commit_for_turn(&mut self, id: u64) -> Option<R> {
-        if !self.is_initial(id) {
-            return self.committed(id);
+    /// Steering is consumed at commit. Only an initial delivery can require
+    /// the terminal outcome, and only after its input has actually committed.
+    pub(crate) fn commit_for_turn(&mut self, id: u64, wait_for_turn: impl FnOnce(&R) -> bool) {
+        let initial = self.initial.remove(&id);
+        if let Some(input) = self.steering.remove(&id) {
+            if initial && input.receipt.as_ref().is_some_and(wait_for_turn) {
+                self.awaiting_completion.insert(id, input);
+            }
         }
-        self.initial.remove(&id);
-        let input = self.steering.remove(&id)?;
-        if input.receipt.is_some() {
-            self.awaiting_completion.insert(id, input);
-        }
-        None
     }
 
-    /// Only successful handling or explicit cancellation consumes a delivery.
-    /// Otherwise recovery puts it back in the held queue with its receipt.
-    pub fn complete_initial_deliveries(&mut self) -> impl Iterator<Item = R> {
-        std::mem::take(&mut self.awaiting_completion)
-            .into_values()
-            .filter_map(|item| item.receipt)
+    /// A failed turn instead returns these deliveries to the paused queue.
+    pub(crate) fn complete_initial_deliveries(&mut self) {
+        self.awaiting_completion.clear();
     }
 
     /// Return only a machine decision's transient delivery lease. Its durable
@@ -474,7 +461,7 @@ impl<R> TurnInputCoordinator<R> {
         self.queue.iter().map(|input| input.input.view()).collect()
     }
 
-    /// Pending ownership, including admitted but not yet committed steering.
+    /// Pending ownership includes both inflight steering and held deliveries.
     pub(crate) fn entries(
         &self,
     ) -> impl Iterator<Item = (&QueuedInput<R>, engine_events::InputDelivery)> {
@@ -484,6 +471,7 @@ impl<R> TurnInputCoordinator<R> {
             .chain(
                 self.steering
                     .values()
+                    .chain(self.awaiting_completion.values())
                     .map(|item| (item, engine_events::InputDelivery::Steer)),
             )
     }

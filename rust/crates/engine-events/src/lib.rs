@@ -138,6 +138,16 @@ pub struct PromptContext {
     pub inputs: Vec<TurnInput>,
 }
 
+/// When the transport may release an accepted input. A follow-up steered
+/// into a running turn always transfers ownership at durable insertion.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InputAck {
+    #[default]
+    Commit,
+    /// Hold the initial delivery across failures until success or cancellation.
+    TurnEnd,
+}
+
 /// Delivery control is independent of transport and never inferred from a key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputAction {
@@ -153,6 +163,7 @@ pub enum InputAction {
     },
     Submit {
         client_id: String,
+        ack: InputAck,
         draft: Option<serde_json::Value>,
         input: TurnInput,
         delivery: InputDelivery,
@@ -182,7 +193,7 @@ pub enum InputAction {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingInput {
-    /// Accepted into the current turn, though not yet durably committed.
+    /// Owned by the current turn, including deliveries awaiting its outcome.
     pub active: bool,
     pub command: bool,
     pub id: u64,
@@ -191,6 +202,29 @@ pub struct PendingInput {
     pub pasted: Vec<std::ops::Range<usize>>,
     pub source: InputSource,
     pub delivery: InputDelivery,
+}
+
+/// Track a delivery using its admission revision. An older projection can
+/// lack the ID because the input hadn't arrived yet.
+#[derive(Debug)]
+pub struct InputAdmission {
+    id: u64,
+    revision: u64,
+}
+
+impl InputAdmission {
+    #[must_use]
+    pub fn from_receipt(value: &serde_json::Value) -> Option<Self> {
+        Some(Self {
+            id: value["id"].as_u64()?,
+            revision: value["state"]["revision"].as_u64()?,
+        })
+    }
+
+    #[must_use]
+    pub fn released_by(&self, state: &InputState) -> bool {
+        state.revision >= self.revision && !state.pending.iter().any(|item| item.id == self.id)
+    }
 }
 
 /// Native command presentation handed back only after the engine grants ownership.

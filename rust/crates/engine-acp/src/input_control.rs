@@ -77,6 +77,7 @@ impl WireAction {
                     ..PromptContext::default()
                 });
                 InputAction::Submit {
+                    ack: engine_core::engine_events::InputAck::Commit,
                     client_id,
                     draft,
                     input,

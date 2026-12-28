@@ -442,6 +442,7 @@ fn escape_after_a_compaction_report_survives_the_terminal_failure() {
     session.send(EngineCommand::Input {
         id: 3,
         action: InputAction::Submit {
+            ack: engine_core::engine_events::InputAck::Commit,
             client_id: "later".into(),
             draft: None,
             input: engine_core::input_queue::QueuedInput::<()>::human("later", "later").input,

@@ -421,6 +421,14 @@ impl SessionDriver {
         // Internal prompt completion follows the engine projection even when
         // the client has never opted into the input-delivery wire extension.
         let projection_changed = if let EngineEvent::InputState(state) = event {
+            if self
+                .input_state
+                .borrow()
+                .as_ref()
+                .is_some_and(|prev| prev.revision > state.revision)
+            {
+                return;
+            }
             let previous = self.input_state.send_replace(Some(state.clone()));
             // Internal phases still advance the watch and revision. The wire
             // sends a snapshot only when its projected contents change, using
@@ -666,10 +674,21 @@ impl SessionDriver {
         });
     }
 
-    pub(crate) fn input_changes(
-        &self,
-    ) -> tokio::sync::watch::Receiver<Option<engine_core::engine_events::InputState>> {
-        self.input_state.subscribe()
+    pub(crate) async fn wait_input_release(&self, receipt: &Value) -> bool {
+        let Some(admission) = engine_core::engine_events::InputAdmission::from_receipt(receipt)
+        else {
+            return false;
+        };
+        // send_replace retains the latest projection even without a subscriber.
+        self.input_state
+            .subscribe()
+            .wait_for(|snapshot| {
+                snapshot
+                    .as_ref()
+                    .is_some_and(|state| admission.released_by(state))
+            })
+            .await
+            .is_ok()
     }
 
     /// Wire opt-in belongs to the connection, not to the engine's input mode.
@@ -1043,6 +1062,7 @@ impl SessionDriver {
             ),
         };
         let action = InputAction::Submit {
+            ack: engine_core::engine_events::InputAck::Commit,
             client_id: format!("completion:{completion_id}"),
             draft: None,
             input: TurnInput {
@@ -1056,7 +1076,6 @@ impl SessionDriver {
             delivery: InputDelivery::Queue,
             context: None,
         };
-        let mut changes = self.input_changes();
         let driver = Arc::clone(self);
         let result = tokio::task::spawn_blocking(move || {
             driver.request(|id| EngineCommand::Input { id, action })
@@ -1065,24 +1084,13 @@ impl SessionDriver {
         let Ok(Ok(receipt)) = result else {
             return CompletionReceipt::Retry;
         };
-        let Some(id) = receipt["id"].as_u64() else {
+        if !self.wait_input_release(&receipt).await {
             return CompletionReceipt::Retry;
-        };
-        loop {
-            let committed = changes
-                .borrow_and_update()
-                .as_ref()
-                .is_some_and(|state| !state.pending.iter().any(|item| item.id == id));
-            if committed {
-                return CompletionReceipt::Ack {
-                    completion_id: Some(completion_id),
-                    disposition: Some("stored".into()),
-                    reason: None,
-                };
-            }
-            if changes.changed().await.is_err() {
-                return CompletionReceipt::Retry;
-            }
+        }
+        CompletionReceipt::Ack {
+            completion_id: Some(completion_id),
+            disposition: Some("stored".into()),
+            reason: None,
         }
     }
 

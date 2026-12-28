@@ -2,7 +2,9 @@
 
 pub use engine_core::input_queue::*;
 
-use engine_core::engine_events::{InputAction, InputDelivery, InputSource, TurnInput};
+use engine_core::engine_events::{
+    InputAck, InputAction, InputAdmission, InputDelivery, InputSource, TurnInput,
+};
 use engine_core::{CommandRequests, EngineCommand};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -33,11 +35,15 @@ impl InputClient {
         pasted: Vec<std::ops::Range<usize>>,
         source: InputSource,
         delivery: InputDelivery,
-    ) -> Result<u64, String> {
+    ) -> Result<InputAdmission, String> {
         let client_id = format!("terminal:{}", self.requests.next_id());
         let value = self.action(InputAction::Submit {
             client_id,
-            draft: Some(serde_json::json!({"text": text})),
+            ack: match source {
+                InputSource::Peer | InputSource::Scheduled => InputAck::TurnEnd,
+                _ => InputAck::Commit,
+            },
+            draft: (source == InputSource::Human).then(|| serde_json::json!({"text": text})),
             input: TurnInput {
                 id: 0,
                 text,
@@ -49,8 +55,7 @@ impl InputClient {
             delivery,
             context: None,
         })?;
-        value["id"]
-            .as_u64()
+        InputAdmission::from_receipt(&value)
             .ok_or_else(|| "Engine returned no input receipt".into())
     }
 

@@ -2524,16 +2524,11 @@ enum CoordinatorEvent {
     /// the channel back-pressured rather than a place messages accumulate behind the
     /// cursor. Dropping the sender is a refusal and re-delivers.
     PeerMessage(runtime::agent_mailbox::MailboxEnvelope, mpsc::Sender<()>),
-    InputCommitted(u64),
     InputState(engine_events::InputState),
     Display(Box<engine_events::SessionDisplay>),
     TurnStarted {
         label: String,
         model: String,
-        inputs: Vec<u64>,
-    },
-    TurnFinished {
-        handled: bool,
     },
 }
 
@@ -3327,21 +3322,11 @@ fn run_repl_iocraft_dispatch(
                     EngineEvent::State(state) => {
                         activity.observe_engine_state(*state);
                     }
-                    EngineEvent::TurnStarted {
-                        label,
-                        model,
-                        inputs,
-                    } => {
+                    EngineEvent::TurnStarted { label, model, .. } => {
                         rendering = true;
                         let _ = completion_tx.send(CoordinatorEvent::TurnStarted {
                             label: label.clone(),
                             model: model.clone().unwrap_or_default(),
-                            inputs: inputs.clone(),
-                        });
-                    }
-                    EngineEvent::TurnComplete(_) | EngineEvent::TurnFailed { .. } => {
-                        let _ = completion_tx.send(CoordinatorEvent::TurnFinished {
-                            handled: matches!(event, EngineEvent::TurnComplete(_)),
                         });
                     }
                     EngineEvent::SessionDisplay(view) => {
@@ -3358,9 +3343,6 @@ fn run_repl_iocraft_dispatch(
                     EngineEvent::PermissionModeChanged { mode } => {
                         event_ui.permission_mode(*mode);
                         continue;
-                    }
-                    EngineEvent::InputCommitted(input) => {
-                        let _ = completion_tx.send(CoordinatorEvent::InputCommitted(input.id));
                     }
                     EngineEvent::BackgroundTask(event) => {
                         let _ = completion_tx.send(CoordinatorEvent::BackgroundTask(event.clone()));
@@ -3470,11 +3452,8 @@ fn run_repl_iocraft_dispatch(
     let mut pending_slash_selection: Option<SlashSelectionHandler> = None;
     let mut selection_lease: Option<engine_core::LifecycleGuard> = None;
     let mut input_state = engine_events::InputState::default();
-    let mut peer_receipts = std::collections::HashMap::new();
-    // Initial peer inputs are acknowledged after the engine finishes their
-    // turn. Steering retains its existing durable-insertion acknowledgement.
-    // These are transport receipts, not another execution queue.
-    let mut initial_inputs = Vec::new();
+    // The engine owns the input and decides when its transport can advance.
+    let mut peer_receipts: Vec<(engine_events::InputAdmission, mpsc::Sender<()>)> = Vec::new();
     // A settings picker opened while a turn runs. It answers without the
     // session; the choice waits in `pending_settings` until the turn ends.
     let mut mid_turn_selection: Option<SlashSelectionHandler> = None;
@@ -3548,12 +3527,7 @@ fn run_repl_iocraft_dispatch(
                 questions.result(id, result, &repl_output);
             }
             CoordinatorEvent::EngineClosed => unreachable!("normalized to the common exit path"),
-            CoordinatorEvent::TurnStarted {
-                label,
-                model,
-                inputs,
-            } => {
-                initial_inputs = inputs;
+            CoordinatorEvent::TurnStarted { label, model } => {
                 if let Some(handle) = runner_handle.take() {
                     let _ = handle.join();
                 }
@@ -3566,15 +3540,6 @@ fn run_repl_iocraft_dispatch(
                     repl_spinner.clone(),
                 ));
             }
-            CoordinatorEvent::TurnFinished { handled } => {
-                for id in initial_inputs.drain(..) {
-                    if let Some(receipt) = peer_receipts.remove(&id) {
-                        if handled {
-                            let _: Result<_, _> = mpsc::Sender::send(&receipt, ());
-                        }
-                    }
-                }
-            }
             CoordinatorEvent::Display(view) => {
                 repl_ui_cmd.permission_mode(view.permission_mode);
                 session_display = *view;
@@ -3585,7 +3550,16 @@ fn run_repl_iocraft_dispatch(
                 repl_ui_cmd.background_task_error(error);
             }
             CoordinatorEvent::InputState(state) => {
-                // This is only a projection. The engine owns every transition.
+                if state.revision < input_state.revision {
+                    continue;
+                }
+                peer_receipts.retain(|(admission, ack)| {
+                    if !admission.released_by(&state) {
+                        return true;
+                    }
+                    let _ = ack.send(());
+                    false
+                });
                 if state.escape != input_state.escape {
                     repl_ui_cmd.escape_action(state.escape);
                 }
@@ -3613,14 +3587,6 @@ fn run_repl_iocraft_dispatch(
                 }
                 input_state = state;
             }
-            CoordinatorEvent::InputCommitted(id) => {
-                if !initial_inputs.contains(&id) {
-                    if let Some(receipt) = peer_receipts.remove(&id) {
-                        let _: Result<_, _> = mpsc::Sender::send(&receipt, ());
-                    }
-                }
-                repl_ui_cmd.pending_input_remove(id);
-            }
             CoordinatorEvent::PeerMessage(msg, ack) => {
                 let source = if msg.kind == runtime::agent_mailbox::kinds::SCHEDULED {
                     engine_events::InputSource::Scheduled
@@ -3631,9 +3597,7 @@ fn run_repl_iocraft_dispatch(
                 let text =
                     runtime::agent_mailbox::compose_next_turn_from_envelopes(&[msg], peer_verified);
                 match inputs.submit(text.clone(), text, Vec::new(), source, delivery) {
-                    Ok(id) => {
-                        peer_receipts.insert(id, ack);
-                    }
+                    Ok(admission) => peer_receipts.push((admission, ack)),
                     Err(error) => repl_output.println(&error),
                 }
             }

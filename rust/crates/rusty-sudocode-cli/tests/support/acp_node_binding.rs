@@ -62,7 +62,13 @@ async fn a_configured_agent_loads_without_a_bundle_and_resolves_it_in_the_same_p
     let server = MockAnthropicService::spawn()
         .await
         .expect("start model spy");
-    let (workspace, agents) = pending_workspace(&server.base_url(), AGENT);
+    // Own the endpoint. A closed port can take longer to refuse a Windows
+    // connection than the presence RPC's deadline. A listening socket with
+    // no TLS responder lets us observe the dial and the deadline separately.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = listener.local_addr().unwrap().to_string();
+    let (workspace, agents) = pending_workspace_on_node(&server.base_url(), AGENT, &endpoint);
 
     let mut client = spawn_stdio_client(&workspace);
     client
@@ -110,15 +116,31 @@ async fn a_configured_agent_loads_without_a_bundle_and_resolves_it_in_the_same_p
     // Local fixture only: no live mint or daemon. Once these files exist, the
     // same loaded session must reach the actual node transport instead of
     // retaining a stale unavailable error or selecting disk.
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "no node dial before the bundle exists"
+    );
     node_home::write_untrusted_credential(&agents, AGENT);
-    for (method, params) in [
-        ("_sudocode/a2a/agent_list", json!({"sessionId": sid})),
-        (
-            "_sudocode/a2a/send",
-            json!({"sessionId": sid, "to": "node-peer", "message": "AFTER_BUNDLE_DISTINCT_OPERATION", "summary": "reach the selected node transport"}),
-        ),
-    ] {
-        let content = expect_tool_error(&mut client, method, params, "connect").await;
+    let discovery = expect_tool_error(
+        &mut client,
+        "_sudocode/a2a/agent_list",
+        json!({"sessionId": sid}),
+        "agent presence unavailable: Call exceeded its transport deadline",
+    )
+    .await;
+    let (connection, _) = listener.accept().expect("the selected node received a dial");
+    // Exercise a real connection failure on the same binding for send.
+    drop(listener);
+    drop(connection);
+    let send = expect_tool_error(
+        &mut client,
+        "_sudocode/a2a/send",
+        json!({"sessionId": sid, "to": "node-peer", "message": "AFTER_BUNDLE_DISTINCT_OPERATION", "summary": "reach the selected node transport"}),
+        "connect",
+    )
+    .await;
+    for content in [discovery, send] {
         assert!(
             !content.contains("ask the node owner to mint"),
             "stale binding: {content}"

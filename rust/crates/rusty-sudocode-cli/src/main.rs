@@ -3468,10 +3468,6 @@ fn run_repl_iocraft_dispatch(
     // Coordinator loop on the current thread. All events arrive through
     // `coord_rx` — no timeout-based polling needed.
     let mut runner_handle: Option<thread::JoinHandle<()>> = None;
-    // Keep ownership in the queue through terminal handling. Dropping a
-    // failed turn's only receipt here would tell the receiver to replay it
-    // into a new turn, bypassing the paused queue on every rejection.
-    let mut initial_peer_ids = Vec::new();
     // Pending interactive slash command state: when a slash command needs
     // user selection (e.g. `/model` without args), we show a question via
     // iocraft's InputSlot and store the callback here. The coordinator
@@ -3562,13 +3558,10 @@ fn run_repl_iocraft_dispatch(
                 if !queue.matches_view(&input) {
                     continue;
                 }
-                let id = input.id;
-                if queue.has_initial_receipt(id) {
-                    initial_peer_ids.push(id);
-                } else if let Some(receipt) = queue.committed(id) {
+                if let Some(receipt) = queue.commit_for_turn(input.id) {
                     let _ = receipt.send(());
                 }
-                repl_ui_cmd.pending_input_remove(id);
+                repl_ui_cmd.pending_input_remove(input.id);
             }
             CoordinatorEvent::InteractionDeliveryReturned(receipt) => {
                 for (input, _) in coord.lock().unwrap().return_interaction(receipt) {
@@ -3598,20 +3591,14 @@ fn run_repl_iocraft_dispatch(
                 }
                 if let CoordinatorEvent::TurnComplete(outcome) = event {
                     let mut queue = coord.lock().unwrap();
-                    // Explicit cancellation retires an admitted prompt. A
-                    // failed turn leaves it in steering for FIFO recovery,
-                    // including the live receipt held by the poller.
-                    let paused_peer =
-                        matches!(outcome, ReplTurnOutcome::Failed) && !initial_peer_ids.is_empty();
-                    if paused_peer {
-                        for id in initial_peer_ids.drain(..) {
-                            queue.retain_failed_initial(id);
-                        }
-                    } else {
-                        for id in initial_peer_ids.drain(..) {
-                            if let Some(receipt) = queue.committed(id) {
-                                let _ = receipt.send(());
-                            }
+                    let failed = matches!(outcome, ReplTurnOutcome::Failed);
+                    let paused_peer = failed && queue.has_initial_deliveries();
+                    // Keep failed deliveries in the paused queue. Dropping
+                    // their receipts would turn every mailbox retry into a
+                    // fresh model turn with another copy in the history.
+                    if !failed {
+                        for receipt in queue.complete_initial_deliveries() {
+                            let _ = receipt.send(());
                         }
                     }
                     if matches!(outcome, ReplTurnOutcome::Completed) {

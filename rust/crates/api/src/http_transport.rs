@@ -31,6 +31,40 @@ const SESSION_ID_HEADER: &str = "X-Session-Id";
 /// it indexes a *different* ledger — see [`client_trace_from_headers`].
 const CLIENT_REQUEST_ID_HEADER: &str = "x-client-request-id";
 
+/// A socket error by itself is ambiguous after a write. Require the
+/// connector phase as well, and exclude certificate and configuration errors.
+fn transient_connect_failure(error: &reqwest::Error) -> bool {
+    use std::io::ErrorKind;
+
+    if !error.is_connect() {
+        return false;
+    }
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            // The TLS connector wraps its IO failure in io::Error::other.
+            // Error::source skips the contained error itself, so follow get_ref.
+            if io.kind() == ErrorKind::Other {
+                source = io.get_ref().map(|inner| inner as &dyn std::error::Error);
+                continue;
+            }
+            return matches!(
+                io.kind(),
+                ErrorKind::UnexpectedEof
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::NetworkDown
+                    | ErrorKind::NetworkUnreachable
+                    | ErrorKind::HostUnreachable
+                    | ErrorKind::TimedOut
+            );
+        }
+        source = cause.source();
+    }
+    error.is_timeout()
+}
+
 /// Result of a successful HTTP request with tracking information.
 pub struct HttpRequestResult {
     /// The HTTP response.
@@ -326,7 +360,9 @@ impl HttpTransport {
                 }
                 Err(error) => {
                     self.record_failure(attempt, &error);
-                    if !error.is_retryable()
+                    // A spent pre-delivery window must not start another HTTP retry loop.
+                    if matches!(error, ApiError::RetriesExhausted { .. })
+                        || !error.is_retryable()
                         || attempts > max_retries.saturating_add(1)
                         || single_attempt
                     {
@@ -460,10 +496,10 @@ impl HttpTransport {
         if let Some(nexus) = &self.nexus {
             nexus.send(url, headers, body, request_id).await
         } else {
-            let client = if headers
+            let session = headers
                 .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case(SESSION_ID_HEADER))
-            {
+                .any(|(name, _)| name.eq_ignore_ascii_case(SESSION_ID_HEADER));
+            let client = if session {
                 self.clients.session().await?
             } else {
                 self.clients.regular()
@@ -478,7 +514,73 @@ impl HttpTransport {
             if trace_id.is_some() {
                 eprintln!("[TRACE-ID] Sending request with X-Request-ID: {request_id}");
             }
-            builder.json(body).send().await.map_err(ApiError::from)
+            let builder = builder.json(body);
+            if session {
+                if let Some(scope) = RequestScope::current() {
+                    return self.connect_session(client, builder.build()?, &scope).await;
+                }
+            }
+            builder.send().await.map_err(ApiError::from)
+        }
+    }
+
+    /// Keep one serialized POST pending through a temporary connection outage.
+    /// Once a server may have received it, only the normal HTTP budget applies.
+    async fn connect_session(
+        &self,
+        client: &reqwest::Client,
+        request: reqwest::Request,
+        scope: &RequestScope,
+    ) -> Result<reqwest::Response, ApiError> {
+        use tokio::time::Instant;
+
+        const MAX_RECONNECTS: u32 = 24;
+        const WINDOW: Duration = Duration::from_mins(15);
+        const MAX_BASE_DELAY: Duration = Duration::from_secs(30);
+
+        let deadline = Instant::now() + WINDOW;
+        let mut reconnects = 0;
+        loop {
+            // The body was built with .json(), so retries share its immutable bytes.
+            let Some(pending) = request.try_clone() else {
+                return Ok(client.execute(request).await?);
+            };
+            let error = match client.execute(pending).await {
+                Ok(response) => return Ok(response),
+                Err(error) if transient_connect_failure(&error) => error,
+                Err(error) => return Err(error.into()),
+            };
+            let Some(policy) = scope.initial_connection_policy() else {
+                return Err(error.into());
+            };
+            let exhausted = || ApiError::RetriesExhausted {
+                attempts: reconnects + 1,
+                last_error: Box::new(error.into()),
+            };
+            let base = policy
+                .backoff_for_attempt(reconnects + 1)?
+                .min(MAX_BASE_DELAY);
+            let delay = base + jitter_for_base(base);
+            if reconnects >= MAX_RECONNECTS || Instant::now() + delay >= deadline {
+                return Err(exhausted());
+            }
+            if let Some(notifier) = &self.retry_notifier {
+                notifier.on_retry(
+                    reconnects + 1,
+                    MAX_RECONNECTS,
+                    "Waiting for network (request not sent)",
+                );
+            }
+            tokio::time::sleep(delay).await;
+            if let Some(notifier) = &self.retry_notifier {
+                notifier.on_retry_end();
+            }
+            // The machine may have slept during backoff. Never time out an
+            // established response just because the connection window elapsed.
+            if Instant::now() >= deadline {
+                return Err(exhausted());
+            }
+            reconnects += 1;
         }
     }
 

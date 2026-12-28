@@ -496,7 +496,10 @@ remaining. With no recognized outline the row shows `Summarizing` and
 the estimate. A provider that buffers its answer can stay at waiting until
 the response arrives. A new request shows its attempt number and resets the
 section and output counts. Narrow screens drop details before the timer.
-The final report includes the elapsed time through validation.
+The final report includes the elapsed time through validation. When the
+provider rejects the summary request, Sudo Code shows the provider error and
+keeps the existing history. A failed preflight compaction also stops the
+pending model request.
 Queued messages remain visible above it. With no pending input the footer
 shows `Esc/Ctrl+C cancel`; with pending input it shows `Esc flush` and
 `Ctrl+C cancel` separately. Flushing requests delivery of pending input;
@@ -734,6 +737,12 @@ the complete body and is preferred in the one-line queued preview. Live display
 and resumed history use the same presentation; older messages without a summary
 continue to show their body. The summary travels with the existing envelope into
 the saved turn and model context.
+
+If a peer message or scheduled job starts a turn and that turn fails, the
+message stays queued and unread. Press Esc to retry the queue, or send a
+prompt to continue with it. The mailbox advances after success or explicit
+cancellation. Exiting while the message is pending leaves it available to
+the next receiver.
 
 Outgoing `send` cards keep the summary concise and preview up to six source
 lines of the body, with a character cap. Lines wrap to the terminal width; a

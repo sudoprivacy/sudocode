@@ -462,6 +462,8 @@ pub struct Session {
     /// This bookkeeping is never serialized into the durable transcript.
     pending_tool_repairs: usize,
     persistence: Option<SessionPersistence>,
+    // Execution binding, never reconstructed from caller-supplied transcript data.
+    pub(crate) todo_scope: crate::session_tasks::TodoScope,
     restored_history_head: Option<String>,
     /// Digest of the history as replayed from `restored_history_head`; see
     /// [`Session::ensure_context_persisted`].
@@ -571,6 +573,7 @@ impl Session {
             prompt_snapshot_dirty: false,
             pending_tool_repairs: 0,
             persistence: None,
+            todo_scope: crate::session_tasks::TodoScope::default(),
             restored_history_head: None,
             restored_digest: None,
             legacy_peer_turns: BTreeSet::new(),
@@ -1705,6 +1708,7 @@ impl Session {
         }
         // Keep the entire storage binding and admitted writer together. Only
         // the replayed view's commit/checkpoint caches start fresh.
+        restored.todo_scope = self.todo_scope.clone();
         restored.persistence = Some(SessionPersistence {
             committed_messages: Arc::default(),
             checkpoint: Arc::default(),
@@ -2050,6 +2054,7 @@ impl Session {
             prompt_snapshot_dirty: false,
             pending_tool_repairs: 0,
             persistence: None,
+            todo_scope: crate::session_tasks::TodoScope::default(),
             restored_history_head: None,
             restored_digest: None,
             legacy_peer_turns: BTreeSet::new(),
@@ -2198,6 +2203,7 @@ impl Session {
             prompt_snapshot_dirty: false,
             pending_tool_repairs: 0,
             persistence: None,
+            todo_scope: crate::session_tasks::TodoScope::default(),
             restored_history_head: None,
             restored_digest: None,
             legacy_peer_turns: BTreeSet::new(),
@@ -2402,6 +2408,7 @@ impl Session {
             prompt_snapshot_dirty: false,
             pending_tool_repairs: 0,
             persistence: None,
+            todo_scope: crate::session_tasks::TodoScope::default(),
             restored_history_head: None,
             restored_digest: None,
             legacy_peer_turns: BTreeSet::new(),

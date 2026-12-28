@@ -1,10 +1,8 @@
 //! Injected fdatasync failure in a real process: visible LF is not a commit.
 use std::collections::HashMap;
-use std::fs::File;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
-use command_group::CommandGroup;
 use runtime::fs_backend::{FsBackend, RecordLogMode, StdFsBackend};
 use runtime::history::{HistoryLog, HistoryRecord};
 use runtime::Session;
@@ -76,8 +74,7 @@ fn native_history_resynchronizes_after_failed_flush() {
 
     let fixture = Fixture::new();
     let trace_path = fixture.0.join("flush-syscalls.log");
-    let output = File::create(fixture.0.join("flush-worker.log")).unwrap();
-    let mut worker = Worker(
+    let mut worker = Worker::start(
         Command::new("strace")
             .args(["-f", "-qq", "-yy", "-s", "4096", "-o"])
             .arg(&trace_path)
@@ -90,12 +87,10 @@ fn native_history_resynchronizes_after_failed_flush() {
             .arg(std::env::current_exe().unwrap())
             .args(["--ignored", "--exact", TEST, "--nocapture"])
             .env(ROOT, &fixture.0)
-            .env(MODE, "flush-error")
-            .stdout(Stdio::from(output.try_clone().unwrap()))
-            .stderr(Stdio::from(output))
-            .group_spawn()
-            .expect("strace must be installed for native durability acceptance"),
-    );
+            .env(MODE, "flush-error"),
+        fixture.0.join("flush-worker.log"),
+    )
+    .expect("strace must be installed for native durability acceptance");
     worker.finish();
     assert_eq!(std::fs::read(fixture.0.join(EFFECT)).unwrap(), b"allowed");
     let trace = std::fs::read_to_string(trace_path).unwrap();

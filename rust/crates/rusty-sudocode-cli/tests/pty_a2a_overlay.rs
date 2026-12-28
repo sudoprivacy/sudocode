@@ -322,7 +322,13 @@ fn provider_rejection_leaves_peer_pending_without_a_busy_retry_loop() {
         env.timeout(),
         "the provider must reject this input",
     );
-    let observation = Instant::now() + Duration::from_millis(300);
+    // A refusal used to look quiet for 300 ms, then start the same turn
+    // again when the mailbox retried one second later. Require the positive
+    // queued state as well as silence across that first retry boundary.
+    wait_for_screen(&sess, "the failed input is held for explicit resume", |s| {
+        has_chip(s, "Message from failed-peer")
+    });
+    let observation = Instant::now() + Duration::from_millis(1500);
     while Instant::now() < observation {
         sess.render(|screen| {
             let contents = screen.contents();
@@ -762,6 +768,46 @@ fn failed_peer_replay_shared() {
 #[test]
 fn failed_first_peer_replay_shared_starts_from_the_empty_completed_prefix() {
     replay_terminal_peer("1", ReplayCase::Rejected);
+}
+
+#[test]
+fn a_failed_peer_turn_waits_for_resume_and_acknowledges_only_after_success() {
+    let env = TestEnv::new("a2a-provider-resume");
+    if env.is_live() {
+        return;
+    }
+    let (mut sess, receiver) = peer_receiver(&env);
+    let sender = "retry-peer";
+    inject(&env, &receiver, sender, "WAIT-FOR-OPERATOR");
+    wait_for_screen(&sess, "rejected input is queued", |s| {
+        s.contains("missing parity scenario") && has_chip(s, "Message from retry-peer")
+    });
+    assert_eq!(reader_offset(&env, &receiver, sender), Some(0));
+
+    // Esc resubmits the pending item. A second rejection must park it again.
+    sess.send("\x1b").expect("retry the held queue");
+    wait_for_screen(&sess, "one explicit retry, still pending", |s| {
+        s.matches("missing parity scenario").count() == 2 && has_chip(s, "Message from retry-peer")
+    });
+    assert_eq!(reader_offset(&env, &receiver, sender), Some(0));
+
+    // A real prompt resumes the held queue with a valid scenario.
+    sess.send("PARITY_SCENARIO:single_turn_text\r")
+        .expect("resume with an accepted prompt");
+    wait_for_screen(&sess, "the resumed turn succeeds", |s| {
+        s.contains("The answer is 4") && !has_chip(s, "Message from retry-peer")
+    });
+    let deadline = Instant::now() + BUDGET;
+    while reader_offset(&env, &receiver, sender).is_none_or(|offset| offset == 0) {
+        assert!(
+            Instant::now() < deadline,
+            "completed peer input stayed unread"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The mock captures only requests with a valid scenario.
+    assert_eq!(env.captured_message_count(), 1);
+    exit(&mut sess);
 }
 
 /// Kill the real CLI with a peer input still behind an active turn. The next

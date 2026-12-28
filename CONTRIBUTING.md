@@ -181,6 +181,9 @@ reports availability and protocol refusals for individual provider models.
 Set `SCODE_TEST_BIN` to the absolute path of a downloaded release binary to run
 the same PTY workflows against that artifact. Without it, the harness uses the
 CLI built by Cargo. This also lets release acceptance leave build outputs intact.
+The harness starts every session with `SCODE_CHECK_UPDATES=0`, so a release
+binary neither asks the network for a newer release nor stops at the update
+offer. A test about updates sets the variable itself.
 
 ```bash
 cd rust/

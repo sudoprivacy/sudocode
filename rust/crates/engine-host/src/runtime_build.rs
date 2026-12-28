@@ -694,11 +694,10 @@ fn runtime_prompt_snapshot(
     host: &HostContext,
     session: &Session,
     mut desired: runtime::SessionPromptSnapshot,
-    tool_registry: &GlobalToolRegistry,
+    deferred_section: String,
     plugin_load_outcome: &PluginLoadOutcome,
     peer: Option<&crate::peer::Peer>,
 ) -> runtime::SessionPromptSnapshot {
-    let deferred_section = tool_registry.deferred_tools_prompt_section();
     let system_prompt = if let Some(snapshot) = session.prompt_snapshot().filter(|snapshot| {
         snapshot.compatible_with(
             &desired.prompt,
@@ -923,7 +922,7 @@ pub(crate) fn build_runtime_with_plugin_state(
         host,
         &session,
         prompt_inputs(host, &config)?,
-        &tool_registry,
+        tool_registry.deferred_tools_prompt_section_for(config.allowed_tools.as_ref()),
         &plugin_load_outcome,
         peer.as_ref(),
     );

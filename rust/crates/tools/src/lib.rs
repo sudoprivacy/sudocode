@@ -883,46 +883,19 @@ impl GlobalToolRegistry {
         allowed_tools: Option<&BTreeSet<String>>,
         discovered_tools: Option<&BTreeSet<String>>,
     ) -> Vec<ToolDefinition> {
-        let anything_discovered = discovered_tools.is_some_and(|discovered| !discovered.is_empty());
-        let is_active = |name: &str| is_core_tool(name) || anything_discovered;
-        let coord_gate =
-            |name: &str| runtime::coordinator_mode::is_tool_allowed_in_coordinator_mode(name);
-        let builtin = mvp_tool_specs()
-            .into_iter()
-            .filter(|spec| allowed_tools.is_none_or(|allowed| allowed.contains(spec.name)))
-            .filter(|spec| coord_gate(spec.name))
-            .map(|spec| {
-                let deferred = !is_active(spec.name);
-                let mut def = ToolDefinition::from(spec);
-                def.defer_loading = deferred;
-                def
-            });
-        let runtime = self
-            .runtime_tools
-            .iter()
-            .filter(|tool| allowed_tools.is_none_or(|allowed| allowed.contains(tool.name.as_str())))
-            .filter(|tool| coord_gate(tool.name.as_str()))
-            .map(|tool| ToolDefinition {
-                name: tool.name.clone(),
-                description: tool.description.clone(),
-                input_schema: tool.input_schema.clone(),
-                defer_loading: !is_active(&tool.name),
-            });
-        let plugin = self
-            .plugin_tools
-            .iter()
-            .filter(|tool| {
-                allowed_tools
-                    .is_none_or(|allowed| allowed.contains(tool.definition().name.as_str()))
-            })
-            .filter(|tool| coord_gate(tool.definition().name.as_str()))
-            .map(|tool| ToolDefinition {
-                name: tool.definition().name.clone(),
-                description: tool.definition().description.clone(),
-                input_schema: tool.definition().input_schema.clone(),
-                defer_loading: !is_active(tool.definition().name.as_str()),
-            });
-        builtin.chain(runtime).chain(plugin).collect()
+        let mut definitions = self.definitions(allowed_tools);
+        // A restricted host may allow TodoWrite without allowing ToolSearch.
+        // No search can ever reveal the selected schemas in that session.
+        if Self::can_defer(allowed_tools) && discovered_tools.is_none_or(BTreeSet::is_empty) {
+            for definition in &mut definitions {
+                definition.defer_loading = !is_core_tool(&definition.name);
+            }
+        }
+        definitions
+    }
+
+    fn can_defer(allowed_tools: Option<&BTreeSet<String>>) -> bool {
+        allowed_tools.is_none_or(|names| names.contains("ToolSearch"))
     }
 
     /// Return `(name, description)` pairs for all deferred tools — the data
@@ -961,7 +934,22 @@ impl GlobalToolRegistry {
     /// injection. Name-only lines (CC parity — saves tokens).
     #[must_use]
     pub fn deferred_tools_prompt_section(&self) -> String {
+        self.deferred_tools_prompt_section_for(None)
+    }
+
+    /// Keep the discovery instructions in sync with the session's tool schemas.
+    #[must_use]
+    pub fn deferred_tools_prompt_section_for(
+        &self,
+        allowed_tools: Option<&BTreeSet<String>>,
+    ) -> String {
+        if !Self::can_defer(allowed_tools) {
+            return String::new();
+        }
         let mut listing = self.deferred_tool_listing();
+        if let Some(allowed) = allowed_tools {
+            listing.retain(|(name, _)| allowed.contains(name));
+        }
         listing.sort_by(|a, b| a.0.cmp(&b.0));
         if listing.is_empty() {
             return String::new();
@@ -1968,8 +1956,9 @@ fn execute_tool_with_enforcer(
             tip.validate()?;
             Ok(json!({"tip": tip}).to_string())
         }
-        "TodoWrite" => from_value::<TodoWriteInput>(input)
-            .and_then(|input| run_todo_write(input, fs, ctx.and_then(|c| c.task_turn.as_ref()))),
+        "TodoWrite" => {
+            from_value::<TodoWriteInput>(input).and_then(|input| run_todo_write(input, fs, ctx))
+        }
         // The pid.* family — agent process control.
         "pid_kill" => call.kill_pid(),
         "pid_status" => call.pid_status(),
@@ -2030,16 +2019,18 @@ fn maybe_enforce_permission_check_with_mode(
 fn run_todo_write(
     input: TodoWriteInput,
     fs: &Arc<dyn FsBackend>,
-    turn: Option<&runtime::session_tasks::TaskTurn>,
+    ctx: Option<&ToolDispatchContext>,
 ) -> Result<String, String> {
     use runtime::todo_store::TodoStatus;
 
     let todos: Vec<runtime::Todo> = input.todos.into_iter().map(Into::into).collect();
 
-    let verification_streak_nudge = if let Some(turn) = turn {
+    let verification_streak_nudge = if let Some(turn) = ctx.and_then(|c| c.task_turn.as_ref()) {
         turn.todos(todos.clone())?
+    } else if let Some(child) = ctx.and_then(|c| c.child_todos.as_ref()) {
+        child.replace(todos.clone())
     } else {
-        // Ephemeral executors retain their existing workspace store.
+        // Direct execution outside a session retains the legacy CLI store.
         for todo in &todos {
             if todo.status == TodoStatus::Completed {
                 let _ = runtime::verification_watcher::record_completion_by_id(&todo.content);
@@ -8466,6 +8457,7 @@ fn open_agent_session(job: &AgentJob) -> Result<Session, String> {
     // with_fs_backend requires a persistence binding. Without it even a
     // co-hosted task would quietly save its transcript through the host FS.
     let session = Session::new()
+        .with_child_todos()
         .with_messages(job.inherited_messages.clone())
         .with_persistence_path(path.clone())
         .with_fs_backend(Arc::clone(&job.fs));
@@ -14696,6 +14688,8 @@ fn prepare_agent_prompt(
     if normalized_subagent_type == "Verification" {
         if let Some(turn) = ctx.and_then(|c| c.task_turn.as_ref()) {
             turn.reset_verification()?;
+        } else if let Some(child) = ctx.and_then(|c| c.child_todos.as_ref()) {
+            child.reset_verification();
         } else {
             runtime::verification_watcher::reset_streak();
         }

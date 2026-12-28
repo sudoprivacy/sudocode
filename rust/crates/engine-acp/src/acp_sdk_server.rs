@@ -3102,6 +3102,7 @@ impl SessionRegistry {
         };
         let abort = engine.abort_signal();
         let agent = engine.agent_name();
+        engine.bind_session_todos();
         let tasks = engine.task_reader();
         let driver = crate::session_driver::SessionDriver::start(
             Arc::clone(&engine),

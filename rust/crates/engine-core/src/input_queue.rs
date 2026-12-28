@@ -231,6 +231,9 @@ pub struct TurnInputCoordinator<R = ()> {
     /// Inputs already in the initial prompt must not also be sent as steering
     /// when the engine acknowledges turn admission.
     initial: BTreeSet<u64>,
+    /// Initial deliveries whose durable input still needs a terminal outcome.
+    /// Keep them out of steering so Esc can cancel a running peer turn.
+    awaiting_completion: BTreeMap<u64, QueuedInput<R>>,
     next_id: u64,
     phase: Phase,
 }
@@ -242,6 +245,7 @@ impl<R> TurnInputCoordinator<R> {
             queue: VecDeque::new(),
             steering: BTreeMap::new(),
             initial: BTreeSet::new(),
+            awaiting_completion: BTreeMap::new(),
             next_id: 0,
             phase: Phase::Idle,
         }
@@ -438,16 +442,6 @@ impl<R> TurnInputCoordinator<R> {
         self.committed(input.id)
     }
 
-    /// Called only for a matched initial admission with a failed terminal
-    /// result. Recovery still pauses and retains the original receipt.
-    pub fn retain_failed_initial(&mut self, id: u64) {
-        if self.has_initial_receipt(id) {
-            if let Some(item) = self.steering.get_mut(&id) {
-                item.input.retry_peer_turn();
-            }
-        }
-    }
-
     pub fn committed(&mut self, id: u64) -> Option<R> {
         self.initial.remove(&id);
         self.steering.remove(&id).and_then(|input| input.receipt)
@@ -460,15 +454,31 @@ impl<R> TurnInputCoordinator<R> {
         self.initial.contains(&id)
     }
 
-    /// When true, preserve both the initial input and its receipt until
-    /// terminal handling. On failure normal queue recovery can then pause it.
     #[must_use]
-    pub fn has_initial_receipt(&self, id: u64) -> bool {
-        self.is_initial(id)
-            && self
-                .steering
-                .get(&id)
-                .is_some_and(|item| item.receipt.is_some())
+    pub fn has_initial_deliveries(&self) -> bool {
+        !self.awaiting_completion.is_empty()
+    }
+
+    /// The REPL acknowledges steering at input commit, but a message that
+    /// started the turn must remain recoverable until the turn finishes.
+    pub fn commit_for_turn(&mut self, id: u64) -> Option<R> {
+        if !self.is_initial(id) {
+            return self.committed(id);
+        }
+        self.initial.remove(&id);
+        let input = self.steering.remove(&id)?;
+        if input.receipt.is_some() {
+            self.awaiting_completion.insert(id, input);
+        }
+        None
+    }
+
+    /// Only successful handling or explicit cancellation consumes a delivery.
+    /// Otherwise recovery puts it back in the held queue with its receipt.
+    pub fn complete_initial_deliveries(&mut self) -> impl Iterator<Item = R> {
+        std::mem::take(&mut self.awaiting_completion)
+            .into_values()
+            .filter_map(|item| item.receipt)
     }
 
     /// Return only a machine decision's transient delivery lease. Its durable
@@ -516,6 +526,14 @@ impl<R> TurnInputCoordinator<R> {
     /// refusal can arrive after `TurnComplete`; ids make that reply idempotent.
     pub fn recover_uncommitted(&mut self) {
         self.initial.clear();
+        // Only admitted peer prompts can be retried alongside a new human
+        // input. Unadmitted items must keep their original isolation.
+        for item in self.awaiting_completion.values_mut() {
+            item.input.retry_peer_turn();
+        }
+        // Merge by input ID, preserving order across partial admission. An
+        // unanswered receipt keeps the mailbox reader on this delivery.
+        self.steering.append(&mut self.awaiting_completion);
         let pending = std::mem::take(&mut self.steering);
         for (_, input) in pending.into_iter().rev() {
             self.queue.push_front(input);
@@ -677,6 +695,7 @@ impl<R> TurnInputCoordinator<R> {
     pub fn clear(&mut self) {
         self.initial.clear();
         self.steering.clear();
+        self.awaiting_completion.clear();
         self.queue.clear();
     }
 }

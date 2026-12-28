@@ -1,6 +1,6 @@
 //! One request attempt budget shared by HTTP retries and safe stream replay.
 use std::future::Future;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -21,6 +21,7 @@ struct ScopeState {
     policy: OnceLock<RetryPolicy>,
     initial_trace_request_id: OnceLock<String>,
     attempts: AtomicU32,
+    redirected: AtomicBool,
     transport: Mutex<Option<TransportState>>,
 }
 
@@ -73,6 +74,20 @@ impl RequestScope {
             .map_err(|attempts| ApiError::RequestAttemptsExhausted { attempts })?;
         *self.0.transport.lock().unwrap() = Some(state);
         Ok(attempt)
+    }
+
+    /// Even a same-origin redirect proves the first server saw the request.
+    /// A failed connection to the redirect target is no longer pre-delivery.
+    pub fn note_redirect(&self) {
+        self.0.redirected.store(true, Ordering::Relaxed);
+    }
+
+    pub fn initial_connection_policy(&self) -> Option<&RetryPolicy> {
+        self.0.policy.get().filter(|policy| {
+            policy.max_retries > 0
+                && self.attempts() == 1
+                && !self.0.redirected.load(Ordering::Relaxed)
+        })
     }
 
     pub fn has_attempts_left(&self) -> bool {

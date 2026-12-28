@@ -537,7 +537,10 @@ async fn live_streams_host_consumption() {
                     break;
                 }
                 busy += 1;
-                assert!(start.elapsed() < Duration::from_secs(60), "one lease elapsed");
+                assert!(
+                    start.elapsed() < Duration::from_secs(60),
+                    "one lease elapsed"
+                );
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
             let elapsed = start.elapsed();

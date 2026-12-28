@@ -90,7 +90,11 @@ fn dial(endpoint: &str) -> Arc<NexusVfsClient> {
     // cert handshake), but a credential is mandatory - there is no plaintext dial.
     let dir = std::env::var("NEXUS_A2A_TEST_CERT_DIR")
         .expect("set NEXUS_A2A_TEST_CERT_DIR=<minted bundle dir>");
-    let credential = runtime::nexus_mailbox::AgentCredential::load(&dir)
+    dial_bundle(endpoint, &dir)
+}
+
+fn dial_bundle(endpoint: &str, dir: &str) -> Arc<NexusVfsClient> {
+    let credential = runtime::nexus_mailbox::AgentCredential::load(dir)
         .unwrap_or_else(|e| panic!("load test credential: {e}"));
     runtime::nexus_mailbox::Config {
         endpoint: endpoint.to_string(),
@@ -552,6 +556,236 @@ fn live_send_provisions_an_inbox_that_never_existed() {
     mailbox(&client, &never_ran, &auth)
         .ensure_conversation("offline-probe")
         .expect("the inbox must be a stream the recipient can still provision");
+}
+
+#[path = "common/peer_handover.rs"]
+mod peer_handover;
+
+/// Exercise the same authenticated transport and MailboxReceiver API used
+/// for discovery, hints, presentation and commit. Both credentials are
+/// provisioned by the existing isolated, single-founder test harness.
+#[test]
+#[ignore = "requires a fresh auth-on WAL founder and two distinct test identities"]
+fn live_migrated_peer_receipt() {
+    use runtime::mailbox::{CommitOutcome, CommitRefusalReason};
+    let endpoint = std::env::var("NEXUS_A2A_TEST_ENDPOINT").unwrap();
+    let source = std::env::var("NEXUS_A2A_TEST_CERT_DIR").unwrap();
+    let target = std::env::var("NEXUS_A2A_STREAM_PEER_BUNDLE").unwrap();
+    let a = runtime::nexus_mailbox::AgentCredential::load(&source)
+        .unwrap()
+        .agent;
+    let b = runtime::nexus_mailbox::AgentCredential::load(&target)
+        .unwrap()
+        .agent;
+    assert_ne!(a, b);
+    let client = dial(&endpoint);
+    let peer = || dial_bundle(&endpoint, &target);
+    let receiving = || Arc::new(migrated(peer(), &b, ""));
+    // No read under a different session identity or a narrowed local scope.
+    assert!(Arc::new(migrated(peer(), &a, "")).try_receive().is_err());
+    let limited = runtime::fs_backend::NexusVfsFsBackend::from_arc_mtls_with_scope(
+        peer(),
+        String::new(),
+        "root",
+        "{}",
+    );
+    assert!(
+        Arc::new(Mailbox::over_migrated_nexus(Arc::new(limited), b.clone()))
+            .try_receive()
+            .is_err()
+    );
+    let mb = receiving();
+    assert!(mb.read_position(&a).is_err());
+    assert!(mb.commit_through(&a, 0, 1).is_err());
+    let owner = mb.try_receive().unwrap().expect("first owner");
+    assert!(receiving().try_receive().unwrap().is_none());
+
+    // B's own output can retire without a host presentation. Two inbound
+    // records have the same text but different logical send IDs.
+    send_to(&peer(), &b, &a, "outgoing", "").unwrap();
+    let send = migrated(Arc::clone(&client), &a, "");
+    let mut env = MailboxEnvelope {
+        from: a.clone(),
+        to: b.clone(),
+        body: "same".into(),
+        kind: runtime::agent_mailbox::kinds::MESSAGE.into(),
+        timestamp: 200,
+        send_id: Some(format!("a-{}", fresh())),
+        delivery: runtime::turn_input::InputDelivery::Queue,
+        summary: None,
+        color: None,
+        request_id: None,
+    };
+    let mut control = env.clone();
+    control.kind = "session".to_owned();
+    assert!(send.send(control).is_err());
+    let mut wrong = env.clone();
+    wrong.from = b.clone();
+    assert!(send.send(wrong).is_err());
+    send.send(env.clone()).unwrap();
+    send.send(env.clone()).unwrap();
+    env.send_id = Some(format!("b-{}", fresh()));
+    send.send(env.clone()).unwrap();
+    assert!(owner.list_conversations().unwrap().contains(&a));
+    let head = |owner: &runtime::mailbox::MailboxReceiver| {
+        let page = owner.unread_frames(&a).unwrap();
+        assert_eq!(page.frames().len(), 1);
+        let f = &page.frames()[0];
+        assert_eq!(f.start(), page.start());
+        assert_eq!(f.records().len(), 1);
+        assert_eq!(f.records()[0].envelope().body, "same");
+        (f.start(), f.end(), f.records()[0].delivery_id().to_owned())
+    };
+    let echo = owner.unread_frames(&a).unwrap();
+    assert_eq!(echo.start(), 1);
+    assert!(echo.frames().is_empty());
+    let first = head(&owner);
+    assert_eq!((first.0, first.1), (1, 2));
+    assert_eq!(head(&owner), first);
+    assert_eq!(
+        owner.commit_through(&a, 1, 3).unwrap(),
+        CommitOutcome::Refused(CommitRefusalReason::PositionMoved)
+    );
+    assert_eq!(head(&owner), first);
+    drop(owner);
+    let resumed = receiving().try_receive().unwrap().unwrap();
+    assert_eq!(
+        resumed.commit_through(&a, 1, 2).unwrap(),
+        CommitOutcome::Refused(CommitRefusalReason::PositionMoved)
+    );
+    assert_eq!(head(&resumed), first);
+    assert_eq!(
+        resumed.commit_through(&a, 1, 2).unwrap(),
+        CommitOutcome::Committed
+    );
+    let second = head(&resumed);
+    assert_eq!((second.0, second.1), (2, 3));
+    assert_ne!(second.2, first.2);
+    assert_eq!(
+        resumed.commit_through(&a, 1, 2).unwrap(),
+        CommitOutcome::Refused(CommitRefusalReason::PositionMoved)
+    );
+    assert_eq!(head(&resumed), second);
+    assert_eq!(
+        resumed.commit_through(&a, 2, 3).unwrap(),
+        CommitOutcome::Committed
+    );
+    drop(resumed);
+    let end = receiving()
+        .try_receive()
+        .unwrap()
+        .unwrap()
+        .unread_frames(&a)
+        .unwrap();
+    assert_eq!(end.start(), 3);
+    assert!(end.frames().is_empty());
+    // Leave one incompatible legacy contact in the same inbox. A partial
+    // scan must distinguish it from an empty head. It must never reach the
+    // consuming callback, obtain a commit proof, or block the healthy pair.
+    let legacy_bundle = std::env::var("NEXUS_A2A_STREAM_LEGACY_BUNDLE").unwrap();
+    let legacy_agent = runtime::nexus_mailbox::AgentCredential::load(&legacy_bundle)
+        .unwrap()
+        .agent;
+    let legacy = dial_bundle(&endpoint, &legacy_bundle);
+    let mut incompatible = env.clone();
+    incompatible.from.clone_from(&legacy_agent);
+    incompatible.kind = "session".into();
+    incompatible.send_id = None;
+    mailbox(&legacy, &legacy_agent, "")
+        .send(incompatible)
+        .unwrap();
+    let check_contact = || {
+        let receiver = receiving().try_receive().unwrap().unwrap();
+        assert!(receiver
+            .list_conversations()
+            .unwrap()
+            .contains(&legacy_agent));
+        assert!(receiver.inspect_unread(&legacy_agent).unwrap().is_none());
+        assert!(receiver.unread_frames(&legacy_agent).is_err());
+        assert_eq!(
+            receiver.commit_through(&legacy_agent, 0, 1).unwrap(),
+            CommitOutcome::Refused(CommitRefusalReason::PositionMoved)
+        );
+        assert!(receiver.is_valid());
+        assert!(receiver
+            .inspect_unread(&a)
+            .unwrap()
+            .unwrap()
+            .frames()
+            .is_empty());
+    };
+    check_contact();
+
+    // Hand over these same credentials and this same transcript to the
+    // native worker and back, across one refusal and one interrupted offer.
+    peer_handover::exercise(&send, env, &receiving);
+    check_contact();
+    let register = runtime::mailbox::InboxConvention::new("").reader_path(&b, &a, &b);
+    let inspect = peer();
+    for path in [&register, &format!("{register}.seen")] {
+        assert_eq!(
+            inspect.stat(path, "").err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::NotFound),
+            "unexpected legacy state at {path}"
+        );
+    }
+    check_keyed_reconnect(&endpoint, &client, "");
+}
+
+fn migrated(client: Arc<NexusVfsClient>, actor: &str, auth: &str) -> Mailbox {
+    let backend =
+        runtime::fs_backend::NexusVfsFsBackend::from_arc_mtls(client, auth.to_owned(), "root");
+    Mailbox::over_migrated_nexus(Arc::new(backend), actor.to_owned())
+}
+
+fn check_keyed_reconnect(endpoint: &str, client: &Arc<NexusVfsClient>, auth: &str) {
+    let dir = std::env::var("NEXUS_A2A_TEST_CERT_DIR").unwrap();
+    let agent = runtime::nexus_mailbox::AgentCredential::load(&dir)
+        .unwrap()
+        .agent;
+    let to = format!("reconnect-{}-{}", std::process::id(), fresh());
+    let sender = migrated(Arc::clone(client), &agent, auth);
+    let path = sender.transcript_path(&to);
+    let first = MailboxEnvelope {
+        from: agent.clone(),
+        to,
+        body: "first".into(),
+        kind: runtime::agent_mailbox::kinds::MESSAGE.into(),
+        send_id: Some(format!("request-{}", fresh())),
+        timestamp: 100,
+        delivery: runtime::turn_input::InputDelivery::Queue,
+        summary: None,
+        color: None,
+        request_id: None,
+    };
+    sender.send(first.clone()).unwrap();
+    // Ignore success, reconnect with the same certificate and submit the
+    // exact request again. Raw stream reads bypass all receiver deduplication.
+    let restored = migrated(dial(endpoint), &agent, auth);
+    restored.send(first.clone()).unwrap();
+    let mut second = first.clone();
+    second.body = "next".into();
+    assert!(restored.send(second.clone()).is_err());
+    second.send_id = Some(format!("next-{}", fresh()));
+    restored.send(second.clone()).unwrap();
+    let mut offset = 0;
+    for expected in [&first, &second] {
+        let read = client
+            .stream_read_at(&path, offset, true, DELIVERY_WAIT_MS, auth)
+            .unwrap();
+        let frame = MailboxEnvelope::from_bytes(&read.data).unwrap();
+        assert_eq!(frame.from, agent);
+        assert_eq!(frame.body, expected.body);
+        assert_eq!(frame.send_id, expected.send_id);
+        assert!(read.next_offset > offset);
+        offset = read.next_offset;
+    }
+    assert!(
+        client
+            .stream_read_at(&path, offset, false, 0, auth)
+            .unwrap()
+            .eof
+    );
 }
 
 /// Under auth-on the daemon decides who a message is FROM.

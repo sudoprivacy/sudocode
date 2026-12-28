@@ -120,7 +120,9 @@ impl PeerInput {
             .into_iter()
             .filter(|p| self.admits(p))
         {
-            let unread = receiver.unread_frames(&peer)?;
+            let Some(unread) = receiver.inspect_unread(&peer)? else {
+                continue;
+            };
             let frames = unread.frames();
             // Registers only commit contiguous prefixes. Preserve a frame whose sender
             // disagrees with its conversation, and everything after it, for the owner.

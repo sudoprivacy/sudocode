@@ -74,6 +74,10 @@ enum VfsOp {
         request: proto::ReadVersionedRequest,
         resp: mpsc::SyncSender<Result<Option<VersionedContent>, ConditionalContentError>>,
     },
+    WriteStreamOnce {
+        request: proto::WriteStreamOnceRequest,
+        resp: mpsc::SyncSender<Result<u64, ConditionalContentError>>,
+    },
     WriteIfVersion {
         request: proto::WriteIfVersionRequest,
         resp: mpsc::SyncSender<Result<ConditionalContentResult, ConditionalContentError>>,
@@ -306,6 +310,14 @@ impl NexusVfsClient {
                             match op {
                                 VfsOp::ReadVersioned { request, resp } => {
                                     let result = conditional_content::read_versioned(
+                                        &mut client,
+                                        deadlined(request, OP_DEADLINE),
+                                    )
+                                    .await;
+                                    let _ = resp.send(result);
+                                }
+                                VfsOp::WriteStreamOnce { request, resp } => {
+                                    let result = conditional_content::write_stream_once(
                                         &mut client,
                                         deadlined(request, OP_DEADLINE),
                                     )
@@ -686,6 +698,33 @@ impl NexusVfsClient {
             .map_err(|_| conditional_handoff_failed(&broken_pipe()))?;
         wait_for_reply(&receiver, OP_DEADLINE + HANDOFF_GRACE)
             .map_err(|error| conditional_handoff_failed(&error))?
+    }
+
+    /// Submit the same request bytes across reconnects. There is no implicit retry.
+    ///
+    /// # Errors
+    /// A missing reply after handoff leaves the commit unknown.
+    pub fn write_stream_once(
+        &self,
+        path: &str,
+        content: &[u8],
+        request_id: &[u8],
+        auth_token: &str,
+    ) -> Result<u64, ConditionalContentError> {
+        let (resp, receiver) = mpsc::sync_channel(1);
+        self.tx
+            .send(VfsOp::WriteStreamOnce {
+                request: proto::WriteStreamOnceRequest {
+                    path: path.to_owned(),
+                    content: content.to_vec(),
+                    auth_token: auth_token.to_owned(),
+                    request_id: request_id.to_vec(),
+                },
+                resp,
+            })
+            .map_err(|_| conditional_handoff_failed(&broken_pipe()))?;
+        wait_for_reply(&receiver, OP_DEADLINE + HANDOFF_GRACE)
+            .map_err(|error| ConditionalContentError::Unknown(error.to_string()))?
     }
 
     /// Submit a conditional replacement once. A lost handoff reply is Unknown.

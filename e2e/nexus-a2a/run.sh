@@ -78,6 +78,7 @@ CLIENT_BUNDLE="$(authon_mint "live-probe")" || { daemon_logs; exit 1; }
 echo "   $CLIENT_BUNDLE"
 DIRECT_SENDER_BUNDLE="$(authon_mint "direct-sender")" || { daemon_logs; exit 1; }
 DIRECT_RECEIVER_BUNDLE="$(authon_mint "direct-receiver")" || { daemon_logs; exit 1; }
+STREAM_RECEIVER_BUNDLE="$(authon_mint "stream-receiver")" || { daemon_logs; exit 1; }
 
 echo "== 4. restart TLS-on =="
 authon_boot
@@ -152,7 +153,8 @@ fi
 
 echo "== [deterministic] restart the owned daemon and retain WAL history/cursors =="
 authon_stop KILL
-authon_boot
+# Only the freshly created single-founder fixture opts into the WAL format.
+NEXUS_ALLOW_STORAGE_UPGRADE=true authon_boot
 authon_wait_log "Zone '$AUTHON_ZONE' registered" 45
 wait_for_writable_leader
 NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$CLIENT_BUNDLE" \
@@ -274,6 +276,13 @@ if [ -n "${SUDOROUTER_API_KEY:-}" ] && [ -n "${SCODE_BIN:-}" ]; then
 else
   echo "== [skip] LLM duet - set SUDOROUTER_API_KEY + SCODE_BIN to enable =="
 fi
+
+echo "== [deterministic] one durable receiver with authenticated native and ACP readers =="
+SCODE_GLOBAL_CONFIG_DIR="$(native_path "$AUTHON_DATA_DIR/migrated-receiver-config")" \
+  NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$CLIENT_BUNDLE" \
+  NEXUS_A2A_STREAM_LEGACY_BUNDLE="$DIRECT_SENDER_BUNDLE" \
+  NEXUS_A2A_STREAM_PEER_BUNDLE="$STREAM_RECEIVER_BUNDLE" \
+  "${CARGO_TEST[@]}" live_migrated_peer_receipt -- --ignored --exact --nocapture
 
 # The independent process belongs to CLI acceptance. Keep this out of the
 # cohost/search build so CLI-only changes still exercise managed ACP hosting.

@@ -2335,6 +2335,39 @@ impl NexusVfsFsBackend {
         }
     }
 
+    /// Reuse the verified, unscoped channel. A narrowed filesystem scope
+    /// cannot be widened into a service-wide receive capability.
+    pub(crate) fn receive_streams(
+        &self,
+        actor: &str,
+    ) -> Result<Option<a2a::RemoteReceiver<'static>>, String> {
+        if self.workspace.is_some()
+            || self.zone_context.has_resource_restriction()
+            || !matches!(self.zone_context.source(), ContextSource::TrustedLocal)
+        {
+            return Err(
+                "stream receiving requires an unrestricted authenticated peer transport".into(),
+            );
+        }
+        let zone = self.zone_context.zone_id().ok_or("missing receiver zone")?;
+        let client = Arc::clone(&self.client);
+        let credential = self.auth_token.clone();
+        let owner = match a2a::RemoteReceiver::claim_with(move |method, payload| {
+            client.call(method, payload, &credential)
+        }) {
+            Ok(owner) => owner,
+            Err(a2a::ReceiveError::Busy) => return Ok(None),
+            Err(error) => return Err(format!("stream receiver claim: {error:?}")),
+        };
+        if owner.actor() != actor || owner.zone() != zone {
+            let release = owner.release();
+            return Err(format!(
+                "stream receiver binding mismatch, release: {release:?}"
+            ));
+        }
+        Ok(Some(owner))
+    }
+
     /// Bind an explicit narrowing scope to an already authenticated transport.
     #[must_use]
     pub fn from_arc_mtls_with_scope(
@@ -2610,6 +2643,26 @@ fn verify_link(
             }
             Err(e) => return Err(e),
         }
+    }
+}
+
+impl StreamAppender for NexusVfsFsBackend {
+    fn write_stream_once(
+        &self,
+        path: &str,
+        data: &[u8],
+        request_id: &[u8],
+    ) -> Result<u64, ConditionalContentError> {
+        let target = self
+            .authorize_target(path, ResourceAccessKind::Write)
+            .map_err(|error| {
+                ConditionalContentError::Failed(KernelError::PermissionDenied(error.to_string()))
+            })?;
+        if target != path || !crate::mailbox::is_conversation_transcript_path(path) {
+            return Err(ConditionalContentError::Unsupported);
+        }
+        self.client
+            .write_stream_once(&target, data, request_id, &self.auth_token)
     }
 }
 

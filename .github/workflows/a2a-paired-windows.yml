@@ -61,6 +61,29 @@ jobs:
         with:
           toolchain-file: scode/rust-toolchain.toml
       - uses: ./scode/.github/actions/setup-protoc
+      - name: Report formatting of the host integration from an isolated copy
+        working-directory: scode
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          from pathlib import Path
+          import difflib, os, subprocess, tempfile
+          paths = [
+              "engine-host/src/peer.rs", "runtime/src/config_schema.rs", "runtime/src/experiments.rs",
+              "runtime/src/mailbox.rs", "runtime/src/nexus_mailbox.rs",
+              "rusty-sudocode-cli/tests/pty_agent_duet.rs",
+              "rusty-sudocode-cli/tests/support/acp_node_binding.rs",
+              "rusty-sudocode-cli/tests/support/node_home.rs",
+          ]
+          with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as tmp:
+              for name in paths:
+                  path = Path("rust/crates") / name
+                  copy = Path(tmp) / path.name
+                  copy.write_bytes(path.read_bytes())
+                  subprocess.run(["rustfmt", "--edition", "2021", "--config", "skip_children=true", str(copy)], check=True)
+                  left, right = (p.read_text(encoding="utf-8").splitlines(True) for p in (path, copy))
+                  print("".join(difflib.unified_diff(left, right, "a/"+path.as_posix(), "b/"+path.as_posix())), end="")
+          PY
       - name: Prepare the standard Windows supervisor and terminal
         shell: pwsh
         working-directory: scode
@@ -128,6 +151,7 @@ jobs:
           cargo test --locked -p runtime --test mailbox_nexus_live -- --ignored --list | grep -F 'live_migrated_peer_receipt: test'
           cargo test --locked -p engine-acp --features mailbox --lib
           cargo test --locked -p rusty-sudocode-cli --test pty_agent_duet --no-run
+          cargo test --locked -p rusty-sudocode-cli --test acp_integration --no-run
       - name: Build the real VFS daemon for a fresh fixture
         id: daemon
         if: ${{ !cancelled() && steps.source.outcome == 'success' }}
@@ -150,6 +174,8 @@ jobs:
           awk '/== .*one durable receiver with authenticated native and ACP readers ==/ {found=1;next}
                found && /test result:/ {exit !($0 ~ /ok\. 1 passed; 0 failed/)}
                END {if (!found || $0 !~ /ok\. 1 passed; 0 failed/) exit 1}' "$log"
+          grep -F 'VFS_STREAM_REPL_HANDOFF_OK' "$log"
+          grep -F 'VFS_STREAM_ACP_HANDOFF_OK' "$log"
           grep -F 'E2E OK' "$log"
           sha256sum rust/Cargo.toml rust/Cargo.lock ../.ci-vfs/Cargo.lock
           git -C ../.ci-vfs diff --exit-code

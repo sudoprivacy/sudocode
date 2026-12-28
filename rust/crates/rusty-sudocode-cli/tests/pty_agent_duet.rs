@@ -154,6 +154,53 @@ fn a_message_sent_before_the_receiver_starts_survives_on_every_transport() {
     }
 }
 
+#[test]
+#[ignore = "fresh authenticated peer streams from e2e/nexus-a2a/run.sh"]
+fn live_streams_repl_consumes_offline_frame() {
+    let recipient = node_home::StreamActor::fixture("NEXUS_A2A_TEST_RECEIVER_CREDENTIAL");
+    let sender = node_home::StreamActor::fixture("NEXUS_A2A_TEST_SENDER_CREDENTIAL");
+    assert_ne!(sender.name, recipient.name);
+    let env = TestEnv::new("stream-repl");
+    assert!(env.is_mock(), "isolated mock-backed REPL");
+    let workspace = env.workspace_root();
+    let home = node_home::NodeHome::new(
+        "stream-repl",
+        &recipient.endpoint,
+        &recipient.name,
+        &recipient.bundle,
+    );
+    home.provision_streams();
+    node_home::pin_agent_name(workspace, &recipient.name);
+    let [home_var, profile] = home.env();
+    let vars = [
+        (home_var.0, home_var.1.as_str()),
+        (profile.0, profile.1.as_str()),
+        node_home::STREAM_EXPERIMENT,
+    ];
+    let message = runtime::agent_mailbox::MailboxEnvelope {
+        from: sender.name.clone(),
+        to: recipient.name.clone(),
+        body: UNIFIED_SEND_BODY.into(),
+        kind: runtime::agent_mailbox::kinds::MESSAGE.into(),
+        summary: Some("offline stream input".into()),
+        timestamp: 0,
+        send_id: None,
+        delivery: runtime::turn_input::InputDelivery::Queue,
+        color: None,
+        request_id: None,
+    };
+    sender.mailbox().send(message).expect("durable offline input");
+    let mut receiver = spawn_duet_receiver(&env, &vars);
+    expect_on_screen(&mut receiver, &format!("Message from {}", sender.name));
+    expect_on_screen(&mut receiver, "hello from unified send");
+    expect_on_screen(&mut receiver, "The answer is 4");
+    receiver.send("/exit\r").unwrap();
+    assert_eq!(receiver.expect_eof().unwrap(), 0);
+    recipient.assert_handoff(&sender.name, 1);
+    node_home::assert_no_disk_mailboxes_below(workspace);
+    eprintln!("VFS_STREAM_REPL_HANDOFF_OK");
+}
+
 fn run_duet(transport: &Transport, offline: bool) {
     // Cert-only: the sender dials with its minted credential, so its A2A name -
     // the `from` the node stamps - is the credential's agent, not a name the

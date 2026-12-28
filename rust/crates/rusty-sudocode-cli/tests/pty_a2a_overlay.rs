@@ -385,12 +385,11 @@ fn expect_paused_delivery(env: &TestEnv, sess: &PtySession) {
 // Inspect what the provider received. A renderer can hide both a repeated
 // input and a synthetic boundary while the model still sees each copy.
 fn assert_single_peer_per_attempt(
-    env: &TestEnv,
+    requests: &[String],
     marker: &str,
     human: &str,
     supplement: Option<(usize, &str)>,
 ) {
-    let requests = env.captured_message_bodies();
     assert!(!requests.is_empty());
     for (index, request) in requests.iter().enumerate() {
         let body: serde_json::Value = serde_json::from_str(request).unwrap();
@@ -415,7 +414,7 @@ fn assert_single_peer_per_attempt(
             assert_eq!(
                 content.matches(text).count(),
                 usize::from(index + 1 >= first_attempt),
-                "supplement in attempt {}, wire model={}, user blocks={content}",
+                "supplement in attempt {}, wire model={}",
                 index + 1,
                 body["model"]
             );
@@ -456,7 +455,7 @@ fn paused_peer_receipt_retires_only_after_successful_resume() {
     assert_eq!(env.captured_message_count(), calls + 1);
     exit(&mut sess);
     assert_single_peer_per_attempt(
-        &env,
+        &env.captured_message_bodies(),
         "RECOVER-THIS-PEER",
         "Continue the queued request.",
         None,
@@ -519,7 +518,12 @@ fn retry_unanswered_tail(history: &str) {
     );
     exit(&mut sess);
     assert_eq!(env.captured_message_count(), 6);
-    assert_single_peer_per_attempt(&env, marker, human, Some((4, supplement)));
+    assert_single_peer_per_attempt(
+        &env.captured_message_bodies(),
+        marker,
+        human,
+        Some((4, supplement)),
+    );
     let path = common::find_session_transcript(&env.workspace_root().join(".scode/sessions"))
         .expect("durable retry transcript");
     let saved = runtime::Session::load_from_path(&path).unwrap();
@@ -583,23 +587,43 @@ fn resume_terminal_peer(env: &TestEnv, vars: &[(&str, &str)], switch_model: bool
     sess
 }
 
-fn assert_model_switch_retry(env: &TestEnv) {
+fn assert_model_switch_retry(requests: &[String], has_prior_model: bool) {
+    let reminder = if has_prior_model {
+        "The active model has changed".to_owned()
+    } else {
+        format!("You are running as {RETRY_MODEL}.")
+    };
     assert_single_peer_per_attempt(
-        env,
+        requests,
         "REPLAY-TERMINAL-91",
         "Retry pending input.",
-        Some((2, "The active model has changed")),
+        Some((2, &reminder)),
     );
-    for (index, body) in env.captured_message_bodies().iter().enumerate() {
+    for (index, body) in requests.iter().enumerate() {
         let request: serde_json::Value = serde_json::from_str(body).unwrap();
         assert_eq!(request["model"] == RETRY_MODEL, index > 0);
+        let messages = request["messages"].to_string();
+        assert_eq!(messages.matches("You are running as ").count(), 1);
+        assert_eq!(
+            messages.matches("The active model has changed").count(),
+            usize::from(has_prior_model && index > 0)
+        );
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ReplayCase {
+    Completed,
+    Rejected,
+    RejectedAfterCommit,
 }
 
 // Lose only the mailbox acknowledgement in a private fixture. Restoring the
 // complete envelope in a fresh pair root keeps the delivery ID, without
 // sharing the old receiver's cursor or its transport-side deduplication.
-fn replay_terminal_peer(history: &str, reject_first: bool) {
+fn replay_terminal_peer(history: &str, case: ReplayCase) {
+    let reject_first = case != ReplayCase::Completed;
+    let seeded = case == ReplayCase::RejectedAfterCommit;
     let env = TestEnv::new("a2a-terminal-replay");
     if env.is_live() {
         eprintln!("Terminal replay requires deterministic provider calls.");
@@ -616,7 +640,17 @@ fn replay_terminal_peer(history: &str, reject_first: bool) {
     let agent = wait_for_receiver(&env);
     let peer = "failed-peer";
     let root = local_pair_root_in(env.config_home());
-    let frame = terminal_frame(&env, &agent, peer, reject_first);
+    let mut frame = terminal_frame(&env, &agent, peer, reject_first);
+    // OpenCompletedContext inherits only a completed prefix. Exercise a
+    // genuine model change separately from a cold first-turn rejection.
+    if seeded {
+        let status = common::turn_status_marker(&first);
+        let prompt = env.prompt("ESTABLISH-PEER-PREFIX", "single_turn_text");
+        first.send(&format!("{prompt}\r")).unwrap();
+        common::expect_turn_complete_after(&first, &status, BUDGET, "commit the old model");
+        assert_eq!(env.captured_message_count(), 1);
+        frame.body.push_str(" PARITY_SCENARIO:missing_scenario");
+    }
     let deliver = || {
         Mailbox::workspace_local(&root, peer.into())
             .send(frame.clone())
@@ -649,9 +683,16 @@ fn replay_terminal_peer(history: &str, reject_first: bool) {
     wait_for_commit(&first);
     exit(&mut first);
     let calls = env.captured_message_count();
-    assert_eq!(calls, if reject_first { 3 } else { 1 });
+    assert_eq!(calls, usize::from(seeded) + if reject_first { 3 } else { 1 });
     if reject_first {
-        assert_model_switch_retry(&env);
+        let bodies = env.captured_message_bodies();
+        if seeded {
+            assert!(!bodies[0].contains("REPLAY-TERMINAL-91"));
+            assert!(bodies
+                .iter()
+                .all(|body| body.contains("ESTABLISH-PEER-PREFIX")));
+        }
+        assert_model_switch_retry(&bodies[usize::from(seeded)..], history == "0" || seeded);
     }
     let path = common::find_session_transcript(&env.workspace_root().join(".scode/sessions"))
         .expect("persisted CLI input");
@@ -700,22 +741,27 @@ fn replay_terminal_peer(history: &str, reject_first: bool) {
 
 #[test]
 fn terminal_peer_replay_legacy() {
-    replay_terminal_peer("0", false);
+    replay_terminal_peer("0", ReplayCase::Completed);
 }
 
 #[test]
 fn terminal_peer_replay_shared() {
-    replay_terminal_peer("1", false);
+    replay_terminal_peer("1", ReplayCase::Completed);
 }
 
 #[test]
 fn failed_peer_replay_legacy() {
-    replay_terminal_peer("0", true);
+    replay_terminal_peer("0", ReplayCase::Rejected);
 }
 
 #[test]
 fn failed_peer_replay_shared() {
-    replay_terminal_peer("1", true);
+    replay_terminal_peer("1", ReplayCase::RejectedAfterCommit);
+}
+
+#[test]
+fn failed_first_peer_replay_shared_starts_from_the_empty_completed_prefix() {
+    replay_terminal_peer("1", ReplayCase::Rejected);
 }
 
 /// Kill the real CLI with a peer input still behind an active turn. The next

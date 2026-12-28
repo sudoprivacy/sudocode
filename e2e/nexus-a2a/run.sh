@@ -81,6 +81,10 @@ DIRECT_RECEIVER_BUNDLE="$(authon_mint "direct-receiver")" || { daemon_logs; exit
 STREAM_RECEIVER_BUNDLE="$(authon_mint "stream-receiver")" || { daemon_logs; exit 1; }
 STREAM_SENDER_BUNDLE="$(authon_mint "stream-sender")" || { daemon_logs; exit 1; }
 STREAM_LEGACY_BUNDLE="$(authon_mint "stream-legacy")" || { daemon_logs; exit 1; }
+REPL_IN="$(authon_mint "stream-repl-in")" || { daemon_logs; exit 1; }
+REPL_OUT="$(authon_mint "stream-repl-out")" || { daemon_logs; exit 1; }
+ACP_IN="$(authon_mint "stream-acp-in")" || { daemon_logs; exit 1; }
+ACP_OUT="$(authon_mint "stream-acp-out")" || { daemon_logs; exit 1; }
 
 echo "== 4. restart TLS-on =="
 authon_boot
@@ -198,6 +202,23 @@ SCODE_GLOBAL_CONFIG_DIR="$(native_path "$AUTHON_DATA_DIR/migrated-receiver-confi
   NEXUS_A2A_STREAM_LEGACY_BUNDLE="$STREAM_LEGACY_BUNDLE" \
   NEXUS_A2A_STREAM_PEER_BUNDLE="$STREAM_RECEIVER_BUNDLE" \
   "${CARGO_TEST[@]}" live_migrated_peer_receipt -- --ignored --exact --nocapture
+
+# These actors have never used the legacy format. Each journey starts the
+# shipped host with its own node record and verifies progress after handoff.
+echo "== [deterministic] native REPL receives offline peer input from VFS =="
+SCODE_GLOBAL_CONFIG_DIR="$(native_path "$AUTHON_DATA_DIR/stream-repl-config")" \
+  SCODE_TEST_BACKEND=mock NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" \
+  NEXUS_A2A_TEST_RECEIVER_CREDENTIAL="$REPL_IN" NEXUS_A2A_TEST_SENDER_CREDENTIAL="$REPL_OUT" \
+  cargo_in_workspace test --manifest-path "$RUST_DIR/Cargo.toml" --locked -q -p rusty-sudocode-cli \
+  --test pty_agent_duet live_streams_repl_consumes_offline_frame -- --ignored --exact --nocapture
+
+echo "== [deterministic] ACP peer offers after late stream credential publication =="
+SCODE_GLOBAL_CONFIG_DIR="$(native_path "$AUTHON_DATA_DIR/stream-acp-config")" \
+  NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$ACP_OUT" \
+  NEXUS_A2A_TEST_PENDING_CREDENTIAL="$ACP_IN" \
+  cargo_in_workspace test --manifest-path "$RUST_DIR/Cargo.toml" --locked -q -p rusty-sudocode-cli \
+  --test acp_integration node_binding::live_streams_acp_pending_offer_and_handoff \
+  -- --ignored --exact --nocapture
 
 # The seam the round-trip above leaves out. That one drives `Mailbox` directly,
 # so it proves the transport while saying nothing about whether the tool reaches

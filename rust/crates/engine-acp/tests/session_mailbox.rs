@@ -832,7 +832,9 @@ impl kernel::core::dispatch::NativeInterceptHook for WorkerStreams {
         use kernel::core::dispatch::{HookContext, HookOutcome};
         if let HookContext::Write(write) = context {
             if let Some(stem) = write.path.strip_suffix(".md") {
-                if stem.rsplit_once('/').is_some_and(|(dir, _)| dir == self.root)
+                if stem
+                    .rsplit_once('/')
+                    .is_some_and(|(dir, _)| dir == self.root)
                     && self.provisioned.lock().unwrap().insert(stem.to_owned())
                 {
                     self.kernel
@@ -866,7 +868,9 @@ fn assert_child_controller_permissions(
     );
     let (mode, _) = until(mailbox, |m| m["id"] == "child-mode");
     assert!(mode.get("error").is_none(), "{mode}");
-    let hook = kernel.enlist_hook_only_service("cohost-worker-streams").unwrap();
+    let hook = kernel
+        .enlist_hook_only_service("cohost-worker-streams")
+        .unwrap();
     kernel.register_service_hook(
         &hook,
         Box::new(WorkerStreams {

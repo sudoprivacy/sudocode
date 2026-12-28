@@ -241,6 +241,9 @@ impl InboxConvention {
 }
 
 type BackendResolver = dyn Fn() -> Result<Arc<dyn FsBackend>, String> + Send + Sync;
+type StreamResolver =
+    dyn Fn() -> Result<Arc<crate::fs_backend::NexusVfsFsBackend>, String> + Send + Sync;
+type SendBinding = (Arc<dyn FsBackend>, Option<Arc<dyn StreamAppender>>);
 
 /// A fixed transport, or a host's still-unavailable binding to that transport.
 /// Resolving must keep the selected namespace and return the actual backend;
@@ -248,7 +251,7 @@ type BackendResolver = dyn Fn() -> Result<Arc<dyn FsBackend>, String> + Send + S
 #[derive(Clone)]
 pub(crate) enum MailboxBackend {
     // Explicit only after all peer histories for this receiver have migrated.
-    Stream(Arc<crate::fs_backend::NexusVfsFsBackend>),
+    Stream(Arc<StreamResolver>),
     Fixed(Arc<dyn FsBackend>),
     Resolving(Arc<BackendResolver>),
 }
@@ -645,9 +648,20 @@ impl MailboxBackend {
     #[inline]
     pub(crate) fn resolve(&self) -> Result<Arc<dyn FsBackend>, String> {
         match self {
-            Self::Stream(backend) => Ok(backend.clone()),
+            Self::Stream(resolve) => Ok(resolve()?),
             Self::Fixed(backend) => Ok(Arc::clone(backend)),
             Self::Resolving(resolve) => resolve(),
+        }
+    }
+
+    // Pin both interfaces to one resolution, even when the credential
+    // arrived after startup. Never enable keyed writes on a legacy node.
+    fn for_send(&self) -> Result<SendBinding, String> {
+        if let Self::Stream(resolve) = self {
+            let backend = resolve()?;
+            Ok((backend.clone(), Some(backend)))
+        } else {
+            Ok((self.resolve()?, None))
         }
     }
 }
@@ -752,8 +766,21 @@ impl Mailbox {
         backend: Arc<crate::fs_backend::NexusVfsFsBackend>,
         actor: String,
     ) -> Self {
+        Self::migrated_nexus_resolving(actor, move || Ok(Arc::clone(&backend)))
+    }
+
+    /// Keep the owner's stream format while a node credential is pending.
+    /// A resolver error leaves the same mailbox available for recovery.
+    #[must_use]
+    pub fn migrated_nexus_resolving(
+        actor: String,
+        resolve: impl Fn() -> Result<Arc<crate::fs_backend::NexusVfsFsBackend>, String>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
         Self::with_backend(
-            MailboxBackend::Stream(backend),
+            MailboxBackend::Stream(Arc::new(resolve)),
             actor,
             InboxConvention::new(String::new()),
         )
@@ -1109,10 +1136,11 @@ impl Mailbox {
     /// # Errors
     /// Returns an error when the backend cannot acquire the seat.
     pub fn try_receive(self: &Arc<Self>) -> Result<Option<MailboxReceiver>, String> {
-        if let MailboxBackend::Stream(backend) = &self.backend {
+        if let MailboxBackend::Stream(resolve) = &self.backend {
             const {
                 assert!(a2a::RemoteReceiver::LEASE_SECONDS as u64 * 1000 >= SEAT_LEASE_MS);
             }
+            let backend = resolve()?;
             let requested = std::time::Instant::now();
             let Some(owner) = backend.receive_streams(&self.self_id)? else {
                 return Ok(None);
@@ -1386,12 +1414,12 @@ impl Mailbox {
 
         // Pin the backend for provisioning, classification and writing.
         // Never choose a different protocol based on an RPC error.
-        let backend = match self.backend.resolve() {
+        let (backend, streams) = match self.backend.for_send() {
             Ok(backend) => backend,
             Err(error) => return Err(self.persist_unsent(&envelope, error, 0)),
         };
-        let writer = self.peer_writer(backend.as_ref(), &envelope);
-        if writer.is_none() && matches!(&self.backend, MailboxBackend::Stream(_)) {
+        let writer = self.peer_writer(backend.as_ref(), streams.as_deref(), &envelope);
+        if writer.is_none() && streams.is_some() {
             return Err("only ordinary peer messages are allowed on a migrated stream".into());
         }
         let prepared = self.prepare(backend.as_ref(), &envelope.to, &path);
@@ -1450,11 +1478,12 @@ impl Mailbox {
     }
 
     fn peer_writer<'a>(
-        &'a self,
+        &self,
         backend: &'a dyn FsBackend,
+        streams: Option<&'a dyn StreamAppender>,
         envelope: &MailboxEnvelope,
     ) -> Option<&'a dyn StreamAppender> {
-        if let MailboxBackend::Stream(streams) = &self.backend {
+        if let Some(streams) = streams {
             return (envelope.from == self.self_id
                 && a2a::is_peer_message(
                     &envelope.from,
@@ -1462,7 +1491,7 @@ impl Mailbox {
                     &envelope.kind,
                     &envelope.body,
                 ))
-            .then_some(streams.as_ref() as &dyn StreamAppender);
+            .then_some(streams);
         }
         if matches!(
             envelope.kind.as_str(),
@@ -1715,15 +1744,15 @@ impl Mailbox {
         if queued.is_empty() {
             return Ok(());
         }
-        let backend = self.backend.resolve()?;
+        let (backend, streams) = self.backend.for_send()?;
         for mut entry in queued {
             if stalled.contains(&entry.envelope.to) {
                 continue;
             }
             let now = crate::agent_mailbox::now_secs();
             let path = self.transcript_path(&entry.envelope.to);
-            let writer = self.peer_writer(backend.as_ref(), &entry.envelope);
-            if writer.is_none() && matches!(&self.backend, MailboxBackend::Stream(_)) {
+            let writer = self.peer_writer(backend.as_ref(), streams.as_deref(), &entry.envelope);
+            if writer.is_none() && streams.is_some() {
                 // A queued legacy control or different writer cannot downgrade
                 // to an ordinary append. Keep unknown outcomes explicit.
                 if entry.past_limits(now) {

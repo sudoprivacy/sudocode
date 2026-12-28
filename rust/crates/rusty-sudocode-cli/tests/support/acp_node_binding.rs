@@ -62,7 +62,13 @@ async fn a_configured_agent_loads_without_a_bundle_and_resolves_it_in_the_same_p
     let server = MockAnthropicService::spawn()
         .await
         .expect("start model spy");
-    let (workspace, agents) = pending_workspace(&server.base_url(), AGENT);
+    // Own the endpoint. A closed port can take longer to refuse a Windows
+    // connection than the presence RPC's deadline. A listening socket with
+    // no TLS responder lets us observe the dial and the deadline separately.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = listener.local_addr().unwrap().to_string();
+    let (workspace, agents) = pending_workspace_on_node(&server.base_url(), AGENT, &endpoint);
 
     let mut client = spawn_stdio_client(&workspace);
     client
@@ -110,15 +116,31 @@ async fn a_configured_agent_loads_without_a_bundle_and_resolves_it_in_the_same_p
     // Local fixture only: no live mint or daemon. Once these files exist, the
     // same loaded session must reach the actual node transport instead of
     // retaining a stale unavailable error or selecting disk.
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "no node dial before the bundle exists"
+    );
     node_home::write_untrusted_credential(&agents, AGENT);
-    for (method, params) in [
-        ("_sudocode/a2a/agent_list", json!({"sessionId": sid})),
-        (
-            "_sudocode/a2a/send",
-            json!({"sessionId": sid, "to": "node-peer", "message": "AFTER_BUNDLE_DISTINCT_OPERATION", "summary": "reach the selected node transport"}),
-        ),
-    ] {
-        let content = expect_tool_error(&mut client, method, params, "connect").await;
+    let discovery = expect_tool_error(
+        &mut client,
+        "_sudocode/a2a/agent_list",
+        json!({"sessionId": sid}),
+        "agent presence unavailable: Call exceeded its transport deadline",
+    )
+    .await;
+    let (connection, _) = listener.accept().expect("the selected node received a dial");
+    // Exercise a real connection failure on the same binding for send.
+    drop(listener);
+    drop(connection);
+    let send = expect_tool_error(
+        &mut client,
+        "_sudocode/a2a/send",
+        json!({"sessionId": sid, "to": "node-peer", "message": "AFTER_BUNDLE_DISTINCT_OPERATION", "summary": "reach the selected node transport"}),
+        "connect",
+    )
+    .await;
+    for content in [discovery, send] {
         assert!(
             !content.contains("ask the node owner to mint"),
             "stale binding: {content}"
@@ -275,6 +297,105 @@ async fn live_pending_node_recovers_send_and_the_original_receiver() {
     client.shutdown().await;
     node_home::assert_no_disk_mailboxes_below(&workspace.root);
     workspace.cleanup();
+}
+
+#[tokio::test]
+#[ignore = "fresh authenticated peer streams from e2e/nexus-a2a/run.sh"]
+async fn live_streams_acp_pending_offer_and_handoff() {
+    let actor = node_home::StreamActor::fixture("NEXUS_A2A_TEST_PENDING_CREDENTIAL");
+    let peer = node_home::StreamActor::fixture("NEXUS_A2A_TEST_CERT_DIR");
+    assert_ne!(actor.name, peer.name);
+    let model = MockAnthropicService::spawn().await.unwrap();
+    let host = actor.endpoint.split_once("://").map_or(actor.endpoint.as_str(), |(_, h)| h);
+    let (workspace, agents) = pending_workspace_on_node(&model.base_url(), &actor.name, host);
+    let path = workspace.home.join(".nexus/run/node.json");
+    let legacy = fs::read(&path).unwrap();
+    node_home::provision_streams(&workspace.home);
+    let streams = fs::read(&path).unwrap();
+
+    // Even a valid v2 record cannot silently select legacy progress with
+    // the experiment off. No agent has a usable credential here yet.
+    let mut disabled = spawn_stdio_client(&workspace);
+    let id = open_pending_node_session(&mut disabled, &workspace).await;
+    set_session_mode(&mut disabled, &id, "workspace-write").await;
+    expect_tool_error(
+        &mut disabled,
+        "_sudocode/a2a/agent_list",
+        json!({"sessionId": id}),
+        "experimental.vfsPeerStreams",
+    )
+    .await;
+    disabled.shutdown().await;
+
+    let mut client = super::spawn_stdio_client_with_args_and_env(
+        &workspace, &[], &[node_home::STREAM_EXPERIMENT],
+    );
+    super::negotiate_offers(&mut client, json!({"version":3})).await;
+    let sid = super::open_direct_session(&mut client, &workspace.root).await;
+    set_session_mode(&mut client, &sid, "workspace-write").await;
+    let directory = json!({"sessionId": sid});
+    expect_tool_error(
+        &mut client, "_sudocode/a2a/agent_list", directory.clone(), "ask the node owner to mint",
+    )
+    .await;
+    // A real v1 record arriving while this process waits for a credential
+    // must not switch it to the register protocol.
+    fs::write(&path, legacy).unwrap();
+    publish_pending_node_bundle(&agents, &actor.name, &actor.bundle);
+    expect_tool_error(
+        &mut client, "_sudocode/a2a/agent_list", directory.clone(), "peer storage changed",
+    )
+    .await;
+    fs::write(&path, streams).unwrap();
+
+    let outbound = format!("OUTGOING-{sid}");
+    let (_, sent) = client.send_request(
+        "_sudocode/a2a/send",
+        json!({"sessionId":sid,"to":peer.name,"message":outbound,"summary":"direct stream send"}),
+    ).await;
+    assert!(sent.get("error").is_none(), "{sent}");
+    assert_ne!(sent["result"]["isError"], true, "{sent}");
+    let observer = peer.mailbox();
+    let log = observer.read_conversation(&actor.name).unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].from, actor.name);
+    assert_eq!(log[0].body, outbound);
+    assert!(log[0].send_id.is_some());
+    // Replay the original bytes from a second connection. If the tool
+    // appended without a durable key, this would create another frame.
+    actor.mailbox().send(log[0].clone()).unwrap();
+    assert_eq!(observer.read_conversation(&actor.name).unwrap().len(), 1);
+
+    let incoming = format!("OFFLINE-{}-END", "一条消息".repeat(240));
+    observer.send(super::peer_envelope(&peer.name, &actor.name, &incoming)).unwrap();
+    super::await_unread(&mut client, &sid).await;
+    let offer = |ack: Vec<String>| json!({
+        "sessionId":sid,"threadId":"native-stream","maxBytes":8000,"ack":ack
+    });
+    let method = "_sudocode/session/peer_offer";
+    let (_, first) = client.send_request(method, offer(vec![])).await;
+    let frame = &first["result"]["frames"][0];
+    assert_eq!(frame["complete"], true, "{first}");
+    let text = first["result"]["text"].as_str().unwrap();
+    assert!(text.contains(&incoming), "truncated peer offer");
+    let tokens = super::offer_tokens(text, "ack");
+    assert_eq!(tokens.len(), 1);
+    let (_, retry) = client.send_request(method, offer(vec![])).await;
+    let repeated = &retry["result"]["frames"][0];
+    assert_eq!(repeated["redelivery"], true);
+    assert_eq!(repeated["deliveryIds"], frame["deliveryIds"]);
+    assert_eq!(repeated["frameId"], frame["frameId"]);
+    let (_, committed) = client.send_request(method, offer(tokens)).await;
+    assert_eq!(committed["result"]["commits"][0]["status"], "committed", "{committed}");
+    assert_eq!(committed["result"]["unread"], 0);
+    let (_, closed) = client.send_request("session/close", directory).await;
+    assert!(closed.get("error").is_none(), "{closed}");
+    actor.assert_handoff(&peer.name, 2);
+    assert!(model.captured_requests().await.iter().all(|r| r.path != "/v1/messages"));
+    client.shutdown().await;
+    node_home::assert_no_disk_mailboxes_below(&workspace.root);
+    workspace.cleanup();
+    eprintln!("VFS_STREAM_ACP_HANDOFF_OK");
 }
 
 fn publish_pending_node_bundle(agents: &Path, actor: &str, bundle: &Path) {

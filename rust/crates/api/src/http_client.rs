@@ -317,6 +317,9 @@ impl HttpClients {
                 // reqwest forwards custom headers on redirects. Keep the session
                 // ID on the original origin and retain the normal redirect limit.
                 let policy = reqwest::redirect::Policy::custom(|attempt| {
+                    if let Some(scope) = crate::request_scope::RequestScope::current() {
+                        scope.note_redirect();
+                    }
                     if attempt
                         .previous()
                         .first()

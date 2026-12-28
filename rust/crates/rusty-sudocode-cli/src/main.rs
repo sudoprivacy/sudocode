@@ -3462,8 +3462,6 @@ fn run_repl_iocraft_dispatch(
     // Coordinator loop on the current thread. All events arrive through
     // `coord_rx` — no timeout-based polling needed.
     let mut runner_handle: Option<thread::JoinHandle<()>> = None;
-    // Persisting the initial prompt does not finish its peer operation. Keep
-    // that receipt until terminal handling; shutdown drops it without an ACK.
     // Pending interactive slash command state: when a slash command needs
     // user selection (e.g. `/model` without args), we show a question via
     // iocraft's InputSlot and store the callback here. The coordinator

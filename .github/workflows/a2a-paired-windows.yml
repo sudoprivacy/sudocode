@@ -22,6 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          path: scode
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
@@ -35,23 +36,26 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - uses: ./.github/actions/rust-toolchain
-      - uses: ./.github/actions/setup-protoc
+      - uses: ./scode/.github/actions/rust-toolchain
+        with:
+          toolchain-file: scode/rust-toolchain.toml
+      - uses: ./scode/.github/actions/setup-protoc
       - name: Bind both sides to the same VFS source in the disposable checkout
         id: source
+        working-directory: scode
         run: |
           set -euo pipefail
           git rev-parse HEAD HEAD^{tree}
-          git -C .ci-vfs rev-parse HEAD HEAD^{tree}
-          test "$(git -C .ci-vfs rev-parse HEAD)" = "$VFS_HEAD"
-          git -C .ci-vfs diff --exit-code
+          git -C ../.ci-vfs rev-parse HEAD HEAD^{tree}
+          test "$(git -C ../.ci-vfs rev-parse HEAD)" = "$VFS_HEAD"
+          git -C ../.ci-vfs diff --exit-code
           python - <<'PY'
           import json, subprocess, tomllib
           from pathlib import Path
           def graph(cwd, *flags):
               return json.loads(subprocess.check_output(
                   ["cargo", "metadata", "--format-version", "1", *flags], cwd=cwd))
-          root = Path(".ci-vfs").resolve()
+          root = Path("../.ci-vfs").resolve()
           paths = {p["name"]: Path(p["manifest_path"]).parent.relative_to(root)
                    for p in graph(root, "--locked", "--no-deps")["packages"]}
           pin = 'git = "https://github.com/nexi-lab/nexus-vfs", tag = "v0.8.29-rc.21"'
@@ -67,7 +71,7 @@ jobs:
               package = deps[name].get("package", name)
               assert package not in linked
               linked[package] = root / paths[package]
-              lines[i] = line.replace(pin, f'path = "../.ci-vfs/{paths[package].as_posix()}"')
+              lines[i] = line.replace(pin, f'path = "../../.ci-vfs/{paths[package].as_posix()}"')
           assert len(linked) == 11, linked
           manifest.write_text("".join(lines), encoding="utf-8", newline="\n")
           # Include Linux-only dev dependencies and optional daemon features
@@ -80,11 +84,11 @@ jobs:
           assert not any("nexi-lab/nexus-vfs" in p.get("source", "") for p in lock["package"])
           print("Bound local VFS crates:", sorted(linked))
           PY
-          sha256sum rust/Cargo.toml rust/Cargo.lock .ci-vfs/Cargo.lock
+          sha256sum rust/Cargo.toml rust/Cargo.lock ../.ci-vfs/Cargo.lock
           (cd rust && cargo tree --locked -i oid-registry)
       - name: Build the paired client and check ACP
         id: client
-        working-directory: rust
+        working-directory: scode/rust
         run: |
           set -euo pipefail
           cargo test --locked -p runtime --test mailbox_nexus_live -- --ignored --list | grep -F 'live_migrated_peer_receipt: test'
@@ -97,10 +101,11 @@ jobs:
           cargo build --locked -p nexus-cluster --bin nexusd-cluster
           sha256sum target/debug/nexusd-cluster.exe
       - name: Exercise the isolated daemon, restart, receiver migration and managed process
+        working-directory: scode
         if: ${{ !cancelled() && steps.client.outcome == 'success' && steps.daemon.outcome == 'success' }}
         run: |
           set -euo pipefail
-          export NEXUSD_BIN="$(pwd)/.ci-vfs/target/debug/nexusd-cluster.exe"
+          export NEXUSD_BIN="$(cd ../.ci-vfs && pwd)/target/debug/nexusd-cluster.exe"
           test -x "$NEXUSD_BIN"
           log="$RUNNER_TEMP/paired-e2e.log"
           bash e2e/nexus-a2a/run.sh 2>&1 | tee "$log"
@@ -108,4 +113,5 @@ jobs:
                found && /test result:/ {exit !($0 ~ /ok\. 1 passed; 0 failed/)}
                END {if (!found || $0 !~ /ok\. 1 passed; 0 failed/) exit 1}' "$log"
           grep -F 'E2E OK' "$log"
-          sha256sum rust/Cargo.toml rust/Cargo.lock .ci-vfs/Cargo.lock
+          sha256sum rust/Cargo.toml rust/Cargo.lock ../.ci-vfs/Cargo.lock
+          git -C ../.ci-vfs diff --exit-code

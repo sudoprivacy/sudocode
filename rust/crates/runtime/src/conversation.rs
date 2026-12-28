@@ -892,6 +892,8 @@ pub struct ToolDispatchContext {
     /// only ever names the opaque `tool_use` id, so the physical path never
     /// crosses the model boundary. `None` for in-memory sessions.
     pub tool_results_dir: Option<std::path::PathBuf>,
+    /// Session-scoped `WebSearch` attachments, when `read_tool_output` is available.
+    pub search_pages: Option<crate::session::SearchPages>,
     /// Optional live-progress sink for streaming tools (`bash`/MCP). `None`
     /// when no renderer wants live progress (the observer returned no sink, or
     /// there is no observer). The tool executor installs it narrowly around a

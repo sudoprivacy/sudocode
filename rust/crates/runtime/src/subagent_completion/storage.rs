@@ -324,6 +324,7 @@ pub(crate) fn reclaim_deleted(fs: &dyn FsBackend, transcript: &Path) -> Result<b
 fn payload_dirs(transcript: &Path, session_id: &str) -> impl Iterator<Item = PathBuf> {
     [
         Session::tool_results_dir_for(transcript, session_id),
+        Session::search_pages_dir_for(transcript, session_id),
         Session::response_captures_dir_for(transcript, session_id),
         Some(context_dir(transcript)),
         Some(transcript.with_extension("writers")),

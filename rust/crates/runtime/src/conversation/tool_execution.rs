@@ -354,6 +354,9 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
             .as_ref()
             .expect("context before first call")
             .clone();
+        if name == "WebSearch" && !executor.is_tool_enabled("read_tool_output") {
+            context.search_pages = None;
+        }
         context.tool_use_id = Some(call.id.clone());
         // A call the host made directly has no assistant message:
         // its tool sees the session as it is, not a model turn.

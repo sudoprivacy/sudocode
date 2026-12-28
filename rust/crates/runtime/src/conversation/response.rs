@@ -20,6 +20,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             runtime_observation: None,
             parent_assistant_message: None,
             parent_session_messages: self.session.messages.clone(),
+            search_pages: self.session.search_pages(),
             tool_results_dir: self.session.tool_results_dir(),
             progress_sink: observer
                 .as_deref()

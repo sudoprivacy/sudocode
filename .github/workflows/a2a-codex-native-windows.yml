@@ -1,0 +1,96 @@
+name: Private native Codex mailbox on Windows
+on:
+  push:
+    branches: [ci/a2a-windows-native-20261229]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: sdk/typescript
+    env:
+      CODEX_SHA256: 943ad74573ce3d54e8d052600ce1a43e2aeeba8b9622743915ec4505c94409c4
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify the published stock Windows executable before running it
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $env:RUNNER_TEMP 'codex.exe'
+          Invoke-WebRequest -Uri 'https://github.com/openai/codex/releases/download/rust-v0.174.0/codex-x86_64-pc-windows-msvc.exe' -OutFile $exe
+          $digest = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+          if ($digest -ne $env:CODEX_SHA256) { throw 'Release digest mismatch' }
+          Write-Output "Verified stock CLI $digest"
+      - name: Build the production bridge and the original ConPTY fixtures
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD HEAD^{tree}
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run check
+          npm run build
+      - name: Check native applications against loopback model requests and durable input
+        run: |
+          set -euo pipefail
+          python -u - <<'PY'
+          import hashlib, json, os, subprocess, sys
+          from pathlib import Path
+          temp = Path(os.environ['RUNNER_TEMP'])
+          exe = temp / 'codex.exe'
+          def driver(file):
+              return json.dumps([sys.executable, str(Path('test/fixtures', file).resolve())])
+          expected = {
+              'host-profile': 'PASS_NATIVE_PRIVATE_HOST_PROFILE',
+              'host-late-refresh': 'PASS_NATIVE_PRIVATE_LATE_REFRESH',
+              'host-receipt': 'PASS_NATIVE_RECEIPT_ACP_FIXTURE_ONLY',
+              'host-render': 'PASS_NATIVE_RECEIPT_ACP_FIXTURE_ONLY',
+              'idle': 'PASS_NATIVE_PRESENTATION_ONLY',
+              'active-reply-loss': 'PASS_NATIVE_ACTIVE_REPLY_LOSS_ONLY',
+              'interrupted': 'PASS_NATIVE_INTERRUPTED_QUEUE_ONLY',
+          }
+          failed = []
+          for case, status in expected.items():
+              output = temp / ('receipt-' + case)
+              print('Starting', case)
+              result = subprocess.run([
+                  'node', 'test/nativeCodexMailbox.cjs', '--case', case, '--codex', str(exe),
+                  '--driver', driver('nativeCodexTui.windows.py'),
+                  '--process-probe', driver('nativeWindowsProcess.py'),
+                  '--temp-root', str(temp), '--output', str(output)])
+              path = output / 'receipt.json'
+              if not path.is_file():
+                  failed.append(case)
+                  continue
+              raw = path.read_bytes()
+              r = json.loads(raw)
+              summary = {k:r.get(k) for k in (
+                  'case', 'platform', 'nativeVersion', 'status', 'mcp', 'stages',
+                  'liveConfigChanged', 'liveEndpointUsed', 'cleanup', 'notProven')}
+              summary['receipt_sha256'] = hashlib.sha256(raw).hexdigest()
+              print('NATIVE_EVIDENCE', json.dumps(summary, separators=(',', ':')))
+              if result.returncode or r['status'] != status or r['case'] != case or (
+                  r['platform'] != 'win32' or r['liveConfigChanged'] or r['liveEndpointUsed'] or
+                  r['inputs'][str(exe)] != os.environ['CODEX_SHA256'] or
+                  '0.174.0' not in r['nativeVersion']):
+                  failed.append(case)
+                  print((r.get('firstFailure') or 'Evidence did not match')[:1600])
+              if not r.get('cleanup') or not all(c.get('joined') for c in r['cleanup']):
+                  raise SystemExit('Incomplete fixture cleanup, stopping after ' + case)
+          if failed:
+              raise SystemExit('Failed cases: ' + ', '.join(failed))
+          print('WINDOWS_STOCK_CODEX_CASES_OK', len(expected))
+          PY

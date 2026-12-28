@@ -84,6 +84,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                                 tool_use_id,
                                 tool_name,
                                 std::mem::take(output),
+                                || scheduler.can_read_tool_output(),
                             );
                         }
                     }

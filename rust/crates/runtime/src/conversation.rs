@@ -2157,6 +2157,7 @@ where
         tool_use_id: &str,
         tool_name: &str,
         output: String,
+        can_read: impl FnOnce() -> bool,
     ) -> String {
         let Some(threshold) = offload_threshold_for(tool_name) else {
             return output;
@@ -2164,10 +2165,17 @@ where
         if output.len() <= threshold {
             return output;
         }
-        match self
+        let stored = self
             .session
-            .offload_tool_result(tool_use_id, output.as_bytes())
-        {
+            .offload_tool_result(tool_use_id, output.as_bytes());
+        if matches!(tool_name, "WebSearch" | "web_search") {
+            let id =
+                (stored.is_ok() && can_read()).then(|| self.session.tool_output_id(tool_use_id));
+            if let Some(preview) = web_search_preview(&output, id, threshold) {
+                return preview;
+            }
+        }
+        match stored {
             Ok((_path, total)) => {
                 let output_id = self.session.tool_output_id(tool_use_id);
                 // The physical path never leaves the engine; the model only
@@ -4101,6 +4109,72 @@ pub(crate) fn offload_threshold_for(tool_name: &str) -> Option<usize> {
         "grep" | "grep_search" => Some(OFFLOAD_THRESHOLD_GREP),
         _ => Some(OFFLOAD_THRESHOLD_DEFAULT),
     }
+}
+
+/// A plain text prefix breaks citation parsing and can hide every page reference.
+/// Spend the inline budget on complete source links before including snippets.
+fn web_search_preview(output: &str, full_id: Option<String>, budget: usize) -> Option<String> {
+    let mut result: Value = serde_json::from_str(output).ok()?;
+    let guidance = result["results"][0].as_str()?;
+    let hint = if full_id.is_some() {
+        "Read original summaries with read_tool_output(id=fullResultsId)."
+    } else {
+        "Full summaries are unavailable."
+    };
+    result["results"][0] = Value::String(format!("{guidance} Search preview. {hint}"));
+    if let Some(id) = full_id {
+        result["fullResultsId"] = Value::String(id);
+    }
+    let hits = result.pointer_mut("/results/1/content")?.as_array_mut()?;
+    let mut snippets = Vec::new();
+    for (index, hit) in hits.iter_mut().enumerate() {
+        if let Some(Value::String(text)) = hit.get_mut("snippet") {
+            snippets.push((index, std::mem::take(text)));
+        }
+    }
+    let base = result.to_string().len();
+    if base > budget {
+        // Even metadata may be arbitrarily large. Never truncate a URL into
+        // a different link. Report any sources that could not fit.
+        let hits = std::mem::take(result["results"][1]["content"].as_array_mut()?);
+        result["totalResults"] = Value::from(hits.len());
+        result.as_object_mut()?.remove("query");
+        let mut remaining = budget.checked_sub(result.to_string().len())?;
+        let index = result["results"][1]["content"].as_array_mut()?;
+        for mut hit in hits {
+            hit.as_object_mut()?.retain(|key, _| {
+                matches!(key.as_str(), "url" | "bodyRef" | "bodyTruncated" | "title")
+            });
+            if let Some(Value::String(title)) = hit.get_mut("title") {
+                title.truncate(title.floor_char_boundary(128));
+            }
+            let cost = hit.to_string().len() + usize::from(!index.is_empty());
+            if cost <= remaining {
+                remaining -= cost;
+                index.push(hit);
+            }
+        }
+        return Some(result.to_string());
+    }
+    let mut remaining = budget - base;
+    // Allocate short summaries first. Count escaped JSON bytes, and cut
+    // only at UTF-8 boundaries even for control characters and CJK text.
+    snippets.sort_unstable_by_key(|(_, text)| text.len());
+    let count = snippets.len();
+    for (i, (index, mut text)) in snippets.into_iter().enumerate() {
+        let share = remaining / (count - i);
+        text.truncate(text.floor_char_boundary(share));
+        loop {
+            let cost = serde_json::to_string(&text).ok()?.len() - 2;
+            if cost <= share {
+                remaining -= cost;
+                break;
+            }
+            text.truncate(text.floor_char_boundary(text.len() * share / cost));
+        }
+        result["results"][1]["content"][index]["snippet"] = Value::String(text);
+    }
+    Some(result.to_string())
 }
 
 /// Inline budget for `bash` output before offload (CC: 30 000 chars).

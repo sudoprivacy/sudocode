@@ -364,6 +364,100 @@ fn tavily_filter_request_agrees_with_local_matching() {
 }
 
 #[test]
+fn long_search_results_keep_citations_and_readable_pages() {
+    for (count, tools) in [(10, "WebSearch,read_tool_output"), (20, "WebSearch")] {
+        let env = TestEnv::new_mock("tavily-long-summaries");
+        let snippet = format!("{}tail-marker", "文\n\"\\".repeat(800));
+        let results: Vec<_> = (0..count)
+            .map(|i| {
+                json!({
+                    "title":format!("Page {i}"), "url":format!("https://rust-lang.org/{i}"),
+                    "content":snippet, "score":1, "raw_content":"needle from the page"
+                })
+            })
+            .collect();
+        let (url, server) = search_server(200, json!({"results":results}));
+        let requests = tavily_roundtrip(&env, &url, tools, &count.to_string(), "Find sources");
+        assert_eq!(server.join().unwrap()["max_results"], count);
+        let search = search_tool_result(&requests[1], "toolu_web_search");
+        assert!(search.to_string().len() <= 50_000);
+        let hits = search["results"][1]["content"].as_array().unwrap();
+        assert_eq!(hits.len(), count);
+        for (i, hit) in hits.iter().enumerate() {
+            assert_eq!(hit["url"], format!("https://rust-lang.org/{i}"));
+            let preview = hit["snippet"].as_str().unwrap();
+            assert!(
+                !preview.is_empty()
+                    && snippet.starts_with(preview)
+                    && preview.len() < snippet.len()
+            );
+            assert_eq!(
+                hit["bodyRef"].is_string(),
+                tools.contains("read_tool_output")
+            );
+        }
+        if tools == "WebSearch" {
+            assert!(search.get("fullResultsId").is_none());
+            assert!(!search.to_string().contains("read_tool_output"));
+            continue;
+        }
+        let page = search_tool_result(requests.last().unwrap(), "page-window");
+        assert_eq!(page["content"], "needle from the page");
+        let id = search["fullResultsId"].as_str().unwrap();
+        let store = runtime::SessionStore::from_cwd(env.workspace_root()).unwrap();
+        let source = store.list_sessions().unwrap().pop().unwrap();
+        let mut cli = env.spawn_with_env(
+            &["--resume", &source.id, "--permission-mode", "read-only"],
+            &[],
+        );
+        common::expect_input_line_cleared(&cli, env.timeout(), "search session restored");
+        let calls = json!([{"id":"summaries","name":"read_tool_output","input":{"id":id,"pattern":"tail-marker"}}]);
+        common::run_turn(
+            &mut cli,
+            &format!("PARITY_SCENARIO:tool_concurrency TOOL_BATCH:{calls}"),
+            env.timeout(),
+            "read original summaries",
+        );
+        let requests = env.captured_message_bodies();
+        let found = search_tool_result(requests.last().unwrap(), "summaries");
+        assert_eq!(found["matches"].as_array().unwrap().len(), count);
+        cli.send("/exit\r").unwrap();
+        assert_eq!(cli.expect_eof().unwrap(), 0);
+    }
+}
+
+#[test]
+fn oversized_search_metadata_never_produces_partial_urls() {
+    let env = TestEnv::new_mock("tavily-large-metadata");
+    let long_url = format!("https://rust-lang.org/{}", "a".repeat(51_000));
+    let (url, server) = search_server(
+        200,
+        json!({"results":[
+            {"title":"Large URL", "url":long_url, "content":"summary", "score":1},
+            {"title":"标题".repeat(10_000), "url":"https://rust-lang.org/last", "content":"summary",
+                "score":1, "raw_content":"needle in remaining page"}
+        ]}),
+    );
+    let requests = tavily_roundtrip(
+        &env,
+        &url,
+        "WebSearch,read_tool_output",
+        "10",
+        "Find sources",
+    );
+    server.join().unwrap();
+    let search = search_tool_result(&requests[1], "toolu_web_search");
+    assert!(search.to_string().len() <= 50_000);
+    assert_eq!(search["totalResults"], 2);
+    assert!(search["fullResultsId"].is_string());
+    let hits = search["results"][1]["content"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["url"], "https://rust-lang.org/last");
+    assert!(hits[0]["bodyRef"].is_string());
+    assert!(hits[0]["title"].as_str().unwrap().starts_with("标题"));
+}
+
+#[test]
 fn tavily_source_pages_are_opt_in_and_bounded() {
     let env = TestEnv::new("tavily-source");
     if !env.is_mock() {

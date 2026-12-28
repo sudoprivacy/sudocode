@@ -460,6 +460,14 @@ whether the stored page was shortened. Shared storage uses a short
 exclusive lease while saving pages. A busy or lost lease leaves the
 affected hits with summaries only.
 
+When a search exceeds the 50,000-byte tool output budget, the inline
+preview keeps source links and available page references together.
+Summaries share the remaining space. When present, `fullResultsId`
+lets `read_tool_output` retrieve the original search JSON, including
+complete summaries. If the source metadata alone exceeds the budget,
+the preview shortens titles and reports `totalResults`. Links that
+cannot fit are omitted. Each included URL stays intact.
+
 The model can use `read_tool_output(id=bodyRef, pattern="...")` to find up
 to 20 matching lines, or pass a byte `offset` and `limit` to read a window
 (default 4 KiB, maximum 8 KiB). Continue at `nextOffset` until it is null.

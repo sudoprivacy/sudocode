@@ -167,6 +167,10 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
         self.executor.managed_mcp(name, input).is_some()
     }
 
+    pub(super) fn can_read_tool_output(&self) -> bool {
+        self.executor.is_tool_enabled("read_tool_output")
+    }
+
     pub(super) fn is_finished(&self) -> bool {
         self.calls.iter().all(|call| call.phase == Phase::Complete) && self.updates.is_empty()
     }

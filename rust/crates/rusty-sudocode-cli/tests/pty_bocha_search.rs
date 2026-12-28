@@ -10,10 +10,15 @@ use common::TestEnv;
 use serde_json::{json, Value};
 
 fn search_server(status: u16, body: Value) -> (String, thread::JoinHandle<Value>) {
-    search_gateway(status, body, false)
+    search_gateway(status, body, false, "")
 }
 
-fn search_gateway(status: u16, body: Value, repeat: bool) -> (String, thread::JoinHandle<Value>) {
+fn search_gateway(
+    status: u16,
+    body: Value,
+    repeat: bool,
+    headers: &'static str,
+) -> (String, thread::JoinHandle<Value>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/v1/web-search", listener.local_addr().unwrap());
     listener.set_nonblocking(true).unwrap();
@@ -67,7 +72,7 @@ fn search_gateway(status: u16, body: Value, repeat: bool) -> (String, thread::Jo
                 idle = Some(stream);
                 continue;
             }
-            write!(stream, "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            write!(stream, "HTTP/1.1 {status} private-reason\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             break request;
         }
     });
@@ -360,6 +365,7 @@ fn tavily_search_after_idle_does_not_reuse_closed_gateway_socket() {
             {"title":"Rust","url":"https://rust-lang.org","content":"still available","score":0.9,"raw_content":"hidden"}
         ]}),
         true,
+        "",
     );
     let requests = tavily_roundtrip(&env, &url, "WebSearch", "", "REPEAT_SEARCH");
     let search = search_tool_result(requests.last().unwrap(), "toolu_web_search_again");
@@ -384,17 +390,50 @@ fn tavily_distinguishes_filtered_results_and_redacts_errors() {
             json!({"results":[{"title":"Summary","url":"https://rust-lang.org/","score":1,"content":"Only a summary","rank":1}]}),
             "bodyAvailable",
         ),
-        (429, json!({"error":"private-token"}), "HTTP 429"),
+        (
+            429,
+            json!({"error":"private-token"}),
+            "HTTP 429 Too Many Requests (call ID …A1b2C3d4)",
+        ),
+        (
+            502,
+            json!({"error":"private-token"}),
+            "HTTP 502 Bad Gateway",
+        ),
+        (
+            503,
+            json!({"error":"private-token"}),
+            "HTTP 503 Service Unavailable",
+        ),
     ] {
         let env = TestEnv::new("tavily-filter");
         if !env.is_mock() {
             return;
         }
-        let (url, server) = search_server(status, body);
+        let headers = match status {
+            429 => "x-litellm-call-id: 9b82df31-c674-45bc-a9f3-8f21A1b2C3d4\r\nx-upstream: private-meta\r\n",
+            502 => "x-litellm-call-id: 9b82df31-c674-45bc-a9fZ-8f21deadbeef\r\n",
+            _ => "",
+        };
+        let (url, server) = search_gateway(status, body, false, headers);
         let requests = tavily_roundtrip(&env, &url, "WebSearch", "51", "Search");
         assert_eq!(server.join().unwrap()["max_results"], 8);
         assert!(requests[1].contains(expected));
-        assert!(!requests[1].contains("private-token"));
+        if status >= 400 {
+            assert_eq!(requests[1].contains("call ID"), status == 429);
+            for secret in [
+                "private-token",
+                "private-reason",
+                "private-meta",
+                "9b82df31",
+                "8f21A1b2",
+                "deadbeef",
+                &url,
+                "bocha-fixture-key",
+            ] {
+                assert!(!requests[1].contains(secret), "leaked error details");
+            }
+        }
         if expected == "bodyAvailable" {
             let output = search_tool_result(&requests[1], "toolu_web_search");
             assert_eq!(output["results"][1]["content"][0]["bodyAvailable"], false);

@@ -5235,6 +5235,24 @@ fn execute_bocha_search(
         .collect())
 }
 
+fn tavily_http_error(response: &reqwest::Response) -> String {
+    // Use only the standard status text. Gateways may echo secrets in the
+    // reason phrase, response body, URL or arbitrary header values.
+    static CALL_ID: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i-u)\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{4}([0-9a-f]{8})\z")
+            .unwrap()
+    });
+    let suffix = response
+        .headers()
+        .get("x-litellm-call-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|id| CALL_ID.captures(id))
+        .map_or_else(String::new, |matched| {
+            format!(" (call ID …{})", &matched[1])
+        });
+    format!("Tavily API returned HTTP {}{suffix}", response.status())
+}
+
 fn execute_tavily_search(
     input: &WebSearchInput,
     api_url: &str,
@@ -5283,10 +5301,7 @@ fn execute_tavily_search(
             })?;
 
         if !response.status().is_success() {
-            return Err(format!(
-                "Tavily API returned HTTP {}",
-                response.status().as_u16()
-            ));
+            return Err(tavily_http_error(&response));
         }
 
         let mut bytes = Vec::new();

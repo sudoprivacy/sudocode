@@ -270,6 +270,18 @@ fn todo_write_roundtrips_a_list() {
         .expect("model must invoke TodoWrite (agent trigger)");
 
     if env.is_mock() {
+        // The scripted reply can invoke a deferred tool even if a real
+        // provider would hide its schema and there is no ToolSearch.
+        let first: serde_json::Value =
+            serde_json::from_str(&env.captured_message_bodies()[0]).unwrap();
+        let tools = first["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "TodoWrite");
+        assert_ne!(tools[0]["defer_loading"], true);
+        assert!(!first["system"]
+            .to_string()
+            .contains("<available-deferred-tools>"));
+
         // The mock's final message echoes the tool output, which includes the
         // saved list — the command should round-trip to completion.
         sess.expect("todo_write roundtrip complete")

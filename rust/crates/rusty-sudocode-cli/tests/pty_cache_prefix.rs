@@ -1318,9 +1318,35 @@ fn model_picker_selects_effort_and_cancel_keeps_the_original_choice() {
     }
 }
 
+fn todo_response(last: &str, number: usize) -> Option<Value> {
+    if last.contains("DELEGATE_TODO_PROBE") {
+        return Some(
+            json!({"type":"tool_use", "id":"todo-child", "name":"agent_spawn",
+            "input":{"agent":"general-purpose", "description":"Check private progress",
+                     "run_in_background":false, "prompt":"SAVE_CHILD_LIST"}}),
+        );
+    }
+    let marker = if last.contains("SAVE_CHILD_LIST") {
+        "CHILD_ONLY"
+    } else if last.contains("SAVE_PARENT_LIST") {
+        "PARENT_ONLY"
+    } else {
+        return None;
+    };
+    Some(
+        json!({"type":"tool_use", "id":format!("todo-{number}"), "name":"TodoWrite",
+        "input":{"todos":[{"content":marker,"status":"pending","activeForm":"Working"}]}}),
+    )
+}
+
 fn response_content(request: &Value, number: usize) -> Value {
     let compact = request.to_string().contains(COMPACT);
     let last = request["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+    if !compact && !last.contains("tool_result") {
+        if let Some(content) = todo_response(&last, number) {
+            return content;
+        }
+    }
     if last.contains("EXPLICIT_GOAL_REQUEST") && number == 1 {
         return json!({"type":"tool_use", "id":"goal-create", "name":"create_goal",
             "input":{"objective":"GOAL_WIRE_CHECK", "constraints":"Keep it local",
@@ -1985,6 +2011,119 @@ fn goal_created_by_tool_and_queried_by_human_has_one_task_definition() {
         assert!(input.contains(marker), "missing {marker}");
     }
     fixed_prefix(&requests[0], &requests[3]);
+}
+
+#[test]
+fn standalone_todo_override_leaves_the_session_list_intact() {
+    let env = TestEnv::new_mock("standalone-todo-override");
+    let capture = Capture::new();
+    let path = fixture(&env, &capture);
+    let mut cli = spawn(&env, &path);
+    turn(&mut cli, "SAVE_PARENT_LIST");
+    exit(&mut cli);
+
+    let redirected = env.workspace_root().join("redirected.json");
+    let mut cli = spawn_with_env(
+        &env,
+        &path,
+        &[("SUDOCODE_TODO_STORE", redirected.to_str().unwrap())],
+    );
+    turn(&mut cli, "SAVE_CHILD_LIST");
+    exit(&mut cli);
+    assert!(std::fs::read_to_string(redirected)
+        .unwrap()
+        .contains("CHILD_ONLY"));
+
+    let mut cli = spawn(&env, &path);
+    cli.send("/compact\r").unwrap();
+    cli.expect("Messages removed").unwrap();
+    common::expect_input_line_cleared(&cli, WAIT, "compacted after resuming the session");
+    turn(&mut cli, "Continue after compact.");
+    exit(&mut cli);
+    let request = capture.bodies().pop().unwrap();
+    let continuity = request["messages"][0]["content"].to_string();
+    assert!(
+        continuity.contains("Your todo list survived") && continuity.contains("PARENT_ONLY"),
+        "{continuity}"
+    );
+}
+
+#[test]
+fn acp_progress_is_private_to_the_session_and_each_child() {
+    let env = TestEnv::new_mock("acp-private-todos");
+    let capture = Capture::new();
+    let _ = fixture(&env, &capture);
+    let legacy = env.workspace_root().join(".sudocode-todos.json");
+    let original =
+        json!([{"content":"UNRELATED_LIST","status":"pending","activeForm":"Working"}]).to_string();
+    std::fs::write(&legacy, &original).unwrap();
+    let capabilities = json!({"_meta":{"sudocode":{"tasks":{"version":1}}}});
+    let mut host = acp_pty::Host::with_client_capabilities(
+        &env,
+        true,
+        &[("SUDOCODE_TODO_STORE", legacy.to_str().unwrap())],
+        &capabilities,
+    );
+    let first = host.session.clone();
+    let prompt = |host: &mut acp_pty::Host, id: &str, input: &str| {
+        let response = host.request(
+            "session/prompt",
+            &json!({
+                "sessionId":id, "prompt":[{"type":"text","text":input}]
+            }),
+        );
+        assert_eq!(response["stopReason"], "end_turn", "{response}");
+    };
+    prompt(&mut host, &first, "SAVE_PARENT_LIST");
+    prompt(&mut host, &first, "DELEGATE_TODO_PROBE");
+    assert!(
+        capture.bodies().iter().any(|body| {
+            let last = body["messages"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()
+                .to_string();
+            last.contains("tool_result") && last.contains("CHILD_ONLY")
+        }),
+        "child must actually write its own list"
+    );
+    assert_eq!(std::fs::read_to_string(&legacy).unwrap(), original);
+    let method = "_sudocode/session/tasks";
+    let snapshot = host.request(method, &json!({"sessionId":first}));
+    assert_eq!(snapshot["snapshot"]["todos"][0]["content"], "PARENT_ONLY");
+    let second = host.request(
+        "session/new",
+        &json!({"cwd":env.workspace_root(),"mcpServers":[]}),
+    );
+    let sid = second["sessionId"].as_str().unwrap();
+    let start = capture.bodies().len();
+    // The first reminder opportunity follows ten quiet turns.
+    for _ in 0..11 {
+        prompt(&mut host, sid, "A short answer please");
+    }
+    let bodies = capture.bodies();
+    assert_eq!(bodies.len(), start + 11);
+    for request in &bodies[start..] {
+        let input = request["messages"].to_string();
+        for marker in ["PARENT_ONLY", "CHILD_ONLY", "UNRELATED_LIST"] {
+            assert!(!input.contains(marker), "second session received {marker}");
+        }
+    }
+    assert!(host.request(method, &json!({"sessionId":sid}))["snapshot"]["todos"].is_null());
+    host.close();
+    drop(host);
+
+    let mut resumed = acp_pty::Host::with_client_capabilities(&env, true, &[], &capabilities);
+    resumed.request(
+        "session/load",
+        &json!({"sessionId":first, "cwd":env.workspace_root(), "mcpServers":[]}),
+    );
+    assert_eq!(
+        resumed.request(method, &json!({"sessionId":first}))["snapshot"]["todos"],
+        snapshot["snapshot"]["todos"]
+    );
+    resumed.close();
 }
 
 #[test]

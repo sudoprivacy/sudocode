@@ -323,6 +323,14 @@ impl SessionEngine {
         self.lock_session().runtime.session().cron_store()
     }
 
+    /// ACP multiplexes sessions in a shared process and workspace.
+    pub fn bind_session_todos(&self) {
+        self.lock_session()
+            .runtime
+            .session_mut()
+            .bind_session_todos();
+    }
+
     pub(crate) fn session_cwd(&self) -> PathBuf {
         self.lock_session().cwd.clone()
     }
@@ -633,6 +641,9 @@ impl SessionEngine {
         // date-rollover reminder (#128, issue #135). The *model* is deliberately
         // not carried — a rebuild is where it legitimately changes.
         let inherited_known_date = session.runtime.prompt_known_date().map(str::to_string);
+        if session.runtime.session().session_todos_bound() {
+            new_session.bind_session_todos();
+        }
         if new_session.model.is_none() {
             new_session
                 .model

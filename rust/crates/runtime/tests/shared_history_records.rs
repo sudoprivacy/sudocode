@@ -104,18 +104,19 @@ impl Worker {
         .unwrap()
     }
     fn finish(&mut self) {
-        let deadline = Instant::now() + WAIT;
+        let asked = Instant::now();
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
                 assert!(
                     status.success(),
-                    "writer failed: {status}\n{}",
+                    "writer failed: {status}, {:?} into the wait for it\n{}",
+                    asked.elapsed(),
                     self.printed()
                 );
                 return;
             }
             assert!(
-                Instant::now() < deadline,
+                asked.elapsed() < WAIT,
                 "writer did not finish\n{}",
                 self.printed()
             );
@@ -180,15 +181,20 @@ fn finish_turn(log: &mut HistoryLog, context: &str, trace: &str) -> String {
     record.id().to_owned()
 }
 fn wait_for(path: &Path) {
-    let deadline = Instant::now() + WAIT;
+    let asked = Instant::now();
     while !path.exists() {
         assert!(
-            Instant::now() < deadline,
+            asked.elapsed() < WAIT,
             "fixture stage missing: {}",
             path.display()
         );
         thread::sleep(Duration::from_millis(10));
     }
+    eprintln!(
+        "fixture stage {} after {:?}",
+        path.display(),
+        asked.elapsed()
+    );
 }
 
 fn start_native_tool(root: &Path) -> native_tool::NativeTool {
@@ -261,10 +267,8 @@ fn completed_forks_survive_live_tools_compaction_and_restart() {
             .map(|message| { message.history.as_ref().expect("seed identity").id.clone() })
             .collect::<Vec<_>>()
     );
-    let spawned = Instant::now();
     let mut writer = Worker::spawn(&fixture.0, "writer-a");
     wait_for(&fixture.0.join("tool-started"));
-    eprintln!("the writer's tool started after {:?}", spawned.elapsed());
     assert!(!fixture.0.join("actual-tool-result").exists());
 
     let mut b = HistoryLog::new(fixture.log(RecordLogMode::Existing));
@@ -303,7 +307,6 @@ fn completed_forks_survive_live_tools_compaction_and_restart() {
     );
 
     std::fs::write(fixture.0.join("tool-release"), b"continue").unwrap();
-    eprintln!("the tool was released after {:?}", spawned.elapsed());
     writer.finish();
     let receipt: Value =
         serde_json::from_slice(&std::fs::read(fixture.0.join("a-receipt.json")).unwrap()).unwrap();

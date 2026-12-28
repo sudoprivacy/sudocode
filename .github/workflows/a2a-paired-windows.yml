@@ -240,6 +240,7 @@ jobs:
               'real-mailbox-restart': 'PASS_NATIVE_REAL_SCODE_RESTART_BEFORE_ACK_ONLY',
               'real-mailbox-burst': 'PASS_NATIVE_REAL_SCODE_FIVE_FRAME_BURST_ONLY',
               'real-mailbox-truncation': 'PASS_NATIVE_REAL_SCODE_INTERIOR_TRUNCATION_RECOVERY_ONLY',
+              'real-mailbox-default-limit': 'PASS_NATIVE_REAL_SCODE_OVERSIZED_WINDOW_UNREAD_ONLY',
           }
           failed = []
           for case, status in expected.items():
@@ -263,6 +264,8 @@ jobs:
                   'nativePid', 'explicitPrivateSocket', 'liveConfigChanged', 'liveEndpointUsed', 'cleanup', 'notProven')}
               summary['modelPids'] = sorted({r['nativePid'] for r in r['modelRequests'] if r.get('nativePid')})
               summary['receipt_sha256'] = hashlib.sha256(raw).hexdigest()
+              if pair:
+                  summary['presentation'] = r.get('presentation')
               print('NATIVE_EVIDENCE', json.dumps(summary, separators=(',', ':')))
               if result.returncode or r['status'] != status or r['case'] != case or (
                   (pair and r['inputs'].get(str(scode)) != scode_digest) or

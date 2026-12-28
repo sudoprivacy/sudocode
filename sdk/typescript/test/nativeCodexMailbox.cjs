@@ -17,10 +17,12 @@ const options = parseArgs({ options: { codex: { type: 'string' }, scode: { type:
   driver: { type: 'string' }, 'process-probe': { type: 'string' }, 'temp-root': { type: 'string' },
   'previous-scode': { type: 'string' }, 'explicit-private-socket': { type: 'boolean', default: false },
   case: { type: 'string', default: 'idle' } } }).values;
-assert(['idle', 'active-reply-loss', 'interrupted', 'request-loss-budget', 'owner-crash-budget', 'whole-budget', 'host-receipt', 'host-render', 'host-profile', 'host-late-refresh', 'legacy-input', 'wide-input', 'real-mailbox', 'real-mailbox-restart', 'real-mailbox-burst', 'real-mailbox-truncation', 'native-settings-probe', 'native-settings-warm-resume', 'native-settings-cold-resume'].includes(options.case));
-const realMailboxCase = ['real-mailbox', 'real-mailbox-restart', 'real-mailbox-burst', 'real-mailbox-truncation'].includes(options.case);
+const longMailbox = ['real-mailbox', 'real-mailbox-restart'].includes(options.case);
+const defaultLimitProbe = options.case === 'real-mailbox-default-limit';
 const realMailboxBurst = options.case === 'real-mailbox-burst';
 const realMailboxTruncation = options.case === 'real-mailbox-truncation';
+const realMailboxCase = longMailbox || defaultLimitProbe || realMailboxBurst || realMailboxTruncation;
+assert(realMailboxCase || ['idle', 'active-reply-loss', 'interrupted', 'request-loss-budget', 'owner-crash-budget', 'whole-budget', 'host-receipt', 'host-render', 'host-profile', 'host-late-refresh', 'legacy-input', 'wide-input', 'native-settings-probe', 'native-settings-warm-resume', 'native-settings-cold-resume'].includes(options.case));
 const coldSettingsResume = options.case === 'native-settings-cold-resume';
 const settingsResume = coldSettingsResume || options.case === 'native-settings-warm-resume';
 const settingsProbe = settingsResume || options.case === 'native-settings-probe';
@@ -81,7 +83,7 @@ const admission = hostReceipt ? require(library).codexMailboxAdmission() : null;
 const encodedBound = admission?.encodedSubmissionBytes ??
   (wideInput ? 65536 : realMailboxBurst || realMailboxTruncation ? 32768 : realMailboxCase || settingsProbe ? 16384 : 4096);
 const resultBound = admission?.encodedResultBytes ??
-  (wideInput ? require(library).CODEX_MAILBOX_PRESENTATION_BYTES : encodedBound);
+  (wideInput || longMailbox ? require(library).CODEX_MAILBOX_PRESENTATION_BYTES : encodedBound);
 const wireFixture = path.join(__dirname, 'fixtures/scode-mailbox-agent.mjs');
 const env = {};
 for (const key of ['PATH', 'SystemRoot', 'WINDIR', 'COMSPEC', 'PATHEXT', 'TMPDIR', 'TEMP', 'TMP', 'LANG', 'LC_ALL', 'SHELL'])
@@ -324,7 +326,7 @@ const endpoint = http.createServer((req, res) => {
       }
       assert.equal(observation.nativePid, server.pid, 'Model request must originate from the owned native server');
       const inputs = strings(value.input);
-      if (realMailboxTruncation) {
+      if (realMailboxTruncation || defaultLimitProbe) {
         // Native title generation has its own thread and no MCP tools. Only
         // the explicit user turn may drive this mailbox conversation.
         observation.nativeThreadId = value.client_metadata?.thread_id;
@@ -356,7 +358,7 @@ const endpoint = http.createServer((req, res) => {
           ?? (value.tools ?? []).find(entry => entry.name === 'mcp__mailbox_probe__scode_inbox');
         assert(named, 'Native model request must advertise the actual fixture MCP tool');
         callIssued = true;
-        const args = realMailboxTruncation ? realMailbox.nextTruncationCall(value.input, 'call_fixture_window_'+realToolSequence)
+        const args = phase === 'truncation' ? realMailbox.nextTruncationCall(value.input, 'call_fixture_window_'+realToolSequence)
           : realMailboxCase ? realMailbox.nextCall(inputs, expectedDelivery) : { read: 'fixture-window-1' };
         if (args) {
           const suffix = realMailboxCase ? '_'+(++realToolSequence) : '';
@@ -366,7 +368,7 @@ const endpoint = http.createServer((req, res) => {
         } else {
           realModelCompleted = true;
           events.push({ type: 'response.output_item.done', item: { type: 'message', role: 'assistant', id: 'msg_'+id,
-            content: [{ type: 'output_text', text: 'Real scode mailbox handled and acknowledged.' }] } });
+            content: [{ type: 'output_text', text: defaultLimitProbe ? 'Partial window left unread.' : 'Real scode mailbox handled and acknowledged.' }] } });
         }
       } else if (sdkSample && !sdkCallIssued && observation.exactDeliverySeen && phase === 'delivery'
           && value.client_metadata?.thread_id === sdkSample.threadId
@@ -405,6 +407,7 @@ const endpoint = http.createServer((req, res) => {
     if (realMailboxCase) {
       receipt.scope = 'Actual native server/TUI with real scode local-pair append/window/ACK. Private loopback model; not Node enrollment, full native admission or live migration.';
       realMailbox = await require(realFixture).prepare({ root, executable: options.scode, previousScode, library, internals, env, receipt,
+        resultBound, defaultLimitProbe,
         restartBeforeAck: options.case === 'real-mailbox-restart', burst: realMailboxBurst, truncation: realMailboxTruncation });
       stage('real-scode-pair-connected');
     }
@@ -714,8 +717,8 @@ const endpoint = http.createServer((req, res) => {
       await verifyHostProfile(thread, traced, before);
       return;
     }
-    if (realMailboxTruncation) {
-      // The deliberate low-limit case must not admit a production wake owner.
+    if (realMailboxTruncation || defaultLimitProbe) {
+      // Neither truncation control may admit a production wake owner.
       // Only this explicit fixture user turn asks to read; no peer body is in
       // that input. Tokens are chosen solely from actual model requests.
       await realMailbox.bind(traced, thread.id);
@@ -735,6 +738,14 @@ const endpoint = http.createServer((req, res) => {
       assert(!receipt.requests.some(row => ['thread/queue/add', 'turn/start', 'turn/steer'].includes(row.method)));
       receipt.toolEvents = fs.readFileSync(path.join(root, 'tool-events.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
       assert.equal(receipt.toolEvents.filter(row => row.method === 'tools/call').length, realToolSequence);
+      if (defaultLimitProbe) {
+        assert.equal(realToolSequence, 1, 'One oversized manual read and no ACK');
+        receipt.presentation = { ...receipt.realMailbox.truncation.limitObservation,
+          resultBound, noPeerBodyInUserInput: true, nativeWakeSubmissions: 0 };
+        stage('actual-native-default-limit-cut-manual-window-unread');
+        receipt.status = 'PASS_NATIVE_REAL_SCODE_OVERSIZED_WINDOW_UNREAD_ONLY';
+        return;
+      }
       assert.equal(realToolSequence, 12, 'One offer, five read/ACK pairs, one duplicate ACK');
       receipt.presentation = { deliberateNativeLimitTokens: 256, rawEncodedResultBound: encodedBound,
         sourceResultMaxBytes: Math.max(...receipt.realMailbox.tools.map(row => Buffer.byteLength(JSON.stringify(row.result)))),
@@ -1072,7 +1083,9 @@ const endpoint = http.createServer((req, res) => {
       await realMailbox.verify();
       await wake.evaluate(); assert.equal(wake.status().state, 'idle');
       assert.equal(receipt.requests.filter(row => row.method === 'thread/queue/add').length, 1);
-      receipt.presentation.offerTextBytes = Buffer.byteLength(expectedDelivery)-Buffer.byteLength(header+'\n');
+      const actualHeader = expectedDelivery.startsWith(MAILBOX_HOST_RECEIPT+'\n') ? MAILBOX_HOST_RECEIPT : MAILBOX_DELIVERY_PROVENANCE;
+      assert(expectedDelivery.startsWith(actualHeader+'\n'));
+      receipt.presentation.offerTextBytes = Buffer.byteLength(expectedDelivery)-Buffer.byteLength(actualHeader+'\n');
       receipt.presentation.windowTextBytes = Math.max(...receipt.realMailbox.tools.map(row => Buffer.byteLength(row.result.content[0].text)));
       receipt.presentation.encodedToolResultBytes = Math.max(...receipt.realMailbox.tools.map(row => Buffer.byteLength(JSON.stringify(row.result))));
       stage(realMailboxBurst ? 'actual-native-real-scode-five-frame-burst-committed' : 'actual-native-real-scode-windows-and-single-ack-commit');

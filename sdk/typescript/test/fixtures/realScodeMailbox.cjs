@@ -7,7 +7,7 @@ const crypto = require('node:crypto');
 const assert = require('node:assert/strict');
 const { once } = require('node:events');
 
-exports.prepare = async function ({ root, executable, previousScode, library, internals, env, receipt, restartBeforeAck = false, burst = false, truncation = false }) {
+exports.prepare = async function ({ root, executable, previousScode, library, internals, env, receipt, resultBound, defaultLimitProbe = false, restartBeforeAck = false, burst = false, truncation = false }) {
   const { connectScode, sendScodeMessage } = require(library);
   const { openCodexMailboxOwner, openScodeMailbox, upgradedMailboxProfile, MAILBOX_HOST_RECEIPT } = require(internals);
   const evidence = receipt.realMailbox = { scope: 'Real local-pair append/offer/ACK, not authenticated Nexus Node enrollment or release acceptance',
@@ -24,18 +24,19 @@ exports.prepare = async function ({ root, executable, previousScode, library, in
       try { row.result = await current.request(method, params); return row.result; }
       catch (error) { row.error = String(error); throw error; }
     } };
-    if (truncation) {
+    if (truncation || defaultLimitProbe) {
       // Deliberate over-budget presentation measurement. Do not start the
       // production wake controller or pretend this small native limit qualifies
       // the offer. An explicit private user turn reads the mailbox instead.
-      const mailbox = openScodeMailbox(connection, threadId, bound);
+      const windowBytes = defaultLimitProbe ? require(internals).mailboxSubmissionTextBudget(actor, threadId, bound) : undefined;
+      const mailbox = openScodeMailbox(connection, threadId, resultBound, windowBytes);
       owner = { mailbox, close: () => mailbox.close() };
       return;
     }
     owner = await openCodexMailboxOwner({ actor, threadId, connection, native,
       wakeJournal: path.join(root, 'real-mailbox.wake.jsonl'),
       // Measurement only. This does not enable runtime JSON admission.
-      admission: { encodedResultBytes: bound, encodedSubmissionBytes: bound, qualified: async () => true } });
+      admission: { encodedResultBytes: resultBound, encodedSubmissionBytes: bound, qualified: async () => true } });
   };
   const restart = async () => {
     completeModelBody();
@@ -89,7 +90,7 @@ exports.prepare = async function ({ root, executable, previousScode, library, in
           + (params.arguments?.ack?.length && !evidence.truncation.duplicateIssued ? 1 : 0));
       }
       const result = await owner.mailbox.inbox(params.arguments);
-      assert(Buffer.byteLength(JSON.stringify(result)) <= bound);
+      assert(Buffer.byteLength(JSON.stringify(result)) <= resultBound);
       evidence.tools.push({ params, result });
       res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(result));
     } catch (error) {
@@ -254,9 +255,10 @@ exports.prepare = async function ({ root, executable, previousScode, library, in
       assert(again.frames.every(frame => frame.redelivery));
       evidence.beforeAck = multipleFrames ? { unread: again.unread, frames: again.frames }
         : { unread: again.unread, frame: again.frames[0], bodySha256: crypto.createHash('sha256').update(body).digest('hex') };
-      if (truncation) {
+      if (truncation || defaultLimitProbe) {
         evidence.truncation = { nativeOutputTokens: 256, presentedFrames: [], unreadBeforeCalls: [],
           modelOutputs: [], truncatedOffers: 0, duplicateIssued: false };
+        if (defaultLimitProbe) evidence.truncation.nativeOutputTokens = null;
         return;
       }
       return { evaluate: () => owner.evaluate(), status: () => owner.status(), close: () => owner.close() };
@@ -272,6 +274,17 @@ exports.prepare = async function ({ root, executable, previousScode, library, in
       const observed = evidence.truncation;
       const last = evidence.tools.at(-1);
       observed.modelOutputs.push({ callId: previousCallId, text });
+      if (defaultLimitProbe) {
+        assert.deepEqual(last.params.arguments, {});
+        const original = last.result.content[0].text;
+        const originalBytes = Buffer.byteLength(original), shownBytes = Buffer.byteLength(text);
+        assert(original.includes('REAL-MESSAGE-BEGIN') && original.includes('⟦next '));
+        assert(text.includes('REAL-MESSAGE-BEGIN') && text.includes('⟦next '));
+        assert(/truncated/i.test(text) && !text.includes(original) && shownBytes < originalBytes,
+          JSON.stringify({ originalBytes, shownBytes, truncated: /truncated/i.test(text) }));
+        observed.limitObservation = {originalBytes, shownBytes, truncated: true};
+        return undefined;
+      }
       if (last.params.arguments.read) {
         assert(text.includes(last.result.content[0].text), 'Read-alone result must reach the actual model byte-for-byte');
         assert(!/tokens truncated/.test(text), 'Read-alone response must fit the unchanged native limit');
@@ -304,6 +317,17 @@ exports.prepare = async function ({ root, executable, previousScode, library, in
     },
     async verifyTruncation() {
       const observed = evidence.truncation;
+      if (defaultLimitProbe) {
+        assert(observed.limitObservation?.truncated);
+        assert.equal(observed.modelOutputs.length, 1);
+        const current = await owner.mailbox.inspect();
+        assert.equal(current.unread, 1);
+        assert.equal(current.frames[0].frameId, evidence.beforeAck.frame.frameId);
+        assert.deepEqual(current.frames[0].deliveryIds, evidence.beforeAck.frame.deliveryIds);
+        assert(evidence.offers.every(row => !row.params?.ack?.length && !row.result?.commits?.length));
+        observed.limitObservation.unread = current.unread;
+        return;
+      }
       assert(observed.truncatedOffers > 0 && observed.duplicateIssued);
       assert.equal(observed.presentedFrames.length, 5);
       assert.equal(new Set(observed.presentedFrames).size, 5);
@@ -330,7 +354,10 @@ exports.prepare = async function ({ root, executable, previousScode, library, in
       if (evidence.bridgeError) throw new Error(evidence.bridgeError);
       const last = evidence.tools.at(-1)?.result.content[0].text;
       const text = last ?? delivery;
-      assert(inputs.some(value => value.includes(text)), 'Actual model request must contain the entire most recent scode presentation');
+      assert(inputs.some(value => value.includes(text)), 'Actual model request must contain the entire most recent scode presentation ' +
+        JSON.stringify({toolCalls:evidence.tools.length, expectedBytes:Buffer.byteLength(text),
+          inputSizes:inputs.map(value => Buffer.byteLength(value)).filter(bytes => bytes > 300),
+          truncated:inputs.some(value => /tokens truncated|truncated output/.test(value))}));
       if (!evidence.modelPresentations.includes(text)) evidence.modelPresentations.push(text);
       assert(++calls <= 20, 'Private model call bound');
       if (!last && delivery.startsWith(MAILBOX_HOST_RECEIPT + '\n')) {

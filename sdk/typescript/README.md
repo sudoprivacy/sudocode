@@ -1039,6 +1039,15 @@ the receiving scode after the model reads every window, loads the same ACP
 session in a new process, and submits the original ACK token. It verifies the
 persistent token authority, unchanged unread delivery identity and one commit;
 it does not claim crash recovery or a production owner handoff.
+
+Both long-message cases retain the full payload and the 16384-byte test queue
+budget. The explicit recovery read uses the SDK's separate MCP result budget.
+The first automatic fragment has no manual ACK. After this fragment, the
+fixture requests every recovery window and checks the reassembled bytes.
+The Windows 0.174.0 control `real-mailbox-default-limit` uses the old 16384-byte
+result budget with no tool limit override. It requires an actual clipped
+first window in the model request and verifies the same frame remains unread.
+
 The `real-mailbox-burst` variant requires five distinct real appends within one
 second, all five complete bodies in the native model request, and one reader
 commit spanning those frames. Repeated model ACKs must make no further commit;

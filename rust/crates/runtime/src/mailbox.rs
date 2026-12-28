@@ -539,6 +539,32 @@ pub struct MailboxReceiver {
     streams: Option<Arc<StreamSeat>>,
 }
 
+/// A one-shot rescan hint, detached from the inbox and its commit authority.
+/// Hosts drop their dispatcher locks before waiting. Legacy backends and
+/// failed waits use the same bounded reconciliation interval.
+#[derive(Default)]
+pub struct MailboxWait(Option<a2a::RemoteWait<'static>>);
+
+impl MailboxWait {
+    /// True on a VFS hint. Recheck the authoritative inbox after any outcome
+    /// unless the worker was stopped.
+    pub fn wait(self, stop: &crate::HookAbortSignal) -> bool {
+        if stop.is_aborted() {
+            return false;
+        }
+        let started = std::time::Instant::now();
+        if let Some(wait) = self.0 {
+            match wait.wait() {
+                Ok(changed) => return changed,
+                Err(error) => tracing::debug!(?error, "mailbox wait unavailable"),
+            }
+        }
+        let interval = std::time::Duration::from_millis(CONVERSATION_DISCOVERY_MS);
+        let _ = stop.wait_timeout(interval.saturating_sub(started.elapsed()));
+        false
+    }
+}
+
 impl MailboxReceiver {
     /// A failed or overdue renewal ends this receiver permanently.
     #[must_use]
@@ -577,6 +603,17 @@ impl MailboxReceiver {
             Some(streams) => streams.call(|inbox| inbox.peers(&[], 0)),
             None => mailbox.list_conversations(),
         })
+    }
+
+    /// Watch the complete contact snapshot and only the admitted peers that
+    /// just returned empty. Pending or withheld heads must not cause a loop.
+    #[must_use]
+    pub fn prepare_wait(&self, previous: Vec<String>, idle: Vec<String>) -> MailboxWait {
+        MailboxWait(self.streams.as_ref().and_then(|streams| {
+            streams
+                .call(|inbox| inbox.prepare_wait(previous, idle, CONVERSATION_DISCOVERY_MS))
+                .ok()
+        }))
     }
 
     /// Read one contact during a scan. None defers this contact only. It
@@ -2277,16 +2314,8 @@ const SEAT_RENEW_MS: u64 = SEAT_LEASE_MS / 2;
 /// at all.
 const LEASE_SAFETY_MARGIN_MS: u64 = 10_000;
 
-/// How often a receiver re-lists its chat list looking for conversations it is
-/// not yet tailing.
-///
-/// This one IS a poll, and unavoidably so: [`FsBackend`] has no watch
-/// primitive, so there is nothing to park on. It bounds how long a peer's
-/// FIRST message waits — every later message on that conversation arrives on a
-/// parked tail — so it is sized against that latency rather than against its
-/// own cost. The listing is a `readdir` of one directory holding one entry per
-/// peer, served from the local metastore without consensus; paying it once a
-/// second is cheaper than making an opening message wait.
+/// Bound reconciliation after a lost hint, a route change or a failed wait.
+/// Legacy backends without directory watches poll at the same interval.
 const CONVERSATION_DISCOVERY_MS: u64 = 1_000;
 
 /// How long past one read a receiver that lost its seat waits for its tails
@@ -3129,8 +3158,8 @@ impl Drop for ReceiverStateEntry {
 /// inside [`Mailbox::poll_conversation`] until the backend reports new data or
 /// `block_ms` elapses. A `DT_STREAM` backend parks on a condvar the kernel
 /// signals (including from a peer's replicated append); `StdFsBackend` has no
-/// such primitive and falls back to a bounded size poll. Discovery is the one
-/// genuine poll, for the reason on [`CONVERSATION_DISCOVERY_MS`].
+/// such primitive and falls back to a bounded size poll. Stream seats watch
+/// the contact directory independently of the per-conversation tails.
 ///
 /// `sink` returns whether the consumer has TAKEN RESPONSIBILITY for the
 /// envelope — not merely that it was handed over. The read position does not
@@ -3365,11 +3394,12 @@ fn receive_while_seated(
             );
             false
         });
+        let mut wait = MailboxWait::default();
         match receiver.list_conversations() {
             Ok(peers) => {
                 diagnostics.succeeded("conversation discovery");
-                for peer in peers {
-                    if tailing.contains_key(&peer) {
+                for peer in &peers {
+                    if tailing.contains_key(peer) {
                         continue;
                     }
                     if abort.is_aborted() || !receiver.is_valid() {
@@ -3384,7 +3414,7 @@ fn receive_while_seated(
                         Arc::clone(sink),
                     ) {
                         Ok(tail) => {
-                            tailing.insert(peer, tail);
+                            tailing.insert(peer.clone(), tail);
                         }
                         Err(error) => observe_receiver_failure(
                             mailbox,
@@ -3394,10 +3424,11 @@ fn receive_while_seated(
                         ),
                     }
                 }
+                wait = receiver.prepare_wait(peers, Vec::new());
             }
             Err(e) => observe_receiver_failure(mailbox, diagnostics, "conversation discovery", &e),
         }
-        sleep_unless_aborted(abort, CONVERSATION_DISCOVERY_MS);
+        wait.wait(abort);
     }
     if let Some(loss) = receiver.seat.loss() {
         report_receiver_error(

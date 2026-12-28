@@ -11,7 +11,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 120
     env:
-      VFS_HEAD: '00f6bbb9d664b88eff64571cea852d901aec56d6'
+      VFS_HEAD: '551a40cd80b1de2eccbe8d62ceb02c0418835f74'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
@@ -69,6 +69,7 @@ jobs:
           from pathlib import Path
           import difflib, os, subprocess, tempfile
           paths = [
+              "engine-acp/src/acp_sdk_server.rs", "engine-acp/src/peer_input.rs",
               "engine-host/src/peer.rs", "runtime/src/config_schema.rs", "runtime/src/experiments.rs",
               "runtime/src/fs_backend.rs", "runtime/src/mailbox.rs", "runtime/src/nexus_mailbox.rs",
               "runtime/src/send_outbox.rs", "runtime/tests/mailbox_nexus_live.rs",
@@ -192,6 +193,8 @@ jobs:
           grep -F 'woke a tail parked on' "$log"
           grep -F 'VFS_CROSS_NODE_HANDOFF_OK position=1' "$log"
           grep -F 'VFS_CROSS_NODE_HANDOFF_OK position=2' "$log"
+          grep -F 'VFS_CROSS_NODE_HANDOFF_OK position=3' "$log"
+          grep -F 'VFS_STREAM_PASSIVE_HINT_OK' "$log"
           grep -F 'VFS_STREAM_REPL_HANDOFF_OK' "$log"
           grep -F 'VFS_STREAM_ACP_HANDOFF_OK' "$log"
           grep -F 'CROSS-NODE E2E OK' "$log"
@@ -214,5 +217,6 @@ jobs:
           grep -F 'VFS_STREAM_REPL_HANDOFF_OK' "$log"
           grep -F 'VFS_STREAM_ACP_HANDOFF_OK' "$log"
           grep -F 'E2E OK' "$log"
+          grep -F 'VFS_STREAM_PASSIVE_HINT_OK' "$log"
           sha256sum rust/Cargo.toml rust/Cargo.lock ../.ci-vfs/Cargo.lock
           git -C ../.ci-vfs diff --exit-code

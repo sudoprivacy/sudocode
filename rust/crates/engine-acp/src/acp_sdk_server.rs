@@ -1540,15 +1540,15 @@ impl OfferReceiver {
         registry: &SessionRegistry,
         agent: &str,
         stop: &HookAbortSignal,
-    ) -> Result<(), String> {
+    ) -> Result<runtime::mailbox::MailboxWait, String> {
         let Some(route) = self.select(registry, agent, stop) else {
-            return Ok(());
+            return Ok(Default::default());
         };
         if !self.acquire(route.input())? {
-            return Ok(());
+            return Ok(Default::default());
         }
         let mut hint = UnreadHint::default();
-        route
+        let scan = route
             .input()
             .visit_unread(self.receiver.as_ref(), |peer, _, frames, _| {
                 if let Some(first) = frames.first() {
@@ -1565,7 +1565,11 @@ impl OfferReceiver {
                 .map_err(|_| "unread notification failed".to_owned())?;
             self.reported = Some(hint);
         }
-        Ok(())
+        Ok(self
+            .receiver
+            .as_ref()
+            .map(|seat| seat.prepare_wait(scan.contacts, scan.idle))
+            .unwrap_or_default())
     }
 
     fn serve(
@@ -1633,9 +1637,6 @@ impl OfferReceiver {
     }
 }
 
-/// How often the unread watcher re-counts.
-const PEER_UNREAD_POLL: std::time::Duration = std::time::Duration::from_secs(1);
-
 /// Report the unread count on ownership changes and on a change in count
 /// or unread heads. Each offer re-reads the authoritative mailbox.
 fn spawn_peer_unread_watcher(
@@ -1656,14 +1657,15 @@ fn spawn_peer_unread_watcher(
                 let Ok(mut receiver) = owner.lock() else {
                     break;
                 };
-                if let Err(error) = receiver.notify(&registry, &agent, &stop) {
-                    eprintln!("[acp-peer] unread count for {agent}: {error}");
-                    receiver.reported = None;
-                }
+                let wait = receiver
+                    .notify(&registry, &agent, &stop)
+                    .unwrap_or_else(|error| {
+                        eprintln!("[acp-peer] unread count for {agent}: {error}");
+                        receiver.reported = None;
+                        runtime::mailbox::MailboxWait::default()
+                    });
                 drop(receiver);
-                if stop.wait_timeout(PEER_UNREAD_POLL) {
-                    break;
-                }
+                wait.wait(&stop);
             }
             stop.abort();
             // Wait out any in-flight offer and release before the registry

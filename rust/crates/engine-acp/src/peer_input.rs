@@ -8,6 +8,12 @@ use std::collections::BTreeSet;
 /// ACP metadata key for client-owned peer input.
 pub const PEER_INPUT_META_KEY: &str = "peerInput";
 
+#[derive(Default)]
+pub(crate) struct PeerScan {
+    pub(crate) contacts: Vec<String>,
+    pub(crate) idle: Vec<String>,
+}
+
 /// The connection's peer input protocol, optional sender set and v3 offer contract.
 #[derive(Default, PartialEq, Eq, Serialize)]
 pub(crate) struct PeerInput {
@@ -109,34 +115,37 @@ impl PeerInput {
         &self,
         receiver: Option<&runtime::mailbox::MailboxReceiver>,
         mut visit: impl FnMut(String, u64, &[runtime::mailbox::MailboxFrame], bool),
-    ) -> Result<(), String> {
+    ) -> Result<PeerScan, String> {
         if self.send_only() {
-            return Ok(());
+            return Ok(PeerScan::default());
         }
         let receiver = receiver.ok_or("no active mailbox receiver")?;
         let verified = receiver.authenticates_senders();
-        for peer in receiver
-            .list_conversations()?
-            .into_iter()
-            .filter(|p| self.admits(p))
-        {
-            let Some(unread) = receiver.inspect_unread(&peer)? else {
+        // Compare the complete visible directory on rearm, but only watch
+        // streams the negotiated route admits and actually found empty.
+        let contacts = receiver.list_conversations()?;
+        let mut idle = Vec::new();
+        for peer in contacts.iter().filter(|p| self.admits(p)) {
+            let Some(unread) = receiver.inspect_unread(peer)? else {
                 continue;
             };
             let frames = unread.frames();
+            if frames.is_empty() {
+                idle.push(peer.clone());
+            }
             // Registers only commit contiguous prefixes. Preserve a frame whose sender
             // disagrees with its conversation, and everything after it, for the owner.
             let end = if self.peers.is_some() {
                 frames
                     .iter()
-                    .position(|frame| frame.records().iter().any(|r| r.envelope().from != peer))
+                    .position(|frame| frame.records().iter().any(|r| r.envelope().from != *peer))
                     .unwrap_or(frames.len())
             } else {
                 frames.len()
             };
-            visit(peer, unread.start(), &frames[..end], verified);
+            visit(peer.clone(), unread.start(), &frames[..end], verified);
         }
-        Ok(())
+        Ok(PeerScan { contacts, idle })
     }
 }
 

@@ -413,6 +413,37 @@ async fn live_streams_acp_pending_offer_and_handoff() {
     let (_, closed) = client.send_request("session/close", directory).await;
     assert!(closed.get("error").is_none(), "{closed}");
     actor.assert_handoff(&peer, 2);
+    // Exercise the same passive wait after the real host releases the seat.
+    // A fallback poll, timeout or transport error must not pass as a hint.
+    let mailbox = std::sync::Arc::new(actor.mailbox());
+    let owner = mailbox.try_receive().unwrap().unwrap();
+    let contacts = owner.list_conversations().unwrap();
+    assert!(contacts.contains(&peer.name));
+    assert!(owner.unread_frames(&peer.name).unwrap().frames().is_empty());
+    let wait = owner.prepare_wait(contacts, vec![peer.name.clone()]);
+    let incoming = format!("ON-WATCH-{sid}");
+    let record = super::peer_envelope(&peer.name, &actor.name, &incoming);
+    let started = std::time::Instant::now();
+    std::thread::scope(|scope| {
+        let parked = scope.spawn(move || wait.wait(&runtime::HookAbortSignal::new()));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!parked.is_finished());
+        observer.send(record).unwrap();
+        assert!(parked.join().unwrap(), "missing VFS change hint");
+    });
+    let elapsed = started.elapsed();
+    let page = owner.unread_frames(&peer.name).unwrap();
+    assert_eq!(page.start(), 2);
+    assert_eq!(page.frames().len(), 1);
+    let frame = &page.frames()[0];
+    assert_eq!(frame.records()[0].envelope().body, incoming);
+    assert_eq!(
+        owner.commit_through(&peer.name, 2, frame.end()).unwrap(),
+        runtime::mailbox::CommitOutcome::Committed
+    );
+    drop(owner);
+    actor.assert_handoff(&peer, 3);
+    eprintln!("VFS_STREAM_PASSIVE_HINT_OK elapsed={elapsed:?}");
     assert!(model
         .captured_requests()
         .await

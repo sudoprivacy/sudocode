@@ -50,7 +50,7 @@ jobs:
         run: |
           set -euo pipefail
           python -u - <<'PY'
-          import hashlib, json, os, subprocess, sys
+          import hashlib, json, os, re, subprocess, sys
           from pathlib import Path
           temp = Path(os.environ['RUNNER_TEMP'])
           exe = temp / 'codex.exe'
@@ -93,6 +93,15 @@ jobs:
                   '0.174.0' not in r['nativeVersion']):
                   failed.append(case)
                   print((r.get('firstFailure') or 'Evidence did not match')[:1600])
+                  print('Driver events', [(ev.get('event'), ev.get('returncode')) for ev in r.get('tuiEvents', [])])
+                  trace = output / 'tui-trace.json'
+                  if trace.exists():
+                      tail = json.loads(trace.read_bytes()).get('outputTail', '')
+                      clean = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', tail)
+                      print('Private TUI tail', repr(clean[-1350:]))
+                  print('Private driver error', repr(r.get('tuiStderr', '')[-600:]))
+                  print('Server warnings', [s[-350:] for s in r.get('nativeStderr', '').splitlines()
+                        if 'WARN' in s or 'ERROR' in s][-3:])
               if not r.get('cleanup') or not all(c.get('joined') for c in r['cleanup']):
                   raise SystemExit('Incomplete fixture cleanup, stopping after ' + case)
           if failed:

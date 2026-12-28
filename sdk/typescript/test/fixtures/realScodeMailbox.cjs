@@ -333,11 +333,20 @@ exports.prepare = async function ({ root, executable, previousScode, library, in
       assert(inputs.some(value => value.includes(text)), 'Actual model request must contain the entire most recent scode presentation');
       if (!evidence.modelPresentations.includes(text)) evidence.modelPresentations.push(text);
       assert(++calls <= 20, 'Private model call bound');
-      if (burst && !last && delivery.startsWith(MAILBOX_HOST_RECEIPT + '\n')) {
-        assert(evidence.burst.hostText, 'Bound whole bodies required for automatic delivery');
-        assert.equal(text, MAILBOX_HOST_RECEIPT + '\n' + evidence.burst.hostText);
+      if (!last && delivery.startsWith(MAILBOX_HOST_RECEIPT + '\n')) {
         assert.equal(evidence.tools.length, 0);
-        completeModelBody();
+        if (burst) {
+          assert(evidence.burst.hostText, 'Bound whole bodies required for automatic delivery');
+          assert.equal(text, MAILBOX_HOST_RECEIPT + '\n' + evidence.burst.hostText);
+          completeModelBody();
+        } else {
+          const first = text.slice(MAILBOX_HOST_RECEIPT.length + 1);
+          const prefix = /^\[Peer message [0-9a-f]{64}, part 1\/(\d+), incomplete; wait for the remaining parts\]\n/.exec(first);
+          assert(prefix && Number(prefix[1]) > 1, 'Expected the first automatic partial delivery');
+          const start = first.indexOf('REAL-MESSAGE-BEGIN', prefix[0].length);
+          assert(start >= 0 && body.startsWith(first.slice(start)), 'First automatic fragment preserves the body prefix');
+          assert(!first.includes('REAL-MESSAGE-END') && !first.includes('⟦ack ') && !first.includes('scode_inbox'));
+        }
         // Exercise deliberate manual recovery even with a newer sender.
         // Only this explicit inbox read should expose the renderer's tokens.
         return {};
@@ -356,7 +365,8 @@ exports.prepare = async function ({ root, executable, previousScode, library, in
         return { ack: [...(burstTokens ?? [ack]), 'not-a-real-ack'] };
       }
       if (ack && !duplicateIssued) { duplicateIssued = true; return { ack: burstTokens ?? [ack] }; }
-      assert(duplicateIssued && text.includes('⟦unread 0⟧'));
+      assert(duplicateIssued && text.includes('⟦unread 0⟧'), JSON.stringify({
+        duplicateIssued, ackSelected: !!ack, header: text.slice(0, 180), trailer: text.slice(-100) }));
       return undefined;
     },
     async verify() {
@@ -395,6 +405,9 @@ exports.prepare = async function ({ root, executable, previousScode, library, in
         evidence.burst.allBodiesPresentedBeforeAck = true;
         evidence.burst.distinctFramesCommitted = frames.length;
       } else {
+        if (evidence.modelPresentations[0].startsWith(MAILBOX_HOST_RECEIPT + '\n')) {
+          assert.deepEqual(evidence.tools[0].params.arguments, {}, 'Recovery begins with an explicit manual read');
+        }
         assert(visible.includes('REAL-MESSAGE-BEGIN') && visible.includes('REAL-MESSAGE-END'));
         for (let i=0; i<180; i++) assert(visible.includes(`line ${i} 正文`), 'Actual model receives line '+i);
       }

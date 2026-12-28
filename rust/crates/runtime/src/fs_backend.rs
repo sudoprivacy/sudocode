@@ -388,6 +388,13 @@ pub trait FsBackend: Send + Sync + std::any::Any {
         None
     }
 
+    /// A standalone session may use a mounted workspace for tools but a
+    /// different store for durable history. By default keep the original
+    /// backend, including for unscoped remote backends without a managed root.
+    fn standalone_session_fs(&self, _path: &str) -> io::Result<Option<Arc<dyn FsBackend>>> {
+        Ok(None)
+    }
+
     /// Create a link `alias` → `target` (a pointer, not a byte-copy).
     ///
     /// # The NAME is the cross-backend contract; the SHAPE is not
@@ -717,6 +724,9 @@ impl FsBackend for Arc<dyn FsBackend> {
     }
     fn managed_root(&self, concern: ManagedRoot) -> Option<String> {
         (**self).managed_root(concern)
+    }
+    fn standalone_session_fs(&self, path: &str) -> io::Result<Option<Arc<dyn FsBackend>>> {
+        (**self).standalone_session_fs(path)
     }
     fn link(&self, alias: &str, target: &str) -> io::Result<()> {
         (**self).link(alias, target)
@@ -1967,6 +1977,29 @@ impl<K: KernelConvenience + KernelFsAccess + Send + Sync + 'static> FsBackend
             return None;
         }
         managed_vfs_root(self.ctx.agent_id.as_deref(), concern).map(|path| self.to_host(&path))
+    }
+
+    fn standalone_session_fs(&self, path: &str) -> io::Result<Option<Arc<dyn FsBackend>>> {
+        // Only the standalone host maps native paths by reference. A managed
+        // workspace, including a local project mount, keeps its stream writer.
+        if !matches!(&self.path_view, KernelPathView::HostRoot(_))
+            || !std::path::Path::new(path).is_absolute()
+            || self
+                .zone_context
+                .as_ref()
+                .is_some_and(|zone| zone.has_resource_restriction())
+        {
+            return Ok(None);
+        }
+        let vfs = self.to_kernel(path)?;
+        if !self.kernel.is_mounted(&vfs, &self.ctx.zone_id) {
+            return Ok(None);
+        }
+        self.authorize_target(path, ResourceAccessKind::Read)?;
+        self.authorize_target(path, ResourceAccessKind::Write)?;
+        self.authorize(&vfs, Permission::Read)?;
+        self.authorize(&vfs, Permission::Write)?;
+        Ok(Some(Arc::clone(host_fs_arc())))
     }
 
     fn link(&self, alias: &str, target: &str) -> io::Result<()> {

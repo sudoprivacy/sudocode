@@ -8454,13 +8454,17 @@ fn store_path(dir: &std::path::Path, name: &str, fs: &dyn FsBackend) -> std::pat
 fn open_agent_session(job: &AgentJob) -> Result<Session, String> {
     let path = &job.session_path;
     let fs = job.fs.as_ref();
+    let store = fs
+        .standalone_session_fs(&path.to_string_lossy())
+        .map_err(|e| e.to_string())?
+        .unwrap_or_else(|| Arc::clone(&job.fs));
     // with_fs_backend requires a persistence binding. Without it even a
     // co-hosted task would quietly save its transcript through the host FS.
     let session = Session::new()
         .with_child_todos()
         .with_messages(job.inherited_messages.clone())
         .with_persistence_path(path.clone())
-        .with_fs_backend(Arc::clone(&job.fs));
+        .with_fs_backend(store);
     // Publish the path only after a successful initial checkpoint. Include
     // inherited fork history before any follow-up can extend this session.
     session.save_to_path(path).map_err(|e| e.to_string())?;

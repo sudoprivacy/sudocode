@@ -2069,6 +2069,29 @@ fn acp_progress_is_private_to_the_session_and_each_child() {
             .map(|body| body["messages"].as_array().unwrap().last().unwrap())
             .collect::<Vec<_>>()
     );
+    let store = env.workspace_root().join(".sudocode-agents");
+    let manifests: Vec<_> = std::fs::read_dir(&store)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .filter(|path| {
+            let stem = path.file_stem().unwrap().to_string_lossy();
+            stem.starts_with("agent-") && !stem.contains('.')
+        })
+        .collect();
+    assert_eq!(manifests.len(), 1);
+    let manifest: Value = serde_json::from_slice(&std::fs::read(&manifests[0]).unwrap()).unwrap();
+    let path = std::path::Path::new(manifest["sessionFile"].as_str().unwrap());
+    let parent = path.parent().unwrap().canonicalize().unwrap();
+    assert_eq!(parent, store.canonicalize().unwrap());
+    let child = runtime::Session::load_from_path(path).unwrap();
+    let mut blocks = child.messages().iter().flat_map(|message| &message.blocks);
+    assert!(blocks.any(|block| {
+        matches!(block, runtime::ContentBlock::Text { text } if text.contains("SAVE_CHILD_LIST"))
+    }));
+    assert!(blocks.any(|block| {
+        matches!(block, runtime::ContentBlock::ToolUse { input, .. } if input.contains("CHILD_ONLY"))
+    }));
     assert_eq!(std::fs::read_to_string(&legacy).unwrap(), original);
     let method = "_sudocode/session/tasks";
     let snapshot = host.request(method, &json!({"sessionId":first}));

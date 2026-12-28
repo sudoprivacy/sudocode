@@ -681,3 +681,84 @@ async fn streaming_html_response_surfaces_error() {
         "error should carry the HTML snippet: {rendered}"
     );
 }
+
+/// A TLS peer that drops `ClientHello` has never received a model POST. Drive
+/// the real connector, including its wrapped IO error, with short backoffs.
+async fn handshake_failures(retries: u32, bound: bool, session: bool) -> usize {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handshakes = Arc::new(AtomicUsize::new(0));
+    let count = handshakes.clone();
+    let peer = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut header = [0; 5];
+            stream.read_exact(&mut header).await.unwrap();
+            assert_eq!(header[0], 22, "expected TLS handshake, never a POST");
+            let len = u16::from_be_bytes([header[3], header[4]]);
+            let mut hello = vec![0; usize::from(len)];
+            stream.read_exact(&mut hello).await.unwrap();
+            assert_eq!(hello[0], 1);
+            count.fetch_add(1, Ordering::SeqCst);
+            stream.shutdown().await.unwrap();
+        }
+    });
+    let client = api::ProviderClient::Anthropic(
+        AnthropicClient::new("test-key")
+            .with_base_url(format!("https://{addr}"))
+            .with_retry_policy(retries, Duration::from_millis(1), Duration::from_millis(2)),
+    );
+    let mut request = sample_request();
+    if session {
+        request.metadata = Some(api::RequestMetadata::for_session("tls-recovery-session"));
+    }
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        api::with_projected_request(bound.then_some(true), client.stream_message(&request, None)),
+    )
+    .await
+    .expect("connection recovery must terminate");
+    peer.abort();
+    assert!(result.is_err());
+    handshakes.load(Ordering::SeqCst)
+}
+
+#[tokio::test]
+async fn tls_outage_is_bounded_separately_from_model_delivery() {
+    assert_eq!(handshake_failures(1, false, true).await, 25);
+    assert_eq!(handshake_failures(0, false, true).await, 1);
+    assert_eq!(handshake_failures(1, true, true).await, 1);
+    assert_eq!(handshake_failures(1, false, false).await, 2);
+
+    let compaction = runtime::compaction_scope::CompactionRequestScope::new("tls-offline");
+    let connections = compaction
+        .scope(Box::pin(handshake_failures(1, false, true)))
+        .await;
+    assert_eq!(connections, 1);
+    assert_eq!(compaction.snapshot().attempts, 1);
+}
+
+#[tokio::test]
+async fn lost_response_after_post_does_not_get_a_connection_budget() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let posts = Arc::new(AtomicUsize::new(0));
+    let count = posts.clone();
+    let peer = tokio::spawn(async move {
+        loop {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            assert!(read_full_request(&mut sock).await.starts_with("POST "));
+            count.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let client = api::ProviderClient::Anthropic(
+        AnthropicClient::new("test-key")
+            .with_base_url(format!("http://{addr}"))
+            .with_retry_policy(1, Duration::from_millis(1), Duration::from_millis(2)),
+    );
+    let mut request = sample_request();
+    request.metadata = Some(api::RequestMetadata::for_session("http-recovery-session"));
+    assert!(client.stream_message(&request, None).await.is_err());
+    peer.abort();
+    assert_eq!(posts.load(Ordering::SeqCst), 2);
+}

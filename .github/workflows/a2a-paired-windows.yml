@@ -11,7 +11,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 120
     env:
-      VFS_HEAD: 'ad3d9eba6106043190b2923461d812b64d5d0452'
+      VFS_HEAD: 'a81b7026cc2e0675103d4d99ff7f805a458e7bae'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
@@ -355,6 +355,8 @@ jobs:
           grep -F 'VFS_CROSS_NODE_HANDOFF_OK position=1' "$log"
           grep -F 'VFS_CROSS_NODE_HANDOFF_OK position=2' "$log"
           grep -F 'VFS_CROSS_NODE_HANDOFF_OK position=3' "$log"
+          grep -F 'VFS_CRASH_BEFORE_COMMIT_OK position=5' "$log"
+          grep -F 'VFS_CROSS_NODE_HANDOFF_OK position=5' "$log"
           grep -F 'VFS_STREAM_PASSIVE_HINT_OK' "$log"
           grep -F 'VFS_STREAM_REPL_HANDOFF_OK' "$log"
           grep -F 'VFS_STREAM_ACP_HANDOFF_OK' "$log"

@@ -444,15 +444,103 @@ async fn live_streams_acp_pending_offer_and_handoff() {
     drop(owner);
     actor.assert_handoff(&peer, 3);
     eprintln!("VFS_STREAM_PASSIVE_HINT_OK elapsed={elapsed:?}");
+    if actor.endpoint != peer.endpoint {
+        crash_before_commit(&mut client, &workspace, &actor, &peer).await;
+    } else {
+        client.shutdown().await;
+    }
     assert!(model
         .captured_requests()
         .await
         .iter()
         .all(|r| r.path != "/v1/messages"));
-    client.shutdown().await;
     node_home::assert_no_disk_mailboxes_below(&workspace.root);
     workspace.cleanup();
     eprintln!("VFS_STREAM_ACP_HANDOFF_OK");
+}
+
+/// A transport error is not a busy lease. Retry only confirmed contention
+/// and never substitute a forced release for a dead owner's natural expiry.
+async fn receive_after_crash(
+    mailbox: &std::sync::Arc<runtime::mailbox::Mailbox>,
+) -> (runtime::mailbox::MailboxReceiver, usize, Duration) {
+    let start = std::time::Instant::now();
+    let mut busy = 0;
+    loop {
+        if let Some(owner) = mailbox.try_receive().unwrap() {
+            return (owner, busy, start.elapsed());
+        }
+        busy += 1;
+        assert!(start.elapsed() < Duration::from_secs(60), "lease expired");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+async fn crash_before_commit(
+    client: &mut AcpTestClient,
+    workspace: &TestWorkspace,
+    actor: &node_home::StreamActor,
+    peer: &node_home::StreamActor,
+) {
+    let sid = super::open_direct_session(client, &workspace.root).await;
+    set_session_mode(client, &sid, "workspace-write").await;
+    let first = format!("OFFERED-{sid}");
+    let second = format!("OFFLINE-{sid}");
+    let send = |body| {
+        peer.mailbox()
+            .send(super::peer_envelope(&peer.name, &actor.name, body))
+            .unwrap();
+    };
+    send(&first);
+    super::await_unread(client, &sid).await;
+    let (_, offer) = client
+        .send_request(
+            "_sudocode/session/peer_offer",
+            json!({"sessionId":sid,"threadId":"crash","maxBytes":8000}),
+        )
+        .await;
+    let frame = &offer["result"]["frames"][0];
+    assert_eq!(frame["complete"], true, "{offer}");
+    let text = offer["result"]["text"].as_str().unwrap();
+    assert!(text.contains(&first));
+    let id = frame["deliveryIds"][0].as_str().unwrap();
+    assert!(!id.is_empty());
+
+    // Reuse the identity on the other node, while the child is still alive.
+    let remote = node_home::StreamActor {
+        name: actor.name.clone(),
+        bundle: actor.bundle.clone(),
+        endpoint: peer.endpoint.clone(),
+    };
+    let mailbox = std::sync::Arc::new(remote.mailbox());
+    assert!(mailbox.try_receive().unwrap().is_none());
+    let Transport::Stdio { child, .. } = &mut client.transport else {
+        panic!("expected an isolated stdio child");
+    };
+    assert!(child.try_wait().unwrap().is_none());
+    child.kill().await.unwrap();
+    assert!(!child.wait().await.unwrap().success());
+    send(&second);
+    let (owner, busy, elapsed) = receive_after_crash(&mailbox).await;
+    assert!(busy > 0, "expected contention after the crash");
+    for (start, body) in [(3, first), (4, second)] {
+        let page = owner.unread_frames(&peer.name).unwrap();
+        assert_eq!(page.start(), start);
+        assert_eq!(page.frames().len(), 1);
+        let frame = &page.frames()[0];
+        assert_eq!(frame.end(), start + 1);
+        assert_eq!(frame.records().len(), 1);
+        let record = &frame.records()[0];
+        assert_eq!(record.envelope().body, body);
+        assert_eq!(record.delivery_id() == id, start == 3);
+        assert_eq!(
+            owner.commit_through(&peer.name, start, frame.end()).unwrap(),
+            runtime::mailbox::CommitOutcome::Committed
+        );
+    }
+    drop(owner);
+    actor.assert_handoff(peer, 5);
+    eprintln!("VFS_CRASH_BEFORE_COMMIT_OK position=5 busy={busy} elapsed={elapsed:?}");
 }
 
 /// Only native host history is scripted. Node authentication, ACP, wake
@@ -529,21 +617,8 @@ async fn live_streams_host_consumption() {
             // handshake. Only a witnessed abnormal process exit permits the
             // crash path. Never steal the lease or treat an RPC error as busy.
             let mailbox = std::sync::Arc::new(claude.mailbox());
-            let start = std::time::Instant::now();
-            let mut busy = 0;
-            loop {
-                if let Some(owner) = mailbox.try_receive().unwrap() {
-                    drop(owner);
-                    break;
-                }
-                busy += 1;
-                assert!(
-                    start.elapsed() < Duration::from_secs(60),
-                    "one lease elapsed"
-                );
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-            let elapsed = start.elapsed();
+            let (owner, busy, elapsed) = receive_after_crash(&mailbox).await;
+            drop(owner);
             eprintln!("VFS_NATIVE_CRASH_RECOVERY exit={code} busy={busy} elapsed={elapsed:?}");
         }
         claude.assert_handoff(&codex, 4);

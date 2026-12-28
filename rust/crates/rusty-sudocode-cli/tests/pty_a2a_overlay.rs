@@ -345,6 +345,9 @@ fn provider_rejection_leaves_peer_pending_without_a_busy_retry_loop() {
         std::thread::sleep(Duration::from_millis(50));
     }
     exit(&mut sess);
+    let rejected = env.captured_message_bodies();
+    assert_eq!(rejected.len(), 1, "the provider must see only one attempt");
+    assert_eq!(rejected[0].matches(marker).count(), 1);
     assert_eq!(reader_offset(&env, &receiver, "failed-peer"), Some(0));
     let path = common::find_session_transcript(&env.workspace_root().join(".scode/sessions"))
         .expect("the failed turn must retain its input");

@@ -44,7 +44,7 @@ jobs:
         run: cargo test --locked --no-fail-fast -p tools -p engine-host --test send_message_routing --test agent_abort_registry --test agent_list_discovery --test cohost_agent_store
       - name: Exercise the ACP mailbox
         if: ${{ !cancelled() && steps.source.outcome == 'success' }}
-        run: cargo test --locked -p engine-acp --features mailbox --lib
+        run: cargo test --locked --no-fail-fast -p engine-acp --features mailbox --lib --test session_mailbox
       - name: Install the pinned terminal host
         id: terminal
         if: ${{ !cancelled() && steps.source.outcome == 'success' }}

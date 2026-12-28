@@ -558,7 +558,20 @@ async fn handle_connection(
         socket.write_all(response.as_bytes()).await?;
         return Ok(());
     }
-    let Some(scenario) = detect_scenario(&request) else {
+    // A missing scenario is also the deterministic provider rejection used
+    // by recovery tests. Capture the attempted input before replying so
+    // retries can be checked against every request the provider received.
+    let scenario = detect_scenario(&request);
+    let path_for_count = path.clone();
+    requests.lock().await.push(CapturedRequest {
+        method,
+        path,
+        headers,
+        scenario: scenario.map_or("missing_scenario", Scenario::name).to_owned(),
+        stream: request.stream,
+        raw_body,
+    });
+    let Some(scenario) = scenario else {
         // A malformed fixture is a non-retryable request error, not a dropped
         // connection that makes clients spend minutes retrying transport I/O.
         let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"missing parity scenario"}}"#;
@@ -566,16 +579,6 @@ async fn handle_connection(
         socket.write_all(response.as_bytes()).await?;
         return Ok(());
     };
-
-    let path_for_count = path.clone();
-    requests.lock().await.push(CapturedRequest {
-        method,
-        path,
-        headers,
-        scenario: scenario.name().to_string(),
-        stream: request.stream,
-        raw_body,
-    });
 
     if scenario == Scenario::ToolConcurrency
         && pending_concurrency_calls(&request).is_empty()

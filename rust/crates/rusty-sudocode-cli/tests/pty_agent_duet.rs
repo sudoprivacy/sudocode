@@ -189,7 +189,10 @@ fn live_streams_repl_consumes_offline_frame() {
         color: None,
         request_id: None,
     };
-    sender.mailbox().send(message).expect("durable offline input");
+    sender
+        .mailbox()
+        .send(message)
+        .expect("durable offline input");
     let mut receiver = spawn_duet_receiver(&env, &vars);
     expect_on_screen(&mut receiver, &format!("Message from {}", sender.name));
     expect_on_screen(&mut receiver, "hello from unified send");

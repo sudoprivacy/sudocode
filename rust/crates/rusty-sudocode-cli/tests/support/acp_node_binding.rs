@@ -306,7 +306,10 @@ async fn live_streams_acp_pending_offer_and_handoff() {
     let peer = node_home::StreamActor::fixture("NEXUS_A2A_TEST_CERT_DIR");
     assert_ne!(actor.name, peer.name);
     let model = MockAnthropicService::spawn().await.unwrap();
-    let host = actor.endpoint.split_once("://").map_or(actor.endpoint.as_str(), |(_, h)| h);
+    let host = actor
+        .endpoint
+        .split_once("://")
+        .map_or(actor.endpoint.as_str(), |(_, h)| h);
     let (workspace, agents) = pending_workspace_on_node(&model.base_url(), &actor.name, host);
     let path = workspace.home.join(".nexus/run/node.json");
     let legacy = fs::read(&path).unwrap();
@@ -328,14 +331,19 @@ async fn live_streams_acp_pending_offer_and_handoff() {
     disabled.shutdown().await;
 
     let mut client = super::spawn_stdio_client_with_args_and_env(
-        &workspace, &[], &[node_home::STREAM_EXPERIMENT],
+        &workspace,
+        &[],
+        &[node_home::STREAM_EXPERIMENT],
     );
     super::negotiate_offers(&mut client, json!({"version":3})).await;
     let sid = super::open_direct_session(&mut client, &workspace.root).await;
     set_session_mode(&mut client, &sid, "workspace-write").await;
     let directory = json!({"sessionId": sid});
     expect_tool_error(
-        &mut client, "_sudocode/a2a/agent_list", directory.clone(), "ask the node owner to mint",
+        &mut client,
+        "_sudocode/a2a/agent_list",
+        directory.clone(),
+        "ask the node owner to mint",
     )
     .await;
     // A real v1 record arriving while this process waits for a credential
@@ -343,16 +351,21 @@ async fn live_streams_acp_pending_offer_and_handoff() {
     fs::write(&path, legacy).unwrap();
     publish_pending_node_bundle(&agents, &actor.name, &actor.bundle);
     expect_tool_error(
-        &mut client, "_sudocode/a2a/agent_list", directory.clone(), "peer storage changed",
+        &mut client,
+        "_sudocode/a2a/agent_list",
+        directory.clone(),
+        "peer storage changed",
     )
     .await;
     fs::write(&path, streams).unwrap();
 
     let outbound = format!("OUTGOING-{sid}");
-    let (_, sent) = client.send_request(
-        "_sudocode/a2a/send",
-        json!({"sessionId":sid,"to":peer.name,"message":outbound,"summary":"direct stream send"}),
-    ).await;
+    let (_, sent) = client
+        .send_request(
+            "_sudocode/a2a/send",
+            json!({"sessionId":sid,"to":peer.name,"message":outbound,"summary":"direct stream send"}),
+        )
+        .await;
     assert!(sent.get("error").is_none(), "{sent}");
     assert_ne!(sent["result"]["isError"], true, "{sent}");
     let observer = peer.mailbox();
@@ -367,11 +380,15 @@ async fn live_streams_acp_pending_offer_and_handoff() {
     assert_eq!(observer.read_conversation(&actor.name).unwrap().len(), 1);
 
     let incoming = format!("OFFLINE-{}-END", "一条消息".repeat(240));
-    observer.send(super::peer_envelope(&peer.name, &actor.name, &incoming)).unwrap();
+    observer
+        .send(super::peer_envelope(&peer.name, &actor.name, &incoming))
+        .unwrap();
     super::await_unread(&mut client, &sid).await;
-    let offer = |ack: Vec<String>| json!({
-        "sessionId":sid,"threadId":"native-stream","maxBytes":8000,"ack":ack
-    });
+    let offer = |ack: Vec<String>| {
+        json!({
+            "sessionId":sid,"threadId":"native-stream","maxBytes":8000,"ack":ack
+        })
+    };
     let method = "_sudocode/session/peer_offer";
     let (_, first) = client.send_request(method, offer(vec![])).await;
     let frame = &first["result"]["frames"][0];
@@ -386,12 +403,19 @@ async fn live_streams_acp_pending_offer_and_handoff() {
     assert_eq!(repeated["deliveryIds"], frame["deliveryIds"]);
     assert_eq!(repeated["frameId"], frame["frameId"]);
     let (_, committed) = client.send_request(method, offer(tokens)).await;
-    assert_eq!(committed["result"]["commits"][0]["status"], "committed", "{committed}");
+    assert_eq!(
+        committed["result"]["commits"][0]["status"], "committed",
+        "{committed}"
+    );
     assert_eq!(committed["result"]["unread"], 0);
     let (_, closed) = client.send_request("session/close", directory).await;
     assert!(closed.get("error").is_none(), "{closed}");
     actor.assert_handoff(&peer.name, 2);
-    assert!(model.captured_requests().await.iter().all(|r| r.path != "/v1/messages"));
+    assert!(model
+        .captured_requests()
+        .await
+        .iter()
+        .all(|r| r.path != "/v1/messages"));
     client.shutdown().await;
     node_home::assert_no_disk_mailboxes_below(&workspace.root);
     workspace.cleanup();

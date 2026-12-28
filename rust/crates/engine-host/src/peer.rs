@@ -52,7 +52,12 @@ struct NodeBinding {
 }
 
 impl NodeBinding {
-    fn new(agent: &str, peer_streams: bool, endpoint: Option<String>, error: Option<String>) -> Self {
+    fn new(
+        agent: &str,
+        peer_streams: bool,
+        endpoint: Option<String>,
+        error: Option<String>,
+    ) -> Self {
         Self {
             agent: agent.to_string(),
             peer_streams,
@@ -69,7 +74,9 @@ impl NodeBinding {
                 .to_string()
         })?;
         if record.uses_peer_streams() != self.peer_streams {
-            return Err("the node's peer storage changed; restart the session before using A2A".into());
+            return Err(
+                "the node's peer storage changed; restart the session before using A2A".into(),
+            );
         }
         Ok(record)
     }

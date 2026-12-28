@@ -96,16 +96,17 @@ impl StreamActor {
     pub fn fixture(variable: &str) -> Self {
         let bundle = std::env::var(variable).expect("minted stream fixture");
         Self {
-            name: runtime::nexus_mailbox::AgentCredential::load(&bundle).unwrap().agent,
+            name: runtime::nexus_mailbox::AgentCredential::load(&bundle)
+                .unwrap()
+                .agent,
             endpoint: std::env::var("NEXUS_A2A_TEST_ENDPOINT").unwrap(),
             bundle: PathBuf::from(bundle),
         }
     }
 
     fn dial(&self) -> std::sync::Arc<nexus_vfs_client::NexusVfsClient> {
-        let credential = runtime::nexus_mailbox::AgentCredential::load(
-            &self.bundle.to_string_lossy(),
-        ).unwrap();
+        let credential =
+            runtime::nexus_mailbox::AgentCredential::load(&self.bundle.to_string_lossy()).unwrap();
         runtime::nexus_mailbox::Config {
             endpoint: self.endpoint.clone(),
             agent: credential.agent,
@@ -117,16 +118,19 @@ impl StreamActor {
 
     pub fn mailbox(&self) -> runtime::mailbox::Mailbox {
         let backend = runtime::fs_backend::NexusVfsFsBackend::from_arc_mtls(
-            self.dial(), String::new(), "root",
+            self.dial(),
+            String::new(),
+            "root",
         );
-        runtime::mailbox::Mailbox::over_migrated_nexus(
-            std::sync::Arc::new(backend), self.name.clone(),
-        )
+        runtime::mailbox::Mailbox::over_migrated_nexus(std::sync::Arc::new(backend), self.name.clone())
     }
 
     pub fn assert_handoff(&self, peer: &str, expected: u64) {
         let mailbox = std::sync::Arc::new(self.mailbox());
-        let owner = mailbox.try_receive().unwrap().expect("child released its receiver");
+        let owner = mailbox
+            .try_receive()
+            .unwrap()
+            .expect("child released its receiver");
         let page = owner.unread_frames(peer).unwrap();
         assert_eq!(page.start(), expected, "durable position after child exit");
         assert!(page.frames().is_empty(), "consumed input must stay retired");

@@ -65,7 +65,7 @@ jobs:
         working-directory: scode
         run: |
           set -euo pipefail
-          python - <<'PY'
+          python -X utf8 - <<'PY'
           from pathlib import Path
           import difflib, os, subprocess, tempfile
           paths = [

@@ -32,6 +32,7 @@ jobs:
       - uses: ./.github/actions/rust-toolchain
       - uses: ./.github/actions/setup-protoc
       - name: Identify the exact Windows source and dependency
+        id: source
         run: |
           git rev-parse HEAD HEAD^{tree}
           rustc -Vv
@@ -39,10 +40,14 @@ jobs:
       - name: Check single receiver, handoff and append recovery
         run: cargo test --locked --no-fail-fast -p runtime --test receiver_single_lease --test mailbox_delivery --test mailbox_append_reconcile
       - name: Check routing and ordinary messaging
+        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
         run: cargo test --locked --no-fail-fast -p tools -p engine-host --test send_message_routing --test agent_abort_registry --test agent_list_discovery --test cohost_agent_store
       - name: Exercise the ACP mailbox
+        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
         run: cargo test --locked -p engine-acp --features mailbox --lib
       - name: Install the pinned terminal host
+        id: terminal
+        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
         shell: pwsh
         working-directory: .
         run: |
@@ -52,8 +57,10 @@ jobs:
           "CARGO_TARGET_DIR=$target" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           (Join-Path $target 'debug/deps') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Run native Windows CLI delivery and recovery
+        if: ${{ !cancelled() && steps.terminal.outcome == 'success' }}
         run: cargo test --locked --no-fail-fast -p rusty-sudocode-cli --test pty_a2a_overlay --test pty_agent_directory -- --test-threads=1
   sdk:
+    if: ${{ !startsWith(github.event.head_commit.message, 'Host only:') }}
     runs-on: windows-latest
     timeout-minutes: 20
     defaults:

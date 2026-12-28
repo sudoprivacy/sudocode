@@ -95,6 +95,7 @@ pub mod testing {
         fs: &std::sync::Arc<dyn runtime::FsBackend>,
         subagent_type: &str,
         prompt: &str,
+        provision_session: impl FnOnce(&std::path::Path),
     ) -> Result<PreparedPaths, String> {
         let input = crate::AgentInput {
             description: format!("store-{subagent_type}"),
@@ -110,6 +111,7 @@ pub mod testing {
             permission_mode: None,
         };
         let prepared = crate::prepare_agent_job(input, None, fs)?;
+        provision_session(&prepared.job.session_path);
         let session = crate::open_agent_session(&prepared.job)?;
         Ok(PreparedPaths {
             agent_id: prepared.manifest.agent_id,

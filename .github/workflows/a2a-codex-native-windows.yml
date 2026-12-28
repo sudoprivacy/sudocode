@@ -36,6 +36,9 @@ jobs:
           $digest = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
           if ($digest -ne $env:CODEX_SHA256) { throw 'Release digest mismatch' }
           Write-Output "Verified stock CLI $digest"
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $admin = [Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          Write-Output "Windows runner elevated=$admin"
       - name: Build the production bridge and the original ConPTY fixtures
         run: |
           set -euo pipefail
@@ -70,7 +73,7 @@ jobs:
                   'node', 'test/nativeCodexMailbox.cjs', '--case', case, '--codex', str(exe),
                   '--driver', driver('nativeCodexTui.windows.py'),
                   '--process-probe', driver('nativeWindowsProcess.py'),
-                  '--temp-root', str(temp), '--output', str(output)])
+                  '--explicit-private-socket', '--temp-root', str(temp), '--output', str(output)])
               path = output / 'receipt.json'
               if not path.is_file():
                   failed.append(case)
@@ -79,10 +82,12 @@ jobs:
               r = json.loads(raw)
               summary = {k:r.get(k) for k in (
                   'case', 'platform', 'nativeVersion', 'status', 'mcp', 'stages',
-                  'liveConfigChanged', 'liveEndpointUsed', 'cleanup', 'notProven')}
+                  'nativePid', 'explicitPrivateSocket', 'liveConfigChanged', 'liveEndpointUsed', 'cleanup', 'notProven')}
+              summary['modelPids'] = sorted({r['nativePid'] for r in r['modelRequests'] if r.get('nativePid')})
               summary['receipt_sha256'] = hashlib.sha256(raw).hexdigest()
               print('NATIVE_EVIDENCE', json.dumps(summary, separators=(',', ':')))
               if result.returncode or r['status'] != status or r['case'] != case or (
+                  not r['explicitPrivateSocket'] or summary['modelPids'] != [r['nativePid']] or
                   r['platform'] != 'win32' or r['liveConfigChanged'] or r['liveEndpointUsed'] or
                   r['inputs'][str(exe)] != os.environ['CODEX_SHA256'] or
                   '0.174.0' not in r['nativeVersion']):

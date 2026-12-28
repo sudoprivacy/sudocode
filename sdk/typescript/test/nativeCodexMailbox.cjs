@@ -15,7 +15,7 @@ const { performance } = require('node:perf_hooks');
 const { socketEntryPresent } = require('./fixtures/nativeSocket.cjs');
 const options = parseArgs({ options: { codex: { type: 'string' }, scode: { type: 'string' }, output: { type: 'string' },
   driver: { type: 'string' }, 'process-probe': { type: 'string' }, 'temp-root': { type: 'string' },
-  'previous-scode': { type: 'string' },
+  'previous-scode': { type: 'string' }, 'explicit-private-socket': { type: 'boolean', default: false },
   case: { type: 'string', default: 'idle' } } }).values;
 assert(['idle', 'active-reply-loss', 'interrupted', 'request-loss-budget', 'owner-crash-budget', 'whole-budget', 'host-receipt', 'host-render', 'host-profile', 'host-late-refresh', 'legacy-input', 'wide-input', 'real-mailbox', 'real-mailbox-restart', 'real-mailbox-burst', 'real-mailbox-truncation', 'native-settings-probe', 'native-settings-warm-resume', 'native-settings-cold-resume'].includes(options.case));
 const realMailboxCase = ['real-mailbox', 'real-mailbox-restart', 'real-mailbox-burst', 'real-mailbox-truncation'].includes(options.case);
@@ -91,6 +91,7 @@ Object.assign(env, { CODEX_HOME: home, HOME: path.join(root, 'user'), USERPROFIL
   NATIVE_MAILBOX_FIXTURE_KEY: 'isolated-fixture-only' });
 const receipt = { at: new Date().toISOString(), status: 'RUNNING', root,
   case: options.case, platform: process.platform, driverArgv, probeArgv,
+  explicitPrivateSocket: options['explicit-private-socket'],
   scope: 'Actual installed native, isolated server/TUI, deterministic loopback model. Native presentation and clientId correlation only.',
   liveConfigChanged: false, liveEndpointUsed: false, fullMailboxQualified: false,
   sourceCommit: manifest.sourceCommit, buildDirty: manifest.dirty,
@@ -568,7 +569,10 @@ const endpoint = http.createServer((req, res) => {
       }, 5000, 'Packaged SDK owner observes its private native server');
     }
     const tuiAction = settingsProbe || legacyInput ? ['resume', settingsThread] : ['Reply with the isolated fixture seed.'];
-    tui = spawn(driverArgv[0], [...driverArgv.slice(1), options.codex, '--no-alt-screen', '--cd', work, ...tuiAction],
+    // A runner may be ineligible for implicit daemon discovery. Test the
+    // fixture-owned endpoint explicitly, retaining the original PID check.
+    const target = options['explicit-private-socket'] ? ['--remote', 'unix://'] : [];
+    tui = spawn(driverArgv[0], [...driverArgv.slice(1), options.codex, ...target, '--no-alt-screen', '--cd', work, ...tuiAction],
       { cwd: work, env: { ...env, NATIVE_LIFECYCLE_PTY_TRACE: path.join(output, 'tui-trace.json') }, stdio: ['pipe', 'pipe', 'pipe'] });
     tuiExit = once(tui, 'close');
     tui.stdout.on('data', data => { tuiBuffer += data; let end; while ((end = tuiBuffer.indexOf('\n')) >= 0) {

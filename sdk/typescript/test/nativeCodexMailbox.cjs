@@ -16,13 +16,15 @@ const { socketEntryPresent } = require('./fixtures/nativeSocket.cjs');
 const options = parseArgs({ options: { codex: { type: 'string' }, scode: { type: 'string' }, output: { type: 'string' },
   driver: { type: 'string' }, 'process-probe': { type: 'string' }, 'temp-root': { type: 'string' },
   'previous-scode': { type: 'string' }, 'explicit-private-socket': { type: 'boolean', default: false },
-  case: { type: 'string', default: 'idle' } } }).values;
+  'pair-file': { type: 'string' }, case: { type: 'string', default: 'idle' } } }).values;
+const hostPair = options.case === 'host-pair';
+assert.equal(hostPair, !!options['pair-file']);
 const longMailbox = ['real-mailbox', 'real-mailbox-restart'].includes(options.case);
 const defaultLimitProbe = options.case === 'real-mailbox-default-limit';
 const realMailboxBurst = options.case === 'real-mailbox-burst';
 const realMailboxTruncation = options.case === 'real-mailbox-truncation';
 const realMailboxCase = longMailbox || defaultLimitProbe || realMailboxBurst || realMailboxTruncation;
-assert(realMailboxCase || ['idle', 'active-reply-loss', 'interrupted', 'request-loss-budget', 'owner-crash-budget', 'whole-budget', 'host-receipt', 'host-render', 'host-profile', 'host-late-refresh', 'legacy-input', 'wide-input', 'native-settings-probe', 'native-settings-warm-resume', 'native-settings-cold-resume'].includes(options.case));
+assert(hostPair || realMailboxCase || ['idle', 'active-reply-loss', 'interrupted', 'request-loss-budget', 'owner-crash-budget', 'whole-budget', 'host-receipt', 'host-render', 'host-profile', 'host-late-refresh', 'legacy-input', 'wide-input', 'native-settings-probe', 'native-settings-warm-resume', 'native-settings-cold-resume'].includes(options.case));
 const coldSettingsResume = options.case === 'native-settings-cold-resume';
 const settingsResume = coldSettingsResume || options.case === 'native-settings-warm-resume';
 const settingsProbe = settingsResume || options.case === 'native-settings-probe';
@@ -122,6 +124,7 @@ const fillBudget = (prefix, suffix, bytes) => {
   return content+'\u0001'.repeat(Math.floor(room/6))+'x'.repeat(room%6)+suffix;
 };
 let phase = 'seed', expectedDelivery, expectedWindow, callIssued = false, server, serverExit, tui, tuiExit, client, wake, realMailbox;
+let nativePairOwner;
 let sdkOwner, sdkStartupError, receiptWire;
 const sdkRuntime = path.join(root, 'sdk-runtime.json');
 const sdkEntry = path.join(path.dirname(library), 'server.cjs');
@@ -430,20 +433,21 @@ const endpoint = http.createServer((req, res) => {
       '[analytics]\nenabled = false\n[model_providers.mailbox_fixture]\nname = "Isolated mailbox fixture"\n'+
       'base_url = "http://127.0.0.1:'+endpoint.address().port+'/v1"\nwire_api = "responses"\nenv_key = "NATIVE_MAILBOX_FIXTURE_KEY"\n'+
       '[projects.'+JSON.stringify(work)+']\ntrust_level = "trusted"\n'+
-      (hostProfile ? await prepareHostProfile() : '[mcp_servers.mailbox_probe]\ncommand = '+JSON.stringify(process.execPath)+'\nargs = ['+JSON.stringify(tool)+']\nrequired = true\n'+
+      (hostPair ? '' : hostProfile ? await prepareHostProfile() : '[mcp_servers.mailbox_probe]\ncommand = '+JSON.stringify(process.execPath)+'\nargs = ['+JSON.stringify(tool)+']\nrequired = true\n'+
       // Explicit permission for this fixture's sole read tool; never changes
       // global approval policy or a user's MCP server permissions.
       '[mcp_servers.mailbox_probe.tools.scode_inbox]\napproval_mode = "approve"\n'+
       (settingsProbe ? 'output_token_limit = 4096\n' : realMailboxTruncation ? 'output_token_limit = 256\n' : '')+
       '[mcp_servers.mailbox_probe.env]\nNATIVE_MAILBOX_FIXTURE_ROOT = '+JSON.stringify(root)+'\n'), { mode: 0o600, flag: 'wx' });
     receipt.privateConfig = { sha256: sha(path.join(home, 'config.toml')),
-      soleFixtureToolApproval: hostProfile ? null : 'approve', approvalPolicy: 'never', sandboxMode: 'read-only' };
+      soleFixtureToolApproval: hostProfile || hostPair ? null : 'approve', approvalPolicy: 'never', sandboxMode: 'read-only' };
     server = spawn(options.codex, ['app-server', '--listen', listen], { cwd: work, env, stdio: ['ignore', 'ignore', 'pipe'] });
     serverExit = once(server, 'close'); server.stderr.on('data', data => { nativeStderr = (nativeStderr+data).slice(-20000); });
     receipt.nativePid = server.pid;
     await wait(() => socketEntryPresent(socket), 10000, 'Private native listener');
     client = await connectCodex({ codexArgv: [options.codex], socket, env }, event => {
       receipt.notifications.push(event); if (receipt.notifications.length > 10000) throw new Error('Fixture notification bound exceeded');
+      nativePairOwner?.notify(event);
     });
     receipt.initialize = client.initialized; stage('actual-native-connected');
     const request = async (method, params) => {
@@ -713,6 +717,17 @@ const endpoint = http.createServer((req, res) => {
     assert(before.loaded && before.idle && before.queueEmpty && before.epoch !== 'none');
     receipt.before = { ...before, queued: [...before.queued], running: [...before.running], finished: [...before.finished] };
     stage('actual-native-inventory-compatible');
+    if (hostPair) {
+      receipt.scope = 'Two native Windows hosts with loopback models and fresh Node actors. SDK direct send, Claude MCP reply.';
+      await require('./fixtures/nativeHostPair.cjs').verify({
+        config: JSON.parse(fs.readFileSync(options['pair-file'])), root, thread, before,
+        native: traced, receipt, library, internals, wait, bounded, stage,
+        attach: owner => { nativePairOwner = owner; },
+      });
+      assert(!endpointFailure, endpointFailure);
+      receipt.status = 'PASS_NATIVE_PAIR';
+      return;
+    }
     if (hostProfile) {
       await verifyHostProfile(thread, traced, before);
       return;

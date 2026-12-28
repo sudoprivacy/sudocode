@@ -17,6 +17,7 @@ jobs:
       CARGO_INCREMENTAL: '0'
       SCODE_TEST_BACKEND: mock
       CODEX_SHA256: 943ad74573ce3d54e8d052600ce1a43e2aeeba8b9622743915ec4505c94409c4
+      CLAUDE_SHA256: 3aa9da6362ba934b2fd096415918aab8281aa8c9d0fd03341477de9fbfaf5454
       PYTHONUTF8: '1'
     defaults:
       run:
@@ -67,6 +68,9 @@ jobs:
           npm run check
           npm run build
           test -f dist/testing/streamHostIntegration.cjs
+          node --check test/fixtures/nativeHostPair.cjs
+          node --check test/nativeCodexMailbox.cjs
+          python -m py_compile test/fixtures/nativeClaudePair.windows.py test/fixtures/nativeCodexTui.windows.py
       - uses: ./scode/.github/actions/rust-toolchain
         with:
           toolchain-file: scode/rust-toolchain.toml
@@ -297,8 +301,40 @@ jobs:
         run: |
           cargo build --locked -p nexus-cluster --bin nexusd-cluster
           sha256sum target/debug/nexusd-cluster.exe
+      - name: Verify the published Claude Code executable for the native pair
+        id: native_pair
+        if: ${{ !cancelled() && steps.native_cli.outcome == 'success' && steps.daemon.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = 'https://downloads.claude.ai/claude-code-releases/2.1.358'
+          $manifest = Invoke-RestMethod -Uri "$base/manifest.json"
+          $release = $manifest.platforms.'win32-x64'
+          if ($manifest.version -ne '2.1.358' -or $release.binary -ne 'claude.exe' -or
+              $release.checksum -ne $env:CLAUDE_SHA256 -or $release.size -ne 328540832) { throw 'Unexpected Claude release' }
+          $cli = Join-Path $env:RUNNER_TEMP 'claude.exe'
+          Invoke-WebRequest -Uri "$base/win32-x64/claude.exe" -OutFile $cli
+          if ((Get-Item -LiteralPath $cli).Length -ne $release.size -or
+              (Get-FileHash -LiteralPath $cli -Algorithm SHA256).Hash -ne $env:CLAUDE_SHA256) { throw 'Claude release mismatch' }
+          $bash = (Resolve-Path -LiteralPath 'C:/Program Files/Git/bin/bash.exe').Path
+          $python = python -c 'import sys; print(sys.executable)'
+          if ($LASTEXITCODE -ne 0) { throw 'No Python interpreter' }
+          $settings = Join-Path $env:RUNNER_TEMP 'native-pair-config.json'
+          @{
+            temp = $env:RUNNER_TEMP
+            python = $python
+            gitbash = $bash
+            claudeExe = $cli
+            claudeHash = $env:CLAUDE_SHA256
+            codexExe = Join-Path $env:RUNNER_TEMP 'codex.exe'
+            codexHash = $env:CODEX_SHA256
+          } | ConvertTo-Json | Set-Content -LiteralPath $settings -Encoding utf8NoBOM
+          Write-Output "Verified Claude Code 2.1.358 $env:CLAUDE_SHA256"
+          "config=$settings" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
       - name: Exercise replicated wake and exclusive receiver handoff across two real nodes
         working-directory: scode
+        env:
+          SCODE_NATIVE_PAIR_CONFIG: ${{ steps.native_pair.outputs.config }}
         if: ${{ !cancelled() && steps.client.outcome == 'success' && steps.daemon.outcome == 'success' }}
         run: |
           set -euo pipefail
@@ -307,7 +343,12 @@ jobs:
           test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}"
           test -x "$NEXUSD_BIN"
           log="$RUNNER_TEMP/paired-cross-node.log"
+          test -n "$SCODE_NATIVE_PAIR_CONFIG"
           bash e2e/nexus-a2a/run-cross-node.sh 2>&1 | tee "$log"
+          grep -F 'CLAUDE_NATIVE_TOOL_OK' "$log"
+          grep -F 'PASS_NATIVE_PAIR' "$log"
+          grep -F 'VFS_NATIVE_HOST_HANDOFF_OK positions=4,4' "$log"
+          grep -F 'VFS_CROSS_NODE_HANDOFF_OK position=4' "$log"
           grep -F 'woke a tail parked on' "$log"
           grep -F 'VFS_CROSS_NODE_HANDOFF_OK position=1' "$log"
           grep -F 'VFS_CROSS_NODE_HANDOFF_OK position=2' "$log"

@@ -217,7 +217,8 @@ try:
         if close_requested.is_set() and closing is None:
             closing = time.monotonic()
             trace('close_received')
-        if closing is not None and not quit_sent and '›'.encode() in tail:
+        prompt = '❯' if os.environ.get('NATIVE_LIFECYCLE_HOST') == 'claude' else '›'
+        if closing is not None and not quit_sent and prompt.encode() in tail:
             # Match typed keys, not one burst that the native paste detector
             # correctly treats as a multiline draft rather than a command.
             # A previous prompt can still be in the tail during a repaint.

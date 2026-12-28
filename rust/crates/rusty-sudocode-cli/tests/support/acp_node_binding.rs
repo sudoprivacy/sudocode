@@ -494,9 +494,10 @@ async fn live_streams_host_consumption() {
         .join("../../../sdk/typescript/dist/testing/streamHostIntegration.cjs");
     assert!(script.is_file(), "build the SDK test bundle first");
     let (flag, value) = node_home::STREAM_EXPERIMENT;
+    let pair = json!({"scodeArgv":argv, "codex":codex_config, "claude":claude_config}).to_string();
     let status = super::isolated_command(&left, Path::new("node"))
         .arg(script)
-        .arg(json!({"scodeArgv":argv, "codex":codex_config, "claude":claude_config}).to_string())
+        .arg(&pair)
         .env(flag, value)
         .status()
         .await
@@ -504,6 +505,24 @@ async fn live_streams_host_consumption() {
     assert!(status.success(), "SDK host pair exited with {status}");
     codex.assert_handoff(&claude, 2);
     claude.assert_handoff(&codex, 2);
+    // CI can join the same real streams with two stock native hosts. A
+    // second handoff must observe exactly two new frames and no unread tail.
+    if let Some(config) = std::env::var_os("SCODE_NATIVE_PAIR_CONFIG") {
+        let runner = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../sdk/typescript/test/fixtures/nativeHostPair.cjs");
+        let status = super::isolated_command(&left, Path::new("node"))
+            .arg(runner)
+            .arg(config)
+            .arg(pair)
+            .env(flag, value)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success(), "native host pair exited with {status}");
+        codex.assert_handoff(&claude, 4);
+        claude.assert_handoff(&codex, 4);
+        eprintln!("VFS_NATIVE_HOST_HANDOFF_OK positions=4,4");
+    }
     assert!(model
         .captured_requests()
         .await

@@ -1,4 +1,4 @@
-//! Exercise Bocha through the CLI, model tool loop, HTTP request, and PTY output.
+//! Exercise `WebSearch` through the CLI, model tool loop, HTTP request, and PTY output.
 mod common;
 
 use std::io::{Read, Write};
@@ -10,52 +10,66 @@ use common::TestEnv;
 use serde_json::{json, Value};
 
 fn search_server(status: u16, body: Value) -> (String, thread::JoinHandle<Value>) {
+    search_gateway(status, body, false)
+}
+
+fn search_gateway(status: u16, body: Value, repeat: bool) -> (String, thread::JoinHandle<Value>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/v1/web-search", listener.local_addr().unwrap());
     listener.set_nonblocking(true).unwrap();
     let handle = thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(25);
-        let mut stream = loop {
-            match listener.accept() {
-                Ok((stream, _)) => break stream,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(Instant::now() < deadline, "no Bocha request received");
-                    thread::sleep(Duration::from_millis(10));
+        let mut idle = None;
+        loop {
+            let deadline = Instant::now() + Duration::from_secs(25);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "no search request received");
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("accept failed: {error}"),
                 }
-                Err(error) => panic!("accept failed: {error}"),
-            }
-        };
-        stream.set_nonblocking(false).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        let mut request = Vec::new();
-        let (header_end, length) = loop {
-            let mut chunk = [0; 4096];
-            let n = stream.read(&mut chunk).unwrap();
-            assert!(n > 0, "request ended before body");
-            request.extend_from_slice(&chunk[..n]);
-            if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
-                let headers = String::from_utf8_lossy(&request[..end]).to_lowercase();
-                assert!(headers.starts_with("post /v1/web-search "));
-                assert!(headers.contains("authorization: bearer bocha-fixture-key"));
-                let length: usize = headers
-                    .lines()
-                    .find_map(|line| {
-                        line.strip_prefix("content-length:")
-                            .map(|v| v.trim().parse().unwrap())
-                    })
-                    .unwrap();
-                if request.len() >= end + 4 + length {
-                    break (end + 4, length);
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut request = Vec::new();
+            let (header_end, length) = loop {
+                let mut chunk = [0; 4096];
+                let n = stream.read(&mut chunk).unwrap();
+                assert!(n > 0, "request ended before body");
+                request.extend_from_slice(&chunk[..n]);
+                if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&request[..end]).to_lowercase();
+                    assert!(headers.starts_with("post /v1/web-search "));
+                    assert!(headers.contains("authorization: bearer bocha-fixture-key"));
+                    let length: usize = headers
+                        .lines()
+                        .find_map(|line| {
+                            line.strip_prefix("content-length:")
+                                .map(|v| v.trim().parse().unwrap())
+                        })
+                        .unwrap();
+                    if request.len() >= end + 4 + length {
+                        break (end + 4, length);
+                    }
                 }
+            };
+            let request: Value =
+                serde_json::from_slice(&request[header_end..header_end + length]).unwrap();
+            let body = body.to_string();
+            if repeat && idle.is_none() {
+                // A gateway stops servicing the idle connection. A second request
+                // must establish its own socket; there must be no POST replay.
+                write!(stream, "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}", body.len()).unwrap();
+                idle = Some(stream);
+                continue;
             }
-        };
-        let request: Value =
-            serde_json::from_slice(&request[header_end..header_end + length]).unwrap();
-        let body = body.to_string();
-        write!(stream, "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-        request
+            write!(stream, "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            break request;
+        }
     });
     (url, handle)
 }
@@ -230,4 +244,239 @@ fn bocha_does_not_reuse_tavily_credentials() {
     assert!(!session
         .render(common::screen_contents)
         .contains("tavily-secret"));
+}
+
+fn search_tool_result(request: &str, id: &str) -> Value {
+    let request: Value = serde_json::from_str(request).unwrap();
+    let result = request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .find(|b| b["type"] == "tool_result" && b["tool_use_id"] == id)
+        .unwrap_or_else(|| panic!("model did not receive {id}"));
+    assert_ne!(result["is_error"], true, "{result}");
+    serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+fn tavily_roundtrip(
+    env: &TestEnv,
+    url: &str,
+    tools: &str,
+    limit: &str,
+    prompt: &str,
+) -> Vec<String> {
+    let prompt = env.prompt(prompt, "web_search_roundtrip");
+    let mut session = env.spawn_with_env(
+        &[
+            "--allowedTools",
+            tools,
+            "--permission-mode",
+            "read-only",
+            &prompt,
+        ],
+        &[
+            ("SUDOCODE_TAVILY_API_KEY", "bocha-fixture-key"),
+            ("SUDOCODE_TAVILY_API_URL", url),
+            ("SUDOCODE_WEB_SEARCH_PROVIDER", "tavily"),
+            ("SUDOCODE_WEB_SEARCH_MAX_RESULTS", limit),
+        ],
+    );
+    session.expect("search roundtrip").unwrap_or_else(|error| {
+        panic!("{error}: {}", common::screen_tail(&session, 2000));
+    });
+    assert_eq!(session.expect_eof().unwrap(), 0);
+    env.captured_message_bodies()
+}
+
+#[test]
+fn tavily_source_pages_are_opt_in_and_bounded() {
+    let env = TestEnv::new("tavily-source");
+    if !env.is_mock() {
+        return;
+    }
+    let snippet = "  原始摘要，含 123 元/吨\n保留上下文  ";
+    let body = format!("本文{}", "原".repeat(300)) + "needle逐条核实" + &"下".repeat(48000);
+    let mut hits = vec![
+        json!({"title":"Blocked","url":"https://blocked.rust-lang.org/","content":"excluded","score":1}),
+        json!({"title":"First","url":"https://rust-lang.org/","content":snippet,"score":0.2,
+            "site_name":"Rust","rank":2,"date":"2026-06-02","authority":-1,"rerank_score":3,"raw_content":body}),
+        json!({"title":"Duplicate","url":"https://rust-lang.org/","content":"duplicate","score":1}),
+        json!({"title":"Second","url":"https://rust-lang.org/second","content":"Summary","score":1,"raw_content":"other-page-only"}),
+        json!({"title":"None","url":"https://rust-lang.org/none","content":"No text","score":1,"raw_content":null,"bodyRef":"forged"}),
+    ];
+    hits.extend((4..=11).map(|i|json!({"title":format!("Hit {i}"),"url":format!("https://rust-lang.org/{i}"),"content":"summary","score":1})));
+    let (url, server) = search_server(200, json!({"results":hits}));
+    let requests = tavily_roundtrip(
+        &env,
+        &url,
+        "WebSearch,read_tool_output",
+        "10",
+        "Find sources",
+    );
+    let request = server.join().unwrap();
+    assert_eq!(request["max_results"], 10);
+    assert_eq!(request["include_domains"], json!(["rust-lang.org"]));
+    assert_eq!(request["exclude_domains"], json!(["blocked.rust-lang.org"]));
+    let search = search_tool_result(&requests[1], "toolu_web_search");
+    let hits = search["results"][1]["content"].as_array().unwrap();
+    assert_eq!(hits.len(), 10);
+    assert_eq!(hits[9]["title"], "Hit 10");
+    assert_eq!(hits[0]["snippet"], snippet);
+    assert_eq!(hits[0]["rank"], 2);
+    assert_eq!(hits[0]["site_name"], "Rust");
+    assert_eq!(hits[0]["date"], "2026-06-02");
+    assert_eq!(hits[0]["authority"], -1);
+    assert_eq!(hits[0]["rerank_score"], 3.0);
+    assert_eq!(hits[0]["bodyTruncated"], true, "{}", hits[0]);
+    assert_ne!(hits[0]["bodyRef"], hits[1]["bodyRef"]);
+    assert_eq!(hits[2]["bodyAvailable"], false);
+    assert!(hits[2].get("bodyRef").is_none());
+    assert_eq!(requests[1].matches("原始摘要").count(), 1);
+    assert!(!requests[1].contains("本文"));
+    assert!(!requests.last().unwrap().contains("other-page-only"));
+
+    let window = search_tool_result(requests.last().unwrap(), "page-window");
+    assert_eq!(window["content"], &body[..63]);
+    assert_eq!(window["nextOffset"], 63);
+    assert_eq!(window["totalBytes"], 131_070);
+    let seek = search_tool_result(requests.last().unwrap(), "page-seek");
+    assert_eq!(seek["matches"][0]["byteOffset"], 906);
+    assert!(seek["matches"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("needle逐条核实"));
+}
+
+#[test]
+fn tavily_search_after_idle_does_not_reuse_closed_gateway_socket() {
+    let env = TestEnv::new("tavily-idle");
+    if !env.is_mock() {
+        return;
+    }
+    let (url, server) = search_gateway(
+        200,
+        json!({"results":[
+            {"title":"Rust","url":"https://rust-lang.org","content":"still available","score":0.9,"raw_content":"hidden"}
+        ]}),
+        true,
+    );
+    let requests = tavily_roundtrip(&env, &url, "WebSearch", "", "REPEAT_SEARCH");
+    let search = search_tool_result(requests.last().unwrap(), "toolu_web_search_again");
+    let hit = &search["results"][1]["content"][0];
+    assert_eq!(hit["snippet"], "still available");
+    assert_eq!(hit["bodyAvailable"], false);
+    assert!(hit.get("bodyRef").is_none());
+    assert_eq!(server.join().unwrap()["max_results"], 8);
+}
+
+#[test]
+fn tavily_distinguishes_filtered_results_and_redacts_errors() {
+    for (status, body, expected) in [
+        (
+            200,
+            json!({"results":[],"filtered_out":true}),
+            "domain filters",
+        ),
+        (200, json!({"results":[]}), "matched the query"),
+        (
+            200,
+            json!({"results":[{"title":"Summary","url":"https://rust-lang.org/","score":1,"content":"Only a summary","rank":1}]}),
+            "bodyAvailable",
+        ),
+        (429, json!({"error":"private-token"}), "HTTP 429"),
+    ] {
+        let env = TestEnv::new("tavily-filter");
+        if !env.is_mock() {
+            return;
+        }
+        let (url, server) = search_server(status, body);
+        let requests = tavily_roundtrip(&env, &url, "WebSearch", "51", "Search");
+        assert_eq!(server.join().unwrap()["max_results"], 8);
+        assert!(requests[1].contains(expected));
+        assert!(!requests[1].contains("private-token"));
+        if expected == "bodyAvailable" {
+            let output = search_tool_result(&requests[1], "toolu_web_search");
+            assert_eq!(output["results"][1]["content"][0]["bodyAvailable"], false);
+            assert!(!output.to_string().contains("bodyRef"));
+        }
+    }
+}
+
+fn ask_for_page(env: &TestEnv, cli: &mut pty_expect::PtySession, id: &str, call: &str) -> String {
+    let prompt = format!(
+        "PARITY_SCENARIO:tool_concurrency TOOL_BATCH:{}",
+        json!([{"id":call, "name":"read_tool_output", "input":{"id":id,"limit":1}}])
+    );
+    common::run_turn(
+        cli,
+        &prompt,
+        env.timeout(),
+        "read one page in the active session",
+    );
+    env.captured_message_bodies().pop().unwrap()
+}
+
+#[test]
+fn tavily_pages_survive_resume_and_stay_out_of_other_sessions_and_forks() {
+    let env = TestEnv::new_mock("tavily-lifecycle");
+    let (url, server) = search_server(
+        200,
+        json!({"results":[
+            {"title":"No body","url":"https://rust-lang.org/","score":1,"content":"First"},
+            {"title":"Source","url":"https://rust-lang.org/page?sku=1&lot=2#details","score":1,"content":"Second","raw_content":"价款及税率 private-page"}
+        ]}),
+    );
+    let requests = tavily_roundtrip(&env, &url, "WebSearch,read_tool_output", "10", "Find pages");
+    server.join().unwrap();
+    let search = search_tool_result(&requests[1], "toolu_web_search");
+    let page = &search["results"][1]["content"][1];
+    assert_eq!(
+        page["url"],
+        "https://rust-lang.org/page?sku=1&lot=2#details"
+    );
+    let id = page["bodyRef"].as_str().unwrap();
+    let store = runtime::SessionStore::from_cwd(env.workspace_root()).unwrap();
+    let source = store.list_sessions().unwrap().pop().unwrap();
+    let pages = runtime::Session::search_pages_dir_for(&source.path, &source.id).unwrap();
+    assert!(pages.is_dir());
+    assert!(!std::fs::read_to_string(&source.path)
+        .unwrap()
+        .contains("private-page"));
+
+    let mut other = env.spawn_with_env(&["--permission-mode", "read-only"], &[]);
+    common::expect_input_line_cleared(&other, env.timeout(), "another session started");
+    let denied = ask_for_page(&env, &mut other, id, "another-session");
+    assert!(denied.contains("WebSearch page unavailable in this session"));
+    other.send("/exit\r").unwrap();
+    assert_eq!(other.expect_eof().unwrap(), 0);
+
+    let mut cli = env.spawn_with_env(
+        &["--resume", &source.id, "--permission-mode", "read-only"],
+        &[],
+    );
+    common::expect_input_line_cleared(&cli, env.timeout(), "source session restored");
+    let resumed = ask_for_page(&env, &mut cli, id, "resumed-read");
+    let result = search_tool_result(&resumed, "resumed-read");
+    assert_eq!(result["content"], "价");
+    assert_eq!(result["nextOffset"], 3);
+    cli.send("/session fork search-fork\r").unwrap();
+    cli.expect("Session forked").unwrap();
+    common::expect_input_line_cleared(&cli, env.timeout(), "fork published");
+    let denied = ask_for_page(&env, &mut cli, id, "fork-read");
+    assert!(denied.contains("WebSearch page unavailable in this session"));
+    assert!(!denied.contains("private-page"));
+    cli.send(&format!("/session delete {} --force\r", source.id))
+        .unwrap();
+    cli.expect("Session deleted").unwrap();
+    let deadline = Instant::now() + env.timeout();
+    while pages.exists() || source.path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "session did not reclaim search pages"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
 }

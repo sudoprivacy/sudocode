@@ -50,6 +50,7 @@ jobs:
                       acp_peer_offers_exclude_standby_until_receiver_exit \
                       acp_peer_offers_wake_on_a_new_head_at_the_same_count \
                       acp_peer_offers_release_on_quiet_websocket_disconnect \
+                      acp_peer_offers_release_on_socket_eof_without_close_frame \
                       acp_peer_offers_handoff_across_protocols \
                       acp_host_context::acp_native_peer_commit_is_bound_to_the_record_and_origin \
                       acp_host_context::acp_cold_peer_receipt_legacy_transcript \

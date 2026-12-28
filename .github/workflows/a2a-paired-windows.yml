@@ -89,22 +89,25 @@ jobs:
           root = Path("../.ci-vfs").resolve()
           paths = {p["name"]: Path(p["manifest_path"]).parent.relative_to(root)
                    for p in graph(root, "--locked", "--no-deps")["packages"]}
-          pin = 'git = "https://github.com/nexi-lab/nexus-vfs", tag = "v0.8.29-rc.21"'
+          repo = "https://github.com/nexi-lab/nexus-vfs"
           manifest = Path("rust/Cargo.toml")
           text = manifest.read_text(encoding="utf-8")
           deps = tomllib.loads(text)["workspace"]["dependencies"]
           linked = {}
-          lines = text.splitlines(keepends=True)
-          for i, line in enumerate(lines):
-              if pin not in line:
+          # service-host also reads the declared release tag to check its
+          # published runtime metadata. Overlay resolution, never that tag.
+          overlay = [f'[patch."{repo}"]']
+          for name, dep in deps.items():
+              if not isinstance(dep, dict) or dep.get("git") != repo:
                   continue
-              name = line.partition("=")[0].strip()
-              package = deps[name].get("package", name)
+              assert dep["tag"] == "v0.8.29-rc.21"
+              package = dep.get("package", name)
               assert package not in linked
               linked[package] = root / paths[package]
-              lines[i] = line.replace(pin, f'path = "../../.ci-vfs/{paths[package].as_posix()}"')
+              overlay.append(f'"{package}" = {{ path = "../../.ci-vfs/{paths[package].as_posix()}" }}')
           assert len(linked) == 11, linked
-          manifest.write_text("".join(lines), encoding="utf-8", newline="\n")
+          manifest.write_text(text + "\n" + "\n".join(overlay) + "\n", encoding="utf-8", newline="\n")
+          assert tomllib.loads(manifest.read_text(encoding="utf-8"))["workspace"]["dependencies"] == deps
           # Include Linux-only dev dependencies and optional daemon features
           # in the source audit. The build and every test still run on Windows.
           actual = graph("rust", "--all-features")["packages"]
@@ -124,6 +127,7 @@ jobs:
           set -euo pipefail
           cargo test --locked -p runtime --test mailbox_nexus_live -- --ignored --list | grep -F 'live_migrated_peer_receipt: test'
           cargo test --locked -p engine-acp --features mailbox --lib
+          cargo test --locked -p rusty-sudocode-cli --test pty_agent_duet --no-run
       - name: Build the real VFS daemon for a fresh fixture
         id: daemon
         if: ${{ !cancelled() && steps.source.outcome == 'success' }}

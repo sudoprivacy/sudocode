@@ -30,9 +30,12 @@ if $prepare_only; then
   exit 0
 fi
 MANAGED_TARGET_DIR="$(cargo_in_workspace metadata "${MANIFEST[@]}" --locked --format-version 1 --no-deps \
-  | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"
+  | "$(python3_bin)" -c 'import json, sys; sys.stdout.write(json.load(sys.stdin)["target_directory"])')"
+MANAGED_TARGET_DIR="$(shell_path "$MANAGED_TARGET_DIR")"
 SCODE_BIN="$MANAGED_TARGET_DIR/debug/scode"
-[ -x "$SCODE_BIN" ] || SCODE_BIN="$SCODE_BIN.exe"
+# Git Bash can report -x for an extensionless alias, but the native
+# subprocess test canonicalizes this exact path before launch.
+if [ -f "$SCODE_BIN.exe" ]; then SCODE_BIN="$SCODE_BIN.exe"; fi
 [ -x "$SCODE_BIN" ] || { echo "!! no current scode executable: $SCODE_BIN" >&2; exit 1; }
 if [ -z "${NEXUSD_BIN:-}" ]; then
   NEXUSD_BIN="$(bash ./fetch-daemon.sh)"

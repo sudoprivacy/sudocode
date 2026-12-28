@@ -2095,7 +2095,8 @@ fn example_builtin_plugin() -> PluginDefinition {
 
 /// First-party Vault tools. Builtin rather than bundled because bundled plugins
 /// do not ship in releases; both tools run this executable's hidden
-/// `vault tool` command, which never returns a secret value.
+/// `vault tool` command, which asks the owner's runtime and never returns a
+/// secret value.
 fn vault_builtin_plugin() -> PluginDefinition {
     let id = plugin_id("vault", BUILTIN_MARKETPLACE);
     let command = std::env::current_exe()
@@ -2120,9 +2121,9 @@ fn vault_builtin_plugin() -> PluginDefinition {
     let tools = vec![
         tool(
             "vault_list",
-            "List the Vault operations configured in user settings, each labelled \
-             configured-unqualified with whether its secret is reachable. Returns \
-             metadata only; no Vault tool returns secret values.",
+            "List the Vault operations the owner's runtime grants this agent: each \
+             operation's id, target, body fields, returned response parts and expiry. \
+             Returns metadata only; no Vault tool returns secret values.",
             serde_json::json!({
                 "type": "object",
                 "properties": {},
@@ -2133,19 +2134,17 @@ fn vault_builtin_plugin() -> PluginDefinition {
         ),
         tool(
             "vault_use",
-            "Run one configured Vault operation by id with exactly its declared params \
-             and body. Unavailable until the backend has per-agent credential-use \
-             authority (nexi-lab/nexus-vfs#579). No Vault tool returns secret values.",
+            "Have the owner's runtime perform one granted Vault operation by id, with \
+             exactly its declared body fields. The runtime sends the request with the \
+             secret and returns the response parts the operation names. An \
+             outcome_unknown result means the request may have been performed. No \
+             Vault tool returns secret values.",
             serde_json::json!({
                 "type": "object",
                 "properties": {
                     "operation": {
                         "type": "string",
                         "description": "Operation id from vault_list"
-                    },
-                    "params": {
-                        "type": "object",
-                        "additionalProperties": { "type": "string" }
                     },
                     "body": {
                         "type": "object",
@@ -2164,8 +2163,8 @@ fn vault_builtin_plugin() -> PluginDefinition {
             id,
             name: "vault".to_string(),
             version: "0.1.0".to_string(),
-            description: "Vault operations configured in user settings, backed by the \
-                          owner's nexus runtime. No tool returns secret values."
+            description: "Vault operations the owner's nexus runtime grants this agent \
+                          and performs for it. No tool returns secret values."
                 .to_string(),
             kind: PluginKind::Builtin,
             source: BUILTIN_MARKETPLACE.to_string(),

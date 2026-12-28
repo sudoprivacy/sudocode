@@ -1,0 +1,58 @@
+name: Windows A2A peer receipt contracts
+on:
+  push:
+    branches: [ci/a2a-windows-contracts-20261228]
+
+permissions:
+  contents: read
+
+jobs:
+  receipts:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      SCODE_TEST_BACKEND: mock
+    defaults:
+      run:
+        working-directory: rust
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: ./.github/actions/rust-toolchain
+      - uses: ./.github/actions/setup-protoc
+      - name: Identify the exact Windows source and dependency
+        id: source
+        run: |
+          git rev-parse HEAD HEAD^{tree}
+          rustc -Vv
+          cargo tree --locked -i oid-registry
+      - name: Run multi-turn delivery and unified tools with isolated sessions
+        run: cargo test --locked --no-fail-fast -p tools --test subagent_multi_turn_loop --test unified_agent_pid_e2e -- --test-threads=1
+      - name: Run the actual stdio and WebSocket ACP peer tests
+        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/acp-receipts.log"
+          cargo test --locked -p rusty-sudocode-cli --test acp_integration -- acp_peer_ acp_host_context:: --test-threads=1 --color never | tee "$log"
+          for name in acp_peer_offers_require_delivery_bound_receipts \
+                      acp_peer_receipts_require_the_same_deliveries_after_reopen \
+                      acp_peer_offers_exclude_standby_until_receiver_exit \
+                      acp_peer_offers_wake_on_a_new_head_at_the_same_count \
+                      acp_peer_offers_release_on_quiet_websocket_disconnect \
+                      acp_peer_offers_handoff_across_protocols \
+                      acp_host_context::acp_native_peer_commit_is_bound_to_the_record_and_origin \
+                      acp_host_context::acp_cold_peer_receipt_legacy_transcript \
+                      acp_host_context::acp_cold_peer_receipt_shared_record_log; do
+            grep -F "test $name ... ok" "$log"
+          done

@@ -49,9 +49,37 @@ struct CatalogInner {
     source: DiscoverySource,
     path: PathBuf,
     snapshot: RwLock<Option<ModelCapabilitiesFile>>,
-    refresh: tokio::sync::Mutex<()>,
-    last_attempt: Mutex<u64>,
+    refresh: tokio::sync::Mutex<RefreshState>,
     background_running: AtomicBool,
+}
+
+#[derive(Default)]
+struct RefreshState {
+    last_attempt: u64,
+    client: Option<reqwest::Client>,
+}
+
+impl RefreshState {
+    #[inline]
+    fn retry_due(&self) -> bool {
+        now().saturating_sub(self.last_attempt) >= RETRY_DELAY
+    }
+
+    // Keep TLS initialization and the connection pool local to this route
+    // and credential. A failed build leaves the next attempt free to retry.
+    fn client(&mut self) -> Result<&reqwest::Client, String> {
+        match &mut self.client {
+            Some(client) => Ok(client),
+            slot @ None => Ok(slot.insert(
+                reqwest::Client::builder()
+                    .timeout(Duration::from_secs(10))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .user_agent(concat!("scode/", env!("CARGO_PKG_VERSION")))
+                    .build()
+                    .map_err(|_| "Could not initialize model discovery")?,
+            )),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -110,8 +138,7 @@ impl ModelCatalog {
             source,
             path: path.clone(),
             snapshot: RwLock::new(snapshot),
-            refresh: tokio::sync::Mutex::new(()),
-            last_attempt: Mutex::new(0),
+            refresh: tokio::sync::Mutex::default(),
             background_running: AtomicBool::new(false),
         });
         registry.insert(path, Arc::downgrade(&inner));
@@ -156,7 +183,16 @@ impl ModelCatalog {
     }
 
     pub fn refresh_in_background(&self) {
-        if !self.stale() || self.0.background_running.swap(true, Ordering::AcqRel) {
+        // Avoid spawning a thread and runtime just to discover a retry is
+        // still cooling down. The serialized refresh checks again on entry.
+        if !self.stale()
+            || !self
+                .0
+                .refresh
+                .try_lock()
+                .is_ok_and(|state| state.retry_due())
+            || self.0.background_running.swap(true, Ordering::AcqRel)
+        {
             return;
         }
         let catalog = self.clone();
@@ -202,34 +238,19 @@ impl ModelCatalog {
     /// A failed or partial response leaves the last complete snapshot intact.
     /// Error strings deliberately omit endpoint URLs, credentials, and bodies.
     pub async fn refresh(&self, force: bool) -> Result<(), String> {
-        let _lock = self.0.refresh.lock().await;
-        if !force && !self.stale() {
+        let mut state = self.0.refresh.lock().await;
+        if !force && (!self.stale() || !state.retry_due()) {
             return Ok(());
         }
-        {
-            let mut attempted = self
-                .0
-                .last_attempt
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !force && now().saturating_sub(*attempted) < RETRY_DELAY {
-                return Ok(());
-            }
-            *attempted = now();
-        }
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent(concat!("scode/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|_| "Could not initialize model discovery")?;
+        state.last_attempt = now();
+        let client = state.client()?;
         let mut url = reqwest::Url::parse(&self.0.source.models_url)
             .map_err(|_| "Invalid model discovery endpoint")?;
         let mut models = BTreeMap::new();
         let bundled = ModelCapabilitiesFile::default();
         let mut cursors = BTreeSet::new();
         for page in 0..20 {
-            let json = self.fetch_page(&client, &url).await?;
+            let json = self.fetch_page(client, &url).await?;
             let data = json
                 .get("data")
                 .and_then(serde_json::Value::as_array)

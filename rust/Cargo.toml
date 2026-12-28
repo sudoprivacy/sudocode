@@ -75,10 +75,15 @@ missing_errors_doc = "allow"
 opt-level = "s"
 lto = "thin"
 
-# Keep the terminal's hot code in fewer resident pages. Only the CLI pays
-# the cost of serial code generation, leaving shared engines unchanged.
-[profile.release.package.rusty-sudocode-cli]
-codegen-units = 1
+# Pack the terminal and session path into fewer resident code pages.
+# Keep parallel code generation for the rest of the dependency graph.
+[profile.release.package]
+rusty-sudocode-cli = { codegen-units = 1 }
+engine-acp = { codegen-units = 1 }
+engine-core = { codegen-units = 1 }
+engine-host = { codegen-units = 1 }
+runtime = { codegen-units = 1 }
+api = { codegen-units = 1 }
 
 # Hosted engines prioritize throughput and strip symbols for distribution.
 [profile.cohost-release]

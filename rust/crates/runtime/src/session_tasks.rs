@@ -18,12 +18,60 @@ pub(crate) fn storage_path(transcript: &Path) -> PathBuf {
     transcript.with_extension("tasks.json")
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct Progress {
     goal_id: Option<Uuid>,
     items: Vec<Todo>,
     counted: BTreeSet<String>,
     streak: usize,
+}
+
+impl Progress {
+    fn record_completions(&mut self, items: &[Todo]) -> Option<&'static str> {
+        for item in items {
+            if item.status == TodoStatus::Completed && self.counted.insert(item.content.clone()) {
+                self.streak += 1;
+            }
+        }
+        if crate::verification_watcher::streak_threshold().is_some_and(|n| self.streak >= n) {
+            self.streak = 0;
+            return Some(crate::verification_watcher::VERIFICATION_NUDGE_TEXT);
+        }
+        None
+    }
+}
+
+/// A worker has no persistent task writer during its run. Its dispatches and
+/// compaction snapshots share this list, never the parent's or a sibling's.
+#[derive(Clone, Debug, Default)]
+pub struct ChildTodos(Arc<Mutex<Progress>>);
+
+impl ChildTodos {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Progress> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[must_use]
+    pub fn replace(&self, items: Vec<Todo>) -> Option<&'static str> {
+        let mut progress = self.lock();
+        let nudge = progress.record_completions(&items);
+        progress.items = items;
+        nudge
+    }
+
+    pub fn reset_verification(&self) {
+        self.lock().streak = 0;
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) enum TodoScope {
+    #[default]
+    Standalone,
+    Session,
+    Child(ChildTodos),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -125,6 +173,7 @@ pub struct TaskReader {
 #[derive(Clone)]
 pub struct TaskStore {
     reader: TaskReader,
+    workspace_override: bool,
     interactions: Arc<snapshot::Snapshot>,
     writer: Arc<SessionWriter>,
 }
@@ -157,6 +206,7 @@ impl Session {
             },
             interactions: Arc::clone(&sidecars.interactions),
             writer: self.persisted_writer()?,
+            workspace_override: self.workspace_override(),
         })
     }
 
@@ -170,10 +220,43 @@ impl Session {
         self.task_store().map(Some)
     }
 
-    /// Explicit operator overrides and pre-session lists remain readable.
+    /// Bind ACP progress to the registered session, including when the
+    /// client has not negotiated the read-only task snapshot extension.
+    pub fn bind_session_todos(&mut self) {
+        self.todo_scope = TodoScope::Session;
+    }
+
+    #[must_use]
+    pub fn session_todos_bound(&self) -> bool {
+        matches!(self.todo_scope, TodoScope::Session)
+    }
+
+    #[must_use]
+    pub fn with_child_todos(mut self) -> Self {
+        self.todo_scope = TodoScope::Child(ChildTodos::default());
+        self
+    }
+
+    pub(crate) fn child_todos(&self) -> Option<&ChildTodos> {
+        match &self.todo_scope {
+            TodoScope::Child(progress) => Some(progress),
+            _ => None,
+        }
+    }
+
+    fn workspace_override(&self) -> bool {
+        matches!(self.todo_scope, TodoScope::Standalone)
+            && std::env::var_os("SUDOCODE_TODO_STORE").is_some()
+    }
+
+    /// A workspace and its legacy file can belong to several concurrent
+    /// sessions. Only the standalone CLI can opt into a workspace list.
     #[must_use]
     pub fn current_todos(&self) -> Vec<Todo> {
-        if let Some(reader) = self.task_reader().filter(|_| !todo_override()) {
+        if let Some(child) = self.child_todos() {
+            return child.lock().items.clone();
+        }
+        if let Some(reader) = self.task_reader().filter(|_| !self.workspace_override()) {
             match reader.read() {
                 Ok(state) => {
                     if let Some(progress) = state.progress {
@@ -186,12 +269,11 @@ impl Session {
                 }
             }
         }
+        if self.session_todos_bound() {
+            return Vec::new();
+        }
         TodoStore::open(&self.fs_handle()).list()
     }
-}
-
-fn todo_override() -> bool {
-    std::env::var_os("SUDOCODE_TODO_STORE").is_some()
 }
 
 impl TaskReader {
@@ -488,24 +570,15 @@ impl TaskTurn {
                 goal_id,
                 ..Progress::default()
             });
-            for item in &items {
-                if item.status == TodoStatus::Completed
-                    && progress.counted.insert(item.content.clone())
-                {
-                    progress.streak += 1;
-                }
-            }
-            if todo_override() {
+            let nudge = progress.record_completions(&items);
+            if self.store.workspace_override {
+                // A standalone invocation may temporarily redirect its writes.
+                // Leave any existing session list intact for the next resume.
                 let _ = TodoStore::open(&self.store.reader.storage.fs).set(items);
             } else {
                 progress.items = items;
             }
-            if crate::verification_watcher::streak_threshold().is_some_and(|n| progress.streak >= n)
-            {
-                progress.streak = 0;
-                return Ok(Some(crate::verification_watcher::VERIFICATION_NUDGE_TEXT));
-            }
-            Ok(None)
+            Ok(nudge)
         })
     }
 

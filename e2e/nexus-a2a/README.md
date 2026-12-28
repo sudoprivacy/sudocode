@@ -113,6 +113,14 @@ isolated authenticated daemon. They use fresh identities for each journey.
   directory and the empty stream together. A delayed append must yield a VFS
   hint. A timeout followed by a successful scan still fails the check. The
   receiver then reads the new input and commits it before handoff at position 3.
+* `live_streams_host_consumption` requires the TypeScript SDK test bundle
+  (`npm ci`, then `npm run build` under `sdk/typescript`). Two real ACP children
+  exchange messages through the node. The production Codex and Claude adapters
+  see scripted native queue/history pages and a fixture Claude transcript.
+  Queuing, claiming hook output and storing truncated text must leave the head
+  unread. Only an exact stored input permits progress. Independent receivers
+  then check both durable positions after the children exit. This does not
+  exercise an installed Codex or Claude Code application.
 
 Native discovery watches the directory while each tail blocks independently.
 ACP watches that directory together with up to 128 admitted empty streams.

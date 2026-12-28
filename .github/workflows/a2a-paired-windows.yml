@@ -57,6 +57,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: Check and bundle the host adapters for the live ACP pair
+        working-directory: scode/sdk/typescript
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run check
+          npm run build
+          test -f dist/testing/streamHostIntegration.cjs
       - uses: ./scode/.github/actions/rust-toolchain
         with:
           toolchain-file: scode/rust-toolchain.toml
@@ -197,6 +205,7 @@ jobs:
           grep -F 'VFS_STREAM_PASSIVE_HINT_OK' "$log"
           grep -F 'VFS_STREAM_REPL_HANDOFF_OK' "$log"
           grep -F 'VFS_STREAM_ACP_HANDOFF_OK' "$log"
+          grep -F 'VFS_STREAM_HOST_CONSUMPTION_OK' "$log"
           grep -F 'CROSS-NODE E2E OK' "$log"
           git -C ../.ci-vfs diff --exit-code
       - name: Exercise the isolated daemon, restart, receiver migration and managed process
@@ -216,6 +225,7 @@ jobs:
                END {if (!found || $0 !~ /ok\. 1 passed; 0 failed/) exit 1}' "$log"
           grep -F 'VFS_STREAM_REPL_HANDOFF_OK' "$log"
           grep -F 'VFS_STREAM_ACP_HANDOFF_OK' "$log"
+          grep -F 'VFS_STREAM_HOST_CONSUMPTION_OK' "$log"
           grep -F 'E2E OK' "$log"
           grep -F 'VFS_STREAM_PASSIVE_HINT_OK' "$log"
           sha256sum rust/Cargo.toml rust/Cargo.lock ../.ci-vfs/Cargo.lock

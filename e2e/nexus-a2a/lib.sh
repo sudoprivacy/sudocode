@@ -192,10 +192,12 @@ mint_stream_hosts() {
   REPL_OUT="$(authon_mint "stream-repl-out")" || return 1
   ACP_IN="$(authon_mint "stream-acp-in")" || return 1
   ACP_OUT="$(authon_mint "stream-acp-out")" || return 1
+  STREAM_CODEX="$(authon_mint "stream-codex")" || return 1
+  STREAM_CLAUDE="$(authon_mint "stream-claude")" || return 1
 }
 
 exercise_stream_hosts() {
-  local endpoint="$1" stream_repl_status=0 stream_acp_status=0
+  local endpoint="$1" stream_repl_status=0 stream_acp_status=0 stream_sdk_status=0
   # These actors have never used the legacy format. Each journey starts the
   # shipped host with its own node record and verifies progress after handoff.
   echo "== [deterministic] native REPL receives offline peer input from VFS =="
@@ -213,8 +215,15 @@ exercise_stream_hosts() {
     cargo_in_workspace test --manifest-path "$RUST_DIR/Cargo.toml" --locked -q -p rusty-sudocode-cli \
     --test acp_integration node_binding::live_streams_acp_pending_offer_and_handoff \
     -- --ignored --exact --nocapture || stream_acp_status=$?
-  if (( stream_repl_status || stream_acp_status )); then
-    echo "stream host failures (REPL=$stream_repl_status, ACP=$stream_acp_status)" >&2
+  echo "== [deterministic] paired ACP hosts commit only complete native input =="
+  SCODE_GLOBAL_CONFIG_DIR="$(native_path "$AUTHON_DATA_DIR/stream-host-config")" \
+    NEXUS_A2A_TEST_ENDPOINT="$endpoint" NEXUS_A2A_TEST_CODEX_CREDENTIAL="$STREAM_CODEX" \
+    NEXUS_A2A_TEST_CLAUDE_CREDENTIAL="$STREAM_CLAUDE" \
+    cargo_in_workspace test --manifest-path "$RUST_DIR/Cargo.toml" --locked -q -p rusty-sudocode-cli \
+    --test acp_integration node_binding::live_streams_host_consumption \
+    -- --ignored --exact --nocapture || stream_sdk_status=$?
+  if (( stream_repl_status || stream_acp_status || stream_sdk_status )); then
+    echo "stream host failures (REPL=$stream_repl_status, ACP=$stream_acp_status, SDK=$stream_sdk_status)" >&2
     return 1
   fi
 }

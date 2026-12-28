@@ -455,6 +455,69 @@ async fn live_streams_acp_pending_offer_and_handoff() {
     eprintln!("VFS_STREAM_ACP_HANDOFF_OK");
 }
 
+/// Only native host history is scripted. Node authentication, ACP, wake
+/// delivery, receipt matching and cursor handoff all use production code.
+#[tokio::test]
+#[ignore = "requires the SDK test bundle and two fresh authenticated stream actors"]
+async fn live_streams_host_consumption() {
+    let model = MockAnthropicService::spawn().await.unwrap();
+    let codex = node_home::StreamActor::fixture("NEXUS_A2A_TEST_CODEX_CREDENTIAL");
+    let claude = node_home::StreamActor::peer_fixture("NEXUS_A2A_TEST_CLAUDE_CREDENTIAL");
+    let provision = |actor: &node_home::StreamActor| {
+        let host = actor
+            .endpoint
+            .split_once("://")
+            .map_or(actor.endpoint.as_str(), |(_, h)| h);
+        let (workspace, agents) = pending_workspace_on_node(&model.base_url(), &actor.name, host);
+        node_home::provision_streams(&workspace.home);
+        publish_pending_node_bundle(&agents, &actor.name, &actor.bundle);
+        let config = json!({
+            "actor": actor.name, "workspace": workspace.root,
+            "env": {
+                "SUDO_CODE_CONFIG_HOME": workspace.config_home,
+                "HOME": workspace.home, "USERPROFILE": workspace.home,
+                "SCODE_LOG_PATH": workspace.log_path(),
+            }
+        });
+        (workspace, config)
+    };
+    let (left, codex_config) = provision(&codex);
+    let (right, claude_config) = provision(&claude);
+    let mut acp = super::command_for(&left, "sonnet", "workspace-write");
+    acp.arg("acp");
+    let command = acp.as_std();
+    let argv: Vec<_> = std::iter::once(command.get_program())
+        .chain(command.get_args())
+        .map(|arg| arg.to_str().unwrap())
+        .collect();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../sdk/typescript/dist/testing/streamHostIntegration.cjs");
+    assert!(script.is_file(), "build the SDK test bundle first");
+    let (flag, value) = node_home::STREAM_EXPERIMENT;
+    let status = super::isolated_command(&left, Path::new("node"))
+        .arg(script)
+        .arg(
+            json!({"scodeArgv":argv, "codex":codex_config, "claude":claude_config}).to_string(),
+        )
+        .env(flag, value)
+        .status()
+        .await
+        .unwrap();
+    assert!(status.success(), "SDK host pair exited with {status}");
+    codex.assert_handoff(&claude, 2);
+    claude.assert_handoff(&codex, 2);
+    assert!(model
+        .captured_requests()
+        .await
+        .iter()
+        .all(|r| r.path != "/v1/messages"));
+    for workspace in [left, right] {
+        node_home::assert_no_disk_mailboxes_below(&workspace.root);
+        workspace.cleanup();
+    }
+    eprintln!("VFS_STREAM_HOST_CONSUMPTION_OK");
+}
+
 fn publish_pending_node_bundle(agents: &Path, actor: &str, bundle: &Path) {
     let destination = agents.join(actor);
     fs::create_dir_all(&destination).unwrap();

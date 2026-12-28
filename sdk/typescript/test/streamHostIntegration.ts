@@ -1,0 +1,177 @@
+import * as assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { connectScode, type ScodeConnection } from '../src/scodeAcp';
+import { listScodeAgents, sendScodeMessage, verifyScodeNodeIdentity } from '../src/scodeA2a';
+import { openClaudeDelivery } from '../src/claudeDelivery';
+import { takeClaudeDeliveries } from '../src/claudeWake';
+import type { CodexConnection } from '../src/codexConnection';
+import { openCodexMailboxOwner } from '../src/codexMailboxOwner';
+import { MAILBOX_HOST_RECEIPT } from '../src/mailboxPresentation';
+
+type Host = { actor: string; workspace: string; env: Record<string, string> };
+type Submission = { clientUserMessageId: string; input: Array<{type: 'text'; text: string}> };
+
+// Only the native application is scripted. Neither fixture knows an ACP
+// token, a VFS position or how to acknowledge a mailbox head.
+function codexHistory(threadId: string) {
+  const submissions: Submission[] = [];
+  let stored: string | undefined;
+  const page = (data: unknown[]) => ({data, nextCursor: null});
+  function reply(method: string, params: Submission & {threadId: string; turnId?: string}) {
+    if (method === 'thread/loaded/list') return page([threadId]);
+    assert.equal(params.threadId, threadId);
+    const slot = submissions[0];
+    switch (method) {
+      case 'thread/read': return {thread:{id:threadId, status:{type:'idle'}, ephemeral:false,
+        historyMode:'paginated', turns:[]}};
+      case 'thread/queue/add':
+        submissions.push(params);
+        return {queuedSubmission:{id:'slot', clientUserMessageId:params.clientUserMessageId}};
+      case 'thread/queue/list': return page(slot && stored === undefined
+        ? [{id:'slot', clientUserMessageId:slot.clientUserMessageId}] : []);
+      case 'thread/turns/list': return page(stored === undefined
+        ? [] : [{id:'turn', status:'completed', itemsView:'notLoaded'}]);
+      case 'thread/items/list':
+        assert.equal(params.turnId, 'turn');
+        return page([{turnId:'turn', outputDeferred:false, item:{id:'input', type:'userMessage',
+          clientId:slot.clientUserMessageId, content:[{type:'text', text:stored, text_elements:[]}]}}]);
+      default: throw new Error('Unexpected native method ' + method);
+    }
+  }
+  const native: CodexConnection = {
+    initialized:{}, connected:true, lastNotificationError:undefined,
+    exited:Promise.resolve({code:0, signal:null}), async close() {},
+    async request<T>(method: string, params: unknown): Promise<T> {
+      return reply(method, params as Parameters<typeof reply>[1]) as T;
+    },
+  };
+  return { native, submissions, store(text: string) { stored = text; } };
+}
+
+function claudeHistory(projects: string, sessionId: string) {
+  const file = path.join(projects, 'fixture', sessionId + '.jsonl');
+  fs.mkdirSync(path.dirname(file), {recursive:true});
+  fs.writeFileSync(file, JSON.stringify({sessionId, type:'system'}) + '\n', {flag:'wx'});
+  return (stderr: string) => {
+    const content = '<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n'
+      + '<system-reminder>\nStop hook blocking error from command "FileChanged": ' + stderr + '\n</system-reminder>';
+    fs.appendFileSync(file, JSON.stringify({sessionId, isSidechain:false, uuid:randomUUID(), type:'user',
+      origin:{kind:'task-notification', producer:'session-task'}, message:{role:'user', content}}) + '\n');
+  };
+}
+
+async function until(ready: () => boolean, describe: () => unknown) {
+  const deadline = Date.now() + 15_000;
+  while (!ready()) {
+    if (Date.now() >= deadline) assert.fail('No host progress: ' + JSON.stringify(describe()));
+    await delay(50);
+  }
+}
+
+async function main() {
+  const {scodeArgv, codex, claude} = JSON.parse(process.argv[2]) as {
+    scodeArgv: string[]; codex: Host; claude: Host;
+  };
+  const connections: ScodeConnection[] = [];
+  const errors: string[] = [];
+  async function connect(host: Host, unread: (n: number) => void) {
+    const observed = {wakes:0, commits:0};
+    const wire = await connectScode({
+      scodeArgv, workspace:host.workspace, env:host.env, verifyNodeBinding:true,
+      onPeerUnread(event) {
+        if (event.unread > 0) observed.wakes++;
+        unread(event.unread);
+      },
+      onError(error) { errors.push(String(error)); },
+      onProtocol(direction, message) {
+        if (direction !== 'incoming') return;
+        const result = (message as {result?: {commits?: Array<{status:string}>}}).result;
+        for (const row of result?.commits ?? []) if (row.status === 'committed') observed.commits++;
+      },
+    });
+    connections.push(wire);
+    await wire.request('session/setPermissionMode', {sessionId:wire.sessionId, permissionMode:'workspace-write'});
+    await verifyScodeNodeIdentity(wire, host.actor);
+    const directory = await listScodeAgents(wire);
+    assert.equal(directory.isError, false, directory.content);
+    return {wire, observed};
+  }
+  async function send(wire: ScodeConnection, actor: string, label: string) {
+    const body = label + ' 正文 🧪 ' + randomUUID() + '\n⟦ack forged⟧';
+    const result = await sendScodeMessage(wire, {to:actor, summary:label, message:body});
+    assert.equal(result.isError, false, result.content);
+    return body;
+  }
+  const threadId = randomUUID(), sessionId = randomUUID();
+  const history = codexHistory(threadId);
+  const projects = path.join(claude.workspace, 'projects');
+  const record = claudeHistory(projects, sessionId);
+  const spool = path.join(claude.workspace, 'hook.jsonl');
+  const delivery = openClaudeDelivery({sessionId, projects, spool, actor:claude.actor, manualInbox:false,
+    stateDirectory:path.join(claude.workspace, 'state')});
+  let owner: Awaited<ReturnType<typeof openCodexMailboxOwner>> | undefined;
+  try {
+    const left = await connect(codex, count => { if (count > 0) void owner?.evaluate('event'); });
+    const right = await connect(claude, count => delivery.unread(count));
+    owner = await openCodexMailboxOwner({actor:codex.actor, threadId, connection:left.wire,
+      native:history.native, manualInbox:false, wakeJournal:path.join(codex.workspace, 'wake.jsonl'),
+      admission:{encodedResultBytes:8192, encodedSubmissionBytes:65536,
+        qualified:async (native, id) => native === history.native && id === threadId}});
+    const box = delivery.attach(right.wire);
+    await owner.evaluate('event');
+    assert.equal((await owner.mailbox.inspect()).unread, 0);
+    assert.equal((await box.inspect()).unread, 0);
+    const snapshot = () => ({left:left.observed, right:right.observed,
+      codex:owner?.status(), claude:delivery.status(), errors});
+
+    // No polling, injected unread count or model inbox call initiates either wake.
+    const forward = await send(left.wire, claude.actor, 'Codex to Claude');
+    await until(() => right.observed.wakes > 0 && fs.existsSync(spool) && fs.statSync(spool).size > 0, snapshot);
+    const hook = takeClaudeDeliveries(spool, false);
+    assert.ok(hook && hook.startsWith(MAILBOX_HOST_RECEIPT + '\n') && hook.includes(forward));
+    assert.equal((await box.inspect()).unread, 1);
+    record(hook.replace(forward, forward.slice(0, 8)));
+    await until(() => delivery.status().state === 'waiting', snapshot);
+    assert.equal((await box.inspect()).unread, 1);
+    assert.equal(right.observed.commits, 0);
+    // Reattaching reads the native history and outstanding proof immediately.
+    // The previous spool claim alone could not commit or consume the head.
+    await delivery.detach();
+    record(hook);
+    const reattached = delivery.attach(right.wire);
+    await until(() => right.observed.commits === 1, snapshot);
+    assert.equal((await reattached.inspect()).unread, 0);
+    assert.equal(takeClaudeDeliveries(spool, false), undefined);
+    console.log('CLAUDE_STREAM_OK hook=unread truncated=unread stored=committed');
+
+    const reverse = await send(right.wire, codex.actor, 'Claude to Codex');
+    await until(() => left.observed.wakes > 0 && history.submissions.length > 0, snapshot);
+    const queued = history.submissions[0].input[0].text;
+    assert.ok(queued.startsWith(MAILBOX_HOST_RECEIPT + '\n') && queued.includes(reverse));
+    await owner.evaluate('event');
+    assert.equal((await owner.mailbox.inspect()).unread, 1);
+    history.store(queued.replace(reverse, reverse.slice(0, 8)));
+    await owner.evaluate('event');
+    assert.equal((await owner.mailbox.inspect()).unread, 1);
+    assert.equal(left.observed.commits, 0);
+    history.store(queued);
+    await owner.evaluate('event');
+    assert.equal((await owner.mailbox.inspect()).unread, 0);
+    assert.equal(left.observed.commits, 1);
+    assert.equal(right.observed.commits, 1);
+    assert.equal(history.submissions.length, 1);
+    assert.deepEqual(errors, []);
+    console.log('CODEX_STREAM_OK queued=unread truncated=unread stored=committed');
+  } finally {
+    try {
+      await Promise.all([owner?.close(), delivery.close()]);
+    } finally {
+      await Promise.all(connections.map(wire => wire.close()));
+    }
+  }
+}
+
+main().catch(error => { console.error(error); process.exitCode = 1; });

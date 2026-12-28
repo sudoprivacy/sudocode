@@ -3472,9 +3472,6 @@ fn run_repl_iocraft_dispatch(
     // Coordinator loop on the current thread. All events arrive through
     // `coord_rx` — no timeout-based polling needed.
     let mut runner_handle: Option<thread::JoinHandle<()>> = None;
-    // Persisting the initial prompt does not finish its peer operation. Keep
-    // that receipt until terminal handling; shutdown drops it without an ACK.
-    let mut initial_peer_receipts = Vec::new();
     // Pending interactive slash command state: when a slash command needs
     // user selection (e.g. `/model` without args), we show a question via
     // iocraft's InputSlot and store the callback here. The coordinator
@@ -3562,13 +3559,8 @@ fn run_repl_iocraft_dispatch(
             }
             CoordinatorEvent::InputCommitted(id) => {
                 let mut queue = coord.lock().unwrap();
-                let initial = queue.is_initial(id);
-                if let Some(receipt) = queue.committed(id) {
-                    if initial {
-                        initial_peer_receipts.push(receipt);
-                    } else {
-                        let _ = receipt.send(());
-                    }
+                if let Some(receipt) = queue.commit_for_turn(id) {
+                    let _ = receipt.send(());
                 }
                 repl_ui_cmd.pending_input_remove(id);
             }
@@ -3600,15 +3592,18 @@ fn run_repl_iocraft_dispatch(
                 }
                 if let CoordinatorEvent::TurnComplete(outcome) = event {
                     let mut queue = coord.lock().unwrap();
+                    // Keep failed deliveries in the paused queue. Dropping
+                    // their receipts would turn every mailbox retry into a
+                    // fresh model turn with another copy in the history.
+                    if !matches!(outcome, ReplTurnOutcome::Failed) {
+                        for receipt in queue.complete_initial_deliveries() {
+                            let _ = receipt.send(());
+                        }
+                    }
                     if matches!(outcome, ReplTurnOutcome::Completed) {
                         queue.finish_turn();
                     } else {
                         queue.finish_failed_turn();
-                    }
-                    for receipt in initial_peer_receipts.drain(..) {
-                        if !matches!(outcome, ReplTurnOutcome::Failed) {
-                            let _ = receipt.send(());
-                        }
                     }
                 }
                 if let Some(h) = runner_handle.take() {
@@ -4303,7 +4298,6 @@ fn run_repl_iocraft_dispatch(
             .count();
         queue.clear();
     }
-    drop(initial_peer_receipts);
     let _ = mailbox_receiver.join();
     if let Some(worker) = announcement {
         let _ = worker.join();

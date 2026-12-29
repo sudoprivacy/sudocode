@@ -407,6 +407,12 @@ async function slowClaudeEnrollment(){
 /** Claude Code sessions whose enrollment outcome their bridge does not know:
  * the status names the recovery command, and the running bridge attaches after it. */
 async function claudeRecovery(){
+  // A failed check closes every bridge too, so it is reported and not waited out.
+  const clients: Client[]=[];
+  try {await claudeRecoveryJourney(clients);}
+  finally {await Promise.allSettled(clients.map(client=>client.close()));}
+}
+async function claudeRecoveryJourney(clients: Client[]){
   const home=path.join(root,'claude-recovery');fs.mkdirSync(home);
   const release=path.join(home,'release'),recoveryJournal=path.join(home,'acp.jsonl'),server=path.join(sdk,'dist/server.cjs');
   const rows=(file: string)=>fs.existsSync(file)?fs.readFileSync(file,'utf8').trim().split('\n').map(line=>JSON.parse(line)):[];
@@ -424,7 +430,7 @@ async function claudeRecovery(){
   const open=async(file: string,sessionId: string)=>{
     const transport=new StdioClientTransport({command:process.execPath,args:[server,'--claude','--config',file],stderr:'inherit',
       env:{...process.env,CLAUDE_CODE_ENTRYPOINT:'cli',CLAUDE_CODE_SESSION_ID:sessionId,CLAUDE_PROJECT_DIR:workspace} as Record<string,string>});
-    const client=new Client({name:'claude-recovery',version:'1'});await client.connect(transport);
+    const client=new Client({name:'claude-recovery',version:'1'});clients.push(client);await client.connect(transport);
     const text=async(name: string,args={})=>((await client.callTool({name,arguments:args})).content as Array<{text:string}>)[0].text;
     return {client,pid:transport.pid!,text,status:async()=>JSON.parse(await text('scode_status'))};
   };

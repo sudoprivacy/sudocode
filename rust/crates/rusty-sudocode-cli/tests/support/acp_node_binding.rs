@@ -489,6 +489,7 @@ async fn receive_after_crash(
             );
         }
         if let Some(owner) = claim.unwrap() {
+            assert!(answered < Duration::from_secs(60), "late lease grant");
             return (owner, busy, start.elapsed());
         }
         busy += 1;
@@ -559,6 +560,16 @@ async fn crash_before_commit(
         let record = &frame.records()[0];
         assert_eq!(record.envelope().body, body);
         assert_eq!(record.delivery_id() == id, start == 3);
+        if start == 3 {
+            // Keep this proof past the original 30-second grant with no
+            // foreground RPC. Only the receiver worker can renew its seat.
+            let held = std::time::Instant::now();
+            tokio::time::sleep(Duration::from_secs(31)).await;
+            assert!(owner.is_valid(), "renewal lost the uncommitted offer");
+            let contender = std::sync::Arc::new(actor.mailbox());
+            assert!(contender.try_receive().unwrap().is_none());
+            eprintln!("VFS_RENEWED_EXCLUSIVE position=3 held={:?}", held.elapsed());
+        }
         assert_eq!(
             owner
                 .commit_through(&peer.name, start, frame.end())

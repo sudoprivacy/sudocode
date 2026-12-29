@@ -113,6 +113,12 @@ isolated authenticated daemon. They use fresh identities for each journey.
   directory and the empty stream together. A delayed append must yield a VFS
   hint. A timeout followed by a successful scan still fails the check. The
   receiver then reads the new input and commits it before handoff at position 3.
+  With two nodes it also kills the ACP child after an uncommitted offer.
+  The other node waits for natural expiry under the original 60-second
+  limit. The successor keeps that exact offer pending beyond the first
+  30-second grant. Its worker must renew the lease, exclude a contender
+  on the original node and commit the retained proof before the offline
+  message can advance the position to 5.
 * `live_streams_host_consumption` requires the TypeScript SDK test bundle
   (`npm ci`, then `npm run build` under `sdk/typescript`). Two real ACP children
   exchange messages through the node. The production Codex and Claude adapters

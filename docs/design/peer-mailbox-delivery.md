@@ -151,6 +151,14 @@ a reader register or a seen file. An incompatible head holds only that
 contact. A receiver-wide error fails the scan. A new owner must recover
 the durable position before accepting more input.
 
+The remote A2A service defines the receiver lifetime. A claim names that
+exact interval so that an older client cannot keep using a shorter grant.
+The current lease is 30 seconds. The worker renews every 15 seconds from
+the start of the previous request. After 20 seconds without fresh proof
+this host stops using the seat. An unconfirmed renewal invalidates it
+immediately. A standby waits for the authority to grant ownership and
+never takes over based on its local clock. No release is forced on a crash.
+
 At the pending-proof limit, keep previously offered inputs available and
 defer new contacts. If the inbox has room but the service reports
 `pending_limit`, the inbox returns `Lost`. Release that receiver, acquire

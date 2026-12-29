@@ -2,6 +2,7 @@ fn main() {
     let workspace = std::path::Path::new("../../Cargo.toml");
     println!("cargo:rerun-if-changed={}", workspace.display());
     println!("cargo:rerun-if-changed=proto/nexus/secrets/v1/secrets.proto");
+    println!("cargo:rerun-if-changed=proto/nexus/vault/v1/use.proto");
     println!("cargo:rerun-if-changed=runtime-artifacts.json");
     let cargo: toml::Value = std::fs::read_to_string(workspace).unwrap().parse().unwrap();
     let tag = cargo["workspace"]["dependencies"]["nexus-cluster"]["tag"]
@@ -29,6 +30,12 @@ fn main() {
             && checksum.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()),
         "Missing checksum for the pinned runtime {artifact}; update runtime-artifacts.json from that release"
     );
-    prost_build::compile_protos(&["proto/nexus/secrets/v1/secrets.proto"], &["proto"])
-        .expect("compile the upstream GenericSecretsService protocol");
+    prost_build::compile_protos(
+        &[
+            "proto/nexus/secrets/v1/secrets.proto",
+            "proto/nexus/vault/v1/use.proto",
+        ],
+        &["proto"],
+    )
+    .expect("compile the upstream Vault protocols");
 }

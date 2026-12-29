@@ -82,6 +82,55 @@ settings already use it (no surprise migration):
 }
 ```
 
+### 1.4 The builtin `vault` plugin
+
+`vault@builtin` ships with scode, disabled. It lets an agent use a secret
+without holding it: the owner's nexus runtime (`nexusd-cluster serve-user` with
+the Vault plugin) keeps the secret, sends the request that carries it and
+returns only the parts of the response the operation names.
+
+Enable it with `scode plugins enable vault@builtin` and add a `vault` section to
+**user** settings. A `vault` section in project or local settings, or in a user
+settings file inside the workspace, is refused, because workspace tools could
+rewrite it.
+
+```json
+{
+  "vault": {
+    "endpoint": "https://127.0.0.1:2143",
+    "owner": "alice",
+    "credentialDir": "/path/to/agent-credential"
+  }
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `endpoint` | The owner's runtime, an `https` URL |
+| `owner` | The owner the runtime serves; the agent's certificate must belong to the same owner |
+| `credentialDir` | Absolute path of this agent's credential bundle |
+
+Operations are not configured here. The owner defines them in the runtime's
+grants file (`serve-user --vault-grants`) and grants each one to an agent until
+a time. The runtime reads that file for every call, so a grant removed from it
+refuses the next call.
+
+| Tool | Permission | Result |
+|---|---|---|
+| `vault_list` | read-only | The operations granted to this agent now: `id`, `ref` (the secret's name, never its value), `method`, `target`, `body` (field → pattern), `response` (the headers and JSON fields a use returns), `expiresAt` |
+| `vault_use` | full access; other modes ask for approval | Input `{"operation", "body"}`. Returns the target's `status`, the named `headers` and `jsonFields`, `json` (`read`, `body_too_large` or `body_unreadable`) and `withheld` (named parts left out because the target returned the secret in them) |
+
+A refusal is a result of the form `{"error": {"code", "message"}}`:
+
+| Code | Meaning |
+|---|---|
+| `not_configured`, `project_config_refused`, `invalid_settings` | The `vault` section is missing, in a file that may not carry it, or not valid |
+| `credential_*`, `owner_mismatch`, `server_name_mismatch` | The credential bundle cannot be used; nothing was dialled |
+| `vault_unavailable` | No Vault use service was reached at the endpoint |
+| `access_denied` | The runtime does not admit this agent, or the agent holds no current grant for the operation |
+| `invalid_input` | The input does not fit the tool or the operation's body fields |
+| `operation_unavailable` | The runtime cannot perform the operation now: its grants file or the secret cannot be read, or the target could not be reached. Nothing was sent |
+| `outcome_unknown` | The request may have been performed. `vault_use` never repeats a request; check the target before repeating it |
 ---
 
 ## 2. Authoring a plugin

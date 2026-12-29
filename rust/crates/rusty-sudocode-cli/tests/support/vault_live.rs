@@ -1,7 +1,7 @@
 //! A real confined nexus runtime for the live Vault acceptance: the released
-//! `nexusd-cluster serve-user` with the signed Vault plugin, credentials from
-//! nexus's own certgen, and isolated scode homes that run the real
-//! `scode vault tool` entry against it.
+//! `nexusd-cluster serve-user` with the signed Vault plugin and its owner's
+//! grants file, credentials from nexus's own certgen, a real HTTP target, and
+//! isolated scode homes that run the real `scode vault tool` entry against it.
 //!
 //! `SUDOCODE_VAULT_LIVE` names a directory holding `nexusd-cluster` and
 //! the platform's signed plugin library in `plugins/` (`libnexus_vault.so` or
@@ -10,10 +10,11 @@
 use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::Read as _;
-use std::net::TcpListener;
+use std::io::{Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nexus_raft::transport::{
@@ -93,7 +94,36 @@ impl Live {
         fs::rename(&next, self.path("crl.pem")).expect("publish the revocation list");
     }
 
-    /// Start `serve-user` for `owner` on `data`, with or without the Vault plugin.
+    /// Replace `owner`'s grants file whole, so a runtime never reads a partial
+    /// one: `operations` as the file writes them, and each grant as
+    /// `(agent, operation, expiresAt)`.
+    pub fn grant(&self, owner: &str, operations: &[Value], grants: &[(&str, &str, &str)]) {
+        let grants: Vec<Value> = grants
+            .iter()
+            .map(|(agent, operation, expires_at)| {
+                json!({"agent": agent, "operation": operation, "expiresAt": expires_at})
+            })
+            .collect();
+        let file =
+            json!({"version": 1, "owner": owner, "operations": operations, "grants": grants});
+        self.write_grants(owner, &file.to_string());
+    }
+
+    /// Replace `owner`'s grants file with `text`.
+    pub fn write_grants(&self, owner: &str, text: &str) {
+        let path = self.grants_file(owner);
+        let next = path.with_extension("next");
+        fs::write(&next, text).expect("write the grants file");
+        fs::rename(&next, &path).expect("publish the grants file");
+    }
+
+    fn grants_file(&self, owner: &str) -> PathBuf {
+        self.path(&format!("grants-{owner}.json"))
+    }
+
+    /// Start `serve-user` for `owner` on `data`, with or without the Vault
+    /// plugin. With it, the runtime follows `owner`'s grants file, which grants
+    /// nothing until a test writes one.
     pub fn start(&self, owner: &str, data: &Path, with_vault: bool) -> Runtime {
         let credential = self.path(&format!("runtime-{owner}"));
         if !credential.join("credential.json").exists() {
@@ -113,6 +143,9 @@ impl Live {
         let mut command = Command::new(self.artifacts.join("nexusd-cluster"));
         command.arg("--data-dir").arg(data);
         if with_vault {
+            if !self.grants_file(owner).exists() {
+                self.grant(owner, &[], &[]);
+            }
             command
                 .arg("--plugin-dir")
                 .arg(self.artifacts.join("plugins"));
@@ -128,7 +161,11 @@ impl Live {
             .arg("--credential")
             .arg(&credential)
             .arg("--crl-file")
-            .arg(self.path("crl.pem"))
+            .arg(self.path("crl.pem"));
+        if with_vault {
+            command.arg("--vault-grants").arg(self.grants_file(owner));
+        }
+        command
             .env("RUST_LOG", LOG_FILTER)
             .env("NEXUS_DATA_DIR", self.path("unrelated-data"))
             .stdin(Stdio::null())
@@ -153,11 +190,12 @@ impl Live {
         dir.to_path_buf()
     }
 
-    /// Store `value` at `namespace`/`key` through the Vault as an agent of
-    /// `owner`: an RPC body, never a command line.
+    /// Store `value` at `namespace`/`key` with the credential of `owner`'s
+    /// runtime, the only one the Vault's own services answer: an RPC body,
+    /// never a command line.
     pub fn seed(&self, runtime: &Runtime, owner: &str, namespace: &str, key: &str, value: &str) {
-        let dir = self.agent(&self.path(&format!("seeder-{owner}")), "seeder", owner, 300);
-        let credential = AgentCredential::load(&dir).expect("seeder bundle");
+        let credential =
+            AgentCredential::load(&self.path(&format!("runtime-{owner}"))).expect("runtime bundle");
         let client = NexusVfsClient::connect_tls(
             &runtime.endpoint(),
             credential.ca_pem,
@@ -165,7 +203,7 @@ impl Live {
             credential.key_pem,
             &credential.server_name,
         )
-        .expect("seeder connection");
+        .expect("runtime connection");
         let _: proto::PutSecretResponse = vault_client::call(
             &client,
             "secret_put",
@@ -250,50 +288,26 @@ impl Home {
             input,
         )
     }
-
-    /// Each configured operation's availability, in order.
-    pub fn availability(&self) -> Vec<String> {
-        let run = self.run("list", "{}");
-        run.result["operations"]
-            .as_array()
-            .unwrap_or_else(|| panic!("expected operations: {}", run.stdout))
-            .iter()
-            .map(|operation| {
-                operation["availability"]
-                    .as_str()
-                    .expect("availability")
-                    .to_owned()
-            })
-            .collect()
-    }
 }
 
-/// A `vault` section for `owner` at `endpoint` with one http operation per
-/// `refs` entry, aimed at `target` (an `http://127.0.0.1:<port>` origin).
-pub fn section(
-    endpoint: &str,
-    owner: &str,
-    credentials: &Path,
-    target: &str,
-    refs: &[&str],
-) -> Value {
-    let operations: Vec<Value> = refs
-        .iter()
-        .enumerate()
-        .map(|(index, secret_ref)| {
-            json!({
-                "id": format!("op-{index}"), "kind": "http", "ref": secret_ref,
-                "method": "POST", "origin": target, "path": "/v1/use",
-                "header": "Authorization", "scheme": "Bearer", "redirect": "deny",
-                "response": {"headers": [], "jsonFields": ["/ok"]}
-            })
-        })
-        .collect();
+/// A `vault` section that dials `owner`'s runtime at `endpoint` with the
+/// bundle in `credentials`.
+pub fn section(endpoint: &str, owner: &str, credentials: &Path) -> Value {
     json!({
         "endpoint": endpoint,
         "owner": owner,
         "credentialDir": credentials,
-        "operations": operations,
+    })
+}
+
+/// The grants-file operation `id`: `POST <origin><path>` with the secret
+/// `secret_ref` as its bearer credential, returning no part of the response.
+pub fn operation(id: &str, secret_ref: &str, origin: &str, path: &str) -> Value {
+    json!({
+        "kind": "http", "id": id, "ref": secret_ref,
+        "method": "POST", "origin": origin, "path": path,
+        "header": "Authorization", "scheme": "Bearer", "redirect": "deny",
+        "response": {"headers": [], "jsonFields": []}
     })
 }
 
@@ -360,17 +374,128 @@ pub fn closed_endpoint() -> String {
     format!("https://127.0.0.1:{}", free_port())
 }
 
-/// A loopback listener standing in for an operation's target, and its origin.
-pub fn target() -> (TcpListener, String) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind the target");
-    listener.set_nonblocking(true).expect("nonblocking target");
-    let origin = format!("http://{}", listener.local_addr().expect("target address"));
-    (listener, origin)
+/// A loopback HTTP server standing in for an operation's target. It keeps
+/// every request it reads, whole, and answers each as its [`Answer`] says.
+pub struct Target {
+    origin: String,
+    requests: Arc<Mutex<Vec<String>>>,
 }
 
-/// Whether anything connected to `listener`.
-pub fn contacted(listener: &TcpListener) -> bool {
-    listener.accept().is_ok()
+/// How a [`Target`] answers a request.
+#[derive(Clone, Copy)]
+pub enum Answer {
+    /// `200` with an `X-Request-Id` header and a JSON body.
+    Ok,
+    /// As [`Answer::Ok`], and it returns the credential it was sent, in an
+    /// `X-Echo` header and in the body's `token`.
+    EchoCredential,
+    /// Nothing: the request is read and its connection stays open.
+    Never,
+}
+
+impl Target {
+    pub fn start(answer: Answer) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind the target");
+        let origin = format!("http://{}", listener.local_addr().expect("target address"));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            let mut unanswered = Vec::new();
+            for mut stream in listener.incoming().flatten() {
+                let Some(request) = read_request(&mut stream) else {
+                    continue;
+                };
+                let reply = match answer {
+                    Answer::Ok => Some(ok_response("", r#"{"ok":true,"id":"ch_1"}"#)),
+                    Answer::EchoCredential => {
+                        let token = credential(&request);
+                        Some(ok_response(
+                            &format!("X-Echo: {token}\r\n"),
+                            &format!(r#"{{"ok":true,"token":"{token}"}}"#),
+                        ))
+                    }
+                    Answer::Never => None,
+                };
+                seen.lock().expect("requests").push(request);
+                match reply {
+                    Some(reply) => {
+                        let _ = stream.write_all(reply.as_bytes());
+                    }
+                    None => unanswered.push(stream),
+                }
+            }
+        });
+        Self { origin, requests }
+    }
+
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    /// Every request read so far.
+    pub fn requests(&self) -> Vec<String> {
+        self.requests.lock().expect("requests").clone()
+    }
+}
+
+/// One HTTP/1.1 request: its head and the body its `Content-Length` announces.
+fn read_request(stream: &mut TcpStream) -> Option<String> {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .ok()?;
+    let mut bytes = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let mut more = |bytes: &mut Vec<u8>| match stream.read(&mut chunk) {
+        Ok(read) if read > 0 => {
+            bytes.extend_from_slice(&chunk[..read]);
+            Some(())
+        }
+        _ => None,
+    };
+    let head = loop {
+        if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+            break end + 4;
+        }
+        more(&mut bytes)?;
+    };
+    let length: usize = String::from_utf8_lossy(&bytes[..head])
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse().ok())?
+        })
+        .unwrap_or(0);
+    while bytes.len() < head + length {
+        more(&mut bytes)?;
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The credential in a request's `Authorization` header, after its scheme.
+fn credential(request: &str) -> String {
+    request
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("authorization").then(|| {
+                value
+                    .trim()
+                    .rsplit(' ')
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+        })
+        .unwrap_or_default()
+}
+
+fn ok_response(headers: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Request-Id: req-7\r\n\
+         {headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
 }
 
 fn free_port() -> u16 {

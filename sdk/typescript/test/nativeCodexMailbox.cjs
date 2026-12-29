@@ -1140,6 +1140,21 @@ const endpoint = http.createServer((req, res) => {
       receipt.interruptedQueueObservations = observations;
       assert.equal(receipt.requests.filter(row => row.method === 'thread/queue/add').length, 1);
       stage('actual-interrupted-delivery-remains-queued');
+      // A real idle status and an outstanding native wake coexist. Do not
+      // allow a manual offer or ACK to reach ACP, even after owner reopen.
+      const originalLog = sha(wakeOptions.journal);
+      let manualReads = 0;
+      const recover = () => wake.recover(async () => ++manualReads);
+      await assert.rejects(recover(), /mailbox_input_queued/);
+      await wake.close();
+      wake = openCodexMailboxWake(wakeOptions);
+      await assert.rejects(recover(), /mailbox_input_queued/);
+      assert.equal(manualReads, 0);
+      assert.equal(sha(wakeOptions.journal), originalLog);
+      const pending = await readCodexMailboxSnapshot(traced, thread.id);
+      assert(pending.idle && pending.queued.has(receipt.submission.clientId));
+      assert(!receipt.requests.some(row => ['thread/queue/delete', 'thread/queue/update', 'thread/queue/start'].includes(row.method)));
+      stage('idle-recovery-held-across-owner-reopen');
       const params = { threadId: thread.id };
       const result = await client.request('thread/queue/start', params);
       receipt.fixtureActions.push({ method: 'thread/queue/start', params, result });
@@ -1156,6 +1171,11 @@ const endpoint = http.createServer((req, res) => {
       after = await readCodexMailboxSnapshot(traced, thread.id);
       return after.idle && after.queueEmpty && after.finished.has(receipt.submission.clientId);
     }, 10000, 'Native finished history correlates submitted clientId');
+    if (interrupted) {
+      assert.equal(await wake.recover(async () => 'available'), 'available');
+      assert.equal(receipt.requests.filter(row => row.method === 'thread/queue/add').length, 1);
+      stage('idle-recovery-available-after-native-delivery');
+    }
     assert.equal(after.epoch, activeReplyLoss ? humanTurn : before.epoch, 'Peer delivery must not reset the non-wake epoch');
     receipt.after = { ...after, queued: [...after.queued], running: [...after.running], finished: [...after.finished] };
     const expectedHash = crypto.createHash('sha256').update(JSON.stringify(expectedDelivery)).digest('hex');

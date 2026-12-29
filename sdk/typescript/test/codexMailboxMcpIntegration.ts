@@ -100,12 +100,21 @@ async function main(): Promise<void> {
   assert.equal(agent?.state, 'connected');
   assert.equal(agent?.mailbox?.state, 'submitted');
 
+  for (const args of [{}, {ack:['fixture-ack']}]) {
+    const held = await mcp.callTool({ name: 'scode_inbox', arguments: args, _meta: { threadId } });
+    assert.equal(held.isError, true);
+    assert.match(text(held), /mailbox_input_queued/);
+    assert.doesNotMatch(text(held), /Peer body|fixture-ack/);
+  }
+  // Simulate native dequeue without changing the ACP reader position.
+  assert.equal(queue.shift()?.clientUserMessageId, adds[0].params.clientUserMessageId);
   const offered = await mcp.callTool({ name: 'scode_inbox', arguments: {}, _meta: { threadId } });
   assert.equal(offered.isError, undefined, text(offered));
   assert.match(text(offered), /Peer body/);
   assert.ok(Buffer.byteLength(JSON.stringify(offered)) <= CODEX_MAILBOX_PRESENTATION_BYTES);
   const acked = await mcp.callTool({ name: 'scode_inbox', arguments: { ack: ['fixture-ack'] }, _meta: { threadId } });
   assert.equal(text(acked), 'No unread mailbox frames');
+  assert.equal(calls.filter(call => call.method === 'thread/queue/add').length, 1);
   assert.ok(!calls.some(call => ['thread/queue/start', 'turn/start', 'turn/steer'].includes(call.method)),
     'the mailbox path queues ordinary input only');
 

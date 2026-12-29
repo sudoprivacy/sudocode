@@ -95,16 +95,16 @@ export async function runClaudeMcp(file: string, environment: NodeJS.ProcessEnv 
     spool: claudeWakeSpool(config, sessionId) });
   try {
     await serveScodeMcp({ auditLog: config.auditLog, claude: delivery }, async () => {
-      if (binding.state === 'recovery_required') {
+      if (binding.state !== 'ready') {
         // The file has the outcome once --recover-claude-binding has finished, or
         // once this session's previous bridge has: a stopping bridge still waits
         // for its adapter, and `pending` says that the operation may run again.
         const saved = readBinding(bindingDirectory, `${sessionId}.json`);
+        assertBindingContinuation(binding, saved);
         if (saved.state !== 'ready' && saved.state !== 'pending') {
           throw new ScodeRecoveryRequiredError('The outcome of this session\'s enrollment is unknown, so it is not repeated automatically',
             [process.execPath, path.resolve(process.argv[1]), '--recover-claude-binding', sessionId, '--config', path.resolve(file)]);
         }
-        assertBindingContinuation(binding, saved);
         binding = saved;
       }
       // A retryable failure keeps the binding pending, so the next attempt drives the same operation.

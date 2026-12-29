@@ -1,14 +1,14 @@
 import * as path from 'node:path';
 import { CODEX_MAILBOX_SUBMISSION_BYTES } from './mailboxPresentation';
 import { connectRecoveringCodex, CodexRequestError, type CodexConnection, type CodexConnectionConfig } from './codexConnection';
-import { connectedScodeBuild, connectScode, ScodeCleanupUnknownError, type ScodeConnection } from './scodeAcp';
+import { connectedScodeBuild, connectScode, ScodeCleanupUnknownError, type ScodeAcpConfig, type ScodeConnection } from './scodeAcp';
 import { verifyScodeNodeIdentity, ScodeA2aError } from './scodeA2a';
 import type { ScodeReceiveHealth } from './scodeReceiveHealth';
 import { openCodexMailboxOwner, type CodexMailboxAdmission } from './codexMailboxOwner';
 import type { ScodeMailbox } from './scodeMailbox';
 import type { CodexMailboxWakeStatus } from './codexMailboxWake';
-import { assertWorkspace, boundProfile, claimBinding, identifier, provisionBinding, readBindings, upgradedMailboxProfile,
-  settleInterruptedBindings, writeBinding, type CodexBinding as Binding, type CodexAgentClaim, type CodexWorkspaceBinding } from './codexBindings';
+import { assertWorkspace, boundProfile, claimBinding, completedBinding, identifier, provisionBinding, readBindings, upgradedMailboxProfile,
+  RECOVERY_CHECK_MS, settleInterruptedBindings, writeBinding, type CodexBinding as Binding, type CodexAgentClaim, type CodexWorkspaceBinding } from './codexBindings';
 export type { CodexAgentClaim, CodexWorkspaceBinding } from './codexBindings';
 
 /** The operator's existing enrollment path owns authorization and credentials.
@@ -56,6 +56,9 @@ export interface CodexAutojoinConfig {
   /** Unversioned embedded callers retain the original recovery contract. */
   manualInbox?: boolean;
   resolveAgent: (claim: Readonly<CodexAgentClaim>) => Promise<CodexAgentProfile>;
+  /** Read the operator's local records of a completed operation; throws while
+   * there is no matching result. It submits nothing. */
+  completedAgent?: (claim: Readonly<CodexAgentClaim>) => { result: CodexAgentProfile; profile: ScodeAcpConfig };
   pollIntervalMs?: number;
   onError?: (error: unknown) => void;
   onClosed?: () => void;
@@ -80,6 +83,7 @@ interface Owner {
   error?: string;
   retryAt?: number;
   verified?: boolean;
+  recoveryCheckAt?: number;
 }
 export interface CodexAutojoin {
   /** True only after closure or authoritative inventory with no qualified roots. */
@@ -150,6 +154,29 @@ export async function connectCodexAutojoin(config: CodexAutojoinConfig): Promise
     }
     await owner.connection?.close();
   };
+  /** Settle a binding that awaits recovery once its original operation has a
+   * completed result. The owner stays the one writer of its bindings. */
+  const recoveryNotes = new Map<string, string>();
+  const adoptCompleted = async (binding: Binding, cwd: string): Promise<boolean> => {
+    if (!config.completedAgent) return false;
+    try {
+      assertWorkspace(binding, cwd);
+      const { result, profile } = config.completedAgent(Object.freeze({ version: 1, actor: binding.actor,
+        operationId: binding.operationId, threadId: binding.threadId, workspace: binding.workspace }));
+      const restored = completedBinding(binding, result, profile);
+      await save(restored);
+      Object.assign(binding, restored);
+      recoveryNotes.delete(binding.threadId);
+      return true;
+    } catch (error) {
+      // The same answer every few seconds is reported once.
+      if (recoveryNotes.get(binding.threadId) !== String(error)) {
+        recoveryNotes.set(binding.threadId, String(error));
+        report(error);
+      }
+      return false;
+    }
+  };
   const open = async (thread: Thread) => {
     const binding = existing ?? await claimBinding(config.stateDirectory, bindings, { id: thread.id, cwd: thread.cwd, frontend: 'codex' });
     const owner: Owner = { binding };
@@ -158,6 +185,7 @@ export async function connectCodexAutojoin(config: CodexAutojoinConfig): Promise
       if (!await config.mailbox.qualified(native, thread.id)) {
         throw new Error('native_unqualified: actual owning server and queue/tool presentation settings require qualification');
       }
+      if (binding.state === 'recovery_required') await adoptCompleted(binding, thread.cwd);
       const started = performance.now();
       try {
         await provisionBinding(config.stateDirectory, binding, thread.cwd, claim => {
@@ -264,7 +292,17 @@ export async function connectCodexAutojoin(config: CodexAutojoinConfig): Promise
       for (const [id,thread] of threads) {
         if (closed) break;
         const owner = owners.get(id);
-        if (owner?.error) continue;
+        if (owner?.error) {
+          if (owner.binding.state !== 'recovery_required' || !qualified.has(id)
+              || performance.now() < (owner.recoveryCheckAt ?? 0)) continue;
+          owner.recoveryCheckAt = performance.now() + RECOVERY_CHECK_MS;
+          // Root classification survives a server replacement. Its mailbox admission does not.
+          if (!config.completedAgent || !await config.mailbox.qualified(native, id)) continue;
+          if (!await adoptCompleted(owner.binding, thread.cwd)) continue;
+          await stopOwner(owner); owners.delete(id);
+          if (!closed) await open(thread);
+          continue;
+        }
         if (!qualified.has(id)) {
           if (owner) {await stopOwner(owner);owners.delete(id);}
         } else if (owner) {
@@ -317,6 +355,12 @@ export async function connectCodexAutojoin(config: CodexAutojoinConfig): Promise
     if (!identifier(threadId)) throw new ScodeA2aError('Native MCP threadId metadata is required; no sender argument or cwd inference', 'not_submitted');
     if(inventoryError)throw new ScodeA2aError(`Native root inventory unavailable: ${inventoryError}`,'not_submitted');
     const owner = owners.get(threadId);
+    // Names the command and this thread only: the local paths are for the operator.
+    if (!closed && config.completedAgent && owner?.error && owner.binding.state === 'recovery_required') {
+      throw new ScodeA2aError('This conversation is not attached to the agent network: the outcome of its enrollment is unknown, '
+        + `so it is not repeated automatically. The user can run scode-acp-bridge --recover-codex-binding ${threadId} --config FILE; `
+        + 'the conversation then attaches by itself. scode-acp-bridge --observe-codex-owner --config FILE prints the exact command.', 'not_submitted');
+    }
     if (closed || !owner?.verified || !owner.connection || owner.connection.closed || owner.error) {
       throw new ScodeA2aError(owner?.error ?? 'No authenticated Agent is attached to this loaded root', 'not_submitted');
     }

@@ -190,19 +190,24 @@ function grantFor(file: string, claim: CodexAgentClaim): {grant: OperatorGrant; 
   return {grant,grantSha256:createHash('sha256').update(bytes).digest('hex')};
 }
 
+/** The operation has no completed result yet: the adapter can still finish it. */
+export class EnrollmentIncompleteError extends Error {}
+
 /** Read the operator's completed operation without submitting enrollment or starting ACP. */
 export function readCompletedCodexEnrollment(file: string, claim: CodexAgentClaim) {
   const {grant,grantSha256}=grantFor(file,claim);
   const dir=path.join(grant.stateDirectory,claim.actor);
   const workspace=path.join(dir,'workspace');
   const intent=operationIntent(claim,grant);
-  const previous=readJson(path.join(dir,'operation.json')) as OperationRecord|LegacyOperationRecord;
+  const reservation=path.join(dir,'operation.json');
+  if(!existsSync(reservation))throw new EnrollmentIncompleteError('The original enrollment has no operation record');
+  const previous=readJson(reservation) as OperationRecord|LegacyOperationRecord;
   const refusal=resumeRefusal(previous,intent,grantSha256,true);
   if(refusal)throw new Error(refusal);
   let result: CodexAgentProfile;
   try {result=readJson(path.join(dir,'result.json')) as CodexAgentProfile;}
   catch(error){
-    if((error as NodeJS.ErrnoException).code==='ENOENT')throw new Error('The original enrollment is missing its completed SDK result (result.json)');
+    if((error as NodeJS.ErrnoException).code==='ENOENT')throw new EnrollmentIncompleteError('The original enrollment is missing its completed SDK result (result.json)');
     throw error;
   }
   const configFile=path.join(dir,'profile.json');

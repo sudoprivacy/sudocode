@@ -151,6 +151,8 @@ export async function writeBinding(directory: string, binding: CodexBinding, cre
       .some(key => previous[key as keyof CodexBinding] !== binding[key as keyof CodexBinding])) {
       throw new Error('Durable binding identity changed before local publication');
     }
+    // A completed enrollment is final: a late writer that still holds an older outcome cannot undo it.
+    if (previous.state === 'ready' && binding.state !== 'ready') throw new Error('Durable binding is already ready');
   }
   const temporary = `${file}.${randomUUID()}.tmp`;
   const handle = openSync(temporary, 'wx', 0o600);
@@ -246,6 +248,9 @@ export function completedBinding(binding: CodexBinding, result: ProvisionedAgent
   return restored;
 }
 
+/** How often a running bridge reads the local records of an enrollment that awaits recovery. */
+export const RECOVERY_CHECK_MS = 5_000;
+
 /** Names operator enrollment issues: `<frontend>-<32 hex>` (before readable
  * names) or `<frontend>-<workspace slug>-<8 hex>`. */
 export const ENROLLED_ACTOR = /^(?:codex|claude)-(?:[0-9a-f]{32}|[a-z0-9][a-z0-9-]{0,23}-[0-9a-f]{8})$/;
@@ -274,6 +279,11 @@ export async function claimBinding(directory: string, bindings: Map<string, Code
  * enrollment; its outcome is unknown to this owner, so it needs recovery. */
 export async function settleInterruptedBindings(directory: string, bindings: Map<string, CodexBinding>): Promise<void> {
   for (const binding of bindings.values()) {
+    if (binding.state !== 'provisioning') continue;
+    // That owner may have finished since the directory was read.
+    const current = readBinding(directory, `${binding.threadId}.json`);
+    assertBindingContinuation(binding, current);
+    Object.assign(binding, current);
     if (binding.state !== 'provisioning') continue;
     binding.state = 'recovery_required';
     await writeBinding(directory, binding);

@@ -444,6 +444,7 @@ jobs:
           grep -F 'VFS_DIRECTORY_FIRST_CONTROL refills=2 deferred=2' "$log"
           grep -F 'VFS_ADMISSION_OK contacts=130 held=128 deferred=2 scoped=1' "$log"
           grep -F 'VFS_NATIVE_ADMISSION_OK held=128 fifo=2 replay=1 cancelled=1 poll_failed=0' "$log"
+          grep -F 'VFS_NATIVE_WATCH_OK idle=130 workers=0 gap=1 independent=1 replay=0' "$log"
           grep -F 'VFS_STREAM_PASSIVE_HINT_OK' "$log"
           sha256sum rust/Cargo.toml rust/Cargo.lock ../.ci-vfs/Cargo.lock
           git -C ../.ci-vfs diff --exit-code

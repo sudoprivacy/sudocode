@@ -137,7 +137,10 @@ active cancellation, shared input, competing question/permission answers,
 late initialization while a terminal question or permission is pending,
 transcript switching and unchanged provider prefixes. These journeys use actual
 service admission and the shared framed controller; their fixture does not
-supply a private grant. A stopped external reader additionally exercises native
+supply a private grant. A gated model stream must deliver the first text delta
+separately and the complete, ordered Unicode response in fewer notifications
+than source deltas. The controller must receive the tail before the provider
+can finish. A stopped external reader additionally exercises native
 draft editing, streamed output and resize until actual stream retention rejects
 its stale cursor, followed by authenticated cancellation and retirement. This
 does not establish a memory bound for every upstream queue. The harness requires

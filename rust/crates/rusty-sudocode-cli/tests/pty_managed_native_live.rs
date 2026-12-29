@@ -36,11 +36,18 @@ fn managed_cli_remains_interactive_when_its_external_reader_falls_behind() {
     managed_cli_journey(Journey::StalledReader);
 }
 
+#[test]
+#[ignore = "requires the authenticated daemon from run-managed-subprocess.sh"]
+fn managed_cli_delivers_coalesced_text_before_the_provider_finishes() {
+    managed_cli_journey(Journey::Streaming);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Journey {
     Fresh,
     Retained,
     StalledReader,
+    Streaming,
 }
 
 fn managed_cli_journey(journey: Journey) {
@@ -65,7 +72,7 @@ fn managed_cli_journey(journey: Journey) {
         Path::new(&bundle),
     );
     let home = node.env();
-    let live = journey != Journey::StalledReader
+    let live = matches!(journey, Journey::Fresh | Journey::Retained)
         && std::env::var("NEXUS_A2A_MODEL_LIVE").as_deref() == Ok("1");
     let model = configure_model(&env, live);
     let nonce = format!("NATIVE_FILE_CONTENT_{}", std::process::id());
@@ -117,7 +124,11 @@ fn managed_cli_journey(journey: Journey) {
         controller.session_id(),
         started["durable_session_id"].as_str().unwrap()
     );
-    assert_dual_file_reads(&env, &mut terminal, &controller, &started, &nonce, live);
+    if journey == Journey::Streaming {
+        assert_stream_delivery(&env, &mut terminal, &controller);
+    } else {
+        assert_dual_file_reads(&env, &mut terminal, &controller, &started, &nonce, live);
+    }
     let closed = controller.request(
         "session/close",
         json!({"sessionId":controller.session_id()}),
@@ -149,13 +160,76 @@ fn raw_request(
     }
 }
 
+fn assert_stream_delivery(
+    env: &common::TestEnv,
+    terminal: &mut pty_expect::PtySession,
+    controller: &session_controller::Controller,
+) {
+    let document = "先看这里👩🏽‍💻，再试 e\u{301}。StreamingComplete";
+    let prompt =
+        common::terminal_host::prose_prompt(env, document, json!({"chunk_chars":1,"delay_ms":1}));
+    let marker = common::turn_status_marker(terminal);
+    terminal.send(&format!("{prompt}\r")).unwrap();
+    // The model cannot close its block until the controller has the tail.
+    // A buffer flushed only by the next engine event would deadlock here.
+    let mut received = String::new();
+    let mut chunks = 0;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while received.len() < document.len() {
+        let message = controller
+            .next_notification(deadline.saturating_duration_since(Instant::now()))
+            .expect("missing ACP text before provider release");
+        let update = &message["params"]["update"];
+        if update["sessionUpdate"] != "agent_message_chunk" {
+            continue;
+        }
+        let text = update["content"]["text"].as_str().unwrap();
+        if chunks == 0 {
+            assert_eq!(text, "先", "do not hold the first delta");
+        }
+        received.push_str(text);
+        assert!(document.starts_with(&received), "out of order: {received}");
+        chunks += 1;
+    }
+    assert!(chunks < document.chars().count(), "no text was coalesced");
+    assert_eq!(received, document);
+    std::fs::write(env.workspace_root().join("prose-release"), "release").unwrap();
+    common::expect_turn_complete_after(terminal, &marker, env.timeout(), "stream completed");
+    common::expect_screen(
+        terminal,
+        |s| s.contains("StreamingComplete"),
+        env.timeout(),
+        "native stream",
+    );
+    let status = controller.request(
+        "_sudocode/session/status",
+        json!({"sessionId":controller.session_id()}),
+    );
+    assert_eq!(status["result"]["foreground"]["state"], "idle");
+    assert!(
+        !controller
+            .drain_notifications()
+            .iter()
+            .any(|message| message["params"]["update"]["sessionUpdate"] == "agent_message_chunk"),
+        "duplicate text after provider release"
+    );
+    assert_eq!(env.captured_message_count(), 1);
+}
+
+// Keep at least the original number of published updates even when every
+// eligible group of four one-character deltas fits in one ACP notification.
+const STALLED_UPDATES: usize = 3100;
+
 fn stream_without_controller_reads(
     env: &common::TestEnv,
     terminal: &mut pty_expect::PtySession,
-) -> u64 {
+) -> String {
     let ready = env.workspace_root().join("stalled-stream-ready");
     let release = env.workspace_root().join("stalled-stream-release");
-    let document = format!("{}\nSlowReaderComplete", "x".repeat(3072));
+    // Bound each Markdown paragraph so the end marker is visible before
+    // message_stop even when the terminal freezes an oversized live preview.
+    let paragraph = format!("{}\n\n", "x".repeat(STALLED_UPDATES));
+    let document = format!("{}SlowReaderComplete", paragraph.repeat(4));
     let prompt = common::terminal_host::prose_prompt(
         env,
         &document,
@@ -198,7 +272,7 @@ fn stream_without_controller_reads(
         "draft survives native output and resize",
     );
     assert_eq!(env.captured_message_count(), 1);
-    u64::try_from(document.chars().count()).unwrap()
+    document
 }
 
 fn live_delivery_state(
@@ -224,12 +298,12 @@ fn await_published_model_updates(
     client: &NexusVfsClient,
     started: &Value,
     initial: u64,
-    chunks: u64,
+    minimum_updates: u64,
 ) {
-    // Inspect delivery without advancing the stalled controller's cursor. Keep
-    // the same real model burst and progress deadlines; live delivery is not a
+    // Inspect delivery without advancing the stalled controller's cursor.
+    // Keep the same progress deadlines; live delivery is not a
     // durable append acknowledgement and never enters the peer conversation.
-    let target = initial + chunks;
+    let target = initial + minimum_updates;
     let mut previous = initial;
     while previous < target {
         let checkpoint = (previous + 128).min(target);
@@ -274,19 +348,25 @@ fn assert_stalled_reader(
     assert_eq!(endpoint.protocol, a2a::session::LIVE_SESSION_PROTOCOL);
     assert_eq!(endpoint.transcript, "");
     let initial_tail = live_delivery_state(client, started).latest_sequence;
-    let chunks = stream_without_controller_reads(env, terminal);
+    let document = stream_without_controller_reads(env, terminal);
     let completed_tail = live_delivery_state(client, started).latest_sequence;
     eprintln!(
-        "SLOW_READER: initial tail={initial_tail}, terminal-complete tail={completed_tail}, model chunks={chunks}"
+        "SLOW_READER: initial tail={initial_tail}, terminal-complete tail={completed_tail}, model chunks={}",
+        document.chars().count()
     );
-    await_published_model_updates(client, started, initial_tail, chunks);
+    await_published_model_updates(
+        client,
+        started,
+        initial_tail,
+        u64::try_from(STALLED_UPDATES).unwrap(),
+    );
     let ready =
         session_controller::wait_native_session(client, started["agent_id"].as_str().unwrap());
     assert_eq!(
         ready["session_id"], started["session_id"],
         "the original host must remain alive and publish its current idle state"
     );
-    // The unchanged real model burst must cross the live transport's actual
+    // The real model burst must cross the live transport's actual
     // bound. Do not inject traffic, change its limit or advance the reader.
     let retained = live_delivery_state(client, started);
     assert!(retained.resync_required && retained.frames.is_empty());
@@ -310,10 +390,7 @@ fn assert_stalled_reader(
         recovered["current"]["status"]["foreground"]["state"],
         "idle"
     );
-    assert_recovered_text(
-        &recovered["history"]["text"],
-        &format!("{}\nSlowReaderComplete", "x".repeat(3072)),
-    );
+    assert_recovered_text(&recovered["history"]["text"], &document);
     assert_eq!(
         env.captured_message_count(),
         1,

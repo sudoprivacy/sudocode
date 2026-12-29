@@ -85,6 +85,16 @@ These live calls go to the daemon that admitted the attachment. Its buffer is
 not replicated; reconnecting to another daemon or restarting the admitting
 daemon requires explicit session recovery, not transparent delivery replay.
 
+For a native terminal session, concatenate `agent_message_chunk` text in
+delivery order. The terminal receives each engine delta directly. The ACP
+observer gets the first delta of a burst immediately. The reader combines up
+to four consecutive plain text deltas, stopping at 4 KiB or 110 ms from the
+first buffered delta. A larger individual delta passes through intact.
+Later deltas cannot extend the deadline. An intervening event
+flushes the text first, including a tool call, a question, a cancellation or
+the end of a turn. Text with evidence metadata keeps its original boundaries.
+Replay sequence numbers identify delivered frames, not model tokens.
+
 Live delivery retains at most 1,024 frames and 8 MiB per attachment. Read after
 the last observed sequence to reconnect within that window. `accepted_sequence`
 means transport admission, not engine execution or success; never automatically

@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agent_client_protocol::role::acp::Client;
 use agent_client_protocol::ConnectionTo;
@@ -20,6 +20,56 @@ use crate::acp_sdk_server::SessionSubagents;
 use crate::session_ops;
 
 pub(crate) type LifecycleObserver = Arc<dyn Fn(&EngineEvent) + Send + Sync>;
+
+/// The terminal already receives every delta directly. Publishing each delta
+/// separately can wake an authenticated ACP read for every update.
+/// Bound both latency and work, even if the receiver never runs out of input.
+fn bridge_events(
+    events: std::sync::mpsc::Receiver<EngineEvent>,
+    native: bool,
+) -> impl Iterator<Item = EngineEvent> {
+    const WINDOW: Duration = Duration::from_millis(110);
+    const MAX_BYTES: usize = 4096;
+    const MAX_DELTAS: usize = 4;
+    let mut queued = None;
+    let mut last_sent: Option<Instant> = None;
+    std::iter::from_fn(move || {
+        let mut event = queued.take().or_else(|| events.recv().ok())?;
+        if !native {
+            return Some(event);
+        }
+        let EngineEvent::TextDelta { text, origin: None } = &mut event else {
+            last_sent = None;
+            return Some(event);
+        };
+        let now = Instant::now();
+        // Deliver the first fragment of each burst immediately. A subsequent
+        // batch has one fixed deadline, never extended by later fragments.
+        if last_sent.is_some_and(|last| now.duration_since(last) < WINDOW) {
+            let deadline = now + WINDOW;
+            for _ in 1..MAX_DELTAS {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if text.len() >= MAX_BYTES || remaining.is_zero() {
+                    break;
+                }
+                match events.recv_timeout(remaining) {
+                    Ok(EngineEvent::TextDelta {
+                        text: more,
+                        origin: None,
+                    }) if text.len() + more.len() <= MAX_BYTES => text.push_str(&more),
+                    Ok(next) => {
+                        // Flush before any control, tool or attributed content.
+                        queued = Some(next);
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        last_sent = Some(Instant::now());
+        Some(event)
+    })
+}
 
 #[derive(Default)]
 struct ConnectionState {
@@ -126,6 +176,7 @@ impl SessionDriver {
             history_reads: Mutex::new(()),
         });
         let runtime = tokio::runtime::Handle::current();
+        let native = driver.has_native_renderer();
         let weak = Arc::downgrade(&driver);
         std::thread::Builder::new()
             .name("acp-engine-events".into())
@@ -133,7 +184,7 @@ impl SessionDriver {
                 // Engine events arrive on a blocking receiver. Dispatch in order
                 // here and let asynchronous replies use this session's runtime.
                 let _entered = runtime.enter();
-                while let Ok(event) = events.recv() {
+                for event in bridge_events(events, native) {
                     let Some(driver) = weak.upgrade() else {
                         break;
                     };

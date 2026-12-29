@@ -137,7 +137,7 @@ NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$SESSION_BUNDLE" \
   NEXUS_A2A_MODEL_URL="$NEXUS_A2A_MODEL_URL" NEXUS_A2A_TEST_MODEL="$MODEL" \
   cargo_in_workspace test "${MANIFEST[@]}" --locked -q -p rusty-sudocode-cli --test pty_managed_native_live \
   managed_cli_ -- --ignored --test-threads=1 --nocapture | tee "$AUTHON_DATA_DIR/managed-native.log"
-grep -F 'test result: ok. 3 passed; 0 failed;' "$AUTHON_DATA_DIR/managed-native.log" >/dev/null
+grep -F 'test result: ok. 4 passed; 0 failed;' "$AUTHON_DATA_DIR/managed-native.log" >/dev/null
 echo 'MANAGED NATIVE CLI E2E OK'
 
 echo '== native terminal and external ACP: shared prompts, approvals and teardown =='

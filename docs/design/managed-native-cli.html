@@ -19,6 +19,15 @@ access to the same engine. On reconnect, recent events are replayed from the
 live session. After the replay window expires, the client can recover the
 committed conversation and any approvals still pending in the engine.</p>
 
+<h2>Live text delivery</h2>
+<p>The CLI renders directly from the engine. The existing ACP reader sends
+the first plain text fragment immediately, then combines consecutive fragments
+to reduce authenticated reads. It waits only while it holds pending text.
+A tool, approval, cancellation or other event wakes the reader and follows the
+pending text in order. The reader uses the existing engine channel and adds
+no timer thread. See the <a href="../acp.md#managed-hosting">ACP delivery
+contract</a> for replay and message boundaries.</p>
+
 <h2>Separate placement, resources and presentation</h2>
 <table>
 <tr><th>Decision</th><th>Owner</th><th>Choices and constraints</th></tr>
@@ -367,10 +376,7 @@ session store on demand. UTF-8 JSONL pages carry a conversation-bound revision;
 a changed history or native clear/resume/fork rejects old pages. The frontend
 displays this snapshot separately from subsequent live events. It does not
 invent historical streaming fragments or automatically resubmit uncertain input.
-Current strict compilation, the full thirteen native dual-input journeys and
-cohost approval recovery pass. These are functional development results;
-release performance, canonical acceptance, current CI, merge and installation
-remain outstanding. <code>session/load</code> still restores model context and
+<code>session/load</code> restores model context and
 does not by itself replay historical frontend updates.</p>
 
 <h2>Implementation order</h2>

@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { CodexRequestError, type CodexConnection, type CodexNotification } from './codexConnection';
 import { type bindMailboxConsumption, mailboxEvidence, mailboxHeadKey, mailboxSubmissionProof, MailboxSubmissions } from './mailboxConsumption';
 import { journalHash, openCodexJournal } from './codexJournal';
-import { CODEX_MAILBOX_SUBMISSION_BYTES, MAILBOX_DELIVERY_PROVENANCE, MAILBOX_HOST_RECEIPT, requireReceiptPath } from './mailboxPresentation';
+import { CODEX_MAILBOX_SUBMISSION_BYTES, MAILBOX_DELIVERY_PROVENANCE, MAILBOX_HOST_RECEIPT } from './mailboxPresentation';
 
 const nonempty = z.string().min(1);
 const cursor = nonempty.nullish();
@@ -360,7 +360,7 @@ export function openCodexMailboxWake(options: {
     previous.push(row); slots.set(hash, previous);
     submitted.add([row.clientId], row);
     if (row.delivery) {
-      submitted.add([mailboxHeadKey(row.key), ...row.delivery.receipts], row);
+      submitted.addDelivery(row.key, row.delivery.receipts, row);
     }
   };
   const clientId = (key: z.infer<typeof keySchema>, n: number) => `scode-wake:${options.actor}:${journalHash(key)}:${n}`;
@@ -471,7 +471,7 @@ export function openCodexMailboxWake(options: {
           if (closed) return;
           const row: Slot = { key, n: previous.length + 1, clientId: clientId(key, previous.length + 1) };
           const automatic = options.commit && view.storedInputs && current.receipts?.length ? current.receipts : undefined;
-          requireReceiptPath(!!automatic, options.manualInbox ?? true);
+          submitted.requirePresentation(current.heads, !!automatic, options.manualInbox ?? true);
           const queued = submission(options.threadId, row.clientId, current.text,
             automatic ? MAILBOX_HOST_RECEIPT : MAILBOX_DELIVERY_PROVENANCE);
           // Only verified, complete peer bodies can opt in. Preserve

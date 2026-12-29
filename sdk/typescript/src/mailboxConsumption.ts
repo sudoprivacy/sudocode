@@ -1,7 +1,7 @@
 import { z } from 'zod';
-import { hostText } from './mailboxPresentation';
+import { hostText, requireReceiptPath } from './mailboxPresentation';
 import { journalHash } from './codexJournal';
-import { scodeMailboxRanges, type openScodeMailbox, type ScodeMailboxOffer } from './scodeMailbox';
+import { scodeMailboxRanges, type openScodeMailbox, type ScodeMailboxHead, type ScodeMailboxOffer } from './scodeMailbox';
 
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
 // A non-final part cannot retire a frame. This negative hint only saves
@@ -13,7 +13,8 @@ export const mailboxSubmissionProof = z.object({
 type Presentation = {text:string; receipts:string[]; part?:number; more?:true; delivery?:'steer'};
 // Head identity locates journal candidates even before a private window
 // read. Only exact receipts are evidence of consumption.
-export const mailboxHeadKey = ({conversation, start}: {conversation:string; start:number}) =>
+type Head = Pick<ScodeMailboxHead, 'conversation' | 'start'>;
+export const mailboxHeadKey = ({conversation, start}: Head) =>
   'head:' + JSON.stringify([conversation, start]);
 
 /** Rebuild from the existing submission journal. Any attempt can prove
@@ -28,6 +29,21 @@ export class MailboxSubmissions<T> {
       values.add(submission);
       this.byKey.set(key, values);
     }
+  }
+
+  addDelivery(head: Head, receipts: readonly string[], submission: T) {
+    this.add([mailboxHeadKey(head), ...receipts], submission);
+  }
+
+  // Manual text covers the whole visible batch, including conversations
+  // other than the one being charged. A reconnect can remove the metadata
+  // needed to recognize an earlier automatic submission. The journal can
+  // prevent that downgrade, but can never prove receipt by itself.
+  requirePresentation(heads: readonly Head[], automatic: boolean, manualInbox: boolean) {
+    if (!automatic && heads.some(head => this.byKey.has(mailboxHeadKey(head)))) {
+      throw new Error('mailbox_recovery_required: a previous host delivery overlaps this manual offer. Restore structured mailbox input and native history to reconcile the original delivery.');
+    }
+    requireReceiptPath(automatic, manualInbox);
   }
 
   matching(keys: readonly string[]): Set<T> {

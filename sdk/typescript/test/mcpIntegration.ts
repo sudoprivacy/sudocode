@@ -405,6 +405,18 @@ async function checkClaudeProgress(scenario: 'independent' | 'unstable' | 'early
         5000, 'detect degraded presentation');
       assert.equal(presented().length, 1, 'a degraded inventory cannot repeat an automatic input as manual');
       assert.match((await bridge.status()).delivery.error, /mailbox_recovery_required/);
+      fs.writeFileSync(missing, 'other-first');
+      await bridge.client.close();
+      bridge = await cc.bridge(sessionId);
+      await ready(bridge.client);
+      cc.unread();
+      await until(async () => presented().length > 1 || (await bridge.status()).delivery.state === 'blocked',
+        5000, 'check all heads after the inventory order changes');
+      assert.equal(presented().length, 1, 'B must not carry an unverified copy of A');
+      assert.match((await bridge.status()).delivery.error, /mailbox_recovery_required/);
+      const snapshot = cc.acp().filter(row => row.method === 'peer_offer_result').at(-1)!.response;
+      assert.deepEqual(snapshot.frames.map((f: {conversation:string}) => f.conversation), ['independent', 'conversation']);
+      assert.ok(snapshot.frames.every((f: {body?:unknown}) => !f.body));
       assert.deepEqual(acks(), []);
       assert.equal(log().length, 1);
       fs.unlinkSync(missing);

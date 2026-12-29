@@ -278,6 +278,11 @@ export async function checkStoredDelivery(directory: string, config: CodexConnec
       assert.equal(submissions.length, count, 'a degraded inventory cannot repeat an automatic input as manual');
       assert.equal(status.state, 'blocked');
       assert.match(status.error!, /mailbox_recovery_required/);
+      fs.writeFileSync(file + '.no-spans', 'other-first');
+      const reordered = await owner.run('event');
+      assert.equal(reordered.state, 'blocked');
+      assert.match(reordered.error!, /mailbox_recovery_required/);
+      assert.equal(submissions.length, count, 'B must not carry an unverified copy of A');
       assert.equal(rows(journal).length, 1);
       assert.deepEqual(owner.acks(), []);
       fs.unlinkSync(file + '.no-spans');

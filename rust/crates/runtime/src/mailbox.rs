@@ -4800,7 +4800,10 @@ mod tests {
             };
             let client = config.connect().unwrap();
             let backend = NexusVfsFsBackend::from_arc_mtls(client, String::new(), "root");
-            Arc::new(Mailbox::over_migrated_nexus(Arc::new(backend), config.agent))
+            Arc::new(Mailbox::over_migrated_nexus(
+                Arc::new(backend),
+                config.agent,
+            ))
         }
         let mailbox = open(&std::env::var("NEXUS_A2A_SCAN_OWNER").unwrap());
         let owner = Arc::new(mailbox.try_receive().unwrap().unwrap());

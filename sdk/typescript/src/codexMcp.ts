@@ -11,11 +11,11 @@ import { z } from 'zod';
 import { codexOwnerObservation } from './codexOwnerObservation';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { codexMailboxAdmission } from './codexMailboxAdmission';
-import { connectCodexAutojoin, type CodexAgentClaim, type CodexAgentProfile, type CodexAutojoin } from './codexAutojoin';
+import { connectCodexAutojoin, retryableEnrollment, type CodexAgentClaim, type CodexAgentProfile, type CodexAutojoin } from './codexAutojoin';
 import type { CodexMailboxAdmission } from './codexMailboxOwner';
 import type { CodexMailboxPresentation } from './codexMailboxPresentation';
 import { ADAPTER_LIMIT_MS, runEnrollmentCommand } from './enrollmentCommand';
-import { completeIssuedCodexEnrollment, readCompletedCodexEnrollment } from './codexEnrollment';
+import { completeIssuedCodexEnrollment, EnrollmentIncompleteError, readCompletedCodexEnrollment } from './codexEnrollment';
 import { validateCodexConnectionConfig, CodexCleanupUnknownError, type CodexConnectionConfig } from './codexConnection';
 import { PEER_INPUT_VERSION, ScodeCleanupUnknownError } from './scodeAcp';
 import { registerCommandShutdown } from './lifecycle';
@@ -25,7 +25,7 @@ import { relayCodexMcp } from './codexMcpRelay';
 import { prepareWindowsOwnerTask, startWindowsOwnerTask, type WindowsCodexOwnerPreparation } from './windowsCodexOwner';
 import { ScodeA2aError } from './scodeA2a';
 import { runCodexUserEntry } from './codexLaunch';
-import { assertWorkspace, bindProfile, canonicalWorkspace, identifier, readBindings, readProfile, writeBinding,
+import { assertWorkspace, bindProfile, canonicalWorkspace, completedBinding, identifier, readBindings, readProfile, RECOVERY_CHECK_MS, writeBinding,
   type CodexBinding } from './codexBindings';
 
 export interface CodexMcpConfig {
@@ -146,44 +146,81 @@ export async function prepareExistingCodexBinding(file: string, existing: Existi
   });
 }
 
-/** Recovery relies on what this package's own adapter promises about a repeated operation. */
+/** This package's own adapter: recovery relies on what it promises about a repeated operation. */
+function sdkEnrollment(argv: string[]): boolean {
+  return argv.length === 5 && path.isAbsolute(argv[1]) && argv[2] === '--enroll-codex'
+    && argv[3] === '--config' && path.isAbsolute(argv[4]);
+}
 export function requireSdkEnrollment(argv: string[]): void {
-  if (argv.length !== 5 || !path.isAbsolute(argv[1]) || argv[2] !== '--enroll-codex'
-      || argv[3] !== '--config' || !path.isAbsolute(argv[4])) {
-    throw new Error('Binding recovery requires the configured SDK enrollment operator');
-  }
+  if (!sdkEnrollment(argv)) throw new Error('Binding recovery requires the configured SDK enrollment operator');
 }
 
-/** Settle one original binding from the configured operator's completed records. */
+/** Long enough for a running owner's next check and its refresh. */
+const OWNER_SETTLE_MS = 2 * RECOVERY_CHECK_MS;
+
+/** Finish one thread's original enrollment and settle its binding. First the
+ * operation is completed through the adapter, unless it already is: the Node
+ * operator answers from its receipt and never resubmits an issuance it may have
+ * sent. Then the one writer settles the binding: this command while it holds the
+ * owner's endpoint, or else the running owner, which adopts the result when the
+ * thread is loaded. `completed` says that no owner has settled it yet. */
 export async function recoverCompletedCodexBinding(file: string, threadId: string, originalGrant?: string) {
   if (!identifier(threadId)) throw new Error('An original Codex thread ID is required');
   const {config} = readMailboxProfile(file);
   const argv = config.enrollmentArgv;
   requireSdkEnrollment(argv);
-  return withStoppedOwner(config, async () => {
+  const read = () => {
     const binding = readBindings(config.stateDirectory).get(threadId);
     if (!binding || binding.origin !== 'enrollment' || !['recovery_required','ready'].includes(binding.state)) {
       throw new Error('An original enrollment awaiting recovery or already ready is required');
     }
+    assertWorkspace(binding, binding.workspace);
     const {actor,operationId,workspace} = binding;
-    assertWorkspace(binding, workspace);
-    const claim: CodexAgentClaim = {version:1,actor,operationId,threadId,workspace};
-    if (originalGrant !== undefined && binding.state === 'recovery_required'
-        && binding.configFile === undefined && binding.acp === undefined && binding.workspaceBinding === undefined) {
-      await completeIssuedCodexEnrollment(argv[4],originalGrant,claim);
-    }
+    return {binding, claim: {version:1,actor,operationId,threadId,workspace} as CodexAgentClaim};
+  };
+  const completed = () => {
+    const {binding,claim} = read();
     const {result,profile} = readCompletedCodexEnrollment(argv[4],claim);
-    const restored: CodexBinding = {...binding, state:'ready', configFile:result.configFile};
-    bindProfile(restored, profile, result.workspaceBinding);
-    if ((binding.configFile !== undefined && binding.configFile !== restored.configFile)
-        || (binding.acp !== undefined && !isDeepStrictEqual(binding.acp, restored.acp))
-        || (binding.workspaceBinding !== undefined && !isDeepStrictEqual(binding.workspaceBinding, restored.workspaceBinding))
-        || (binding.state === 'ready' && !isDeepStrictEqual(binding, restored))) {
-      throw new Error('Completed enrollment differs from a previously frozen binding');
-    }
+    return {binding, restored: completedBinding(binding,result,profile)};
+  };
+  const report = (state: 'ready'|'completed', {actor,operationId,acp}: CodexBinding) =>
+    ({state,threadId,actor,operationId,acpSessionId:acp!.sessionId});
+  const settle = () => withStoppedOwner(config, async () => {
+    const {binding,restored} = completed();
     if (binding.state !== 'ready') await writeBinding(config.stateDirectory, restored);
-    return {state:'ready',threadId,actor,operationId,acpSessionId:profile.acpSessionId};
+    return report('ready', restored);
   });
+  if (originalGrant !== undefined) {
+    // Another operator's grant starts ACP here, so no owner may run beside it.
+    return withStoppedOwner(config, async () => {
+      const {binding,claim} = read();
+      if (binding.state === 'recovery_required'
+          && binding.configFile === undefined && binding.acp === undefined && binding.workspaceBinding === undefined) {
+        await completeIssuedCodexEnrollment(argv[4],originalGrant,claim);
+      }
+      const {restored} = completed();
+      if (binding.state !== 'ready') await writeBinding(config.stateDirectory, restored);
+      return report('ready', restored);
+    });
+  }
+  try { completed(); }
+  catch (error) {
+    if (!(error instanceof EnrollmentIncompleteError)) throw error;
+    await enroll(argv, read().claim).catch(error => {
+      if (!retryableEnrollment(error)) throw error;
+      throw new Error(`The enrollment did not finish; run the same command again. ${String(error)}`, {cause:error});
+    });
+  }
+  // An owner can start or exit at any time, so both ways stay open until one has settled it.
+  for (const deadline = performance.now() + OWNER_SETTLE_MS;;) {
+    try { return await settle(); }
+    catch (error) { if (!(error instanceof CodexOwnerRunningError)) throw error; }
+    const {binding,restored} = completed();
+    if (binding.state === 'ready') return report('ready', restored);
+    if (performance.now() >= deadline) return {...report('completed', restored),
+      next:'The running Codex bridge attaches this conversation when it is open in Codex.'};
+    await delay(250);
+  }
 }
 
 async function withStoppedOwner<T>(config: CodexMcpConfig, action: () => Promise<T>): Promise<T> {
@@ -193,6 +230,8 @@ async function withStoppedOwner<T>(config: CodexMcpConfig, action: () => Promise
   finally {await new Promise<void>((resolve,reject)=>listener.close(error=>error?reject(error):resolve()));}
 }
 
+class CodexOwnerRunningError extends Error {}
+
 async function claimOwner(listener: Server, port: number): Promise<void> {
   try {
     await new Promise<void>((resolve,reject)=>{
@@ -201,7 +240,7 @@ async function claimOwner(listener: Server, port: number): Promise<void> {
   } catch (error) {
     listener.close();
     if ((error as NodeJS.ErrnoException).code === 'EADDRINUSE') {
-      throw new Error('The Codex bridge owner is already running; wait for its natural exit before preparing a binding');
+      throw new CodexOwnerRunningError('The Codex bridge owner is already running; wait for its natural exit before preparing a binding');
     }
     throw error;
   }
@@ -424,6 +463,8 @@ export async function runCodexMcpOwner(file: string, mailbox?: CodexMailboxAdmis
         if(value!==lastInventory){observe({phase:'native_inventory',...observation});lastInventory=value;}
       },
       resolveAgent:claim=>enroll(config.enrollmentArgv,claim),
+      ...(sdkEnrollment(config.enrollmentArgv)
+        ? {completedAgent:(claim: CodexAgentClaim)=>readCompletedCodexEnrollment(config.enrollmentArgv[4],claim)} : {}),
       onError:error=>observe({phase:'attachment_error',error:String(error)})});
     network = await networkTask;
     if(stopping)await network.close();
@@ -504,7 +545,8 @@ export async function observeCodexOwner(file: string) {
     if (reply.isError || !Array.isArray(content) || content.length !== 1 || content[0]?.type !== 'text') {
       throw new Error('Owner status unavailable');
     }
-    return codexOwnerObservation(JSON.parse(content[0].text));
+    return codexOwnerObservation(JSON.parse(content[0].text), threadId =>
+      [process.execPath, path.resolve(process.argv[1]), '--recover-codex-binding', threadId, '--config', path.resolve(file)]);
   } finally {
     socket.destroy();
     await client.close();

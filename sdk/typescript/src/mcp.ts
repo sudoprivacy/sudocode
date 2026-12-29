@@ -11,6 +11,7 @@ import { registerScodeMcpTools } from './mcpTools';
 import { registerCommandShutdown } from './lifecycle';
 import { acquireReceiverOwner, validateReceiverOwner, ReceiverOwnerCleanupUnknownError, type ReceiverOwnerIdentity, type ReceiverOwnerLease } from './receiverOwner';
 import type { ClaudeDelivery } from './claudeDelivery';
+import { RECOVERY_CHECK_MS } from './codexBindings';
 
 export interface ScodeMcpConfig extends ScodeAcpConfig {
   version: 1;
@@ -64,7 +65,6 @@ export class ScodeRecoveryRequiredError extends Error {
 }
 
 const ATTACH_RETRY_MAX_MS = 60_000;
-const RECOVERY_CHECK_MS = 5_000;
 
 /** One MCP stdio server owns one existing native session and its full CLI. */
 export async function runScodeMcp(file: string, lifecycle: {

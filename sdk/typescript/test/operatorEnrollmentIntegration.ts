@@ -234,7 +234,12 @@ async function main(){
       endpoint:{port:port.port,token:'0'.repeat(64)},enrollmentArgv:[process.execPath,entry,'--enroll-codex','--config',grantFile]}));
     const recover=(...options: string[])=>JSON.parse(execFileSync(process.execPath,[entry,'--recover-codex-binding',selected.threadId,'--config',runtime,...options],
       {encoding:'utf8',stdio:['ignore','pipe','pipe']}));
-    try {assert.throws(recover,/owner is already running/);}
+    try {
+      assert.throws(()=>recover('--original-grant',grantFile),/owner is already running/);
+      const waiting=recover();
+      assert.equal(waiting.state,'completed','an occupied endpoint is not proof that an owner settled the binding');
+      assert.equal(fs.readFileSync(recoveryFile,'utf8'),heldBytes,'the command writes no binding beside an owner');
+    }
     finally {await new Promise<void>(resolve=>listener.close(()=>resolve()));}
     const sdkResult=readyBindings[0].records.find(row=>path.basename(row.file)==='result.json')!;
     const savedReservation=readyBindings[0].records.find(row=>path.basename(row.file)==='operation.json')!;
@@ -500,7 +505,97 @@ async function claudeRecoveryJourney(clients: Client[]){
     assert.equal(lost.state(lostId),'recovery_required');assert.equal(minted(),before,'an uncertain issuance is never resubmitted');
   } finally {await unknown.client.close();}
 }
-void Promise.allSettled([main(),slowClaudeEnrollment(),claudeRecovery()]).then(results=>{
+/** Codex threads whose enrollment outcome is unknown, with a real shared owner
+ * over a private native fixture: the answer of the Node was lost, and its receipt turns up later. */
+async function codexRecovery(){
+  const home=path.join(root,'codex-recovery');fs.mkdirSync(home);
+  const entry=path.join(sdk,'dist/server.cjs'),threads=[randomUUID(),randomUUID(),randomUUID()];
+  const nativeServer=new WebSocketServer({host:'127.0.0.1',port:0});
+  nativeServer.on('connection',socket=>socket.on('message',bytes=>{
+    const call=JSON.parse(bytes.toString());if(call.id===undefined)return;
+    const result=call.method==='initialize'?{userAgent:'fixture'}:call.method==='thread/loaded/list'?{data:threads,nextCursor:null}
+      :call.method==='thread/read'?{thread:{id:call.params.threadId,cwd:workspace,status:{type:'idle'},
+        parentThreadId:null,threadSource:'user',ephemeral:false,canAcceptDirectInput:true,turns:[]}}
+      :['thread/queue/list','thread/turns/list'].includes(call.method)?{data:[],nextCursor:null}:{};
+    socket.send(JSON.stringify({id:call.id,result}));
+  }));
+  await once(nativeServer,'listening');
+  const reservation=createServer();await new Promise<void>(resolve=>reservation.listen(0,'127.0.0.1',resolve));
+  const nativeAddress=nativeServer.address(),ownerAddress=reservation.address();
+  assert.ok(nativeAddress&&typeof nativeAddress!=='string'&&ownerAddress&&typeof ownerAddress!=='string');
+  await new Promise<void>(resolve=>reservation.close(()=>resolve()));
+  const grantPath=path.join(home,'grant.json'),runtime=path.join(home,'runtime.json'),auditLog=path.join(home,'audit.jsonl'),state=path.join(home,'bindings');
+  fs.writeFileSync(grantPath,JSON.stringify({...grant,stateDirectory:path.join(home,'operator'),nexusArgv:[...grant.nexusArgv.slice(0,2),home,'lost'],
+    scode:{...grant.scode,env:{HYDRA_DIRECT_FIXTURE_JOURNAL:path.join(home,'acp.jsonl')}}}));
+  const env=Object.fromEntries(Object.entries(process.env).filter(([key,value])=>key!=='CODEX_THREAD_ID'&&value!==undefined)) as Record<string,string>;
+  const enrollmentArgv=[process.execPath,entry,'--enroll-codex','--config',grantPath];
+  fs.writeFileSync(runtime,JSON.stringify({version:1,mode:'codex-autojoin',stateDirectory:state,auditLog,peers:[],peerInputVersion:3,enrollmentArgv,
+    native:{codexArgv:[process.execPath,path.join(sdk,'test/fixtures/codex-stdio-proxy.mjs'),String(nativeAddress.port),'normal'],
+      socket:'fixture-native.sock',env:{...env,SCODE_NATIVE_ENV_SENTINEL:'owned-proxy'},closeTimeoutMs:600},
+    endpoint:{port:ownerAddress.port,token:'0'.repeat(64)}}));
+  const rows=(file: string)=>fs.existsSync(file)?fs.readFileSync(file,'utf8').trim().split('\n').map(line=>JSON.parse(line)):[];
+  const binding=(id: string)=>JSON.parse(fs.readFileSync(path.join(state,id+'.json'),'utf8'));
+  const run=async(argv: string[])=>JSON.parse((await promisify(execFile)(argv[0],argv.slice(1))).stdout);
+  const observed=async(id: string)=>(await run([process.execPath,entry,'--observe-codex-owner','--config',runtime]).catch(()=>undefined))
+    ?.agents.find((row: {threadId:string})=>row.threadId===id);
+  const until=async(id: string,wanted: string)=>{
+    let row;for(const end=Date.now()+40000;(row=await observed(id))?.state!==wanted;await new Promise(resolve=>setTimeout(resolve,200))){
+      if(Date.now()>end)assert.fail(`${id} is not ${wanted}: ${JSON.stringify(row)} ${JSON.stringify(rows(auditLog).slice(-5))}`);
+    }
+    return row;
+  };
+  // The answer that was lost: the Node did issue the credential.
+  const receipt=(id: string)=>{
+    const {actor,operationId}=binding(id),credentialDirectory=path.join(home,actor);fs.mkdirSync(credentialDirectory);
+    fs.writeFileSync(path.join(credentialDirectory,'credential.json'),JSON.stringify({version:1,agent:actor}));
+    fs.writeFileSync(path.join(home,'operations',actor+'.receipt'),JSON.stringify({version:1,actor,operationId,credentialDirectory}));
+  };
+  const start=()=>{
+    const child=spawn(process.execPath,[entry,'--config',runtime,'--codex-owner'],{stdio:['ignore','ignore','inherit'],env});
+    const exited=once(child,'close');
+    return {child,stop:async()=>{if(child.exitCode===null&&child.signalCode===null)child.kill('SIGTERM');await exited;}};
+  };
+  const client=new Client({name:'codex-recovery',version:'1'});
+  let owner=start();
+  try {
+    const [first,second,third]=threads;
+    const row=await until(first,'recovery_required');
+    for(const id of [second,third])await until(id,'recovery_required');
+    assert.deepEqual(row.recovery,[process.execPath,entry,'--recover-codex-binding',first,'--config',runtime]);
+    await client.connect(new StdioClientTransport({command:process.execPath,args:[entry,'--codex','--config',runtime],env,stderr:'inherit'}));
+    const refused=JSON.stringify(await client.callTool({name:'scode_agent_list',arguments:{},_meta:{threadId:first}}));
+    assert.ok(refused.includes('--recover-codex-binding '+first)&&!refused.includes('runtime.json'),refused);
+    await assert.rejects(run(row.recovery),/original issuance may have committed/);
+    assert.equal(binding(first).state,'recovery_required','without a receipt the binding stays as it is');
+    receipt(first);
+    const recovered=await run(row.recovery);
+    assert.ok(['ready','completed'].includes(recovered.state),JSON.stringify(recovered));
+    await until(first,'connected');
+    assert.equal(owner.child.exitCode,null,'the owner attached the thread without a restart');
+    assert.equal(binding(first).acp.sessionId,recovered.acpSessionId);
+    assert.equal((await run(row.recovery)).state,'ready','recovering again changes nothing');
+    const waits=rows(auditLog).filter(entry=>entry.phase==='attachment_error'&&/missing its completed SDK result/.test(entry.error));
+    assert.equal(waits.length,threads.length,'an unchanged wait is logged once for each thread');
+    await client.close();await owner.stop();
+    // Without an owner the command settles the binding itself.
+    receipt(second);
+    assert.equal((await run([process.execPath,entry,'--recover-codex-binding',second,'--config',runtime])).state,'ready');
+    assert.equal(binding(second).state,'ready');
+    // The operation was completed while no owner ran, and nobody settled it: the next owner does.
+    receipt(third);
+    const {actor,operationId,threadId,workspace:cwd}=binding(third);
+    execFileSync(enrollmentArgv[0],enrollmentArgv.slice(1),{input:JSON.stringify({version:1,actor,operationId,threadId,workspace:cwd})});
+    assert.equal(binding(third).state,'recovery_required');
+    owner=start();
+    for(const id of threads)await until(id,'connected');
+    assert.equal(rows(path.join(home,'mint.jsonl')).length,threads.length,'every thread is issued one credential');
+  } finally {
+    await client.close();await owner.stop();
+    for(const socket of nativeServer.clients)socket.terminate();
+    await new Promise<void>(resolve=>nativeServer.close(()=>resolve()));
+  }
+}
+void Promise.allSettled([main(),slowClaudeEnrollment(),claudeRecovery(),codexRecovery()]).then(results=>{
   const failed=results.filter(result=>result.status==='rejected').map(result=>result.reason);
   if(failed.length)throw failed.length===1?failed[0]:new AggregateError(failed,'Several enrollment journeys failed');
 }).finally(async()=>{
@@ -509,5 +604,5 @@ void Promise.allSettled([main(),slowClaudeEnrollment(),claudeRecovery()]).then(r
   // transient Windows ENOTEMPTY/EPERM; exhausting them still fails the journey.
   await fs.promises.rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});
 }).then(()=>{
-  console.log('Operator enrollment process integration PASS: distinct same-project actors, private ACP bindings, original SID resume, Unknown/no retry, refusal retry, post-issuance resume, slow Claude enrollment, Claude recovery command, operation identity over operator policy, launch policy refresh, refreshed executable and ready binding reconnect; protocol fixture only');
+  console.log('Operator enrollment process integration PASS: distinct same-project actors, private ACP bindings, original SID resume, Unknown/no retry, refusal retry, post-issuance resume, slow Claude enrollment, Claude recovery command, Codex recovery with and without an owner, operation identity over operator policy, launch policy refresh, refreshed executable and ready binding reconnect; protocol fixture only');
 }).catch(error=>{console.error(error);process.exitCode=1;});

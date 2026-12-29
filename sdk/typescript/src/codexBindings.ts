@@ -3,6 +3,7 @@ import { closeSync, createReadStream, fsyncSync, linkSync, mkdirSync, openSync, 
   realpathSync, unlinkSync, writeSync } from 'node:fs';
 import { rename } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 import * as path from 'node:path';
 import { SCODE_PROFILE_OPTIONS, type ScodeAcpConfig } from './scodeAcp';
 
@@ -54,6 +55,17 @@ export function assertWorkspace(binding: CodexBinding, workspace: unknown): void
   if (canonicalWorkspace(workspace) !== binding.canonicalWorkspace
       || canonicalWorkspace(binding.workspace) !== binding.canonicalWorkspace) {
     throw new Error('Native root workspace differs from its durable binding');
+  }
+}
+
+/** An enrollment can fill in a previously unknown profile, but a running
+ * attachment cannot change the claim its mailbox and journal belong to. */
+export function assertBindingContinuation(original: CodexBinding, next: CodexBinding): void {
+  const keys = ['version', 'origin', 'threadId', 'actor', 'operationId', 'workspace',
+    'canonicalWorkspace', 'configFile', 'acp', 'workspaceBinding'] as const;
+  if (keys.some(key => original[key] !== undefined && !isDeepStrictEqual(original[key], next[key]))
+      || (original.state === 'ready' && !isDeepStrictEqual(original, next))) {
+    throw new Error('Completed enrollment differs from a previously frozen binding');
   }
 }
 
@@ -139,6 +151,8 @@ export async function writeBinding(directory: string, binding: CodexBinding, cre
       .some(key => previous[key as keyof CodexBinding] !== binding[key as keyof CodexBinding])) {
       throw new Error('Durable binding identity changed before local publication');
     }
+    // A completed enrollment is final: a late writer that still holds an older outcome cannot undo it.
+    if (previous.state === 'ready' && binding.state !== 'ready') throw new Error('Durable binding is already ready');
   }
   const temporary = `${file}.${randomUUID()}.tmp`;
   const handle = openSync(temporary, 'wx', 0o600);
@@ -224,6 +238,19 @@ export interface NativeRoot { id: string; cwd: string; frontend: 'codex' | 'clau
 /** The enrollment authority's answer for one claim (see enrollCodexAgent). */
 export interface ProvisionedAgent { actor: string; configFile: string; workspaceBinding?: CodexWorkspaceBinding }
 
+/** Verify a completed operator result before changing either the running
+ * claim or its durable record. Recovery and the first enrollment agree. */
+export function completedBinding(binding: CodexBinding, result: ProvisionedAgent, profile?: ScodeAcpConfig): CodexBinding {
+  if (result.actor !== binding.actor || !path.isAbsolute(result.configFile)) throw new Error('Enrollment returned another actor or a nonabsolute profile');
+  const restored: CodexBinding = { ...binding, state: 'ready', configFile: result.configFile };
+  bindProfile(restored, profile ?? readProfile(result.configFile), result.workspaceBinding);
+  assertBindingContinuation(binding, restored);
+  return restored;
+}
+
+/** How often a running bridge reads the local records of an enrollment that awaits recovery. */
+export const RECOVERY_CHECK_MS = 5_000;
+
 /** Names operator enrollment issues: `<frontend>-<32 hex>` (before readable
  * names) or `<frontend>-<workspace slug>-<8 hex>`. */
 export const ENROLLED_ACTOR = /^(?:codex|claude)-(?:[0-9a-f]{32}|[a-z0-9][a-z0-9-]{0,23}-[0-9a-f]{8})$/;
@@ -253,6 +280,9 @@ export async function claimBinding(directory: string, bindings: Map<string, Code
 export async function settleInterruptedBindings(directory: string, bindings: Map<string, CodexBinding>): Promise<void> {
   for (const binding of bindings.values()) {
     if (binding.state !== 'provisioning') continue;
+    // That owner may have finished since the directory was read.
+    Object.assign(binding, readBinding(directory, `${binding.threadId}.json`));
+    if (binding.state !== 'provisioning') continue;
     binding.state = 'recovery_required';
     await writeBinding(directory, binding);
   }
@@ -273,10 +303,7 @@ export async function provisionBinding(directory: string, binding: CodexBinding,
   try {
     const profile = await resolveAgent(Object.freeze({ version: 1, actor: binding.actor,
       operationId: binding.operationId, threadId: binding.threadId, workspace: binding.workspace }));
-    if (profile.actor !== binding.actor || !path.isAbsolute(profile.configFile)) throw new Error('Enrollment returned another actor or a nonabsolute profile');
-    binding.configFile = profile.configFile;
-    bindProfile(binding, readProfile(profile.configFile), profile.workspaceBinding);
-    binding.state = 'ready';
+    Object.assign(binding, completedBinding(binding, profile));
     await writeBinding(directory, binding);
   } catch (error) {
     binding.state = retryable(error) ? 'pending' : 'recovery_required';

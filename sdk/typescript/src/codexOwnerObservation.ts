@@ -12,8 +12,9 @@ const ownerObservation = z.object({
   })),
 });
 
-/** Project status from the existing owner into the operator's read-only report. */
-export function codexOwnerObservation(raw: unknown) {
+/** Project status from the existing owner into the operator's read-only report.
+ * `recovery` is the exact command for a thread that needs one. */
+export function codexOwnerObservation(raw: unknown, recovery?: (threadId: string) => string[]) {
   const status = ownerObservation.parse(raw);
   const agents = status.agents.map(row => {
     const attached = row.receiverAttached ?? (row.state === 'connected' && row.receiver ? true : null);
@@ -25,6 +26,7 @@ export function codexOwnerObservation(raw: unknown) {
       receiverAttached: attached,
       inputOwner: receiver?.input?.inputOwner ?? null,
       build: receiver?.build ?? null,
+      ...(recovery && row.state === 'recovery_required' ? {recovery: recovery(row.threadId)} : {}),
     };
   });
   return {observedAt: new Date().toISOString(), state: status.state, ownerPid: status.ownerPid ?? null, agents};

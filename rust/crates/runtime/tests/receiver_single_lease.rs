@@ -25,7 +25,7 @@ use runtime::agent_mailbox::MailboxEnvelope;
 use runtime::cursor_fence::CursorGuarantee;
 use runtime::fs_backend::StdFsBackend;
 use runtime::mailbox::{cursor_guarantee, spawn_inbox_poller, InboxConvention, Mailbox};
-use runtime::HookAbortSignal;
+use runtime::{FsBackend, HookAbortSignal};
 
 const AGENT: &str = "single-lease-receiver";
 const PEERS: [&str; 5] = ["peer-a", "peer-b", "peer-c", "peer-d", "peer-e"];
@@ -123,6 +123,17 @@ fn a_receiver_with_five_conversations_asks_for_no_lock_but_its_seat() {
     // while it runs.
     for peer in &PEERS[..3] {
         send(&convention, peer, &format!("{peer} first"));
+        // Resolve both persisted links using the historical names. A
+        // matching change in the sender and reader must not hide path drift.
+        let cid = a2a::conversation_id(AGENT, peer);
+        let shared = root.join("conversations").join(cid);
+        assert!(shared.join("transcript").is_file());
+        let expected = std::fs::canonicalize(shared).unwrap();
+        for (owner, contact) in [(AGENT, *peer), (*peer, AGENT)] {
+            let alias = format!("{}/agents/{owner}/conversations/{contact}", root.display());
+            let target = StdFsBackend.read_link(&alias).unwrap();
+            assert_eq!(std::fs::canonicalize(target).unwrap(), expected);
+        }
     }
     let seen: Arc<Mutex<Vec<String>>> = Arc::default();
     let stop = HookAbortSignal::new();

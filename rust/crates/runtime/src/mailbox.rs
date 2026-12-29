@@ -119,11 +119,10 @@ fn strip_windows_verbatim_prefix(path: &str) -> std::borrow::Cow<'_, str> {
 /// # Errors
 /// Returns an error for qualified, unsafe or ambiguous path segments.
 pub fn validate_recipient(name: &str) -> Result<(), String> {
-    if name.is_empty()
+    if !a2a::valid_agent_segment(name)
         || name != name.trim()
         || name.ends_with('.')
-        || name.contains(['@', ':', '/', '\\', '*'])
-        || name.chars().any(char::is_control)
+        || name.contains(['@', ':', '*'])
     {
         return Err("invalid agent name for direct delivery".into());
     }
@@ -176,18 +175,13 @@ impl InboxConvention {
         format!("{}{absolute}", self.root.trim_end_matches('/'))
     }
 
-    /// The directory holding one conversation — its transcript and its reader
-    /// registers.
+    /// The shared target of the two contact links.
     ///
     /// Order-free for the same reason [`Self::transcript_path`] is: the id is
     /// derived from the pair, never allocated to it.
     #[must_use]
     pub fn conversation_root(&self, a: &str, b: &str) -> String {
-        self.rooted(&format!(
-            "{}/{}",
-            a2a::CONVERSATIONS_BASE,
-            a2a::conversation_id(a, b)
-        ))
+        self.rooted(&a2a::conversation_root_path(&a2a::conversation_id(a, b)))
     }
 
     /// The append-only transcript `a` and `b` both append to.
@@ -202,7 +196,7 @@ impl InboxConvention {
         )))
     }
 
-    /// `reader`'s read-position register in the conversation between `a` and `b`.
+    /// Legacy register for disk and version 1 clients.
     #[must_use]
     pub fn reader_path(&self, a: &str, b: &str, reader: &str) -> String {
         self.rooted(&a2a::conversation_reader_path(
@@ -233,11 +227,7 @@ impl InboxConvention {
     /// The directory holding `agent`'s chat-list links, for enumeration.
     #[must_use]
     pub fn chat_list_dir(&self, agent: &str) -> String {
-        format!(
-            "{}/{agent}{}",
-            self.agents_dir(),
-            a2a::AGENT_CONVERSATIONS_SEGMENT
-        )
+        self.rooted(&a2a::conversation_index(agent))
     }
 }
 
@@ -3139,7 +3129,7 @@ impl Mailbox {
         }
     }
 
-    /// Claim this agent's one receiver seat, `agents/<self>/receiver.lock`.
+    /// Claim the same agent resource as the durable receiver.
     ///
     /// `None` while another instance of the same agent holds it. Without this
     /// seat, two instances of one agent each claim whichever conversations they
@@ -3148,11 +3138,8 @@ impl Mailbox {
         if matches!(&self.backend, MailboxBackend::Stream(_)) {
             return Err("a migrated inbox requires the stream receiver".into());
         }
-        let path = format!(
-            "{}/{}/receiver.lock",
-            self.convention.agents_dir(),
-            self.self_id
-        );
+        let resource = a2a::receiver_resource(&self.self_id);
+        let path = self.convention.rooted(&resource);
         HeldLease::try_acquire(&self.backend.resolve()?, &path)
             .map(|seat| seat.map(Arc::new))
             .map_err(|e| {

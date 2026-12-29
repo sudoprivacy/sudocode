@@ -4,10 +4,10 @@
 //! The tool input JSON arrives on stdin and exactly one JSON object leaves on
 //! stdout; nothing is ever written to stderr, because the plugin host shows a
 //! failing tool's stderr to the model. A refusal is a well-formed result,
-//! `{"error": {"code", "message"}}`, so the process exits 0 even then. Nothing
-//! here reads, logs or returns a secret value: `list` asks the backend for
-//! version metadata only, and `use` stops before any credential or network
-//! access.
+//! `{"error": {"code", "message"}}`, so the process exits 0 even then. Both
+//! tools ask the owner's runtime: `list` for the operations it grants this
+//! agent, `use` to have it perform one. The runtime holds the secret and sends
+//! the request, so nothing here reads, logs or returns a secret value.
 
 mod credential;
 mod invoke;
@@ -16,7 +16,11 @@ mod settings;
 
 use std::io::{self, Read as _, Write as _};
 
+use nexus_vfs_client::NexusVfsClient;
 use serde_json::{json, Map, Value};
+use service_host::vault_use::Refused;
+
+use settings::VaultSettings;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Tool {
@@ -59,6 +63,35 @@ impl Refusal {
     }
 }
 
+/// No Vault use service was reached at the configured endpoint.
+const VAULT_UNAVAILABLE: &str = "vault_unavailable";
+
+/// A connection to the owner's runtime as this agent, from one credential
+/// snapshot that is checked before anything is dialled.
+fn connect(settings: &VaultSettings) -> Result<NexusVfsClient, Refusal> {
+    let bundle = credential::snapshot(&settings.credential_dir, &settings.owner)
+        .map_err(|error| Refusal::new(error.code(), error.message()))?;
+    NexusVfsClient::connect_tls(
+        &settings.endpoint,
+        bundle.ca_pem,
+        bundle.cert_pem,
+        bundle.key_pem,
+        &bundle.server_name,
+    )
+    .map_err(|error| Refusal::new(VAULT_UNAVAILABLE, error.to_string()))
+}
+
+/// A call that performed nothing, as the tool's result.
+fn refused(why: Refused, message: String) -> Refusal {
+    let code = match why {
+        Refused::Denied => "access_denied",
+        Refused::Invalid => "invalid_input",
+        Refused::Unavailable => "operation_unavailable",
+        Refused::NotReached => VAULT_UNAVAILABLE,
+    };
+    Refusal::new(code, message)
+}
+
 /// Run one tool call from this directory and print its single JSON result.
 /// A panic anywhere, the connection's worker thread included, becomes an
 /// `internal` refusal that carries none of the panic's payload.
@@ -77,10 +110,11 @@ fn answer(tool: Tool) -> Value {
     let Ok(cwd) = std::env::current_dir() else {
         return Refusal::new("internal", "the working directory is unavailable").into_json();
     };
-    match tool {
-        Tool::List => list::run(&cwd, input).unwrap_or_else(Refusal::into_json),
-        Tool::Use => invoke::run(&cwd, input).into_json(),
-    }
+    let result = match tool {
+        Tool::List => list::run(&cwd, input),
+        Tool::Use => invoke::run(&cwd, input),
+    };
+    result.unwrap_or_else(Refusal::into_json)
 }
 
 /// The tool input object. Read before anything else so the host's pipe always

@@ -1,7 +1,10 @@
 mod errors;
+mod unary;
 
 use errors::{grpc_result, mutation_result, vfs_err};
 pub use errors::{metadata_visibility, visibility_error, MetadataVisibility, MutationOutcome};
+pub use tonic::Code;
+pub use unary::UnaryError;
 
 pub use kernel::kernel::conditional_content::{
     ConditionalContentError, ConditionalContentResult, VersionedContent,
@@ -19,7 +22,9 @@ use proto::{
 };
 use std::io;
 use std::sync::mpsc;
+use std::sync::Arc;
 use std::time::Duration;
+use tonic::codegen::http::uri::PathAndQuery;
 
 pub struct StreamReadResult {
     pub data: Vec<u8>,
@@ -171,6 +176,13 @@ enum VfsOp {
         auth_token: String,
         resp: mpsc::SyncSender<io::Result<Vec<VfsDirEntry>>>,
     },
+    /// One unary call on any service of the endpoint, as encoded bytes.
+    Unary {
+        path: PathAndQuery,
+        request: Vec<u8>,
+        deadline: std::time::Instant,
+        resp: mpsc::SyncSender<Result<Vec<u8>, UnaryError>>,
+    },
 }
 
 /// Sync wrapper around the nexus VFS gRPC client.
@@ -264,8 +276,8 @@ impl NexusVfsClient {
                     let builder = tonic::transport::Channel::from_shared(endpoint)
                         .expect("invalid vfs endpoint URI")
                         .connect_timeout(CONNECT_DEADLINE);
-                    let ch = match tls {
-                        None => builder.connect_lazy(),
+                    let endpoint = match tls {
+                        None => builder,
                         Some(t) => {
                             lib::transport_primitives::ensure_crypto_provider();
                             let cfg = tonic::transport::ClientTlsConfig::new()
@@ -275,13 +287,11 @@ impl NexusVfsClient {
                                     t.client_key_pem,
                                 ))
                                 .domain_name(t.server_name);
-                            builder
-                                .tls_config(cfg)
-                                .expect("vfs client TLS config")
-                                .connect_lazy()
+                            builder.tls_config(cfg).expect("vfs client TLS config")
                         }
                     };
-                    let client = NexusVfsServiceClient::new(ch);
+                    let client = NexusVfsServiceClient::new(endpoint.connect_lazy());
+                    let endpoint = Arc::new(endpoint);
                     while let Some(op) = rx.recv().await {
                         // Each op runs on its own task: a long op (a blocking
                         // stream-tail read) must not block the others on this
@@ -293,6 +303,7 @@ impl NexusVfsClient {
                         // channel, so a caller can't issue its next op until
                         // this one returns; only cross-thread use concurs.
                         let mut client = client.clone();
+                        let endpoint = Arc::clone(&endpoint);
                         // Every arm below ends in exactly one `resp.send`, and
                         // that is the invariant callers depend on: `await_reply`
                         // turns a missing reply into an error, so an arm that
@@ -680,6 +691,16 @@ impl NexusVfsClient {
                                                 .collect())
                                         }
                                     }));
+                                }
+                                VfsOp::Unary {
+                                    path,
+                                    request,
+                                    deadline,
+                                    resp,
+                                } => {
+                                    let result =
+                                        unary::call(&endpoint, path, request, deadline).await;
+                                    let _ = resp.send(result);
                                 }
                             }
                         });
@@ -1086,6 +1107,42 @@ impl NexusVfsClient {
         await_reply(&resp_rx, timeout + HANDOFF_GRACE)
     }
 
+    /// Call the unary gRPC method `path` (`/package.Service/Method`) of any
+    /// service the endpoint serves, with an encoded request, and return the
+    /// encoded response. The call runs on a connection opened for it and is
+    /// made once.
+    pub fn unary(
+        &self,
+        path: &str,
+        request: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, UnaryError> {
+        let path = path
+            .parse::<PathAndQuery>()
+            .map_err(|error| UnaryError::NotSent(format!("invalid method path: {error}")))?;
+        if timeout.is_zero() || timeout > OP_DEADLINE {
+            return Err(UnaryError::NotSent(
+                "the deadline is outside the supported range".to_owned(),
+            ));
+        }
+        let (resp_tx, resp_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(VfsOp::Unary {
+                path,
+                request,
+                deadline: std::time::Instant::now() + timeout,
+                resp: resp_tx,
+            })
+            .map_err(|_| UnaryError::NotSent(broken_pipe().to_string()))?;
+        // A worker that took the call and does not report back may have sent it.
+        wait_for_reply(&resp_rx, timeout + HANDOFF_GRACE).unwrap_or_else(|error| {
+            Err(UnaryError::Failed {
+                code: Code::Unknown,
+                message: error.to_string(),
+            })
+        })
+    }
+
     /// Inspect a directory entry through the typed Stat RPC.
     pub fn stat(&self, path: &str, auth_token: &str) -> io::Result<VfsStat> {
         let (resp_tx, resp_rx) = mpsc::sync_channel(1);
@@ -1188,7 +1245,7 @@ fn conditional_handoff_failed(error: &io::Error) -> ConditionalContentError {
 ///
 /// Generous on purpose: a stuck-detector, not a latency budget, so it must never
 /// fire on a slow-but-working call.
-const OP_DEADLINE: Duration = Duration::from_mins(1);
+pub const OP_DEADLINE: Duration = Duration::from_mins(1);
 const LOCK_DEADLINE: Duration = Duration::from_secs(5);
 
 /// How much later than a blocking tail's own `timeout_ms` its deadline sits.

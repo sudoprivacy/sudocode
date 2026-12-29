@@ -5,7 +5,7 @@ import { z } from 'zod';
 import type { ScodeConnection } from './scodeAcp';
 import { mailboxTextBudget, openScodeMailbox, scodeMailboxHeads, type ScodeMailbox, type ScodeMailboxHead } from './scodeMailbox';
 import { journalHash, openCodexJournal } from './codexJournal';
-import { CLAUDE_MAILBOX_SUBMISSION_BYTES as NATIVE_HOOK_BYTES, MAILBOX_DELIVERY_PROVENANCE, requireReceiptPath } from './mailboxPresentation';
+import { CLAUDE_MAILBOX_SUBMISSION_BYTES as NATIVE_HOOK_BYTES, MAILBOX_DELIVERY_PROVENANCE } from './mailboxPresentation';
 import { appendClaudeDelivery, createExclusive, prepareClaudeDelivery } from './claudeWake';
 import { beforeClaudeSubmission, claudeBoundary, claudeStoredInputs, claudeSubmission } from './claudeTranscript';
 import { bindMailboxConsumption, mailboxEvidence, mailboxHeadKey, mailboxSubmissionProof, MailboxSubmissions } from './mailboxConsumption';
@@ -109,7 +109,7 @@ export function openClaudeDelivery(options: { manualInbox: boolean; stateDirecto
   let lastDelivery: string | undefined;
   const remember = (hash: string, { key, n, delivery }: Slot) => {
     slots.set(hash, n);
-    if (delivery) submissions.add([mailboxHeadKey(key), ...delivery.receipts], delivery);
+    if (delivery) submissions.addDelivery(key, delivery, delivery);
     lastDelivery = `${hash}:${n}`;
     return lastDelivery;
   };
@@ -235,13 +235,15 @@ export function openClaudeDelivery(options: { manualInbox: boolean; stateDirecto
           const shown = presented.get(headId(head, selected.part));
           if (shown !== undefined && now - shown < REDELIVERY_MS) continue;
           const automatic = selected.receipts.length > 0;
-          requireReceiptPath(automatic, options.manualInbox);
+          submissions.requirePresentation(heads, automatic, options.manualInbox);
           const before = automatic ? await beforeClaudeSubmission(options.projects, sessionId) : undefined;
           const text = automatic ? claudeSubmission(selected.text) : MAILBOX_DELIVERY_PROVENANCE + '\n' + offer.text;
           if (Buffer.byteLength(text) + 1 > (automatic ? NATIVE_HOOK_BYTES : MANUAL_HOOK_BYTES)) {
             throw new Error('Claude submission exceeded its budget; presentation was not truncated');
           }
-          const proof = automatic ? { textHash: journalHash(text), receipts:selected.receipts, before, ...(selected.more && {more:selected.more}) } : undefined;
+          const proof = automatic ? { textHash: journalHash(text), receipts:selected.receipts, before,
+            ...(selected.followingStarts && {followingStarts:selected.followingStarts}),
+            ...(selected.more && {more:selected.more}) } : undefined;
           if (!currentOwner()) return;
           if (!prepareClaudeDelivery(spool, heads, head, offer.unread > offer.frames.length,
             {last:lastDelivery, owns:currentOwner})) continue;

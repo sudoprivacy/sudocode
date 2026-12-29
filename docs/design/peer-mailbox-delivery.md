@@ -676,6 +676,23 @@ normal retry budget to apply. An independently confirmed attempt still
 wins for that same receipt. The owner rebuilds these decisions on each
 pass from the existing journal and host history.
 
+After a reconnect, a producer may still list the unread frames but omit
+their body spans. A manual presentation would include the entire batch.
+Both adapters therefore check every conversation and start offset in that
+batch against prior automatic attempts, even after a new human turn or a
+change in display order. Any match blocks that presentation with
+`mailbox_recovery_required` before it spends a slot, queues input or
+writes to the spool. The match alone cannot acknowledge a frame. Restoring
+the structured offer and host history lets the adapter confirm the original
+input and deliver the other conversation separately. Profile 1 still
+supports explicit recovery through `scode_inbox`.
+
+For a multi-frame input the journal slot records the later start offsets
+alongside the existing receipt hashes. A shorter commit can make any of
+them the next unread head. These offsets only prevent a manual replay.
+VFS still owns the read position. Older slots identify only the first
+start, so keep structured input available while draining earlier batches.
+
 Other conversations with independently verified bodies can proceed. When
 an earlier frame changes, a previously confirmed suffix waits behind it.
 The adapter submits only the changed prefix, then commits the contiguous

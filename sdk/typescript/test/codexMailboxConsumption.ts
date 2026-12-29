@@ -257,6 +257,80 @@ export async function checkStoredDelivery(directory: string, config: CodexConnec
     assert.deepEqual(partial, ['only B','held'], 'a new epoch cannot replay A from partial history or downgrade it to manual input');
     console.log('PASS Codex new epoch: missing boundary holds A, independent B progresses, no downgrade on lost history');
 
+    // The original automatic submission may be missing from history until
+    // after a reconnect. A legacy rendering would submit A and B together
+    // and tell the model to ACK both, bypassing the original receipt.
+    {
+      const name = 'receipt-loss', file = path.join(directory, name + '.offers');
+      turns = [];
+      owner = await open(name, 'two-peers');
+      assert.equal((await owner.run()).state, 'submitted');
+      const a = submissions.at(-1)!, count: number = submissions.length;
+      assert.match(a.input[0].text, /first-only/);
+      assert.doesNotMatch(a.input[0].text, /scode_inbox/);
+      await owner.close();
+      fs.writeFileSync(file + '.two', '');
+      fs.writeFileSync(file + '.no-spans', '');
+      const later = {id:'after-missing-receipt', status:'completed', items:[{type:'userMessage',clientId:'human'}]};
+      turns = [later];
+      owner = await open(name, 'two-peers');
+      const status = await owner.run();
+      assert.equal(submissions.length, count, 'a degraded inventory cannot repeat an automatic input as manual');
+      assert.equal(status.state, 'blocked');
+      assert.match(status.error!, /mailbox_recovery_required/);
+      fs.writeFileSync(file + '.no-spans', 'other-first');
+      const reordered = await owner.run('event');
+      assert.equal(reordered.state, 'blocked');
+      assert.match(reordered.error!, /mailbox_recovery_required/);
+      assert.equal(submissions.length, count, 'B must not carry an unverified copy of A');
+      assert.equal(rows(journal).length, 1);
+      assert.deepEqual(owner.acks(), []);
+      fs.unlinkSync(file + '.no-spans');
+      turns.push(terminal(a));
+      await owner.run('event');
+      await owner.run('event');
+      assert.deepEqual(owner.acks(), [['trusted-one']]);
+      assert.equal(submissions.length, count + 1);
+      const b = submissions[count];
+      assert.match(b.input[0].text, /second-only/);
+      assert.doesNotMatch(b.input[0].text, /first-only|scode_inbox/);
+      turns.unshift({...terminal(b), id:'after-restored-receipt'});
+      await owner.run();
+      assert.deepEqual(owner.acks(), [['trusted-one'], ['trusted-two']]);
+      assert.equal(rows(journal).length, 2);
+      await owner.close();
+      console.log('PASS Codex receipt downgrade: no manual replay after reopen, original A confirmed, B alone submitted');
+    }
+
+    // A shorter verified read can retire only the first frame of an input.
+    // The other original frame then appears under a different budget key.
+    {
+      const name = 'receipt-suffix', file = path.join(directory, name + '.offers');
+      fs.writeFileSync(file + '.range', '225');
+      turns = [];
+      owner = await open(name, 'two-peers');
+      assert.equal((await owner.run()).state, 'submitted');
+      const a = submissions.at(-1)!, count: number = submissions.length;
+      assert.match(a.input[0].text, /first-only[\s\S]*third-only/);
+      await owner.close();
+      fs.writeFileSync(file + '.retired-one', '');
+      fs.writeFileSync(file + '.no-spans', '');
+      owner = await open(name, 'two-peers');
+      const status = await owner.run();
+      assert.equal(submissions.length, count, 'a new unread head cannot replay the suffix of an automatic input');
+      assert.equal(status.state, 'blocked');
+      assert.match(status.error!, /mailbox_recovery_required/);
+      assert.deepEqual(owner.acks(), []);
+      fs.unlinkSync(file + '.no-spans');
+      turns = [terminal(a)];
+      await owner.run('event');
+      assert.deepEqual(owner.acks(), [['trusted-three']]);
+      assert.equal(submissions.length, count);
+      assert.equal(rows(journal).length, 1);
+      await owner.close();
+      console.log('PASS Codex receipt suffix: original second frame confirmed without replay after prefix retirement');
+    }
+
     // Each head fits, but their combined text exceeds the ordinary inventory.
     // The first head is held across a restart until its history is complete.
     {

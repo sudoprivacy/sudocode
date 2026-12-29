@@ -11,7 +11,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 120
     env:
-      VFS_HEAD: '658b60b07ae5722870f3fbb1173aa5b44968f922'
+      VFS_HEAD: '3ae3c931dbbd90f61116bf32f1a43e8c42050510'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
@@ -229,6 +229,7 @@ jobs:
           set -euo pipefail
           cargo test --locked -p nexus-vfs-client --test metadata_visibility
           cargo test --locked -p runtime --test fs_backend_vfs -- --exact regular_file_aliases_retain_byte_tail_cursors dt_stream_append_frames_read_back_deframed stream_links_preserve_complete_reads_and_append_payloads
+          cargo test --locked -p runtime --test fs_backend_vfs -- --exact local_workspace_paths_and_virtual_paths_share_one_authorized_object local_workspace_spelling_preserves_authorization_and_rejects_path_escape
       - name: Check lease, delivery and append reconciliation
         if: ${{ !cancelled() && steps.client.outcome == 'success' }}
         working-directory: scode/rust

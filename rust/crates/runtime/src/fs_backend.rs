@@ -1376,8 +1376,7 @@ impl KernelFsAccess for Kernel {
         permission: Permission,
         ctx: &OperationContext,
     ) -> Result<(), KernelError> {
-        let route = self.vfs_router_arc().route(path, &ctx.zone_id);
-        self.check_permission_with_route(path, route.as_ref(), permission, ctx)
+        self.check_permission(path, permission, ctx)
     }
 
     fn local_workspace_directory(
@@ -1385,9 +1384,16 @@ impl KernelFsAccess for Kernel {
         path: &str,
         ctx: &OperationContext,
     ) -> Result<Option<std::path::PathBuf>, KernelError> {
-        self.check_fs_permission(path, Permission::Read, ctx)?;
-        self.check_fs_permission(path, Permission::Write, ctx)?;
-        let Some(route) = self.vfs_router_arc().route(path, &ctx.zone_id) else {
+        // Resolve once. A lagging or remote volume cannot be treated as a
+        // local directory miss, and both gates must see this exact backend.
+        let route = self
+            .vfs_router_arc()
+            .try_route(path, &ctx.zone_id)
+            .map_err(|error| KernelError::from_metastore(&error, error.to_string()))?;
+        for permission in [Permission::Read, Permission::Write] {
+            self.check_permission_with_route(path, route.as_ref(), permission, ctx)?;
+        }
+        let Some(route) = route else {
             return Ok(None);
         };
         let Some(backend) = route.backend else {

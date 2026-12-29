@@ -27,7 +27,8 @@ const realMailboxTruncation = options.case === 'real-mailbox-truncation';
 const realMailboxCase = longMailbox || defaultLimitProbe || realMailboxBurst || realMailboxTruncation;
 const duringWake = options.case === 'active-wake-steer';
 const activeSteer = options.case === 'active-steer' || duringWake;
-assert(hostPair || realMailboxCase || activeSteer || ['idle', 'active-reply-loss', 'interrupted', 'request-loss-budget', 'owner-crash-budget', 'whole-budget', 'host-receipt', 'host-render', 'host-profile', 'host-late-refresh', 'legacy-input', 'wide-input', 'native-settings-probe', 'native-settings-warm-resume', 'native-settings-cold-resume'].includes(options.case));
+const activeRecovery = options.case === 'active-recovery';
+assert(hostPair || realMailboxCase || activeSteer || activeRecovery || ['idle', 'active-reply-loss', 'interrupted', 'request-loss-budget', 'owner-crash-budget', 'whole-budget', 'host-receipt', 'host-render', 'host-profile', 'host-late-refresh', 'legacy-input', 'wide-input', 'native-settings-probe', 'native-settings-warm-resume', 'native-settings-cold-resume'].includes(options.case));
 const coldSettingsResume = options.case === 'native-settings-cold-resume';
 const settingsResume = coldSettingsResume || options.case === 'native-settings-warm-resume';
 const settingsProbe = settingsResume || options.case === 'native-settings-probe';
@@ -84,7 +85,7 @@ assert.equal(manifest.files['dist/index.cjs'].sha256, sha(library));
 const { connectCodex, CodexRequestError, CodexMailboxPresentation, runCodexMcpOwner, shutdownCommand } = require(library);
 const { openCodexMailboxWake, readCodexMailboxSnapshot, mailboxSubmissionTextBudget,
   MAILBOX_DELIVERY_PROVENANCE, MAILBOX_HOST_RECEIPT } = require(internals);
-const admission = hostReceipt || activeSteer ? require(library).codexMailboxAdmission() : null;
+const admission = hostReceipt || activeSteer || activeRecovery ? require(library).codexMailboxAdmission() : null;
 const encodedBound = admission?.encodedSubmissionBytes ??
   (wideInput ? 65536 : realMailboxBurst || realMailboxTruncation ? 32768 : realMailboxCase || settingsProbe ? 16384 : 4096);
 const resultBound = admission?.encodedResultBytes ??
@@ -106,7 +107,7 @@ const receipt = { at: new Date().toISOString(), status: 'RUNNING', root,
   sourceCommit: manifest.sourceCommit, buildDirty: manifest.dirty,
   inputs: Object.fromEntries([options.codex, __filename, ...driverFiles, ...probeFiles, promptGuard, tool, library, internals,
     ...(realMailboxCase ? [options.scode, realFixture] : []), ...(previousScode ? [previousScode] : []),
-    ...(hostReceipt ? [wireFixture] : []), ...(ownerCrash ? [ownerFixture] : [])].map(file => [file, sha(file)])),
+    ...(hostReceipt || activeSteer || activeRecovery ? [wireFixture] : []), ...(ownerCrash ? [ownerFixture] : [])].map(file => [file, sha(file)])),
   requests: [], fixtureActions: [], notifications: [], modelRequests: [], stages: [], cleanup: [] };
 const save = () => fs.writeFileSync(path.join(output, 'receipt.json'), JSON.stringify(receipt, null, 2)+'\n', { mode: 0o600 });
 const bounded = async (promise, ms, label) => {
@@ -475,7 +476,7 @@ const endpoint = http.createServer((req, res) => {
           row.simulatedReplyLoss = true;
           throw new CodexRequestError('unknown', 'Fixture discarded accepted steer reply');
         }
-        if (activeReplyLoss && method === 'thread/queue/add') {
+        if ((activeReplyLoss || activeRecovery) && method === 'thread/queue/add') {
           // The real native accepts the request. Only its reply to the owner is
           // hidden; the unchanged owner must reconcile by native client ID.
           row.simulatedReplyLoss = true;
@@ -816,7 +817,7 @@ const endpoint = http.createServer((req, res) => {
         onPeerUnread() {},
       });
     }
-    if (activeReplyLoss || activeSteer || interrupted) {
+    if (activeReplyLoss || activeSteer || activeRecovery || interrupted) {
       phase = 'active';
       const heldId = duringWake ? 'scode-wake:fixture-actor:'+crypto.randomBytes(32).toString('hex')+':1' : 'fixture-human-active';
       const params = { threadId: thread.id, clientUserMessageId: heldId,
@@ -830,6 +831,61 @@ const endpoint = http.createServer((req, res) => {
         return releaseHuman && !view.idle && view.running.has(heldId);
       }, 10000, 'Actual user turn held active');
       stage('actual-user-turn-held-active');
+      if (activeRecovery) {
+        phase = 'queued-recovery';
+        const body = '排队消息 '+crypto.randomUUID();
+        expectedDelivery = MAILBOX_HOST_RECEIPT+'\n'+body;
+        receiptWire = await connectReceiptWire(body, 'queue');
+        const wakeJournal = path.join(root, 'wake.jsonl');
+        const open = () => require(internals).openCodexMailboxOwner({ actor:'fixture-actor',
+          threadId:thread.id, connection:receiptWire, native:traced, wakeJournal, admission, manualInbox:true });
+        wake = await open();
+        await wake.evaluate();
+        assert.match(wake.status().error ?? '', /Fixture discarded accepted queue-add reply/);
+        const adds = () => receipt.requests.filter(row => row.method === 'thread/queue/add');
+        assert.equal(adds().length, 1);
+        const [{params, result}] = adds();
+        const clientId = params.clientUserMessageId;
+        assert.equal(result.queuedSubmission.clientUserMessageId, clientId);
+        assert.equal(params.input[0].text, expectedDelivery);
+        const originalLog = sha(wakeJournal);
+        await wake.close();
+        wake = await open();
+        const pending = await readCodexMailboxSnapshot(traced, thread.id);
+        assert(pending.running.has(heldId) && pending.queued.has(clientId));
+        const originalOffers = sha(wireLog);
+        for (const input of [{}, {read:'conversation:0-100'}, {ack:['trusted-one']}]) {
+          await assert.rejects(wake.mailbox.inbox(input), /mailbox_input_queued/,
+            'An active recovery call must not expose or acknowledge already queued input');
+        }
+        assert.equal(sha(wireLog), originalOffers, 'refuse before reading or acknowledging the ACP frame');
+        assert.deepEqual(wireAcks(), []);
+        assert(!receipt.modelRequests.some(row => row.exactDeliverySeen));
+        stage('active-recovery-held-before-acp');
+        releaseHuman(); releaseHuman = undefined;
+        await wait(async () => {
+          if (endpointFailure) throw new Error(endpointFailure);
+          const view = await readCodexMailboxSnapshot(traced, thread.id);
+          return view.idle && view.queueEmpty && view.finished.has(clientId);
+        }, 20000, 'Queued input received in its own turn');
+        const finished = await readCodexMailboxSnapshot(traced, thread.id);
+        assert.notEqual(finished.newestTurn, humanTurn);
+        assert.equal(finished.storedInputs?.get(clientId),
+          crypto.createHash('sha256').update(JSON.stringify(expectedDelivery)).digest('hex'));
+        assert.equal(receipt.modelRequests.filter(row => row.exactDeliverySeen).length, 1);
+        await wake.evaluate();
+        await wake.evaluate();
+        assert.equal(wake.status().state, 'idle', wake.status().error);
+        assert.deepEqual(wireAcks(), [['trusted-one']]);
+        assert.equal(sha(wakeJournal), originalLog);
+        assert.equal(adds().length, 1);
+        assert(!receipt.requests.some(row => ['thread/queue/delete','thread/queue/update','thread/queue/start',
+          'turn/steer','turn/start','turn/interrupt'].includes(row.method)));
+        receipt.recovery = { humanTurn, deliveredTurn:finished.newestTurn, clientId, commits:wireAcks().length };
+        stage('active-recovery-one-submission-one-receipt');
+        receipt.status = 'PASS_NATIVE_ACTIVE_RECOVERY';
+        return;
+      }
       if (activeSteer) {
         // Hold the original model request, lose the real steer reply, then
         // reopen the controller on both sides of the native turn boundary.

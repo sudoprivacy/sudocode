@@ -94,22 +94,23 @@ jobs:
           temp = Path(os.environ['RUNNER_TEMP'])
           def driver(file):
               return json.dumps([sys.executable, str(Path('test/fixtures', file).resolve())])
-          for case in ['active-steer', 'active-wake-steer']:
+          for case in ['active-steer', 'active-wake-steer', 'active-recovery']:
               output = temp / ('receipt-' + case)
               result = subprocess.run(['node', 'test/nativeCodexMailbox.cjs', '--case', case,
                   '--codex', str(temp/'codex.exe'), '--driver', driver('nativeCodexTui.windows.py'),
                   '--process-probe', driver('nativeWindowsProcess.py'), '--explicit-private-socket',
                   '--temp-root', str(temp), '--output', str(output)])
               r = json.loads((output/'receipt.json').read_bytes())
-              print('NATIVE_STEER', json.dumps({k:r.get(k) for k in (
-                  'case','nativeVersion','nativePid','stages','status','steer','cleanup','firstFailure')}))
-              if (result.returncode or r['status'] != 'PASS_NATIVE_STEER_OWNER_REOPEN'
-                  or r['case'] != case or r['steer']['commits'] != 1
+              print('NATIVE_BUSY', json.dumps({k:r.get(k) for k in (
+                  'case','nativeVersion','nativePid','stages','status','steer','recovery','cleanup','firstFailure')}))
+              expected, proof = ('PASS_NATIVE_ACTIVE_RECOVERY','recovery') if case == 'active-recovery' else ('PASS_NATIVE_STEER_OWNER_REOPEN','steer')
+              if (result.returncode or r['status'] != expected
+                  or r['case'] != case or r[proof]['commits'] != 1
                   or r['inputs'][str(temp/'codex.exe')] != os.environ['CODEX_SHA256']
                   or not r['explicitPrivateSocket'] or r['liveEndpointUsed'] or r['liveConfigChanged']
                   or {row['nativePid'] for row in r['modelRequests']} != {r['nativePid']}
                   or not r['cleanup'] or not all(c.get('joined') for c in r['cleanup'])):
-                  raise SystemExit('Stock host did not qualify same-turn delivery')
+                  raise SystemExit('Stock host did not qualify busy-thread delivery')
           PY
       - name: Check the shared SDK receipt protocol and its refusal cases
         working-directory: scode/sdk/typescript

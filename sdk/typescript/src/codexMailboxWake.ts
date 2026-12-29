@@ -507,7 +507,8 @@ export function openCodexMailboxWake(options: {
     evaluate,
     recover<T>(read: () => Promise<T>) {
       // A profile-1 call can both acknowledge and return the next batch.
-      // An active turn must not consume a wake already queued behind it.
+      // A user interruption can leave a wake queued on an idle thread.
+      // Only the native queue can tell us whether it still owns that input.
       // Serialize with submission, including a possibly lost queue-add reply.
       const task = chain.then(async () => {
         const { native, threadId } = options;
@@ -518,13 +519,11 @@ export function openCodexMailboxWake(options: {
         if (slots.size) {
           const thread = await readCodexMailboxThread(native, threadId, false);
           if (thread.status.type === 'notLoaded') throw new Error('Mailbox thread is unloaded');
-          if (thread.status.type === 'active') {
-            const inventory = mailboxInventory(native);
-            const queue = await inventory.queue(threadId);
-            if (!inventory.explicitEnds) throw new Error('Missing native mailbox queue boundary');
-            if (submitted.matching(queue.map(row => row.clientUserMessageId).filter(isWake)).size) {
-              throw new Error('mailbox_input_queued: this thread already has mailbox input pending behind the current turn. No manual read or ACK was issued. Let the queued input arrive.');
-            }
+          const inventory = mailboxInventory(native);
+          const queue = await inventory.queue(threadId);
+          if (!inventory.explicitEnds) throw new Error('Missing native mailbox queue boundary');
+          if (submitted.matching(queue.map(row => row.clientUserMessageId).filter(isWake)).size) {
+            throw new Error('mailbox_input_queued: this thread has a pending mailbox input. No manual read or ACK was issued. Let the queued input arrive. If the queue was interrupted, its owner can resume it in Codex.');
           }
         }
         if (closed || !native.connected || native.initialized !== server) {

@@ -901,7 +901,11 @@ bridge and scode together. Resume the same session with its existing
 profile and journal. No new configuration field is needed. The Codex
 owner can acknowledge complete frames from
 [durable input receipts](../../docs/design/peer-mailbox-delivery.md#durable-codex-input-receipts).
-Profile 1 retains `scode_inbox` for manual recovery of unstructured input. `CodexAutojoinConfig.mailbox` admits those
+Profile 1 retains `scode_inbox` for manual recovery of unstructured input.
+If this binding still has an input in the native queue, manual reads and
+ACKs return `mailbox_input_queued` even when the thread looks idle. Let
+Codex present the input first. Only the user resumes a stopped queue.
+`CodexAutojoinConfig.mailbox` admits those
 receivers. The `--codex-owner` entry uses `codexMailboxAdmission()`, which
 allows 8192 encoded bytes per MCP result and 262144 per native queue-add
 request. A targeted read can reserve extra space for private renderer
@@ -1108,9 +1112,10 @@ owner with stock Codex, and checks the live MCP inventory and tools sent to
 the loopback model. Four complete native inputs must match their journal
 records and produce one ACK to the simulated ACP peer.
 The request-loss case waits the real 60-second policy delay and observes
-the three-submission cap across owner reopens. The interrupted case starts
-the queue as an explicit fixture user action. The owner never starts an
-interrupted queue. The whole-budget case uses multibyte text and JSON
+the three-submission cap across owner reopens. The interrupted case verifies
+that manual recovery waits across an owner restart and becomes available
+after delivery. Only the fixture user starts the interrupted queue.
+The whole-budget case uses multibyte text and JSON
 escapes to exercise the 4096-byte bounds. The wide-input case fills the
 native queue bound independently of the smaller tool result. The host-receipt
 case requires a targeted read from the original small window, the current

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import type { ScodeMailboxHead } from './scodeMailbox';
+import type { ScodeMailboxHead, ScodeMailboxOffer } from './scodeMailbox';
 import { MAILBOX_HOST_RECEIPT, requireReceiptPath } from './mailboxPresentation';
 
 /**
@@ -151,21 +151,17 @@ export function prepareClaudeDelivery(spool: string, current: readonly ScodeMail
   });
 }
 
-/** Claim every unclaimed complete entry and return the newest one's text for
- * Claude. The writer protects outstanding independent heads. Joining several
- * entries would exceed the hook output cap and invalidate their proofs. */
-export function takeClaudeDeliveries(spool: string, manualInbox: boolean): string | undefined {
+// The hook and a confirmed mailbox retirement compete for the same byte
+// range. A loser must re-read the latest entry before making a new claim.
+function claimLatest(spool: string, accept: (entry: ClaudeDeliveryEntry) => boolean) {
   if (!path.isAbsolute(spool)) throw new Error('The delivery spool must be an absolute path');
-  fs.mkdirSync(spool + '.delivered', { recursive: true, mode: 0o700 });
   for (;;) {
     const start = undelivered(spool);
     const { entries, next } = pending(spool, start);
     if (!entries.length) return undefined;
-    // An older owner can leave a manual presentation across a profile
-    // change. Inspect only the writer's first line, never the peer body.
-    // This gates the hook output. Only durable native history can prove it.
-    const text = entries[entries.length - 1].text;
-    requireReceiptPath(text.startsWith(MAILBOX_HOST_RECEIPT + '\n'), manualInbox);
+    const latest = entries[entries.length - 1];
+    if (!accept(latest)) return;
+    fs.mkdirSync(spool + '.delivered', { recursive: true, mode: 0o700 });
     if (claim(spool, start, next)) {
       // Only a shortcut: a failed update costs a longer walk, never a delivery.
       try {
@@ -173,8 +169,29 @@ export function takeClaudeDeliveries(spool: string, manualInbox: boolean): strin
         fs.writeFileSync(temporary, String(next), { flag: 'wx', mode: 0o600 });
         replace(temporary, spool + '.cursor');
       } catch { /* the claims stay authoritative */ }
-      return text + '\n';
+      return latest;
     }
     // A concurrent run claimed that range; continue after it.
   }
+}
+
+/** The hook prints only the latest complete entry. Only delivery can use
+ * the hook's claim to return text. A claim never commits the mailbox. */
+export function takeClaudeDeliveries(spool: string, manualInbox: boolean): string | undefined {
+  const entry = claimLatest(spool, latest => {
+    // An old manual wake still needs the recovery profile. Inspect the
+    // writer's first line, never a marker from inside the peer body.
+    requireReceiptPath(latest.text.startsWith(MAILBOX_HOST_RECEIPT + '\n'), manualInbox);
+    return true;
+  });
+  return entry && entry.text + '\n';
+}
+
+/** Invalidate a pending hook only when the authenticated result covers
+ * one of its heads. A mixed presentation must be rebuilt from unread
+ * frames, never sliced or acknowledged by parsing its text. */
+export function retireClaudeDelivery(spool: string, commits: ScodeMailboxOffer['commits']) {
+  return claimLatest(spool, entry => entry.heads.some(head => commits.some(report =>
+    report.status !== 'refused' && report.conversation === head.conversation
+    && report.from <= head.start && head.start < report.to)))?.heads;
 }

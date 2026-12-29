@@ -6,6 +6,7 @@ import { connectScode } from '../src/scodeAcp';
 import { openCodexMailboxOwner } from '../src/codexMailboxOwner';
 import { codexMailboxAdmission } from '../src/codexMailboxAdmission';
 import { mailboxSubmissionTextBudget } from '../src/codexMailboxWake';
+import { openCodexJournal } from '../src/codexJournal';
 
 type Submission = {clientUserMessageId: string; input: Array<{type: 'text'; text: string}>};
 type Row = {id: string; status: string; items: object[]};
@@ -329,6 +330,42 @@ export async function checkStoredDelivery(directory: string, config: CodexConnec
       assert.equal(rows(journal).length, 1);
       await owner.close();
       console.log('PASS Codex receipt suffix: original second frame confirmed without replay after prefix retirement');
+
+      // Write the same real submission in the prior journal format in a
+      // separate fixture. The missing offsets cannot be inferred from the
+      // receipt hashes. Recovery must not edit that journal or block B.
+      const previous = rows(journal)[0].value;
+      assert.deepEqual(previous.delivery.followingStarts, [225]);
+      delete previous.delivery.followingStarts;
+      const oldName = 'prior-batch', oldFile = path.join(directory, oldName + '.offers');
+      const oldJournal = path.join(directory, oldName + '.journal');
+      const writer = openCodexJournal(oldJournal, {kind:'codex-mailbox-wake-v1', actor:'original-actor', threadId});
+      try { writer.append(previous); } finally { writer.close(); }
+      const original = fs.readFileSync(oldJournal);
+      fs.writeFileSync(oldFile + '.range', '225');
+      fs.writeFileSync(oldFile + '.retired-one', '');
+      fs.writeFileSync(oldFile + '.no-spans', '');
+      turns = [];
+      owner = await open(oldName, 'two-peers');
+      const prior = await owner.run();
+      assert.equal(prior.state, 'blocked');
+      assert.match(prior.error!, /mailbox_recovery_required/);
+      assert.equal(submissions.length, count);
+      assert.deepEqual(owner.acks(), []);
+      fs.unlinkSync(oldFile + '.no-spans');
+      turns = [terminal(a)];
+      await owner.run('event');
+      assert.deepEqual(owner.acks(), [['trusted-three']]);
+      assert.deepEqual(fs.readFileSync(oldJournal), original);
+      fs.writeFileSync(oldFile + '.two', '');
+      fs.writeFileSync(oldFile + '.no-spans', '');
+      assert.equal((await owner.run('event')).state, 'submitted');
+      assert.equal(submissions.length, count + 1);
+      assert.match(submissions[count].input[0].text, /second-only/);
+      assert.doesNotMatch(submissions[count].input[0].text, /first-only|third-only/);
+      assert.deepEqual(owner.acks(), [['trusted-three']]);
+      await owner.close();
+      console.log('PASS Codex prior batch: unindexed suffix held, exact receipt restored, original log intact, B unaffected');
     }
 
     // Each head fits, but their combined text exceeds the ordinary inventory.

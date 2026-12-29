@@ -269,6 +269,12 @@ SCODE_GLOBAL_CONFIG_DIR="$(native_path "$AUTHON_DATA_DIR/stream-scan-config")" \
   cargo_in_workspace test --manifest-path "$RUST_DIR/Cargo.toml" --locked -q -p rusty-sudocode-cli \
   --test acp_integration node_binding::live_streams_fair_admission -- --ignored --exact --nocapture
 
+echo "== [deterministic] native tails park at capacity and yield the next two openings =="
+SCODE_GLOBAL_CONFIG_DIR="$(native_path "$AUTHON_DATA_DIR/stream-scan-config")" \
+  NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_SCAN_OWNER="$SCAN_OWNER" \
+  cargo_in_workspace test --manifest-path "$RUST_DIR/Cargo.toml" --locked -q -p runtime \
+  --lib mailbox::tests::live_stream_tail_admission -- --ignored --exact --nocapture
+
 # ---- Optional: real 2-LLM co-host duet (gated) --------------------------------
 if [ -n "${SUDOROUTER_API_KEY:-}" ] && [ -n "${SCODE_BIN:-}" ]; then
   echo "== [live] scode -> co-host duet =="

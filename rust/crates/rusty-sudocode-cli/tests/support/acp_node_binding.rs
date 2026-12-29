@@ -617,6 +617,7 @@ fn fill_receiver(actor: &node_home::StreamActor) -> Vec<String> {
     send(hot, "second");
     send(hot, "third");
     send(hot, "fourth");
+    send(hot, "fifth");
     send(&contacts[1], "another hot successor");
 
     // Control: directory-first reads refill the same vacancy twice. The

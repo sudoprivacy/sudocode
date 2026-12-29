@@ -301,6 +301,13 @@ no consumption. A new route releases the previous receiver so that
 proofs for now-excluded senders cannot fill the new route's inventory.
 If all slots remain occupied, a new contact still waits for capacity.
 
+In native push mode, one worker reads each conversation. When the proof
+table fills, workers wait in arrival order on the receiver's condition
+variable. Parking releases the dispatcher for renewals, commits and
+retries of retained heads. A worker rechecks capacity under the same
+mutex when woken. Shutdown wakes the waiters without committing input.
+These in-memory scheduling decisions never change the durable position.
+
 Two peers' heads may each fit alone, yet exceed the budget together. If
 the first peer has an unresolved receipt, repeating that same inventory
 can hide the other peer indefinitely. A plain inventory can therefore name

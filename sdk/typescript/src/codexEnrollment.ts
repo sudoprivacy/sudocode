@@ -333,7 +333,8 @@ async function completeEnrollment(grant: OperatorGrant, claim: CodexAgentClaim, 
     throw new CodexEnrollmentError('unknown','Persisted ACP session belongs to another operation; operator recovery required');
   }
   const connection=await connectScode({...profile,signal,
-    closeTimeoutMs:Math.min(profile.closeTimeoutMs ?? ADAPTER_CLOSE_LIMIT_MS,ADAPTER_CLOSE_LIMIT_MS),...(saved ? {acpSessionId:saved.sessionId} : {})});
+    ...(profile.closeTimeoutMs===undefined ? {} : {closeTimeoutMs:Math.min(profile.closeTimeoutMs,ADAPTER_CLOSE_LIMIT_MS)}),
+    ...(saved ? {acpSessionId:saved.sessionId} : {})});
   try {
     // Persist the actual native SID before any subsequent validation/close.
     if(!saved)createRecord(sessionFile,{sessionId:connection.sessionId,workspace});

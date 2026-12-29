@@ -163,7 +163,7 @@ export async function connectCodexAutojoin(config: CodexAutojoinConfig): Promise
         }, retryableEnrollment);
       } catch (error) {
         // Threads enroll one after another. Waiting as long as the attempt took
-        // leaves the others at least half of the time when one keeps hanging.
+        // leaves the others at least half of the time when only one keeps hanging.
         if (binding.state === 'pending') owner.retryAt = performance.now() + Math.max(2000, performance.now() - started);
         throw error;
       }

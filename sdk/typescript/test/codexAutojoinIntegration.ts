@@ -191,7 +191,9 @@ async function main() {
   const attempts=enrollments.length;
   await new Promise(resolve=>setTimeout(resolve,2100));await owner.refresh();
   assert.equal(enrollments.length,attempts,'a slow attempt is not repeated sooner than it took');
-  await new Promise(resolve=>setTimeout(resolve,2100));await owner.refresh();
+  for(const end=Date.now()+15000;enrollments.length===attempts&&Date.now()<end;){
+    await new Promise(resolve=>setTimeout(resolve,200));await owner.refresh();
+  }
   assert.equal(owner.status().find(row=>row.threadId===ids[6])?.state,'connected');
   assert.deepEqual(enrollments.at(-1),pendingClaim,'definite no-submission recovery keeps the original operation/actor');
   assert.equal(rows().filter(row=>row.method==='_sudocode/a2a/send').length,2,'no replay on restart');

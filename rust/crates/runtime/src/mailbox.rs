@@ -263,9 +263,19 @@ const RECONCILE_WAIT_MS: u64 = 1_000;
 /// How much of the conversation an append-error check may read.
 const RECONCILE_MAX_BYTES: usize = 8 << 20;
 
+/// Only unkeyed legacy appends need a transcript search. For a replay the
+/// first attempt can predate any current reader, so the safe default is zero.
+#[derive(Clone, Copy, Default)]
+struct LegacySearch {
+    start: u64,
+    assigned_timestamp: bool,
+}
+
 /// What looking for one send in a conversation found.
 enum SendSearch {
     Found,
+    /// Another operation already used this writer's ID.
+    Conflict,
     /// Not there when checked, for this reason. It may still commit.
     Missing(&'static str),
     /// The conversation could not be read.
@@ -1444,12 +1454,14 @@ impl Mailbox {
         // said that a second time". Guarded on 0 so a caller that supplies its
         // own time (a relay preserving the original) keeps it, which is also why
         // `append_envelope_via`'s identical guard stays a no-op after this.
-        if envelope.timestamp == 0 {
+        let assigned_timestamp = envelope.timestamp == 0;
+        if assigned_timestamp {
             envelope.timestamp = crate::agent_mailbox::now_secs();
         }
         // This logical send's identity (see `MailboxEnvelope::send_id`),
         // guarded like the timestamp so a retransmission keeps it.
-        if envelope.send_id.is_none() {
+        let existing_send_id = envelope.send_id.is_some();
+        if !existing_send_id {
             envelope.send_id = Some(uuid::Uuid::new_v4().to_string());
         }
         let path = self.transcript_path(&envelope.to);
@@ -1480,6 +1492,22 @@ impl Mailbox {
             if let Err(error) = self.retry_outbox(Some(&envelope.to)) {
                 tracing::warn!(%path, %error, "mailbox retry of queued sends failed");
             }
+            // The concurrent receiver can pass our frame while append is
+            // awaiting its reply. Capture a lower bound on this same backend
+            // before submission, and only for a freshly allocated identity.
+            let start = if existing_send_id {
+                0
+            } else {
+                let reader = self.conversation_reader(&envelope.to);
+                crate::cursor_fence::load_plain(backend.as_ref(), &reader.path)
+                    .ok()
+                    .flatten()
+                    .map_or(0, |register| register.read_offset)
+            };
+            let search = LegacySearch {
+                start,
+                assigned_timestamp,
+            };
             let bytes = envelope.to_bytes();
             return match backend.append(&path, &bytes) {
                 Ok(()) => Ok(()),
@@ -1495,7 +1523,9 @@ impl Mailbox {
                     &envelope,
                     Unsent::io(format_args!("append to {path}"), &error),
                 )),
-                Err(error) => self.reconcile_append(backend.as_ref(), &path, &envelope, &error),
+                Err(error) => {
+                    self.reconcile_append(backend.as_ref(), &path, &envelope, search, &error)
+                }
             };
         }
 
@@ -1644,12 +1674,18 @@ impl Mailbox {
         backend: &dyn FsBackend,
         path: &str,
         sent: &MailboxEnvelope,
+        search: LegacySearch,
         error: &std::io::Error,
     ) -> Result<(), String> {
-        let uncertain = match self.find_send(backend, path, sent, RECONCILE_DEADLINE) {
+        let uncertain = match Self::find_send(backend, path, sent, search, RECONCILE_DEADLINE) {
             SendSearch::Found => {
                 tracing::warn!(%path, %error, "mailbox append reported an error after committing; delivered");
                 return Ok(());
+            }
+            SendSearch::Conflict => {
+                return Err(format!(
+                    "delivery unknown: the same send ID has different content at {path}"
+                ));
             }
             SendSearch::Missing(why) => format!(
                 "delivery unconfirmed: append to {path} failed ({error}); {why}, but a timed-out \
@@ -1674,8 +1710,8 @@ impl Mailbox {
         })
     }
 
-    /// Look for `sent` in the conversation at `path`, reading from this agent's
-    /// read position under one deadline and one byte budget.
+    /// Look for `sent` from a lower bound captured before its first possible
+    /// append, under one deadline and one byte budget.
     ///
     /// Only the send's identity proves that it landed: two sends of the same
     /// words in the same second are byte-identical, so matching bytes would
@@ -1683,10 +1719,10 @@ impl Mailbox {
     /// search waits up to `settle` for a late commit; zero only drains what is
     /// already there.
     fn find_send(
-        &self,
         backend: &dyn FsBackend,
         path: &str,
         sent: &MailboxEnvelope,
+        search: LegacySearch,
         settle: std::time::Duration,
     ) -> SendSearch {
         const NOT_THERE: &str = "the message was not in the conversation when checked";
@@ -1695,7 +1731,7 @@ impl Mailbox {
         let started = std::time::Instant::now();
         let deadline = started + RECONCILE_DEADLINE;
         let settle_by = started + settle.min(RECONCILE_DEADLINE);
-        let mut cursor = self.read_position(&sent.to).ok().flatten().unwrap_or(0);
+        let mut cursor = search.start;
         let mut scanned = 0usize;
         let mut wait_ms = 0;
         loop {
@@ -1704,11 +1740,20 @@ impl Mailbox {
                 Err(read_error) => return SendSearch::Unreadable(read_error.to_string()),
             };
             scanned += data.len();
-            if envelopes_in(&data)
-                .iter()
-                .any(|env| env.send_id.as_deref() == Some(send_id) && env.from == sent.from)
-            {
-                return SendSearch::Found;
+            for mut observed in envelopes_in(&data) {
+                if observed.send_id.as_deref() != Some(send_id) || observed.from != sent.from {
+                    continue;
+                }
+                // A relay can leave the original timestamp unspecified. The
+                // outbox preserves the stamp along with all other fields.
+                if search.assigned_timestamp {
+                    observed.timestamp = sent.timestamp;
+                }
+                return if &observed == sent {
+                    SendSearch::Found
+                } else {
+                    SendSearch::Conflict
+                };
             }
             let advanced = next > cursor;
             if advanced {
@@ -1861,15 +1906,28 @@ impl Mailbox {
                 }
                 continue;
             }
-            if replay.is_none()
-                && matches!(
-                    self.find_send(backend.as_ref(), &path, envelope, std::time::Duration::ZERO),
-                    SendSearch::Found
+            let check_legacy = |settle| {
+                Self::find_send(
+                    backend.as_ref(),
+                    &path,
+                    envelope,
+                    LegacySearch::default(),
+                    settle,
                 )
-            {
-                self.outbox.settle(&entry, SendOutcome::Delivered)?;
-                log_queued_send_delivered(&entry, now);
-                continue;
+            };
+            if replay.is_none() {
+                match check_legacy(std::time::Duration::ZERO) {
+                    SendSearch::Found => {
+                        self.outbox.settle(&entry, SendOutcome::Delivered)?;
+                        log_queued_send_delivered(&entry, now);
+                        continue;
+                    }
+                    SendSearch::Conflict => {
+                        self.outbox.settle(&entry, SendOutcome::Unknown)?;
+                        continue;
+                    }
+                    SendSearch::Missing(_) | SendSearch::Unreadable(_) => {}
+                }
             }
             if entry.past_limits(now) {
                 self.outbox.expire(&entry)?;
@@ -1893,10 +1951,14 @@ impl Mailbox {
                     }
                     Err(error) => {
                         tracing::info!(%path, %error, send_id = entry.send_id(), "queued mailbox send failed again");
-                        matches!(
-                            self.find_send(backend.as_ref(), &path, envelope, RECONCILE_DEADLINE),
-                            SendSearch::Found
-                        )
+                        match check_legacy(RECONCILE_DEADLINE) {
+                            SendSearch::Found => true,
+                            SendSearch::Conflict => {
+                                self.outbox.settle(&entry, SendOutcome::Unknown)?;
+                                continue;
+                            }
+                            SendSearch::Missing(_) | SendSearch::Unreadable(_) => false,
+                        }
                     }
                 }
             };

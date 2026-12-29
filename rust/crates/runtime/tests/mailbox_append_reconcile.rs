@@ -29,6 +29,8 @@ enum Fault {
     None,
     /// The frame is written, then the caller is told the append timed out.
     CommitThenTimeOut,
+    /// A live receiver passes the new frame before the sender gets its error.
+    ConsumeThenTimeOut,
     /// Nothing is written and the append times out.
     TimeOut,
     /// The append is refused outright.
@@ -98,6 +100,22 @@ impl Faulty {
     fn outbox(&self, agent: &str) -> SendOutbox {
         SendOutbox::new(self.outboxes.path().join(agent))
     }
+
+    fn advance_alice_reader(&self) {
+        let reader = Mailbox::new(
+            Arc::clone(&self.inner),
+            "alice".into(),
+            InboxConvention::new("/workspace/mail"),
+        )
+        .with_outbox(self.outbox("alice"));
+        reader
+            .read_unread("bob")
+            .unwrap()
+            .unwrap()
+            .acknowledge()
+            .unwrap();
+        assert!(reader.read_position("bob").unwrap().unwrap() > 0);
+    }
 }
 
 // One real kernel append and a lost reply. The second call must present
@@ -138,7 +156,9 @@ impl StreamAppender for Faulty {
                 }
                 Ok(0)
             }
-            Fault::NotCommitted => unreachable!("only used for legacy append"),
+            Fault::NotCommitted | Fault::ConsumeThenTimeOut => {
+                unreachable!("only used for legacy append")
+            }
         }
     }
 }
@@ -157,10 +177,14 @@ impl FsBackend for Faulty {
         self.ordinary_appends.fetch_add(1, Ordering::SeqCst);
         let timed_out =
             || io::Error::new(io::ErrorKind::TimedOut, "append did not commit: deadline");
-        match *self.fault.lock().unwrap() {
+        let fault = *self.fault.lock().unwrap();
+        match fault {
             Fault::None => self.inner.append(path, data),
-            Fault::CommitThenTimeOut => {
+            Fault::CommitThenTimeOut | Fault::ConsumeThenTimeOut => {
                 self.inner.append(path, data)?;
+                if fault == Fault::ConsumeThenTimeOut {
+                    self.advance_alice_reader();
+                }
                 Err(timed_out())
             }
             Fault::TimeOut => Err(timed_out()),
@@ -522,6 +546,37 @@ fn an_append_that_committed_before_its_error_is_delivered() {
 }
 
 #[test]
+fn a_reader_passing_the_committed_frame_does_not_hide_it_from_the_sender() {
+    let (alice, bob, faulty) = pair();
+    faulty.set(Fault::ConsumeThenTimeOut);
+    alice.send(message("seen before reply", 0)).unwrap();
+    assert_eq!(bodies(&bob), ["seen before reply"]);
+    assert!(alice.read_position("bob").unwrap().unwrap() > 0);
+    assert!(faulty.outbox("alice").list().unwrap().is_empty());
+}
+
+#[test]
+fn a_queued_retry_finds_the_original_commit_behind_the_reader() {
+    let (alice, bob, faulty) = pair();
+    faulty.set(Fault::CommitThenTimeOut);
+    faulty.unreadable.store(true, Ordering::SeqCst);
+    let error = alice.send(message("already there", 0)).unwrap_err();
+    assert!(error.contains("delivery unknown"), "{error}");
+    assert_eq!(faulty.outbox("alice").list().unwrap().len(), 1);
+    faulty.advance_alice_reader();
+    faulty.unreadable.store(false, Ordering::SeqCst);
+    faulty.set(Fault::None);
+    alice.retry_outbox(None).unwrap();
+    assert_eq!(faulty.ordinary_appends.load(Ordering::SeqCst), 1);
+    assert_eq!(bodies(&bob), ["already there"]);
+    assert!(faulty.outbox("alice").list().unwrap().is_empty());
+    let settled = alice.take_settled_outcomes();
+    assert_eq!(settled.len(), 1);
+    assert_eq!(settled[0].outcome, SendOutcome::Delivered);
+    assert_eq!(settled[0].attempts, 1);
+}
+
+#[test]
 fn a_missing_message_is_unconfirmed_not_undelivered() {
     let (alice, bob, faulty) = pair();
     faulty.set(Fault::TimeOut);
@@ -572,9 +627,42 @@ fn a_retransmission_of_a_committed_send_is_delivered() {
     let mut original = message("once only", 100);
     original.send_id = Some("logical-send-1".into());
     alice.send(original.clone()).unwrap();
+    faulty.advance_alice_reader();
     faulty.set(Fault::TimeOut);
-    alice.send(original).unwrap();
+    alice.send(original.clone()).unwrap();
+    let mut retry = original.clone();
+    retry.timestamp = 0;
+    alice.send(retry).unwrap();
+    let mut changed_time = original.clone();
+    changed_time.timestamp += 1;
+    original.body = "a different operation".into();
+    for conflict in [changed_time, original] {
+        let error = alice.send(conflict).unwrap_err();
+        assert!(
+            error.contains("same send ID has different content"),
+            "{error}"
+        );
+    }
+    assert!(faulty.outbox("alice").list().unwrap().is_empty());
     assert_eq!(bodies(&bob), ["once only"]);
+}
+
+#[test]
+fn a_queued_id_collision_is_neither_delivered_nor_appended_again() {
+    let (alice, bob, faulty) = pair();
+    let mut original = message("original", 100);
+    original.send_id = Some("collision".into());
+    alice.send(original.clone()).unwrap();
+    faulty.advance_alice_reader();
+    original.summary = Some("different summary".into());
+    faulty.outbox("alice").queue(&original).unwrap();
+    alice.retry_outbox(None).unwrap();
+    assert_eq!(faulty.ordinary_appends.load(Ordering::SeqCst), 1);
+    assert_eq!(bodies(&bob), ["original"]);
+    assert!(faulty.outbox("alice").list().unwrap().is_empty());
+    let settled = alice.take_settled_outcomes();
+    assert_eq!(settled.len(), 1);
+    assert_eq!(settled[0].outcome, SendOutcome::Unknown);
 }
 
 /// The check is bounded: a stream that keeps growing ends it as unconfirmed.

@@ -11,7 +11,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 120
     env:
-      VFS_HEAD: 'df12743e18130d2e42b15a473334ff9362fb5598'
+      VFS_HEAD: '3b2a908ac0249a7a5bf27799161c6ff975ebfb65'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
@@ -87,7 +87,8 @@ jobs:
               "engine-core/src/input_queue.rs", "tools/src/lib.rs",
               "engine-host/src/peer.rs", "runtime/src/config_schema.rs", "runtime/src/experiments.rs",
               "runtime/src/fs_backend.rs", "runtime/src/hooks.rs", "runtime/src/mailbox.rs", "runtime/src/nexus_mailbox.rs",
-              "runtime/tests/receiver_single_lease.rs", "nexus-vfs-client/src/lib.rs",
+              "runtime/tests/receiver_single_lease.rs", "runtime/tests/mailbox_append_reconcile.rs",
+              "nexus-vfs-client/src/lib.rs",
               "nexus-vfs-client/tests/metadata_visibility.rs",
               "runtime/src/send_outbox.rs", "runtime/tests/mailbox_nexus_live.rs",
               "rusty-sudocode-cli/src/main.rs",

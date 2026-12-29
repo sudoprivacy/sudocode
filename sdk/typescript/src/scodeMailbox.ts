@@ -46,6 +46,7 @@ const offer = z.object({
   commits: z.array(commit),
   frames: z.array(z.object({
     frameId: nonempty, conversation: nonempty, deliveryIds: z.array(nonempty), bytes: offset,
+    delivery: z.enum(['steer', 'queue']).optional(),
     window: z.object({ index: offset, count: z.number().int().positive().safe() }).nullable(),
     complete: z.boolean(), redelivery: z.boolean(), ackToken: nonempty.optional(),
     fragment: z.object({start: offset, bytes:offset.positive(), offset, token:nonempty,
@@ -72,6 +73,7 @@ function sameFrame(frame: ScodeMailboxOffer['frames'][number], offer: ScodeMailb
   const next = offer.frames[0];
   return offer.frames.length === 1 && next && offer.unread > 0 && !offer.commits.length
     && next.frameId === frame.frameId && next.conversation === frame.conversation && next.bytes === frame.bytes
+    && next.delivery === frame.delivery
     && next.deliveryIds.length === frame.deliveryIds.length
     && next.deliveryIds.every((id, i) => id === frame.deliveryIds[i]);
 }

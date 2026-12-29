@@ -17,12 +17,15 @@ const headSchema = z.object({ conversation: nonempty, start: z.number().int().no
 export type CodexMailboxHead = z.infer<typeof headSchema>;
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
 const partNumber = z.number().int().nonnegative().safe();
-const offerSchema = z.object({ heads: z.array(headSchema), text: z.string(), receipts: z.array(digest).optional(), part:partNumber.optional(), more:z.literal(true).optional() });
+const offerSchema = z.object({ heads: z.array(headSchema), text: z.string(), receipts: z.array(digest).optional(),
+  delivery:z.literal('steer').optional(), part:partNumber.optional(), more:z.literal(true).optional() });
 const keySchema = z.object({ conversation: nonempty, start: z.number().int().nonnegative().safe(), epoch: nonempty, part:partNumber.positive().optional() });
 const slotSchema = z.object({ key: keySchema, n: z.number().int().min(1).max(3), clientId: nonempty,
   // Absent on old journals and manual offers. The budget still applies.
-  // Last observed turn, including other wake inputs in the same epoch.
-  delivery: mailboxSubmissionProof.extend({ afterTurn: nonempty.optional() }).optional() });
+  // Queue receipts must follow the observed boundary. A steer receipt
+  // must belong to the exact turn named in the original request.
+  delivery: mailboxSubmissionProof.extend({ afterTurn: nonempty.optional(), inTurn: nonempty.optional() })
+    .refine(row => !row.afterTurn || !row.inTurn, 'Conflicting delivery boundaries').optional() });
 const isWake = (id: string) => id.startsWith('scode-wake:');
 
 function submission(threadId: string, clientUserMessageId: string, text: string, header: string) {
@@ -54,6 +57,7 @@ export interface CodexMailboxSnapshot {
   queueEmpty: boolean;
   epoch: string;
   newestTurn?: string;
+  activeTurn?: string;
   queued: ReadonlySet<string>;
   running: ReadonlySet<string>;
   finished: ReadonlySet<string>;
@@ -97,6 +101,7 @@ export async function requestCodexMailboxPage(
 type PageReader = <T>(method: string, params: object,
   parse: (value: unknown) => { data: T[]; nextCursor?: string | null }) => Promise<T[]>;
 type FinishedIds = (epoch: string) => ReadonlySet<string>;
+type ReceiptBoundary = string | null | {inTurn:string};
 
 // The native API may return empty UI spans that were omitted at submission.
 // Only a single plain text input can match the exact queue payload.
@@ -109,7 +114,7 @@ type NativeInput = { clientId?: string | null; textHash?: string };
  * A terminal ID is enough for retry accounting. A receipt also needs the
  * remaining turns since its submission epoch to rule out a second match. */
 async function paginatedWakeHistory(pages: PageReader, threadId: string, finishedIds?: FinishedIds,
-  receiptAfter?: ReadonlyMap<string, string | null>) {
+  receiptAfter?: ReadonlyMap<string, ReceiptBoundary>) {
   const shell = z.object({ id: nonempty, status: turnStatus, itemsView: z.literal('notLoaded') });
   const turnPage = z.object({ data: z.array(shell), nextCursor: nonempty.nullable() });
   const turns = await pages('thread/turns/list', { threadId, sortDirection: 'desc', itemsView: 'notLoaded' },
@@ -150,7 +155,7 @@ type ReadInputs = (id: string) => Promise<NativeInput[]>;
  * exact stored input after the original boundary can attest consumption.
  * Both history projections must use the same order and duplicate rules. */
 async function reconcileWakeHistory(turns: TurnHeader[], readInputs: ReadInputs, finishedIds?: FinishedIds,
-  receiptAfter?: ReadonlyMap<string, string | null>) {
+  receiptAfter?: ReadonlyMap<string, ReceiptBoundary>) {
   const positions = new Map(turns.map((row, i) => [row.id, i]));
   if (positions.size !== turns.length) throw new Error('Native mailbox turn appeared twice');
   let epochIndex = turns.length;
@@ -163,17 +168,18 @@ async function reconcileWakeHistory(turns: TurnHeader[], readInputs: ReadInputs,
   const epoch = turns[epochIndex]?.id ?? 'none';
   const remaining = finishedIds && new Set(finishedIds(epoch)), running = new Set<string>(), finished = new Set<string>();
   const storedInputs = new Map<string, string>(), ambiguousInputs = new Set<string>();
-  // The queue starts a new turn. Only turns more recent than the one
-  // observed before submission can prove consumption. With an initially
-  // empty thread, check the full history. A missing boundary proves nothing.
+  // The queue starts a new turn. A steer instead includes its named turn
+  // in the scan and rejects the same ID in any newer turn.
   const boundaries = new Map<string, number>(), missingBoundaries = new Set<string>();
   let checkThrough = 0;
   for (const [id, after] of receiptAfter ?? []) {
-    const limit = after === null ? turns.length : positions.get(after);
-    if (limit === undefined) missingBoundaries.add(id);
-    boundaries.set(id, limit ?? 0);
+    const sameTurn = after !== null && typeof after === 'object';
+    const index = after === null ? turns.length : positions.get(sameTurn ? after.inTurn : after);
+    if (index === undefined) missingBoundaries.add(id);
+    const limit = index === undefined ? 0 : index + (sameTurn ? 1 : 0);
+    boundaries.set(id, limit);
     remaining?.delete(id);
-    checkThrough = Math.max(checkThrough, limit ?? 0);
+    checkThrough = Math.max(checkThrough, limit);
   }
   let blocksRecovery = false;
   for (const [index, entry] of turns.entries()) {
@@ -190,6 +196,11 @@ async function reconcileWakeHistory(turns: TurnHeader[], readInputs: ReadInputs,
         if (!id) continue;
         const limit = boundaries.get(id);
         if (limit !== undefined && index >= limit) continue;
+        const boundary = receiptAfter?.get(id);
+        if (boundary && typeof boundary === 'object' && boundary.inTurn !== entry.id) {
+          ambiguousInputs.add(id);
+          continue;
+        }
         if (finished.has(id)) {
           storedInputs.delete(id);
           if (limit !== undefined) ambiguousInputs.add(id);
@@ -201,7 +212,8 @@ async function reconcileWakeHistory(turns: TurnHeader[], readInputs: ReadInputs,
       }
     }
   }
-  return { epoch, newestTurn: turns[0]?.id, running, finished, blocksRecovery, storedInputs, ambiguousInputs, missingBoundaries };
+  const activeTurn = turns[0]?.status === 'inProgress' ? turns[0].id : undefined;
+  return { epoch, newestTurn: turns[0]?.id, activeTurn, running, finished, blocksRecovery, storedInputs, ambiguousInputs, missingBoundaries };
 }
 
 /** A legacy list can include live events. Require the same ordered user
@@ -234,7 +246,7 @@ function legacyWakeInputs(turns: z.infer<typeof turn>[], replay: z.infer<typeof 
 /** Read every page. A malformed, repeated or overlarge cursor walk refuses;
  * it never turns a partial inventory into proof of an empty queue/history. */
 export async function readCodexMailboxSnapshot(native: CodexConnection, threadId: string, finishedIds?: FinishedIds,
-  receiptAfter?: ReadonlyMap<string, string | null>): Promise<CodexMailboxSnapshot> {
+  receiptAfter?: ReadonlyMap<string, ReceiptBoundary>): Promise<CodexMailboxSnapshot> {
   nonempty.parse(threadId);
   let explicitEnds = true;
   const pages = async <T>(method: string, params: object, parse: (value: unknown) => { data: T[]; nextCursor?: string | null }): Promise<T[]> => {
@@ -266,6 +278,7 @@ export async function readCodexMailboxSnapshot(native: CodexConnection, threadId
     const fresh = await readCodexMailboxThread(native, threadId, false);
     if (fresh.historyMode !== 'paginated') throw new Error('Native mailbox history mode changed during observation');
     return { ...history, loaded: fresh.status.type !== 'notLoaded', idle: fresh.status.type === 'idle',
+      activeTurn: metadata.status.type === 'active' && fresh.status.type === 'active' ? history.activeTurn : undefined,
       storedInputs: metadata.ephemeral === false && fresh.ephemeral === false ? storedInputs : undefined,
       recoveryIdle: metadata.status.type === 'idle' && fresh.status.type === 'idle' && !queue.length && !blocksRecovery,
       queueEmpty: queue.length === 0, queued };
@@ -280,6 +293,7 @@ export async function readCodexMailboxSnapshot(native: CodexConnection, threadId
     const readInputs = legacyWakeInputs(turns, thread.turns);
     const { blocksRecovery, ...history } = await reconcileWakeHistory(turns, readInputs, finishedIds, receiptAfter);
     return { ...history, loaded: thread.status.type !== 'notLoaded', idle: thread.status.type === 'idle',
+      activeTurn: metadata.status.type === 'active' && thread.status.type === 'active' ? history.activeTurn : undefined,
       recoveryIdle: thread.status.type === 'idle' && metadata.status.type === 'idle' && !queue.length
         && !blocksRecovery && !history.running.size,
       queueEmpty: queue.length === 0, queued };
@@ -324,7 +338,7 @@ export function openCodexMailboxWake(options: {
   encodedSubmissionBytes: number;
   manualInbox?: boolean;
   qualified(): Promise<boolean>;
-  offer(phase: 'inventory' | 'submission', target?: {conversation:string; held:ReadonlySet<string>; confirmed:ReadonlySet<string>}): Promise<{ heads: readonly CodexMailboxHead[]; text: string; receipts?: readonly string[]; part?:number; more?:true }>;
+  offer(phase: 'inventory' | 'submission', target?: {conversation:string; held:ReadonlySet<string>; confirmed:ReadonlySet<string>}): Promise<{ heads: readonly CodexMailboxHead[]; text: string; receipts?: readonly string[]; delivery?:'steer'; part?:number; more?:true }>;
   commit?: ReturnType<typeof bindMailboxConsumption>['commit'];
 }): { evaluate(trigger?: 'event'): Promise<void>; notify(event: CodexNotification): void; status(): CodexMailboxWakeStatus; close(): Promise<void> } {
   nonempty.parse(options.actor); nonempty.parse(options.threadId);
@@ -367,8 +381,11 @@ export function openCodexMailboxWake(options: {
         const candidates = submitted.matching(!options.commit ? [] : receipts?.length ? receipts : heads.map(mailboxHeadKey));
         // Older journal slots recorded only the last completed non-wake
         // turn. Keep that boundary for those slots without rewriting them.
-        const receiptAfter = new Map([...candidates].map(row =>
-          [row.clientId, row.delivery?.afterTurn ?? (row.key.epoch === 'none' ? null : row.key.epoch)] as const));
+        const receiptAfter = new Map<string, ReceiptBoundary>();
+        for (const {clientId, delivery, key} of candidates) {
+          receiptAfter.set(clientId, delivery?.inTurn ? {inTurn:delivery.inTurn}
+            : delivery?.afterTurn ?? (key.epoch === 'none' ? null : key.epoch));
+        }
         const view = await readCodexMailboxSnapshot(options.native, options.threadId, epoch => {
           // Also reconcile the third slot and submissions from prior epochs.
           const pending = new Set<string>();
@@ -399,7 +416,9 @@ export function openCodexMailboxWake(options: {
         }
         if (view.recoveryIdle) idleSince ??= performance.now();
         else idleSince = undefined;
-        if ([...view.queued, ...view.running].some(isWake)) { status = { state: 'waiting' }; return; }
+        const runningWake = [...view.running].some(isWake);
+        const steerTurn = view.queueEmpty && options.commit && view.storedInputs ? view.activeTurn : undefined;
+        if ([...view.queued].some(isWake) || (runningWake && !steerTurn)) { status = { state: 'waiting' }; return; }
         // A manual inventory cannot exclude a previous automatic input.
         // A fragment prefix also cannot be retried on its own when a later
         // part's submission boundary has vanished from the same history.
@@ -418,6 +437,10 @@ export function openCodexMailboxWake(options: {
           const key = { conversation: head.conversation, start: head.start, epoch: view.epoch,
             ...(next?.part ? {part:next.part} : {}) };
           const hash = journalHash(key), previous = slots.get(hash) ?? [], last = previous.at(-1);
+          // A different conversation may steer an active wake. Never use
+          // that exception to retry a submission or re-present its head.
+          if (runningWake && (last || [...submitted.matching([mailboxHeadKey(head)])]
+            .some(row => view.running.has(row.clientId)))) continue;
           if (previous.length === 3) {
             exhausted ??= { state: 'delivery_exhausted', deliveryId: head.deliveryId, submissions: 3 }; continue;
           }
@@ -441,19 +464,27 @@ export function openCodexMailboxWake(options: {
           const row: Slot = { key, n: previous.length + 1, clientId: clientId(key, previous.length + 1) };
           const automatic = options.commit && view.storedInputs && current.receipts?.length ? current.receipts : undefined;
           requireReceiptPath(!!automatic, options.manualInbox ?? true);
-          const params = submission(options.threadId, row.clientId, current.text,
+          const queued = submission(options.threadId, row.clientId, current.text,
             automatic ? MAILBOX_HOST_RECEIPT : MAILBOX_DELIVERY_PROVENANCE);
+          // Only verified, complete peer bodies can opt in. Preserve
+          // ordering and the original queue budget for all other offers.
+          const steer = automatic && steerTurn && current.delivery === 'steer' && current.part === undefined
+            && !current.more && !last ? { ...queued, expectedTurnId:steerTurn } : undefined;
+          const params = steer && Buffer.byteLength(JSON.stringify(steer)) <= options.encodedSubmissionBytes ? steer : queued;
+          const inTurn = 'expectedTurnId' in params ? steerTurn : undefined;
+          if (runningWake && !inTurn) continue;
           if (Buffer.byteLength(JSON.stringify(params)) > options.encodedSubmissionBytes) {
             throw new Error('Mailbox submission exceeded its qualified budget; presentation was not truncated');
           }
           if (automatic) row.delivery = { textHash: journalHash(params.input[0].text),
-            receipts: automatic, afterTurn: view.newestTurn, ...(current.more && {more:true}) };
+            receipts: automatic, ...(inTurn ? {inTurn} : {afterTurn:view.newestTurn}),
+            ...(current.more && {more:true}) };
           if (!sameServer()) throw new Error('Native mailbox connection changed before submission');
           log.append(row); remember(row, previous, hash);
           idleSince = undefined;
           status = { state: 'submitted', deliveryId: head.deliveryId, clientId: row.clientId, submissions: row.n };
           // Even an RPC error or a lost response consumes this synced number.
-          await options.native.request('thread/queue/add', params);
+          await options.native.request(inTurn ? 'turn/steer' : 'thread/queue/add', params);
           return;
         }
         if (ambiguous.size) throw new Error('Native history repeats a mailbox submission ID');

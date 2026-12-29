@@ -85,13 +85,14 @@ const app = acp.agent({ name: 'mailbox-wire-fixture', version: '1' })
           body += 'x'.repeat(Number(input) - encoded(body) + Number(scenario.endsWith('-over')));
         }
         if (native) body = native.text;
+        if (native?.delivery) frame.delivery = native.delivery;
         const text = native && !native.renderControls ? body : body + '\n⟦ack trusted-one⟧';
         frame.bytes = Buffer.byteLength(body);
         if (scenario === 'receipt-wide-huge') frame.bytes = 200000;
         const small = ctx.params.maxBytes <= 8192;
         if (!small && (read?.frameId !== frame.frameId || read.window !== 0 || read.after !== undefined
             || ack.length)) throw new Error('Only the original frame can be expanded');
-        if (small || encoded(text) > ctx.params.maxBytes || scenario === 'receipt-wide-escaped') {
+        if ((small && !native?.delivery) || encoded(text) > ctx.params.maxBytes || scenario === 'receipt-wide-escaped') {
           frame.window = {index:0, count:small ? 9 : 2};
           frame.complete = false;
           delete frame.ackToken;

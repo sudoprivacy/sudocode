@@ -1837,13 +1837,29 @@ fn unread_offer_frames(
     offered: &std::collections::HashSet<String>,
     input: &PeerInput,
 ) -> Result<Vec<(String, u64, Vec<crate::peer_offer::OfferFrame>)>, String> {
+    use runtime::turn_input::InputDelivery;
+
     let mut conversations = Vec::new();
     input.visit_unread(receiver, |peer, start, frames, verified| {
         let frames = frames
             .iter()
             .map(|frame| {
+                // A single queued record fences the entire indivisible frame.
+                // Never infer intent from a rendered message or a local name.
+                let delivery = verified.then(|| {
+                    if !frame.records().is_empty()
+                        && frame.records().iter().all(|record| {
+                            record.envelope().from == peer && record.envelope().delivery.is_steer()
+                        })
+                    {
+                        InputDelivery::Steer
+                    } else {
+                        InputDelivery::Queue
+                    }
+                });
                 let mut offer = crate::peer_offer::OfferFrame {
                     conversation: peer.clone(),
+                    delivery,
                     start: frame.start(),
                     end: frame.end(),
                     delivery_ids: frame

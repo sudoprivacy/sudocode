@@ -10,7 +10,7 @@ export const mailboxSubmissionProof = z.object({
   textHash: digest, receipts: z.array(digest).min(1), more:z.literal(true).optional(),
 });
 
-type Presentation = {text:string; receipts:string[]; part?:number; more?:true};
+type Presentation = {text:string; receipts:string[]; part?:number; more?:true; delivery?:'steer'};
 // Head identity locates journal candidates even before a private window
 // read. Only exact receipts are evidence of consumption.
 export const mailboxHeadKey = ({conversation, start}: {conversation:string; start:number}) =>
@@ -126,7 +126,9 @@ export function bindMailboxConsumption(
     if (!selected.length) return;
     const text = selected.length === all.length ? offer.hostText : hostText({...offer, frames:subset});
     if (!text) throw new Error('Missing verified mailbox bodies');
-    return {text, receipts:selected};
+    // One presentation must preserve every record's scheduling constraint.
+    // Legacy, fragmented and mixed offers keep the queued path.
+    return {text, receipts:selected, ...(subset.every(f => f.delivery === 'steer') && {delivery:'steer' as const})};
   }
   function hasConfirmedHead(offer: ScodeMailboxOffer, confirmed: ReadonlySet<string>) {
     const seen = new Set<string>();

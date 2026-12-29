@@ -20,6 +20,7 @@ use std::hash::BuildHasher;
 
 use agent_client_protocol::{JsonRpcRequest, JsonRpcResponse};
 use hmac::{Hmac, KeyInit, Mac};
+use runtime::turn_input::InputDelivery;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -192,6 +193,9 @@ pub struct FrameMeta {
     pub frame_id: String,
     pub conversation: String,
     pub delivery_ids: Vec<String>,
+    /// Scheduling hint for authenticated mailbox records. Absence queues.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<InputDelivery>,
     pub bytes: u64,
     /// `null` for a frame offered whole.
     pub window: Option<WindowMeta>,
@@ -489,6 +493,7 @@ pub struct OfferFrame {
     pub start: u64,
     pub end: u64,
     pub delivery_ids: Vec<String>,
+    pub delivery: Option<InputDelivery>,
     pub blocks: Vec<String>,
     pub redelivery: bool,
 }
@@ -519,6 +524,7 @@ struct Unit<'a> {
     body_sha: [u8; 32],
     records: usize,
     delivery_ids: Vec<String>,
+    delivery: Option<InputDelivery>,
     redelivery: bool,
     /// `Some(event id)` for a legacy entry.
     legacy: Option<&'a str>,
@@ -539,6 +545,7 @@ impl<'a> Unit<'a> {
             body,
             records: frame.blocks.len(),
             delivery_ids: frame.delivery_ids.clone(),
+            delivery: frame.delivery,
             redelivery: frame.redelivery,
             legacy: None,
             possibly_delivered: false,
@@ -564,6 +571,7 @@ impl<'a> Unit<'a> {
             body,
             records: 1,
             delivery_ids,
+            delivery: None,
             redelivery: false,
             legacy: Some(&entry.event_id),
             possibly_delivered: entry.possibly_delivered,
@@ -799,6 +807,7 @@ impl<'a> Unit<'a> {
             frame_id: self.frame_id.clone(),
             conversation: self.conversation.to_owned(),
             delivery_ids: self.delivery_ids.clone(),
+            delivery: self.delivery,
             bytes: self.bytes(),
             window,
             complete,
@@ -1211,6 +1220,7 @@ mod tests {
             start: 0,
             end: 9000,
             delivery_ids: vec!["d".into()],
+            delivery: None,
             blocks: vec![body],
             redelivery: false,
         };
@@ -1256,6 +1266,7 @@ mod tests {
             start,
             end,
             delivery_ids: vec![format!("d-{start}")],
+            delivery: None,
             blocks: vec![format!(
                 "<mailbox-message from=\"peer\">{body}</mailbox-message>"
             )],
@@ -1680,6 +1691,7 @@ mod tests {
                 frame_id: "c1:0-10".into(),
                 conversation: "c1".into(),
                 delivery_ids: vec!["d".into()],
+                delivery: None,
                 bytes: 3,
                 window: None,
                 complete: true,
@@ -1755,6 +1767,7 @@ mod tests {
             start,
             end,
             delivery_ids: Vec::new(),
+            delivery: None,
             blocks: Vec::new(),
             redelivery: false,
         };

@@ -92,23 +92,28 @@ jobs:
           import json, os, subprocess, sys
           from pathlib import Path
           temp = Path(os.environ['RUNNER_TEMP'])
-          output = temp / 'receipt-active-steer'
           def driver(file):
               return json.dumps([sys.executable, str(Path('test/fixtures', file).resolve())])
-          result = subprocess.run(['node', 'test/nativeCodexMailbox.cjs', '--case', 'active-steer',
-              '--codex', str(temp/'codex.exe'), '--driver', driver('nativeCodexTui.windows.py'),
-              '--process-probe', driver('nativeWindowsProcess.py'), '--explicit-private-socket',
-              '--temp-root', str(temp), '--output', str(output)])
-          r = json.loads((output/'receipt.json').read_bytes())
-          print('NATIVE_STEER', json.dumps({k:r.get(k) for k in (
-              'nativeVersion','nativePid','stages','status','steer','cleanup','firstFailure')}))
-          if (result.returncode or r['status'] != 'PASS_NATIVE_STEER_BOUNDARY_ONLY'
-              or r['inputs'][str(temp/'codex.exe')] != os.environ['CODEX_SHA256']
-              or not r['explicitPrivateSocket'] or r['liveEndpointUsed'] or r['liveConfigChanged']
-              or {row['nativePid'] for row in r['modelRequests']} != {r['nativePid']}
-              or not r['cleanup'] or not all(c.get('joined') for c in r['cleanup'])):
-              raise SystemExit('Stock host did not qualify same-turn delivery')
+          for case in ['active-steer', 'active-wake-steer']:
+              output = temp / ('receipt-' + case)
+              result = subprocess.run(['node', 'test/nativeCodexMailbox.cjs', '--case', case,
+                  '--codex', str(temp/'codex.exe'), '--driver', driver('nativeCodexTui.windows.py'),
+                  '--process-probe', driver('nativeWindowsProcess.py'), '--explicit-private-socket',
+                  '--temp-root', str(temp), '--output', str(output)])
+              r = json.loads((output/'receipt.json').read_bytes())
+              print('NATIVE_STEER', json.dumps({k:r.get(k) for k in (
+                  'case','nativeVersion','nativePid','stages','status','steer','cleanup','firstFailure')}))
+              if (result.returncode or r['status'] != 'PASS_NATIVE_STEER_OWNER_REOPEN'
+                  or r['case'] != case or r['steer']['commits'] != 1
+                  or r['inputs'][str(temp/'codex.exe')] != os.environ['CODEX_SHA256']
+                  or not r['explicitPrivateSocket'] or r['liveEndpointUsed'] or r['liveConfigChanged']
+                  or {row['nativePid'] for row in r['modelRequests']} != {r['nativePid']}
+                  or not r['cleanup'] or not all(c.get('joined') for c in r['cleanup'])):
+                  raise SystemExit('Stock host did not qualify same-turn delivery')
           PY
+      - name: Check the shared SDK receipt protocol and its refusal cases
+        working-directory: scode/sdk/typescript
+        run: npm run test:codex-mailbox-protocol
       - uses: ./scode/.github/actions/rust-toolchain
         with:
           toolchain-file: scode/rust-toolchain.toml
@@ -121,7 +126,7 @@ jobs:
           from pathlib import Path
           import difflib, os, subprocess, tempfile
           paths = [
-              "engine-acp/src/acp_sdk_server.rs", "engine-acp/src/peer_input.rs",
+              "engine-acp/src/acp_sdk_server.rs", "engine-acp/src/peer_input.rs", "engine-acp/src/peer_offer.rs",
               "engine-core/src/input_queue.rs", "tools/src/lib.rs",
               "engine-host/src/peer.rs", "runtime/src/config_schema.rs", "runtime/src/experiments.rs",
               "runtime/src/fs_backend.rs", "runtime/src/hooks.rs", "runtime/src/mailbox.rs", "runtime/src/nexus_mailbox.rs",

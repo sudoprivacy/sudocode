@@ -58,7 +58,7 @@ the original frame. Only a new send can wake its sender.
 | Client | Delivery into its input queue | Acknowledgement |
 |---|---|---|
 | scode session | the session's input queue, as `InputSource::Peer` | the session commits on consumption |
-| Codex thread | a queued input (`thread/queue/add`) carrying the offer | complete native input, or explicit `scode_inbox({ack})` in profile 1 |
+| Codex thread | bounded peer input via `thread/queue/add` or a targeted `turn/steer` | complete native input, or explicit `scode_inbox({ack})` in profile 1 |
 | Claude Code session | a spool entry carrying the offer, handed to the session by its `FileChanged` hook | complete native input, or explicit `scode_inbox({ack})` in profile 1 |
 
 The Codex and Claude Code attachments share this document's offer, token,
@@ -714,7 +714,7 @@ holding its pid, whose modification time is a heartbeat renewed every 5 s.
 Another bridge of the same session stands by while the claim is under 30 s
 old and its process lives, and otherwise takes over by creating the next
 generation. Before submission `n`, the writer appends `(k, n)` and syncs. It
-then sends that `(k, n)` once, with `thread/queue/add` or as a spool entry,
+then sends that `(k, n)` once, with `thread/queue/add`, `turn/steer` or as a spool entry,
 and never again. A restarted writer continues after the highest logged `n`.
 The cost contract follows from this:
 
@@ -768,9 +768,22 @@ When the third submission for a key is finished or unresolved and the head is
 still unread, the binding reports `delivery_exhausted` with the head's
 `deliveryId` and submits nothing more for that key.
 
-The native queue schedules every delivery. An idle thread starts it, and an active
-thread runs it after the current turn. A queue the user interrupted keeps the
-delivery until the user starts the queue; starting it is the user's action.
+An idle Codex thread uses its native queue. On an active thread a new,
+complete offer may enter the current turn at the next model boundary.
+This requires an empty native queue, a stable active observation, durable
+input history and authenticated `delivery: "steer"` metadata on every
+selected frame. Only the ACP receiver derives that hint from the original
+records. A queued record holds the entire frame for a later turn. A missing
+hint, manual read, fragment, retry or over-budget steer uses the queue.
+An interrupted queue waits for the user to start it.
+
+The owner synchronizes the expected turn ID and input proof to the wake
+journal before calling `turn/steer`. A separate peer may steer a running
+wake, subject to the same rules. A lost reply or a stale turn never triggers
+an immediate second submission. Only the exact input in the named completed
+turn can retire that attempt. Accepting a request, editing a queue item and
+replying to a peer cannot supply this evidence. The owner never starts,
+cancels, edits or deletes a user's turn or queued input.
 
 The owner evaluates on scode's unread notification, on `turn/completed`,
 `thread/status/changed` and `thread/queue/changed`, and every 60 s. An

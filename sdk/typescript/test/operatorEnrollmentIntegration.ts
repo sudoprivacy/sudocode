@@ -541,7 +541,9 @@ async function claudeRecoveryJourney(clients: Client[]){
     const lateGrant=path.join(home,'late-grant.json'),policy=JSON.parse(fs.readFileSync(lateGrant,'utf8'));
     delete policy.scode.env.SCODE_DIRECT_FIXTURE_LIST_GATE;delete policy.scode.env.SCODE_DIRECT_FIXTURE_LIST_REFUSED;
     fs.writeFileSync(lateGrant,JSON.stringify(policy));
-    assert.equal(recover((await next.status()).recovery).state,'ready');
+    const expectedRecovery=[process.execPath,server,'--recover-claude-binding',lateId,'--config',late.file];
+    assert.deepEqual((await next.status()).recovery,expectedRecovery);
+    assert.equal(recover(expectedRecovery).state,'ready');
     fs.writeFileSync(lateHeld,'');await slowExit;
     assert.equal(late.state(lateId),'ready','a late outcome cannot replace a completed enrollment');
     await until(async()=>(await next.status()).closed===false,30000,'the next bridge attaches');

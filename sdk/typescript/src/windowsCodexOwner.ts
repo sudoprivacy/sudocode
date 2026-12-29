@@ -108,43 +108,50 @@ export function prepareWindowsOwnerTask(file: string, entry: string, replace = f
     removalArgv:[scheduler, '/Delete', '/TN', name, '/F']};
 }
 
-/** The action Windows holds for a task name, or undefined when it has no such
- * task. Asked of PowerShell and carried as base64: the text `schtasks` prints
- * is in the console's code page, which loses a path outside it. */
+/** Read the one named root task through the scheduler, in Unicode. Only
+ * GetTask's file-not-found result proves absence. A failed lookup must never
+ * authorize a replacement, even when the expected command is all ASCII. */
 export async function readWindowsOwnerTask(name: string): Promise<WindowsOwnerAction | undefined> {
   if (!/^SudocodeCodexOwner_[0-9a-f]{24}$/.test(name)) throw new Error('Not the name of an owner task');
-  const script = `$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';$t=Get-ScheduledTask -TaskName '${name}' -ErrorAction SilentlyContinue;`
-    + 'if($t){$a=@($t.Actions)[0];$j=ConvertTo-Json -Compress @{execute=[string]$a.Execute;arguments=[string]$a.Arguments;'
-    + 'directory=[string]$a.WorkingDirectory};[Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($j)))};'
-    // PowerShell otherwise exits with 1 after the silenced "no such task", which is an answer here and not a failure.
-    + 'exit 0';
+  const script = `
+$ErrorActionPreference = 'Stop'
+$service = New-Object -ComObject Schedule.Service
+$service.Connect()
+$folder = $service.GetFolder('\\')
+try { $task = $folder.GetTask('${name}') }
+catch {
+  if ($_.Exception.GetBaseException().HResult -ne 0x80070002) { throw }
+  [Console]::Out.Write('absent')
+  exit 0
+}
+$actions = $task.Definition.Actions
+if ($actions.Count -ne 1) { [Console]::Out.Write('unsupported'); exit 0 }
+$a = $actions.Item(1)
+if ($a.Type -ne 0 -or !$a.Path) { [Console]::Out.Write('unsupported'); exit 0 }
+$j = ConvertTo-Json -Compress @{execute=[string]$a.Path; arguments=[string]$a.Arguments; directory=[string]$a.WorkingDirectory}
+[Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($j)))
+`;
   const { stdout } = await execute(systemExecutable(path.join('WindowsPowerShell', 'v1.0', 'powershell.exe')),
     ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
-    {windowsHide:true, timeout:60000, maxBuffer:65536, encoding:'utf8'});
+    {windowsHide:true, timeout:60000, maxBuffer:65536, encoding:'utf8'}).catch((cause: unknown) => {
+      const failure = cause as { code?: string | number; signal?: string; killed?: boolean };
+      const detail = failure.killed ? 'process terminated' : failure.code ?? failure.signal ?? 'unknown error';
+      throw new Error(`Cannot read Windows owner task ${name} (${detail}). Check Task Scheduler access.`, { cause });
+    });
   const text = stdout.trim();
-  return text ? JSON.parse(Buffer.from(text, 'base64').toString('utf8')) as WindowsOwnerAction : undefined;
+  if (text === 'absent') return undefined;
+  if (text === 'unsupported') throw new Error(`Windows owner task ${name} must have one executable action`);
+  if (!text) throw new Error(`No response reading Windows owner task ${name}`);
+  return JSON.parse(Buffer.from(text, 'base64').toString('utf8')) as WindowsOwnerAction;
 }
 
 /** How the task Windows holds under `name` stands against the action this
  * package wants. Letter case does not tell two Windows paths apart. */
 export async function windowsOwnerTaskStanding(name: string, wanted: WindowsOwnerAction): Promise<'absent' | 'current' | 'other'> {
-  const same = (held: WindowsOwnerAction): boolean => (['execute', 'arguments', 'directory'] as const)
-    .every(part => held[part].toLowerCase() === wanted[part].toLowerCase());
-  if (!/^[\x20-\x7e]*$/.test(wanted.execute + wanted.arguments + wanted.directory)) {
-    const held = await readWindowsOwnerTask(name);
-    return !held ? 'absent' : same(held) ? 'current' : 'other';
-  }
-  // Text that is all ASCII reads the same in every code page, so what
-  // `schtasks` prints is enough to recognise it, some sixty times sooner.
-  let printed: Buffer;
-  try {
-    printed = (await execute(systemExecutable('schtasks.exe'), ['/Query', '/TN', name, '/XML'],
-      {windowsHide:true, timeout:60000, maxBuffer:1 << 20, encoding:'buffer'})).stdout;
-  } catch { return 'absent'; }
-  const text = printed.toString(printed[0] === 0xff ? 'utf16le' : 'latin1');
-  const field = (tag: string): string => (new RegExp(`<${tag}>([^<]*)</${tag}>`).exec(text)?.[1] ?? '')
-    .replace(/&(lt|gt|quot|apos|amp);/g, (_entity, named: string) => ({lt:'<', gt:'>', quot:'"', apos:"'", amp:'&'}[named]!));
-  return same({execute:field('Command'), arguments:field('Arguments'), directory:field('WorkingDirectory')}) ? 'current' : 'other';
+  const held = await readWindowsOwnerTask(name);
+  if (!held) return 'absent';
+  return (['execute', 'arguments', 'directory'] as const)
+    .every(part => held[part].toLowerCase() === wanted[part].toLowerCase()) ? 'current' : 'other';
 }
 
 /** Register the prepared action, replacing a task of the same name. The name

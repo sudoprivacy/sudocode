@@ -358,6 +358,24 @@ async function main(): Promise<void> {
     if (windows) {
       // A task that was deleted, or changed by hand, is put back by the same command.
       const name = taskOf(first);
+      // A matching first action must not hide a second one. Reuse the same
+      // triggerless fixture action twice and never run the malformed task.
+      const original = fresh.config + '.windows-owner.xml';
+      const plan = fs.readFileSync(original, 'utf16le');
+      const action = /<Exec>[\s\S]*?<\/Exec>/.exec(plan)![0];
+      const extra = path.join(fresh.home, 'extra-action.xml');
+      fs.writeFileSync(extra, plan.replace('</Actions>', () => action + '</Actions>'), 'utf16le');
+      schtasks('/Create', '/TN', name, '/XML', extra, '/F');
+      try {
+        const refused = await setup(fresh);
+        assert.equal(refused.state, 'failed', JSON.stringify(refused));
+        assert.match(refused.error ?? '', /must have one executable action/);
+        assert.deepEqual(refused.changed, []);
+        assert.equal(schtasks('/Query', '/TN', name, '/XML').match(/<Exec>/g)?.length, 2);
+        assert.equal(toml(fresh), before);
+      } finally {
+        schtasks('/Create', '/TN', name, '/XML', original, '/F');
+      }
       schtasks('/Delete', '/TN', name, '/F');
       const repaired = await setup(fresh);
       assert.equal(repaired.state, 'installed', JSON.stringify(repaired));

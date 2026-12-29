@@ -1119,9 +1119,8 @@ impl Mailbox {
     ///
     /// A terminal `scode` is not a managed agent, so nothing registers an
     /// inbox on its behalf — it has to ensure its own exists before a receiver
-    /// can read it. The capacity comes from the a2a SSOT
-    /// ([`crate::agent_mailbox::DEFAULT_STREAM_CAPACITY`]) so an inbox created
-    /// standalone is byte-identical to one a co-host created.
+    /// can read it. The a2a storage policy selects the legacy ring or
+    /// keep-forever WAL when provisioning a pair.
     ///
     /// Unconditional, because every backend's `create_append_log` is already
     /// idempotent — the file one writes only when the path is absent, the
@@ -1402,14 +1401,18 @@ impl Mailbox {
             })?;
         }
         let path = self.transcript_path(peer);
-        backend
-            .create_append_log(&path, crate::agent_mailbox::DEFAULT_STREAM_CAPACITY)
-            .map_err(|e| {
-                Unsent::io(
-                    format_args!("ensure conversation with {peer} at {path}"),
-                    &e,
-                )
-            })
+        // Protect offline readers from byte-based trimming, including before
+        // the first frame has been consumed. Never upgrade a legacy log in place.
+        let capacity = match &self.backend {
+            MailboxBackend::Stream(_) => a2a::DURABLE_TRANSCRIPT_RETENTION as u64,
+            _ => crate::agent_mailbox::DEFAULT_STREAM_CAPACITY,
+        };
+        backend.create_append_log(&path, capacity).map_err(|e| {
+            Unsent::io(
+                format_args!("ensure conversation with {peer} at {path}"),
+                &e,
+            )
+        })
     }
 
     /// Send a message to a recipient's inbox.

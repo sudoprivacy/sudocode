@@ -602,8 +602,11 @@ fn live_migrated_peer_receipt() {
 
     // B's own output can retire without a host presentation. Two inbound
     // records have the same text but different logical send IDs.
-    send_to(&peer(), &b, &a, "outgoing", "").unwrap();
     let send = migrated(Arc::clone(&client), &a, "");
+    // Create a durable transcript first. Reopening it from an older sender
+    // must preserve its retention policy and the original stamped echo.
+    send.ensure_conversation(&b).unwrap();
+    send_to(&peer(), &b, &a, "outgoing", "").unwrap();
     let mut env = MailboxEnvelope {
         from: a.clone(),
         to: b.clone(),
@@ -723,6 +726,23 @@ fn live_migrated_peer_receipt() {
         .unwrap()
         .agent;
     let legacy = dial_bundle(&endpoint, &legacy_bundle);
+    // An empty bounded log has tail zero too. A real remote keep-forever
+    // open must refuse it before sending, without rewriting the older log.
+    let bounded = format!("rolling-{}", fresh());
+    mailbox(&legacy, &legacy_agent, "")
+        .ensure_conversation(&bounded)
+        .unwrap();
+    let guarded = migrated(Arc::clone(&legacy), &legacy_agent, "").with_outbox(queue.clone());
+    let mut refused = env.clone();
+    refused.from.clone_from(&legacy_agent);
+    refused.to.clone_from(&bounded);
+    let error = guarded.send(refused).unwrap_err();
+    assert!(error.contains("retention immutable"), "{error}");
+    assert!(queue.list().unwrap().is_empty());
+    let rolling = guarded.transcript_path(&bounded);
+    assert_eq!(legacy.stat(&rolling, "").unwrap().size, 0);
+    // Preserve the distinct malformed-input case on an unbounded stream.
+    mb.ensure_conversation(&legacy_agent).unwrap();
     let mut incompatible = env.clone();
     incompatible.from.clone_from(&legacy_agent);
     incompatible.kind = "session".into();

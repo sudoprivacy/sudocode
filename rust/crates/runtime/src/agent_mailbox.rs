@@ -297,9 +297,8 @@ pub fn neutralize_untrusted_markup(body: &str) -> String {
         .into_owned()
 }
 
-/// Default `DT_STREAM` capacity for mailbox streams (matches
-/// `a2a::mailbox_stamping_policy::MAILBOX_STREAM_CAPACITY`).
-pub const DEFAULT_STREAM_CAPACITY: u64 = 65_536;
+/// Only the legacy mailbox can fall back to a fixed-size memory ring.
+pub const DEFAULT_STREAM_CAPACITY: u64 = a2a::MAILBOX_STREAM_CAPACITY as u64;
 
 /// Serialization-friendly kind constants — recipients match on these
 /// strings.

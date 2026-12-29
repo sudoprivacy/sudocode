@@ -11,7 +11,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 120
     env:
-      VFS_HEAD: '8d5f258d18cdc6eceb43fb0701f8ada8fca4b5d4'
+      VFS_HEAD: '61694ee7d15ab45f2e6516c92c47cc94942dd277'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
@@ -129,7 +129,7 @@ jobs:
               "engine-acp/src/acp_sdk_server.rs", "engine-acp/src/peer_input.rs", "engine-acp/src/peer_offer.rs",
               "engine-core/src/input_queue.rs", "tools/src/lib.rs",
               "engine-host/src/peer.rs", "runtime/src/config_schema.rs", "runtime/src/experiments.rs",
-              "runtime/src/fs_backend.rs", "runtime/src/hooks.rs", "runtime/src/mailbox.rs", "runtime/src/nexus_mailbox.rs",
+              "runtime/src/agent_mailbox.rs", "runtime/src/fs_backend.rs", "runtime/src/hooks.rs", "runtime/src/mailbox.rs", "runtime/src/nexus_mailbox.rs",
               "runtime/tests/receiver_single_lease.rs", "runtime/tests/mailbox_append_reconcile.rs",
               "nexus-vfs-client/src/lib.rs",
               "nexus-vfs-client/tests/metadata_visibility.rs",

@@ -43,6 +43,13 @@ The node owner's bring-up publishes `<home>/.nexus/run/node.json` atomically onc
 | `agents_dir` | Absolute directory holding one credential bundle per agent name. |
 | `role`, `zone` | The node's deployment role and zone; `scode` does not read them. |
 
+Version 2 requires a keep-forever WAL for every pair. A new contact can
+stay offline while old frames move to cold storage. Budget for growth of
+both the history and its request index. A bounded legacy stream requires
+offline import into a fresh destination before activation. An empty tail
+alone cannot establish the storage policy. A retention conflict refuses
+the send without retrying or changing the old stream.
+
 A session selects its namespace as its own resolved agent name (the `agentName`
 setting, else the name derived from its workspace). A present record retains a
 node binding even when configuration or credentials cannot yet be loaded:

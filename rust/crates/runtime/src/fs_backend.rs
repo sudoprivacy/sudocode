@@ -2831,8 +2831,11 @@ impl FsBackend for NexusVfsFsBackend {
 
     fn create_append_log(&self, path: &str, retention: u64) -> io::Result<()> {
         let path = &self.authorize_target(path, ResourceAccessKind::Write)?;
+        // Zero selects keep-forever WAL retention. A zero-byte ring could
+        // never hold a frame. Use a typed reopen to verify the inode policy.
+        let profile = if retention == 0 { "wal" } else { "wal,memory" };
         self.client
-            .ensure_stream(path, "wal,memory", retention, &self.auth_token)
+            .ensure_stream(path, profile, retention, &self.auth_token)
             .map(|_| ())
     }
 

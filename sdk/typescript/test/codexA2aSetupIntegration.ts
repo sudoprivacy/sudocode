@@ -38,6 +38,10 @@ async function freePort(): Promise<number> {
 }
 
 async function main(): Promise<void> {
+  const [, , group, ...extra] = process.argv;
+  if (extra.length || (group !== undefined && group !== 'attachments' && group !== 'owners')) {
+    throw new Error('Expected no argument (all cases), attachments, or owners');
+  }
   // Node reports a started script by its real path, which is what setup registers.
   const base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'codex-a2a-setup-')));
   // Stands in for Codex's background server behind `codex app-server proxy`.
@@ -218,8 +222,7 @@ async function main(): Promise<void> {
     if (!carriesHome) assert(!toml(target).includes('[mcp_servers.nexus_scode.env]'), toml(target));
   };
 
-  let failed = false;
-  try {
+  function commandFixtures() {
     // How the real Codex program is found on Windows: the same rules on every system, against folders laid out like a Windows PATH.
     const npm = path.join(base, 'npm folder');
     const shimmed = path.join(npm, 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
@@ -270,6 +273,15 @@ async function main(): Promise<void> {
     assert.equal(windowsCommandArgv(path.join(npm, 'codex.cmd')), undefined, 'a shim whose script is gone is not used');
     assert.equal(findWindowsCommand('codex', path.join(base, 'absent')), undefined);
 
+    // Both independent groups move attachments to a second package.
+    const newer = path.join(base, 'newer sdk', 'dist');
+    fs.mkdirSync(newer, { recursive: true });
+    for (const name of ['server.cjs', 'index.cjs']) fs.copyFileSync(path.join(root, 'dist', name), path.join(newer, name));
+    const newerServer = path.join(newer, 'server.cjs');
+    return { npm, wrapped, newerServer };
+  }
+
+  async function attachments(newerServer: string) {
     // Codex was never started on this machine: nothing to attach to yet.
     const unused = await home('unused', false);
     const never = await setup(unused, ['--issuer', 'https://founder.example:2126']);
@@ -414,10 +426,6 @@ async function main(): Promise<void> {
     assert.equal((await setup(fresh, ['--approve-tools'])).state, 'already_installed');
 
     // A newer package cannot take over while the old bridge serves open sessions.
-    const newer = path.join(base, 'newer sdk', 'dist');
-    fs.mkdirSync(newer, { recursive: true });
-    for (const name of ['server.cjs', 'index.cjs']) fs.copyFileSync(path.join(root, 'dist', name), path.join(newer, name));
-    const newerServer = path.join(newer, 'server.cjs');
     const owner = await occupy(fresh.port);
     const busy = await setup(fresh, [], { entry: newerServer, port: false });
     assert.equal(busy.state, 'refused');
@@ -531,7 +539,9 @@ async function main(): Promise<void> {
       assert.equal(calls(gone).length, before);
       assert.equal(fs.existsSync(gone.codexHome), kind !== 'uninstalled');
     }
+  }
 
+  async function owners({ npm, wrapped, newerServer }: ReturnType<typeof commandFixtures>) {
     // A bridge config that is not a mailbox profile: an update and setup refuse it before anything
     // moves and name the way to a current one, and the bridge starts nothing from it.
     const stale = await home('stale-profile');
@@ -918,6 +928,13 @@ async function main(): Promise<void> {
     const afterwards = await setup(elevated);
     assert.equal(afterwards.state, 'installed', JSON.stringify(afterwards));
     assertRegistered(elevated, server);
+  }
+
+  let failed = false;
+  try {
+    const fixtures = commandFixtures();
+    if (!group || group === 'attachments') await attachments(fixtures.newerServer);
+    if (!group || group === 'owners') await owners(fixtures);
   } catch (error) {
     failed = true;
     throw error;
@@ -939,7 +956,7 @@ async function main(): Promise<void> {
       }
     }
   }
-  console.log(JSON.stringify({ codexA2aSetupIntegration: true }));
+  console.log(JSON.stringify({ codexA2aSetupIntegration: true, ...(group && { group }) }));
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; });

@@ -89,7 +89,20 @@ protocol before submission.
 |---|---|
 | No backend resolved | Bind the path and protocol before the first write. |
 | Legacy envelope | Use the existing reconciliation path on a legacy backend only. |
-| Keyed stream request | Reuse the stored frame bytes and ID on the same transcript with the same sender. Only a VFS receipt confirms the append, including offset zero. |
+| Fresh stream send queued offline | Reserve a local outbox name. After reconnecting, bind the first observed stream tail and fresh nonce once, under the local queue lock. |
+| Submitted stream request | Reuse the stored frame bytes and issued ID on the same transcript with the same sender. Only a VFS receipt confirms the append, including offset zero. |
+
+Before the first keyed call, the outbox stores the exact frame and its
+VFS ticket. The local reservation stays the same for reporting even if
+the sender was offline at creation. A caller-supplied ID is always opaque
+to the mailbox. Reopening or retrying never replaces an existing wire ID.
+The lock protects local binding only and is released before the RPC.
+
+If VFS explicitly reports `StreamReceiptExpired`, retire the queued
+request and report delivery unknown. Never sample a new tail, mint a
+replacement ID or retry as a plain append. Receipt retirement cannot
+prove that an earlier submission failed. A lost transport reply without
+this verdict may still be retried with the exact request.
 
 An unsupported or refused keyed write cannot fall through to plain append.
 A lost reply leaves delivery unknown. A different protocol, actor or path

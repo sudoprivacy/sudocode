@@ -2019,7 +2019,8 @@ impl Mailbox {
                 match request.submit(writer, envelope) {
                     Ok(_) => true,
                     Err(ConditionalContentError::Failed(StreamReceiptExpired)) => {
-                        entry.attempts = entry.attempts.saturating_add(u32::from(!first_submission));
+                        entry.attempts =
+                            entry.attempts.saturating_add(u32::from(!first_submission));
                         self.outbox.settle(&entry, SendOutcome::Unknown)?;
                         continue;
                     }

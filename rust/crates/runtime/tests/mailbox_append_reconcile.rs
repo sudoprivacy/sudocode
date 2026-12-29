@@ -518,6 +518,20 @@ fn old_pending_requests_do_not_change_protocol_on_upgrade() {
 }
 
 #[test]
+fn a_keyed_send_cannot_cross_the_wire_if_the_outbox_cannot_store_it() {
+    let (alice, bob, faulty) = pair();
+    faulty.keyed.store(true, Ordering::SeqCst);
+    let blocked = faulty.outboxes.path().join("cannot-be-a-directory");
+    std::fs::write(&blocked, b"retained").unwrap();
+    let sender = alice.with_outbox(SendOutbox::new(blocked.clone()));
+    assert!(sender.send(message("not sent", 100)).is_err());
+    assert_eq!(std::fs::read(blocked).unwrap(), b"retained");
+    assert!(faulty.submitted.lock().unwrap().is_empty());
+    assert_eq!(faulty.ordinary_appends.load(Ordering::SeqCst), 0);
+    assert!(bodies(&bob).is_empty());
+}
+
+#[test]
 fn retired_receipts_stop_immediately_even_after_reopening_a_lost_reply() {
     for lost_reply in [false, true] {
         let (alice, bob, faulty) = pair();

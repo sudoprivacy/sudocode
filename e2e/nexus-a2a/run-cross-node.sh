@@ -108,10 +108,14 @@ PROBE_BUNDLE="$(authon_mint "live-probe")" || { show_node_log "$DATA_DIR/founder
 RECEIVER_BUNDLE="$(authon_mint "team-lead")" || exit 1
 SENDER_BUNDLE="$(authon_mint "xnode-sender")" || exit 1
 RUNTIME_BUNDLE="$(authon_mint "runtime-directory-probe")" || exit 1
+mint_stream_hosts || exit 1
 
 echo "== restart the founder =="
 mv "$DATA_DIR/founder.log" "$DATA_DIR/founder-bootstrap.log"
-start_founder
+# The keyed WAL requires every member to admit the new storage format.
+# Both processes use the same binary and private mktemp stores. Scope this
+# permission to their lifetimes, leaving bootstrap and offline mint unchanged.
+NEXUS_ALLOW_STORAGE_UPGRADE=true start_founder
 authon_wait_log_file "$DATA_DIR/founder.log" "VFS data plane ready" 45
 
 # The founder prints a join token (`K10<pw>::server:SHA256:<ca-fp>`) at boot when
@@ -135,6 +139,7 @@ NEXUS_DATA_DIR="$(native_path "$DATA_DIR/b/data")" \
 NEXUS_IDENTITY_DIR="$(native_path "$DATA_DIR/b/id")" \
 NEXUS_ADVERTISE_ADDR="$JOINER" \
 NEXUS_PEERS="$FOUNDER" \
+NEXUS_ALLOW_STORAGE_UPGRADE=true \
 RUST_LOG=info \
   "$NEXUSD_BIN" --bind-addr "0.0.0.0:${JOINER_PORT}" --token "$TOKEN" \
   >"$DATA_DIR/joiner.log" 2>&1 &
@@ -157,8 +162,13 @@ done
 echo "== [cross-node] a peer node's write wakes a parked blocking tail =="
 NEXUS_A2A_TEST_ENDPOINT="$JOINER_ENDPOINT" NEXUS_A2A_TEST_PEER_ENDPOINT="$FOUNDER_ENDPOINT" \
   NEXUS_A2A_TEST_CERT_DIR="$PROBE_BUNDLE" \
-  cargo test --manifest-path "$RUST_DIR/Cargo.toml" -q -p runtime \
+  cargo_in_workspace test --manifest-path "$RUST_DIR/Cargo.toml" --locked -q -p runtime \
   --test mailbox_nexus_live live_blocking_read_wakes_on_a_peer_nodes_write -- --ignored --nocapture
+
+echo "== [cross-node] stream receivers on the joiner, peers on the founder =="
+host_status=0
+NEXUS_A2A_TEST_PEER_ENDPOINT="$FOUNDER_ENDPOINT" \
+  exercise_stream_hosts "$JOINER_ENDPOINT" || host_status=$?
 
 # The same workflow `run.sh` runs on one node, with the sender moved to the
 # other. `send` writes through the founder; every assertion reads the joiner.
@@ -166,7 +176,7 @@ echo "== [cross-node] two scode processes, one per node =="
 NEXUS_A2A_TEST_ENDPOINT="$JOINER_ENDPOINT" NEXUS_A2A_TEST_PEER_ENDPOINT="$FOUNDER_ENDPOINT" \
   NEXUS_A2A_TEST_RECEIVER_CREDENTIAL="$RECEIVER_BUNDLE" \
   NEXUS_A2A_TEST_SENDER_CREDENTIAL="$SENDER_BUNDLE" \
-  cargo test --manifest-path "$RUST_DIR/Cargo.toml" -q -p rusty-sudocode-cli \
+  cargo_in_workspace test --manifest-path "$RUST_DIR/Cargo.toml" --locked -q -p rusty-sudocode-cli \
   --test pty_agent_duet -- --nocapture
 
 # Discovery, asserted from BOTH endpoints. The live bug was not an empty listing
@@ -174,7 +184,7 @@ NEXUS_A2A_TEST_ENDPOINT="$JOINER_ENDPOINT" NEXUS_A2A_TEST_PEER_ENDPOINT="$FOUNDE
 echo "== [cross-node] every peer is discoverable from either node =="
 NEXUS_A2A_TEST_ENDPOINT="$JOINER_ENDPOINT" NEXUS_A2A_TEST_PEER_ENDPOINT="$FOUNDER_ENDPOINT" \
   NEXUS_A2A_TEST_CERT_DIR="$PROBE_BUNDLE" \
-  cargo test --manifest-path "$RUST_DIR/Cargo.toml" -q -p runtime \
+  cargo_in_workspace test --manifest-path "$RUST_DIR/Cargo.toml" --locked -q -p runtime \
   --test mailbox_nexus_live live_agent_list_sees_every_peer_from_either_node -- --ignored --nocapture
 
 echo "== [cross-node] short runtime calls bound cold and warm transport admission =="
@@ -189,4 +199,5 @@ NEXUS_A2A_TEST_ENDPOINT="$FOUNDER_ENDPOINT" NEXUS_A2A_TEST_PEER_ENDPOINT="$JOINE
   cargo_in_workspace test --manifest-path "$RUST_DIR/Cargo.toml" -q -p rusty-sudocode-cli \
   --test acp_a2a_receive live_presence_names_a_peer_online_across_nodes_until_it_exits -- --ignored --nocapture
 
+if (( host_status )); then exit "$host_status"; fi
 echo "CROSS-NODE E2E OK"

@@ -8,7 +8,7 @@ use std::time::Duration;
 use agent_client_protocol::role::acp::Client;
 use agent_client_protocol::ConnectionTo;
 use agent_client_protocol_schema::{AgentNotification, ClientRequest, ExtRequest};
-use engine_core::engine_events::{CompletionAction, CompletionReceipt};
+use engine_core::engine_events::{CompletionAction, CompletionReceipt, InputAction};
 use engine_core::{
     EngineAttachment, EngineCommand, EngineDelegate, EngineEvent, EngineHandle, EngineSession,
 };
@@ -124,6 +124,7 @@ impl SessionDriver {
             }
             // No reply can follow: wake every request still waiting for one.
             if let Some(driver) = weak.upgrade() {
+                driver.input_state.send_replace(None);
                 driver
                     .requests
                     .lock()
@@ -382,15 +383,32 @@ impl SessionDriver {
     fn input_update(&self, event: &EngineEvent) -> Option<Value> {
         match event {
             EngineEvent::InputState(state) => {
+                // A command snapshot can cross a later durable-input callback.
+                // Publishing the older revision last would hide the wake.
+                if self
+                    .input_state
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|current| current.revision >= state.revision)
+                {
+                    return None;
+                }
                 self.input_state.send_replace(Some(state.clone()));
                 self.input_turn
                     .store(state.active_turn_id.unwrap_or(0), Ordering::Relaxed);
                 Some(serde_json::json!({"kind":"state", "state":state}))
             }
             EngineEvent::InputCommitted(input) => {
-                self.input_state.borrow().as_ref().and_then(|state| state.pending.iter().find(|pending| pending.id == input.id)).map(|pending| {
-                    serde_json::json!({"kind":"committed", "clientId":pending.client_id, "display":pending.display, "source":pending.source})
-                })
+                let current = self.input_state.borrow();
+                let pending = current.as_ref()?.pending.iter().find(|pending| {
+                    pending.id == input.id
+                        && pending.source == input.source
+                        && pending.display == input.display
+                })?;
+                Some(serde_json::json!({
+                    "kind": "committed", "clientId": pending.client_id,
+                    "display": pending.display, "source": pending.source,
+                }))
             }
             EngineEvent::TurnComplete(complete) if self.input_turn.load(Ordering::Relaxed) != 0 => {
                 Some(serde_json::json!({
@@ -556,12 +574,6 @@ impl SessionDriver {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = factory.map(Arc::downgrade);
     }
 
-    pub(crate) fn input_changes(
-        &self,
-    ) -> tokio::sync::watch::Receiver<Option<engine_core::engine_events::InputState>> {
-        self.input_state.subscribe()
-    }
-
     /// Atomically fence automatic input before host lifecycle operations.
     pub(crate) async fn lifecycle(
         self: &Arc<Self>,
@@ -604,12 +616,64 @@ impl SessionDriver {
                 drop(self.configure_connection(&mut state));
             }
         }
+        self.request_input(action).await
+    }
+
+    async fn request_input(self: &Arc<Self>, action: InputAction) -> Result<Value, String> {
         let driver = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
             driver.request(|id| EngineCommand::Input { id, action })
         })
         .await
         .map_err(|e| e.to_string())?
+    }
+
+    /// A queue change only wakes the waiter. The same engine must positively
+    /// confirm its durable callback for this source, client ID and admission.
+    pub(crate) async fn submit_and_wait(
+        self: &Arc<Self>,
+        action: InputAction,
+        connection: Option<ConnectionTo<Client>>,
+    ) -> Result<(), String> {
+        let InputAction::Submit {
+            client_id, input, ..
+        } = &action
+        else {
+            return Err("expected an input submission".into());
+        };
+        let source = input.source;
+        let client_id = client_id.clone();
+        let mut changes = self.input_state.subscribe();
+        let receipt = match connection {
+            Some(cx) => self.input(action, cx).await?,
+            None => self.request_input(action).await?,
+        };
+        let id = receipt["id"].as_u64().ok_or("missing input ID")?;
+        let revision = receipt["state"]["revision"]
+            .as_u64()
+            .ok_or("missing input revision")?;
+        loop {
+            let check = {
+                let current = changes.borrow_and_update();
+                let state = current.as_ref().ok_or("input event stream closed")?;
+                state.revision >= revision && !state.pending.iter().any(|item| item.id == id)
+            };
+            if check {
+                break;
+            }
+            changes.changed().await.map_err(|error| error.to_string())?;
+        }
+        let confirmed = self
+            .request_input(InputAction::ConfirmCommit {
+                source,
+                client_id,
+                id,
+            })
+            .await?;
+        if confirmed != Value::Bool(true) {
+            return Err("missing durable input confirmation".into());
+        }
+        Ok(())
     }
 
     pub(crate) async fn observation(
@@ -860,9 +924,7 @@ impl SessionDriver {
         self: &Arc<Self>,
         payload: engine_core::engine_events::TaskCompletion,
     ) -> CompletionReceipt {
-        use engine_core::engine_events::{
-            InputAction, InputDelivery, InputSource, TaskCompletion, TurnInput,
-        };
+        use engine_core::engine_events::{InputDelivery, InputSource, TaskCompletion, TurnInput};
         let completion_id = payload.id().to_owned();
         let (source, text, display) = match payload {
             TaskCompletion::Subagent(value) => (
@@ -884,39 +946,20 @@ impl SessionDriver {
                 text,
                 display,
                 source,
+                peer_delivery: None,
                 pasted: Vec::new(),
                 attachments: Vec::new(),
             },
             delivery: InputDelivery::Queue,
             context: None,
         };
-        let mut changes = self.input_changes();
-        let driver = Arc::clone(self);
-        let result = tokio::task::spawn_blocking(move || {
-            driver.request(|id| EngineCommand::Input { id, action })
-        })
-        .await;
-        let Ok(Ok(receipt)) = result else {
+        if self.submit_and_wait(action, None).await.is_err() {
             return CompletionReceipt::Retry;
-        };
-        let Some(id) = receipt["id"].as_u64() else {
-            return CompletionReceipt::Retry;
-        };
-        loop {
-            let committed = changes
-                .borrow_and_update()
-                .as_ref()
-                .is_some_and(|state| !state.pending.iter().any(|item| item.id == id));
-            if committed {
-                return CompletionReceipt::Ack {
-                    completion_id: Some(completion_id),
-                    disposition: Some("stored".into()),
-                    reason: None,
-                };
-            }
-            if changes.changed().await.is_err() {
-                return CompletionReceipt::Retry;
-            }
+        }
+        CompletionReceipt::Ack {
+            completion_id: Some(completion_id),
+            disposition: Some("stored".into()),
+            reason: None,
         }
     }
 

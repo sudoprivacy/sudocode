@@ -6,8 +6,9 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { connectedScodeBuild, connectScode, ScodeCleanupUnknownError, SCODE_PROFILE_OPTIONS,
   type ScodeAcpConfig, type ScodeConnection, type ScodePeerUnread } from './scodeAcp';
 import type { ScodeMailbox } from './scodeMailbox';
-import { listScodeAgents, requireScodeNodeIdentity, ScodeA2aError } from './scodeA2a';
+import { verifyScodeNodeIdentity, supportsScodeDirectA2a, ScodeA2aError } from './scodeA2a';
 import { registerScodeMcpTools } from './mcpTools';
+import { registerBridgeStatus } from './bridgeStatus';
 import { registerCommandShutdown } from './lifecycle';
 import { acquireReceiverOwner, validateReceiverOwner, ReceiverOwnerCleanupUnknownError, type ReceiverOwnerIdentity, type ReceiverOwnerLease } from './receiverOwner';
 import type { ClaudeDelivery } from './claudeDelivery';
@@ -93,7 +94,6 @@ export async function serveScodeMcp(frame: ScodeMcpFrame, resolve: () => Promise
   let cleanupUnknown: unknown;
   let ownerError: string | undefined;
   let initialized = false;
-  let observed: { updates: unknown[]; bytes: number; truncated: boolean } | undefined;
   let stopping: Promise<void> | undefined;
   let finish = () => {};
   const finished = new Promise<void>(resolve => { finish = resolve; });
@@ -150,12 +150,7 @@ export async function serveScodeMcp(frame: ScodeMcpFrame, resolve: () => Promise
           // A Claude Code session is the agent its peers address, so scode
           // reports their unread mail instead of answering it.
           candidate = await connectScode({ ...scodeOptions(config), signal: abort.signal,
-            ...(claude ? { onPeerUnread: (event: ScodePeerUnread) => claude.unread(event.unread) } : {}) }, notification => {
-            if (observed && notification.update.sessionUpdate !== 'agent_thought_chunk') {
-              const bytes = Buffer.byteLength(JSON.stringify(notification));
-              if (observed.bytes+bytes <= 512 * 1024) { observed.updates.push(notification); observed.bytes += bytes; }
-              else observed.truncated = true;
-            }
+            ...(claude ? { verifyNodeBinding: true, onPeerUnread: (event: ScodePeerUnread) => claude.unread(event.unread) } : {}) }, notification => {
             // MCP delivery is an event, not a prompt result. This notification
             // alone does not claim to wake an idle frontend.
             if (initialized) void server.server.notification({ method: 'notifications/scode/session_update', params: { notification } })
@@ -164,9 +159,10 @@ export async function serveScodeMcp(frame: ScodeMcpFrame, resolve: () => Promise
           if (claude) {
             // Offers span the whole Node namespace: open the mailbox only after
             // the session proves it is the bound Agent on its Node.
-            requireScodeNodeIdentity(candidate, await listScodeAgents(candidate, {}), claude.actor);
+            await verifyScodeNodeIdentity(candidate, claude.actor);
             if (abort.signal.aborted) break;
-            mailbox = claude.attach(candidate);
+            const sessionId = candidate.sessionId;
+            mailbox = claude.attach(candidate, unread => audit({ phase: 'mailbox_committed', sessionId, unread }));
           }
           if (abort.signal.aborted) break;
           audit({ phase: 'connected', sessionId: candidate.sessionId, pid: candidate.pid });
@@ -209,37 +205,20 @@ export async function serveScodeMcp(frame: ScodeMcpFrame, resolve: () => Promise
     // very supervisor that should recover it. Tools expose not_submitted until
     // the original session is connected; commands are never buffered/replayed.
     if (abort.signal.aborted) return;
-    let promptActive = false;
-    registerScodeMcpTools(server, () => {
-      claude?.called();
+    registerScodeMcpTools(server, (_, method) => {
       if (!scode || scode.closed) throw new ScodeA2aError(
         `Not attached to the agent network yet (${ownerError ?? 'attaching'}); original session recovery continues in the background`, 'not_submitted');
+      if (method !== 'agent_list') claude?.called();
       return { connection: scode, auditLog: frame.auditLog, ...(claude ? { nativeThreadId: claude.threadId, mailbox } : {}) };
-    }, async (connection, text) => {
-      if (promptActive) return { isError: true, content: [{ type: 'text' as const, text: 'busy: a foreground prompt is already running' }] };
-      promptActive = true;
-      observed = { updates: [], bytes: 0, truncated: false };
-      try {
-        const result = await connection.request('session/prompt', {
-          sessionId: connection.sessionId, prompt: [{ type: 'text', text }],
-        });
-        return { content: [{ type: 'text' as const, text: JSON.stringify({ result,
-          // Native background notifications can overlap a foreground prompt.
-          // This bounded observation is not a correlated final answer.
-          observedNotifications: observed.updates, truncated: observed.truncated,
-        }) }] };
-      } catch (error) {
-        return { isError: true, content: [{ type: 'text' as const,
-          text: `${String(error)}; inspect actual tool receipts before retrying a task with side effects` }] };
-      } finally { promptActive = false; observed = undefined; }
-    }, () => {
-      claude?.called();
+    }, claude?.manualInbox);
+    registerBridgeStatus(server, () => {
       return { pid: scode?.pid, acpSessionId: config?.acpSessionId, closed: !scode || scode.closed,
         build: connectedScodeBuild(scode),
+        directA2a: scode && !scode.closed && supportsScodeDirectA2a(scode) ? { version: 1 } : null,
         ...(!config ? { outcome: 'not_submitted', error: `Not attached to the agent network yet (${ownerError ?? 'attaching'})` }
           : { error: ownerError }), notifications: 'recovering-same-session', automaticCommandRetry: false,
         ...(claude ? { delivery: claude.status() } : {}) };
-    }, !!claude);
+    });
     server.server.onclose = onEof;
     server.server.oninitialized = () => { initialized = true; };
     await server.connect(new StdioServerTransport());

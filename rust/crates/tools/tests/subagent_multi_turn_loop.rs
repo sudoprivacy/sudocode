@@ -17,14 +17,8 @@
 //!    `run_turn_fn` again with the composed
 //!    `<mailbox-message from="…">…</mailbox-message>` block; loop
 //!    exits after turn 2 because inbox is empty again.
-//! 3. **`shutdown_request` → clean exit** — parent writes a
-//!    `shutdown_request` envelope; loop sees it in the drain, exits
-//!    with the last final text WITHOUT calling `run_turn` again
-//!    (mirrors CC-fork's `resumeAgentBackground` → abort path).
-//! 4. **Abort signal fired mid-turn → immediate exit** — a
-//!    `SendMessage(shutdown_request)` flips the abort registry
-//!    while `run_turn` is running; loop exits right after the
-//!    interrupted turn returns, ignoring any envelopes.
+//! 3. Legacy shutdown mail becomes ordinary input on the next turn.
+//! 4. A host abort during the turn exits without consuming pending mail.
 //! 5. **Two envelopes back-to-back → single synth turn** — parent
 //!    fires two messages between our drains; both are folded into
 //!    ONE synthetic user turn (order preserved).
@@ -182,7 +176,7 @@ fn message_after_turn_1_triggers_synthetic_turn_2_then_exit() {
 }
 
 #[test]
-fn shutdown_request_envelope_causes_immediate_exit_without_extra_turn() {
+fn legacy_shutdown_request_is_delivered_as_inert_peer_text() {
     let ws = unique_workspace("shutdown");
     let agent_id = "agent-shutdown";
     let abort = HookAbortSignal::default();
@@ -197,27 +191,29 @@ fn shutdown_request_envelope_causes_immediate_exit_without_extra_turn() {
         &abort,
         String::from("hello"),
         16,
-        move |_prompt| {
+        move |prompt| {
             let idx = turn_count_cb.fetch_add(1, Ordering::SeqCst);
             if idx == 0 {
-                // Parent decided to stop the worker: writes a
-                // shutdown_request envelope. Loop must NOT run a
-                // second turn.
                 send_to_agent(
                     &ws_cb,
                     agent_id,
                     envelope(kinds::SHUTDOWN_REQUEST, "team-lead", "stop now"),
                 );
-                Ok(String::from("worker's last words"))
+                Ok(String::from("turn 1"))
             } else {
-                panic!("shutdown_request must not trigger another turn");
+                assert_eq!(idx, 1);
+                assert!(prompt.contains("<mailbox-message"));
+                assert!(prompt.contains("stop now"));
+                assert!(!prompt.contains("<shutdown-request"));
+                Ok(String::from("worker's last words"))
             }
         },
     )
     .expect("loop should exit cleanly");
 
-    assert_eq!(turn_count.load(Ordering::SeqCst), 1);
+    assert_eq!(turn_count.load(Ordering::SeqCst), 2);
     assert_eq!(final_text, "worker's last words");
+    assert!(!abort.is_aborted());
 
     let _ = std::fs::remove_dir_all(&ws);
 }
@@ -242,10 +238,7 @@ fn abort_signal_after_turn_exits_without_draining_or_resuming() {
         move |_prompt| {
             let idx = turn_count_cb.fetch_add(1, Ordering::SeqCst);
             if idx == 0 {
-                // Simulate an out-of-band abort (e.g., pid_kill or
-                // shutdown_request via the abort registry) AND ALSO
-                // drop a plain-text envelope onto the mailbox to
-                // prove abort wins over the envelope drain.
+                // Cancellation wins even when more mail arrives during a turn.
                 abort_cb.abort();
                 send_to_agent(
                     &ws_cb,
@@ -364,14 +357,15 @@ fn max_multi_turns_cap_prevents_infinite_resume() {
 }
 
 #[test]
-fn failed_or_capped_delivery_stays_unread_including_a_mixed_shutdown_batch() {
-    for is_capped in [false, true] {
+fn failed_capped_or_cancelled_turn_retains_the_whole_mixed_batch() {
+    for (is_capped, cancel) in [(false, false), (true, false), (false, true)] {
         let ws = unique_workspace("receipt");
         let mut turns = 0;
+        let abort = HookAbortSignal::default();
         let result = run_multi_turn_loop_for_test(
             "worker",
             &ws,
-            &HookAbortSignal::default(),
+            &abort,
             "initial".into(),
             if is_capped { 1 } else { 2 },
             |prompt| {
@@ -390,11 +384,17 @@ fn failed_or_capped_delivery_stays_unread_including_a_mixed_shutdown_batch() {
                     Ok("initial completed".into())
                 } else {
                     assert!(prompt.contains("retain this work"));
+                    assert!(prompt.contains("then stop"));
+                    if cancel {
+                        abort.abort();
+                        return Ok("cancelled".into());
+                    }
                     Err("provider rejected the delivery".into())
                 }
             },
         );
-        assert_eq!(result.is_ok(), is_capped);
+        assert_eq!(result.is_ok(), is_capped || cancel);
+        assert_eq!(turns, if is_capped { 1 } else { 2 });
         let mailbox = Mailbox::workspace_local(&ws, "worker".into());
         assert_eq!(mailbox.read_position("parent").unwrap(), Some(0));
         let pending = mailbox.read_pending().unwrap();
@@ -411,12 +411,21 @@ fn failed_or_capped_delivery_stays_unread_including_a_mixed_shutdown_batch() {
                 recovery_turns += 1;
                 if recovery_turns == 2 {
                     assert!(prompt.contains("retain this work"));
+                    assert!(prompt.contains("then stop"));
+                    send_to_agent(
+                        &ws,
+                        "worker",
+                        envelope(kinds::MESSAGE, "parent", "keep going"),
+                    );
+                } else if recovery_turns == 3 {
+                    assert!(prompt.contains("keep going"));
+                    assert!(!prompt.contains("then stop"));
                 }
                 Ok("completed".into())
             },
         )
         .unwrap();
-        assert_eq!(recovery_turns, 2);
+        assert_eq!(recovery_turns, 3);
         assert_eq!(mailbox.read_pending().unwrap().messages().count(), 0);
         std::fs::remove_dir_all(&ws).unwrap();
     }

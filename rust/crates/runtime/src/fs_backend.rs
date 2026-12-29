@@ -215,6 +215,27 @@ pub fn prompt_workspace<'a>(fs: &dyn FsBackend, root: &'a str) -> &'a str {
     }
 }
 
+/// A migrated stream binds a producer's request ID to one exact frame.
+/// An error, including Unsupported, never permits an ordinary append.
+pub trait StreamAppender: Send + Sync {
+    /// Next record offset on the authorized transcript, before first submission.
+    ///
+    /// # Errors
+    /// Refuse non-streams and unavailable observations. Never invent a tail.
+    fn observed_tail(&self, path: &str) -> io::Result<u64>;
+
+    /// Return the original frame offset, including zero on a fresh stream.
+    ///
+    /// # Errors
+    /// The request was refused, or its commit could not be confirmed.
+    fn write_stream_once(
+        &self,
+        path: &str,
+        data: &[u8],
+        request_id: &[u8],
+    ) -> Result<u64, ConditionalContentError>;
+}
+
 /// Unified filesystem abstraction.
 ///
 /// Every method mirrors a common `std::fs` operation. Implementations must be
@@ -287,6 +308,10 @@ pub trait FsBackend: Send + Sync + std::any::Any {
     }
     fn write(&self, path: &str, data: &[u8]) -> io::Result<()>;
     fn append(&self, path: &str, data: &[u8]) -> io::Result<()>;
+    /// Selected locally by a migrated backend, never by probing a live writer.
+    fn stream_appender(&self) -> Option<&dyn StreamAppender> {
+        None
+    }
     fn delete(&self, path: &str) -> io::Result<()>;
     /// Remove an owned directory tree without following links to other objects.
     fn remove_dir_all(&self, _path: &str) -> io::Result<()> {
@@ -367,6 +392,13 @@ pub trait FsBackend: Send + Sync + std::any::Any {
     /// backend swap and not three code changes to remember.
     fn managed_root(&self, _concern: ManagedRoot) -> Option<String> {
         None
+    }
+
+    /// A standalone session may use a mounted workspace for tools but a
+    /// different store for durable history. By default keep the original
+    /// backend, including for unscoped remote backends without a managed root.
+    fn standalone_session_fs(&self, _path: &str) -> io::Result<Option<Arc<dyn FsBackend>>> {
+        Ok(None)
     }
 
     /// Create a link `alias` → `target` (a pointer, not a byte-copy).
@@ -612,6 +644,9 @@ fn lexical_join(root: &str, path: &str) -> io::Result<String> {
 
 // Blanket impl: Arc<dyn FsBackend> delegates to the inner backend.
 impl FsBackend for Arc<dyn FsBackend> {
+    fn stream_appender(&self) -> Option<&dyn StreamAppender> {
+        (**self).stream_appender()
+    }
     fn record_log(&self, path: &str, mode: RecordLogMode) -> io::Result<Arc<dyn RecordLog>> {
         (**self).record_log(path, mode)
     }
@@ -696,6 +731,9 @@ impl FsBackend for Arc<dyn FsBackend> {
     fn managed_root(&self, concern: ManagedRoot) -> Option<String> {
         (**self).managed_root(concern)
     }
+    fn standalone_session_fs(&self, path: &str) -> io::Result<Option<Arc<dyn FsBackend>>> {
+        (**self).standalone_session_fs(path)
+    }
     fn link(&self, alias: &str, target: &str) -> io::Result<()> {
         (**self).link(alias, target)
     }
@@ -731,13 +769,8 @@ fn read_byte_tail<B: FsBackend + ?Sized>(
     cursor: u64,
     block_ms: u64,
 ) -> io::Result<(Vec<u8>, u64, bool)> {
-    read_tail_with(cursor, block_ms, |_| match backend.read(path) {
-        Ok(mut bytes) => {
-            let start = usize::try_from(cursor).map_or(bytes.len(), |start| start.min(bytes.len()));
-            Ok(TailPayload::Bytes(bytes.split_off(start)))
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(TailPayload::Bytes(Vec::new())),
-        Err(error) => Err(error),
+    read_tail_with(cursor, block_ms, |_| {
+        Ok(TailPayload::whole_file(backend.read(path)?, cursor))
     })
 }
 
@@ -748,6 +781,14 @@ enum TailPayload {
 }
 
 impl TailPayload {
+    fn whole_file(mut bytes: Vec<u8>, cursor: u64) -> Self {
+        if cursor == 0 {
+            return Self::Bytes(bytes);
+        }
+        let start = usize::try_from(cursor).map_or(bytes.len(), |start| start.min(bytes.len()));
+        Self::Bytes(bytes.split_off(start))
+    }
+
     fn from_entry(entry_type: i32, data: Vec<u8>, next: u64) -> io::Result<Self> {
         match entry_type {
             kind if kind == i32::from(DT_STREAM) => Ok(Self::Frame(data, next)),
@@ -758,6 +799,31 @@ impl TailPayload {
             )),
         }
     }
+}
+
+/// The Read RPC has no bit distinguishing older whole-file DT_REG replies
+/// from newer ones already sliced at the requested offset. Resolve that
+/// ambiguity only for remote byte logs. The linked kernel already honors
+/// byte offsets. Streams keep one read per frame on either backend.
+fn read_rpc_tail_with(
+    cursor: u64,
+    block_ms: u64,
+    mut read: impl FnMut(u64, u64) -> io::Result<TailPayload>,
+) -> io::Result<(Vec<u8>, u64, bool)> {
+    let mut offset = cursor;
+    read_tail_with(cursor, block_ms, |wait_ms| loop {
+        match read(offset, if offset == cursor { wait_ms } else { 0 })? {
+            TailPayload::Bytes(_) if offset != 0 => offset = 0,
+            TailPayload::Bytes(bytes) => return Ok(TailPayload::whole_file(bytes, cursor)),
+            TailPayload::Frame(..) if offset != cursor => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "byte log became a stream during tail read",
+                ))
+            }
+            frame => return Ok(frame),
+        }
+    })
 }
 
 /// Byte logs poll within one wait budget; framed reads carry their own cursor.
@@ -776,9 +842,11 @@ fn read_tail_with(
                 .unwrap_or(u64::MAX)
                 .max(1)
         };
-        let bytes = match read(wait_ms)? {
-            TailPayload::Bytes(bytes) => bytes,
-            TailPayload::Frame(bytes, next) => {
+        let bytes = match read(wait_ms) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error),
+            Ok(TailPayload::Bytes(bytes)) => bytes,
+            Ok(TailPayload::Frame(bytes, next)) => {
                 if next < cursor || (!bytes.is_empty() && next == cursor) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -1314,8 +1382,7 @@ impl KernelFsAccess for Kernel {
         permission: Permission,
         ctx: &OperationContext,
     ) -> Result<(), KernelError> {
-        let route = self.vfs_router_arc().route(path, &ctx.zone_id);
-        self.check_permission_with_route(path, route.as_ref(), permission, ctx)
+        self.check_permission(path, permission, ctx)
     }
 
     fn local_workspace_directory(
@@ -1323,9 +1390,16 @@ impl KernelFsAccess for Kernel {
         path: &str,
         ctx: &OperationContext,
     ) -> Result<Option<std::path::PathBuf>, KernelError> {
-        self.check_fs_permission(path, Permission::Read, ctx)?;
-        self.check_fs_permission(path, Permission::Write, ctx)?;
-        let Some(route) = self.vfs_router_arc().route(path, &ctx.zone_id) else {
+        // Resolve once. A lagging or remote volume cannot be treated as a
+        // local directory miss, and both gates must see this exact backend.
+        let route = self
+            .vfs_router_arc()
+            .try_route(path, &ctx.zone_id)
+            .map_err(|error| KernelError::from_metastore(&error, error.to_string()))?;
+        for permission in [Permission::Read, Permission::Write] {
+            self.check_permission_with_route(path, route.as_ref(), permission, ctx)?;
+        }
+        let Some(route) = route else {
             return Ok(None);
         };
         let Some(backend) = route.backend else {
@@ -1894,17 +1968,10 @@ impl<K: KernelConvenience + KernelFsAccess + Send + Sync + 'static> FsBackend
         self.authorize_target(path, ResourceAccessKind::Read)?;
         let path = &self.to_kernel(path)?;
         read_tail_with(cursor, block_ms, |wait_ms| {
-            let result = match self
+            let result = self
                 .kernel
                 .sys_read(path, &self.ctx, wait_ms, cursor)
-                .map_err(kernel_err)
-            {
-                Ok(result) => result,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    return Ok(TailPayload::Bytes(Vec::new()))
-                }
-                Err(error) => return Err(error),
-            };
+                .map_err(kernel_err)?;
             TailPayload::from_entry(
                 i32::from(result.entry_type),
                 result.data.unwrap_or_default(),
@@ -1922,6 +1989,29 @@ impl<K: KernelConvenience + KernelFsAccess + Send + Sync + 'static> FsBackend
             return None;
         }
         managed_vfs_root(self.ctx.agent_id.as_deref(), concern).map(|path| self.to_host(&path))
+    }
+
+    fn standalone_session_fs(&self, path: &str) -> io::Result<Option<Arc<dyn FsBackend>>> {
+        // Only the standalone host maps native paths by reference. A managed
+        // workspace, including a local project mount, keeps its stream writer.
+        if !matches!(&self.path_view, KernelPathView::HostRoot(_))
+            || !std::path::Path::new(path).is_absolute()
+            || self
+                .zone_context
+                .as_ref()
+                .is_some_and(|zone| zone.has_resource_restriction())
+        {
+            return Ok(None);
+        }
+        let vfs = self.to_kernel(path)?;
+        if !self.kernel.is_mounted(&vfs, &self.ctx.zone_id) {
+            return Ok(None);
+        }
+        self.authorize_target(path, ResourceAccessKind::Read)?;
+        self.authorize_target(path, ResourceAccessKind::Write)?;
+        self.authorize(&vfs, Permission::Read)?;
+        self.authorize(&vfs, Permission::Write)?;
+        Ok(Some(Arc::clone(host_fs_arc())))
     }
 
     fn link(&self, alias: &str, target: &str) -> io::Result<()> {
@@ -2315,6 +2405,40 @@ impl NexusVfsFsBackend {
         }
     }
 
+    /// Reuse the verified, unscoped channel. A narrowed filesystem scope
+    /// cannot be widened into a service-wide receive capability.
+    pub(crate) fn receive_streams(
+        &self,
+        actor: &str,
+    ) -> Result<Option<a2a::RemoteReceiver<'static>>, String> {
+        if self.workspace.is_some()
+            || self.zone_context.has_resource_restriction()
+            || !matches!(self.zone_context.source(), ContextSource::TrustedLocal)
+        {
+            return Err(
+                "stream receiving requires an unrestricted authenticated peer transport".into(),
+            );
+        }
+        let zone = self.zone_context.zone_id().ok_or("missing receiver zone")?;
+        let client = Arc::clone(&self.client);
+        let credential = self.auth_token.clone();
+        let claim = a2a::RemoteReceiver::claim_with_cancellation(move |method, payload, cancel| {
+            client.call_with_cancellation(method, payload, &credential, cancel)
+        });
+        let owner = match claim {
+            Ok(owner) => owner,
+            Err(a2a::ReceiveError::Busy) => return Ok(None),
+            Err(error) => return Err(format!("stream receiver claim: {error:?}")),
+        };
+        if owner.actor() != actor || owner.zone() != zone {
+            let release = owner.release();
+            return Err(format!(
+                "stream receiver binding mismatch, release: {release:?}"
+            ));
+        }
+        Ok(Some(owner))
+    }
+
     /// Bind an explicit narrowing scope to an already authenticated transport.
     #[must_use]
     pub fn from_arc_mtls_with_scope(
@@ -2593,6 +2717,38 @@ fn verify_link(
     }
 }
 
+impl StreamAppender for NexusVfsFsBackend {
+    fn observed_tail(&self, path: &str) -> io::Result<u64> {
+        let target = self.authorize_target(path, ResourceAccessKind::Read)?;
+        if target != path || !crate::mailbox::is_conversation_transcript_path(path) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let stat = self.remote_stat(&target)?;
+        if stat.entry_type != i32::from(DT_STREAM) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(stat.size)
+    }
+
+    fn write_stream_once(
+        &self,
+        path: &str,
+        data: &[u8],
+        request_id: &[u8],
+    ) -> Result<u64, ConditionalContentError> {
+        let target = self
+            .authorize_target(path, ResourceAccessKind::Write)
+            .map_err(|error| {
+                ConditionalContentError::Failed(KernelError::PermissionDenied(error.to_string()))
+            })?;
+        if target != path || !crate::mailbox::is_conversation_transcript_path(path) {
+            return Err(ConditionalContentError::Unsupported);
+        }
+        self.client
+            .write_stream_once(&target, data, request_id, &self.auth_token)
+    }
+}
+
 impl FsBackend for NexusVfsFsBackend {
     fn read_versioned(&self, path: &str) -> io::Result<Option<(Vec<u8>, VersionToken)>> {
         let path = &self.authorize_target(path, ResourceAccessKind::Read)?;
@@ -2699,8 +2855,11 @@ impl FsBackend for NexusVfsFsBackend {
 
     fn create_append_log(&self, path: &str, retention: u64) -> io::Result<()> {
         let path = &self.authorize_target(path, ResourceAccessKind::Write)?;
+        // Zero selects keep-forever WAL retention. A zero-byte ring could
+        // never hold a frame. Use a typed reopen to verify the inode policy.
+        let profile = if retention == 0 { "wal" } else { "wal,memory" };
         self.client
-            .ensure_stream(path, "wal,memory", retention, &self.auth_token)
+            .ensure_stream(path, profile, retention, &self.auth_token)
             .map(|_| ())
     }
 
@@ -2890,21 +3049,14 @@ impl FsBackend for NexusVfsFsBackend {
         block_ms: u64,
     ) -> io::Result<(Vec<u8>, u64, bool)> {
         let path = &self.authorize_target(path, ResourceAccessKind::Read)?;
-        read_tail_with(cursor, block_ms, |wait_ms| {
-            let result = match self
+        read_rpc_tail_with(cursor, block_ms, |offset, wait_ms| {
+            let result = self
                 .client
-                .read_entry_wait(path, cursor, wait_ms, &self.auth_token)
-            {
-                Ok(result) => result,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    return Ok(TailPayload::Bytes(Vec::new()));
-                }
-                Err(error) => return Err(error),
-            };
+                .read_entry_wait(path, offset, wait_ms, &self.auth_token)?;
             TailPayload::from_entry(
                 result.entry_type,
                 result.data,
-                result.next_offset.unwrap_or(cursor),
+                result.next_offset.unwrap_or(offset),
             )
         })
     }

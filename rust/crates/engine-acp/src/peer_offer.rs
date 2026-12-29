@@ -11,8 +11,8 @@
 //!
 //! A frame's content is its records' rendered blocks joined by newlines (its
 //! *body*). The header around it carries presentation facts that differ
-//! between offers, such as its position in this offer, so tokens and windows
-//! are taken over the body alone.
+//! between offers, such as its position in this offer. Window boundaries use
+//! the body. Tokens also bind the ordered records behind that rendering.
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -20,11 +20,14 @@ use std::hash::BuildHasher;
 
 use agent_client_protocol::{JsonRpcRequest, JsonRpcResponse};
 use hmac::{Hmac, KeyInit, Mac};
+use runtime::turn_input::InputDelivery;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Version label every token encoding starts with.
-pub const ACK_ENCODING_VERSION: &str = "scode-ack-v1";
+/// Version for frame acknowledgements and window continuations.
+pub const ACK_ENCODING_VERSION: &str = "scode-ack-v2";
+// A legacy entry already binds the event ID and complete original JSON.
+const LEGACY_ACK_ENCODING_VERSION: &str = "scode-ack-v1";
 
 /// Token width: the first 80 bits of the HMAC, base32 without padding.
 const TOKEN_BYTES: usize = 10;
@@ -47,6 +50,10 @@ pub struct PeerOfferRequest {
     pub session_id: String,
     pub thread_id: String,
     pub max_bytes: u64,
+    /// Inventory only. Start at this conversation's current unread head
+    /// if still present in the connection's authorized selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_conversation: Option<String>,
     #[serde(default)]
     pub ack: Vec<String>,
     #[serde(default)]
@@ -89,6 +96,16 @@ impl PeerOfferRequest {
         if self.max_bytes == 0 {
             return invalid("maxBytes must be positive");
         }
+        if let Some(first) = &self.first_conversation {
+            if first.is_empty()
+                || first.contains('\0')
+                || self.read.is_some()
+                || !self.ack.is_empty()
+                || !self.legacy.is_empty()
+            {
+                return invalid("firstConversation requires a plain mailbox inventory");
+            }
+        }
         if self.ack.iter().any(String::is_empty) {
             return invalid("ack tokens must be non-empty");
         }
@@ -120,6 +137,9 @@ pub struct PeerOfferResponse {
     pub commits: Vec<CommitReport>,
     pub frames: Vec<FrameMeta>,
     pub unread: u64,
+    /// First omitted conversation, with no offset, body or acknowledgement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_conversation: Option<String>,
 }
 
 /// What `ack` committed, per conversation or per legacy entry.
@@ -173,12 +193,46 @@ pub struct FrameMeta {
     pub frame_id: String,
     pub conversation: String,
     pub delivery_ids: Vec<String>,
+    /// Scheduling hint for authenticated mailbox records. Absence queues.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<InputDelivery>,
     pub bytes: u64,
     /// `null` for a frame offered whole.
     pub window: Option<WindowMeta>,
     /// This result carries the frame's `ack` token.
     pub complete: bool,
+    /// Opaque receipt for a whole frame. A host must never extract a token
+    /// from peer-controlled presentation text or attest a partial window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ack_token: Option<String>,
+    /// The original UTF-8 body inside `text`, excluding all renderer controls.
+    /// Absent on windows, mixed legacy offers, and older peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<BodySpan>,
+    /// Exact slice and existing continuation/ACK token for a host consuming
+    /// windows in order. Never a whole-frame body proof by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fragment: Option<WindowFragment>,
     pub redelivery: bool,
+}
+
+/// UTF-8 range in the presentation, offset in the original body, and the
+/// digest of that entire body. Only the last window carries an ACK.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowFragment {
+    pub start: u64,
+    pub bytes: u64,
+    pub offset: u64,
+    pub sha256: String,
+    pub token: String,
+}
+
+/// Byte offset in the decoded text. The existing frame byte count gives
+/// the length. The digest is the same body identity used by the ACK token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BodySpan {
+    pub start: u64,
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -325,6 +379,7 @@ pub struct TokenFrame<'a> {
     pub conversation: &'a str,
     pub start: u64,
     pub end: u64,
+    pub delivery_ids: &'a [String],
     pub sha256: &'a [u8; 32],
 }
 
@@ -356,11 +411,10 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
 }
 
 impl AckKey {
-    /// A frame or window token. The encoding is versioned and length-prefixed:
-    /// `"scode-ack-v1"`, kind, actor, ACP session, thread, conversation, frame
-    /// start, frame end, the frame body's SHA-256, then for a window its index,
-    /// count, start, end and SHA-256. Strings carry a u32 big-endian length,
-    /// integers are u64 big-endian and digests are their 32 raw bytes.
+    /// Bind both the rendered bytes and the ordered deliveries. Different
+    /// sends can render identically at the same offset after a store move.
+    /// Strings carry a u32 big-endian length, integers are u64 big-endian
+    /// and digests are their 32 raw bytes.
     #[must_use]
     pub fn token(
         &self,
@@ -378,6 +432,13 @@ impl AckKey {
         put_str(&mut encoding, frame.conversation);
         put_u64(&mut encoding, frame.start);
         put_u64(&mut encoding, frame.end);
+        put_u64(
+            &mut encoding,
+            u64::try_from(frame.delivery_ids.len()).unwrap_or(u64::MAX),
+        );
+        for id in frame.delivery_ids {
+            put_str(&mut encoding, id);
+        }
         encoding.extend_from_slice(frame.sha256);
         if let Some(window) = window {
             put_u64(&mut encoding, window.index);
@@ -399,7 +460,7 @@ impl AckKey {
         message_sha256: &[u8; 32],
     ) -> String {
         let mut encoding = Vec::new();
-        put_str(&mut encoding, ACK_ENCODING_VERSION);
+        put_str(&mut encoding, LEGACY_ACK_ENCODING_VERSION);
         put_str(&mut encoding, TokenKind::LegacyAck.label());
         put_str(&mut encoding, &binding.actor);
         put_str(&mut encoding, &binding.session);
@@ -432,6 +493,7 @@ pub struct OfferFrame {
     pub start: u64,
     pub end: u64,
     pub delivery_ids: Vec<String>,
+    pub delivery: Option<InputDelivery>,
     pub blocks: Vec<String>,
     pub redelivery: bool,
 }
@@ -462,6 +524,7 @@ struct Unit<'a> {
     body_sha: [u8; 32],
     records: usize,
     delivery_ids: Vec<String>,
+    delivery: Option<InputDelivery>,
     redelivery: bool,
     /// `Some(event id)` for a legacy entry.
     legacy: Option<&'a str>,
@@ -482,6 +545,7 @@ impl<'a> Unit<'a> {
             body,
             records: frame.blocks.len(),
             delivery_ids: frame.delivery_ids.clone(),
+            delivery: frame.delivery,
             redelivery: frame.redelivery,
             legacy: None,
             possibly_delivered: false,
@@ -507,6 +571,7 @@ impl<'a> Unit<'a> {
             body,
             records: 1,
             delivery_ids,
+            delivery: None,
             redelivery: false,
             legacy: Some(&entry.event_id),
             possibly_delivered: entry.possibly_delivered,
@@ -522,6 +587,7 @@ impl<'a> Unit<'a> {
             },
             start: self.start,
             end: self.end,
+            delivery_ids: &self.delivery_ids,
             sha256: &self.body_sha,
         }
     }
@@ -595,13 +661,40 @@ impl<'a> Unit<'a> {
         )
     }
 
-    fn whole(&self, key: &AckKey, binding: &AckBinding, position: (u64, u64)) -> String {
-        format!(
-            "{}{}\n⟦ack {}⟧\n",
-            self.header(position, None),
-            self.body,
-            self.ack_token(key, binding)
-        )
+    fn write_whole(&self, text: &mut String, token: &str, position: (u64, u64)) -> u64 {
+        text.push_str(&self.header(position, None));
+        let start = u64::try_from(text.len()).unwrap_or(u64::MAX);
+        text.push_str(&self.body);
+        let _ = writeln!(text, "\n⟦ack {token}⟧");
+        start
+    }
+
+    /// Use the same exact byte accounting for an independent head and an
+    /// explicit read. Never split a receipt across two presentations.
+    fn whole_alone(
+        &self,
+        key: &AckKey,
+        binding: &AckBinding,
+        footer: &str,
+        max_bytes: u64,
+    ) -> Option<Presentation> {
+        if self.bytes() > max_bytes {
+            return None;
+        }
+        let token = self.ack_token(key, binding);
+        let mut text = String::new();
+        let start = self.write_whole(&mut text, &token, (1, 1));
+        text.push_str(footer);
+        if encoded_len(&text) > max_bytes {
+            return None;
+        }
+        Some(Presentation {
+            text,
+            frames: self
+                .meta(OfferedPart::Whole { token, start })
+                .into_iter()
+                .collect(),
+        })
     }
 
     /// The longest a header plus window frame lines can be, whatever the
@@ -651,39 +744,84 @@ impl<'a> Unit<'a> {
         Ok(windows)
     }
 
-    fn window_text(
+    fn present_window(
         &self,
         key: &AckKey,
         binding: &AckBinding,
-        position: (u64, u64),
         window: &Window,
         count: u64,
-    ) -> String {
+        footer: &str,
+    ) -> Presentation {
         let slice = &self.body[window.start..window.end];
         let last = window.index + 1 == count;
-        let header = self.header(position, Some((window.index, count)));
-        if last {
-            format!("{header}{slice}\n⟦ack {}⟧\n", self.ack_token(key, binding))
+        let mut text = self.header((1, 1), Some((window.index, count)));
+        let start = u64::try_from(text.len()).unwrap_or(u64::MAX);
+        text.push_str(slice);
+        let token = if last {
+            let ack = self.ack_token(key, binding);
+            let _ = writeln!(text, "\n⟦ack {ack}⟧");
+            ack
         } else {
             let next = self.next_token(key, binding, window, count);
-            format!(
-                "{header}{slice}\n⟦next {next}⟧\n{}",
-                continuation(&self.frame_id, window.index + 1, &next)
-            )
+            let _ = writeln!(text, "\n⟦next {next}⟧");
+            text.push_str(&continuation(&self.frame_id, window.index + 1, &next));
+            next
+        };
+        text.push_str(footer);
+        let mut frame = self.meta(OfferedPart::Window(WindowMeta {
+            index: window.index,
+            count,
+        }));
+        if let Some(frame) = &mut frame {
+            frame.fragment = Some(WindowFragment {
+                start,
+                bytes: u64::try_from(slice.len()).unwrap_or(u64::MAX),
+                offset: u64::try_from(window.start).unwrap_or(u64::MAX),
+                sha256: data_encoding::HEXLOWER.encode(&self.body_sha),
+                token,
+            });
+        }
+        Presentation {
+            text,
+            frames: frame.into_iter().collect(),
         }
     }
 
-    fn meta(&self, window: Option<WindowMeta>, complete: bool) -> FrameMeta {
-        FrameMeta {
+    fn meta(&self, part: OfferedPart) -> Option<FrameMeta> {
+        if self.legacy.is_some() {
+            return None;
+        }
+        let (window, complete, ack_token, body) = match part {
+            OfferedPart::Whole { token, start } => (
+                None,
+                true,
+                Some(token),
+                Some(BodySpan {
+                    start,
+                    sha256: data_encoding::HEXLOWER.encode(&self.body_sha),
+                }),
+            ),
+            OfferedPart::Window(w) => (Some(w), w.index + 1 == w.count, None, None),
+        };
+        Some(FrameMeta {
             frame_id: self.frame_id.clone(),
             conversation: self.conversation.to_owned(),
             delivery_ids: self.delivery_ids.clone(),
+            delivery: self.delivery,
             bytes: self.bytes(),
             window,
             complete,
+            ack_token,
+            body,
+            fragment: None,
             redelivery: self.redelivery,
-        }
+        })
     }
+}
+
+enum OfferedPart {
+    Whole { token: String, start: u64 },
+    Window(WindowMeta),
 }
 
 struct Window {
@@ -776,10 +914,10 @@ pub struct Presentation {
 
 /// The next offer: legacy entries first, then frames in order, whole while
 /// the entire text (every header, token and the footer) stays within
-/// `max_bytes`. When the first unit does not fit whole, it is offered as its
-/// first window with a `next` token instead. When a later unit does not fit,
-/// the offer ends before it, and the next offer starts with it, so every
-/// window is cut against the full `max_bytes`.
+/// `max_bytes`. When a peer head needs windows, an independent conversation
+/// can still present its first unread frame whole. Only the head of each
+/// conversation is eligible. Legacy handoff and explicit reads keep their
+/// original order and window boundaries.
 pub fn build_offer(
     key: &AckKey,
     binding: &AckBinding,
@@ -787,6 +925,54 @@ pub fn build_offer(
     frames: &[OfferFrame],
     unread: u64,
     max_bytes: u64,
+) -> Result<Presentation, PeerOfferError> {
+    render_offer(key, binding, legacy, frames, unread, max_bytes, false)
+}
+
+/// The caller has already selected the connection's authorized conversations
+/// and grouped each one's unread frames in order. Rotate only at a group
+/// boundary. A stale hint falls back to the ordinary inventory.
+pub(crate) fn inventory(
+    key: &AckKey,
+    binding: &AckBinding,
+    frames: &mut [OfferFrame],
+    unread: u64,
+    max_bytes: u64,
+    first: Option<&str>,
+) -> Result<(Presentation, Option<String>), PeerOfferError> {
+    let index = first.and_then(|name| frames.iter().position(|f| f.conversation == name));
+    if let Some(index) = index {
+        frames.rotate_left(index);
+    }
+    let offer = render_offer(
+        key,
+        binding,
+        &[],
+        frames,
+        unread,
+        max_bytes,
+        index.is_some(),
+    )?;
+    let shown: HashSet<_> = offer
+        .frames
+        .iter()
+        .map(|f| f.conversation.as_str())
+        .collect();
+    let next = frames
+        .iter()
+        .find(|f| !shown.contains(f.conversation.as_str()))
+        .map(|f| f.conversation.clone());
+    Ok((offer, next))
+}
+
+fn render_offer(
+    key: &AckKey,
+    binding: &AckBinding,
+    legacy: &[LegacyEntry],
+    frames: &[OfferFrame],
+    unread: u64,
+    max_bytes: u64,
+    prefer_first: bool,
 ) -> Result<Presentation, PeerOfferError> {
     let footer = footer(unread);
     if encoded_len(&footer) > max_bytes {
@@ -805,7 +991,12 @@ pub fn build_offer(
     let mut used = encoded_len(&footer);
     let mut whole = 0;
     for unit in &units {
-        let needed = encoded_len(&unit.whole(key, binding, widest));
+        if unit.bytes() > max_bytes {
+            break;
+        }
+        let mut rendered = String::new();
+        unit.write_whole(&mut rendered, &unit.ack_token(key, binding), widest);
+        let needed = encoded_len(&rendered);
         if used.saturating_add(needed) > max_bytes {
             break;
         }
@@ -814,14 +1005,24 @@ pub fn build_offer(
     }
     if whole == 0 {
         if let Some(first) = units.first() {
+            if legacy.is_empty() {
+                // A suffix of the same conversation cannot be acknowledged
+                // until its head retires. Do not expose it out of order.
+                let mut seen = HashSet::new();
+                for unit in &units {
+                    if seen.insert(unit.conversation) {
+                        if let Some(whole) = unit.whole_alone(key, binding, &footer, max_bytes) {
+                            return Ok(whole);
+                        }
+                        if prefer_first {
+                            break;
+                        }
+                    }
+                }
+            }
             let windows = first.windows(max_bytes)?;
             let count = u64::try_from(windows.len()).unwrap_or(u64::MAX);
-            let text = first.window_text(key, binding, (1, 1), &windows[0], count) + &footer;
-            let complete = count == 1;
-            return Ok(Presentation {
-                text,
-                frames: unit_meta(first, Some(WindowMeta { index: 0, count }), complete),
-            });
+            return Ok(first.present_window(key, binding, &windows[0], count, &footer));
         }
     }
     let total = u64::try_from(whole).unwrap_or(u64::MAX);
@@ -829,24 +1030,22 @@ pub fn build_offer(
     let mut metas = Vec::new();
     for (position, unit) in units.iter().take(whole).enumerate() {
         let position = u64::try_from(position).unwrap_or(u64::MAX) + 1;
-        text.push_str(&unit.whole(key, binding, (position, total)));
-        metas.extend(unit_meta(unit, None, true));
+        let token = unit.ack_token(key, binding);
+        let start = unit.write_whole(&mut text, &token, (position, total));
+        if let Some(mut meta) = unit.meta(OfferedPart::Whole { token, start }) {
+            // Legacy entries render first but have no FrameMeta. A host
+            // projecting just the spans would silently omit those entries.
+            if !legacy.is_empty() {
+                meta.body = None;
+            }
+            metas.push(meta);
+        }
     }
     text.push_str(&footer);
     Ok(Presentation {
         text,
         frames: metas,
     })
-}
-
-/// Legacy entries are reported through `commits`, not `frames`, which list
-/// mailbox frames only.
-fn unit_meta(unit: &Unit<'_>, window: Option<WindowMeta>, complete: bool) -> Vec<FrameMeta> {
-    if unit.legacy.is_some() {
-        Vec::new()
-    } else {
-        vec![unit.meta(window, complete)]
-    }
 }
 
 /// What a `read` names: a mailbox frame or a legacy entry.
@@ -902,12 +1101,8 @@ pub fn read_window(
     };
     let footer = footer(unread);
     if window == 0 {
-        let whole = unit.whole(key, binding, (1, 1));
-        if encoded_len(&whole) + encoded_len(&footer) <= max_bytes {
-            return Ok(Presentation {
-                text: whole + &footer,
-                frames: unit_meta(&unit, None, true),
-            });
+        if let Some(whole) = unit.whole_alone(key, binding, &footer, max_bytes) {
+            return Ok(whole);
         }
     }
     let windows = unit.windows(max_bytes)?;
@@ -922,18 +1117,7 @@ pub fn read_window(
             return Err(PeerOfferError::WindowTokenInvalid);
         }
     }
-    let complete = window + 1 == count;
-    Ok(Presentation {
-        text: unit.window_text(key, binding, (1, 1), current, count) + &footer,
-        frames: unit_meta(
-            &unit,
-            Some(WindowMeta {
-                index: window,
-                count,
-            }),
-            complete,
-        ),
-    })
+    Ok(unit.present_window(key, binding, current, count, &footer))
 }
 
 // ---------------------------------------------------------------------------
@@ -1036,6 +1220,7 @@ mod tests {
             start: 0,
             end: 9000,
             delivery_ids: vec!["d".into()],
+            delivery: None,
             blocks: vec![body],
             redelivery: false,
         };
@@ -1081,6 +1266,7 @@ mod tests {
             start,
             end,
             delivery_ids: vec![format!("d-{start}")],
+            delivery: None,
             blocks: vec![format!(
                 "<mailbox-message from=\"peer\">{body}</mailbox-message>"
             )],
@@ -1147,6 +1333,14 @@ mod tests {
         let offer = build_offer(&key(), &binding(), &[], &frames, 2, 64 * 1024).unwrap();
         assert!(json_len(&offer.text) <= 64 * 1024);
         assert_eq!(tokens_in(&offer.text, "ack").len(), 2);
+        assert_eq!(
+            offer
+                .frames
+                .iter()
+                .filter_map(|frame| frame.ack_token.clone())
+                .collect::<Vec<_>>(),
+            tokens_in(&offer.text, "ack")
+        );
         assert!(offer.text.contains("⟦message 1/2 · frame c1:0-10 · "));
         assert!(offer.text.ends_with(&footer(2)));
         assert!(offer
@@ -1186,6 +1380,8 @@ mod tests {
         assert!(meta.count > 1);
         let mut after = tokens_in(&offer.text, "next").pop().unwrap();
         let mut seen = String::new();
+        assert!(offer.frames[0].ack_token.is_none());
+        assert!(offer.frames[0].body.is_none());
         let first = Unit::frame(&f).windows(max).unwrap();
         seen.push_str(&f.blocks[0][first[0].start..first[0].end]);
         for k in 1..meta.count {
@@ -1200,6 +1396,11 @@ mod tests {
             )
             .unwrap();
             assert!(json_len(&read.text) <= max);
+            assert!(
+                read.frames[0].ack_token.is_none(),
+                "even the last window is not the whole input"
+            );
+            assert!(read.frames[0].body.is_none());
             let windows = Unit::frame(&f).windows(max).unwrap();
             let w = &windows[usize::try_from(k).unwrap()];
             seen.push_str(&f.blocks[0][w.start..w.end]);
@@ -1330,6 +1531,10 @@ mod tests {
             vec![frame_ack_token(&key(), &binding(), &f)]
         );
         assert_eq!(read.frames[0].window, None);
+        assert_eq!(
+            read.frames[0].ack_token,
+            Some(frame_ack_token(&key(), &binding(), &f))
+        );
     }
 
     #[test]
@@ -1387,6 +1592,11 @@ mod tests {
         assert!(legacy_at < frame_at);
         assert!(offer.text.contains("possiblyDelivered"));
         assert_eq!(offer.frames.len(), 1, "frames list mailbox frames only");
+        assert!(
+            offer.frames[0].body.is_none(),
+            "keep the entire mixed offer manual"
+        );
+        assert!(offer.frames[0].ack_token.is_some());
         let acks: HashSet<String> = tokens_in(&offer.text, "ack").into_iter().collect();
         assert_eq!(
             acknowledged_legacy(&key(), &binding(), std::slice::from_ref(&entry), &acks),
@@ -1407,6 +1617,23 @@ mod tests {
         let parse = |json: serde_json::Value| serde_json::from_value::<PeerOfferRequest>(json);
         let base = serde_json::json!({"sessionId": "s", "threadId": "t", "maxBytes": 65536});
         assert!(parse(base.clone()).unwrap().validate().is_ok());
+        let mut preferred = base.clone();
+        preferred["firstConversation"] = serde_json::json!("peer");
+        assert!(parse(preferred.clone()).unwrap().validate().is_ok());
+        for invalid in [
+            serde_json::json!({"firstConversation":""}),
+            serde_json::json!({"firstConversation":"a\0b"}),
+            serde_json::json!({"read":{"frameId":"peer:0-1"}}),
+            serde_json::json!({"ack":["example"]}),
+            serde_json::json!({"legacy":[{"eventId":"id","message":{}}]}),
+        ] {
+            let mut request = preferred.clone();
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(invalid.as_object().unwrap().clone());
+            assert!(parse(request).unwrap().validate().is_err());
+        }
         let mut extra = base.clone();
         extra["unknown"] = serde_json::json!(1);
         assert!(parse(extra).is_err(), "unknown fields are refused");
@@ -1438,6 +1665,7 @@ mod tests {
     fn responses_and_errors_use_the_contract_names() {
         let response = PeerOfferResponse {
             text: "t".into(),
+            next_conversation: None,
             commits: vec![
                 CommitReport::Conversation(ConversationCommit {
                     conversation: "c1".into(),
@@ -1463,9 +1691,13 @@ mod tests {
                 frame_id: "c1:0-10".into(),
                 conversation: "c1".into(),
                 delivery_ids: vec!["d".into()],
+                delivery: None,
                 bytes: 3,
                 window: None,
                 complete: true,
+                ack_token: None,
+                body: None,
+                fragment: None,
                 redelivery: false,
             }],
             unread: 5,
@@ -1535,6 +1767,7 @@ mod tests {
             start,
             end,
             delivery_ids: Vec::new(),
+            delivery: None,
             blocks: Vec::new(),
             redelivery: false,
         };

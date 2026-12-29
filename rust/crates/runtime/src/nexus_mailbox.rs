@@ -2,25 +2,18 @@
 //! workspace-local conversation transcript
 //! ([`crate::mailbox::Mailbox::workspace_local`]).
 //!
-//! A message is one framed append to the recipient's replicated `DT_STREAM`
-//! inbox at `/agents/<recipient>/chat-with-me`; under auth-on the node
-//! stamps an unforgeable `from` by the authenticated writer. The wire type
-//! is [`a2a::MailboxEnvelope`] - the A2A SSOT the in-process co-host
-//! ([`crate::spawn_task`]) also uses - so a standalone `scode` and a co-host
-//! agent interoperate over the very same stream, byte-identically, BY
-//! CONSTRUCTION (one envelope type, not two that "happen to match").
-//!
-//! Transport only: send is a `stream_write`, poll is a cursor-advancing
-//! `stream_read_at` loop. Cursor persistence + REPL surfacing live in the
-//! caller (the cursor is ephemeral read position, never persisted here).
+//! The machine owner selects the storage contract for the pair transcripts.
+//! Credentials can arrive later without changing that selection. A client
+//! setting alone must never reinterpret a legacy reader's history.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use nexus_vfs_client::NexusVfsClient;
 
-/// The node record version this `scode` understands.
+/// A new version makes older readers refuse a converted namespace.
 const NODE_RECORD_VERSION: u32 = 1;
+const STREAM_RECORD_VERSION: u32 = 2;
 
 /// `<home>/.nexus/run/node.json`: where this machine's Nexus node is and where
 /// its agent credentials live.
@@ -119,6 +112,7 @@ pub fn missing_credential(agent: &str, bundle: &Path) -> String {
 #[derive(Debug, serde::Deserialize)]
 pub struct NodeRecord {
     version: u32,
+    peer_storage: Option<String>,
     /// `host:port`, dialled over mTLS.
     endpoint: String,
     /// Absolute directory holding one credential bundle per agent name.
@@ -144,12 +138,23 @@ impl NodeRecord {
         };
         let record: Self = serde_json::from_str(&raw)
             .map_err(|e| format!("parse node record {}: {e}", path.display()))?;
-        if record.version != NODE_RECORD_VERSION {
-            return Err(format!(
-                "node record {} is version {}; this scode reads version {NODE_RECORD_VERSION}",
-                path.display(),
-                record.version
-            ));
+        match (record.version, record.peer_storage.as_deref()) {
+            (NODE_RECORD_VERSION, None) => {}
+            (STREAM_RECORD_VERSION, Some("vfs-stream-v1")) => {
+                if !crate::experiments::is_enabled(crate::experiments::Experiment::VfsPeerStreams) {
+                    return Err(format!(
+                        "node record {} requires experimental.vfsPeerStreams for VFS peer storage",
+                        path.display()
+                    ));
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "node record {} is version {} with unsupported peer storage; this scode reads version {NODE_RECORD_VERSION} or an owner-provisioned version {STREAM_RECORD_VERSION} with vfs-stream-v1",
+                    path.display(),
+                    record.version
+                ));
+            }
         }
         if record.endpoint.contains("://") {
             return Err(format!(
@@ -166,6 +171,12 @@ impl NodeRecord {
             ));
         }
         Ok(Some(record))
+    }
+
+    /// True only for an explicitly provisioned, supported stream namespace.
+    #[must_use]
+    pub fn uses_peer_streams(&self) -> bool {
+        self.version == STREAM_RECORD_VERSION
     }
 
     /// Configured mTLS target; this alone does not prove Agent authentication.
@@ -288,9 +299,16 @@ impl Config {
     /// with a scheme or a relative `agents_dir`; or `agent` has no credential
     /// there, or the credential belongs to another agent.
     pub fn from_node_record(agent: &str) -> Result<Option<Self>, String> {
-        let Some(record) = NodeRecord::load()? else {
-            return Ok(None);
-        };
+        NodeRecord::load()?
+            .map(|record| Self::from_record(record, agent))
+            .transpose()
+    }
+
+    /// Resolve the credential using exactly the record checked by the host.
+    ///
+    /// # Errors
+    /// The credential is missing, unconfirmed, malformed or for another agent.
+    pub fn from_record(record: NodeRecord, agent: &str) -> Result<Self, String> {
         let agents_dir = Path::new(&record.agents_dir);
         let bundle = agents_dir.join(agent);
         if !bundle.join(AgentCredential::MANIFEST).is_file() {
@@ -312,11 +330,11 @@ impl Config {
                 credential.agent
             ));
         }
-        Ok(Some(Self {
+        Ok(Self {
             endpoint: record.endpoint,
             agent: credential.agent,
             tls: credential.tls,
-        }))
+        })
     }
     /// Construct a shared lazy client using this agent's mTLS material.
     /// Construction does not establish node reachability or authentication;

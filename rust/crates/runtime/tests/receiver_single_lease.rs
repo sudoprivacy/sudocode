@@ -30,13 +30,50 @@ use runtime::HookAbortSignal;
 const AGENT: &str = "single-lease-receiver";
 const PEERS: [&str; 5] = ["peer-a", "peer-b", "peer-c", "peer-d", "peer-e"];
 
+#[test]
+fn parked_receiver_observes_abort_and_turn_reset_without_a_timer() {
+    use std::future::Future;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Wake, Waker};
+
+    struct Notified(AtomicBool);
+    impl Wake for Notified {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    for reset in [false, true] {
+        let signal = HookAbortSignal::new();
+        let turn = signal.for_current_turn();
+        let notified = Arc::new(Notified(AtomicBool::new(false)));
+        let waker = Waker::from(notified.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut wait = Box::pin(turn.cancelled());
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        if reset {
+            signal.reset();
+            assert!(!signal.is_aborted());
+        } else {
+            signal.abort();
+        }
+        assert!(notified.0.load(Ordering::SeqCst));
+        assert!(wait.as_mut().poll(&mut cx).is_ready());
+        assert!(Box::pin(turn.cancelled()).as_mut().poll(&mut cx).is_ready());
+    }
+}
+
 fn send(convention: &InboxConvention, peer: &str, body: &str) {
+    send_to(convention, AGENT, peer, body);
+}
+
+fn send_to(convention: &InboxConvention, agent: &str, peer: &str, body: &str) {
     Mailbox::new(Arc::new(StdFsBackend), peer.into(), convention.clone())
         .send(MailboxEnvelope {
             send_id: None,
             delivery: runtime::turn_input::InputDelivery::Steer,
             from: peer.into(),
-            to: AGENT.into(),
+            to: agent.into(),
             body: body.into(),
             summary: None,
             timestamp: 0,
@@ -178,4 +215,74 @@ fn a_receiver_with_five_conversations_asks_for_no_lock_but_its_seat() {
     );
 
     std::fs::remove_dir_all(root).unwrap();
+}
+
+// An interrupted consumer must not leave a permanently unanswered handoff
+// or a dead conversation worker pinned under an otherwise healthy seat.
+#[cfg(panic = "unwind")]
+#[test]
+fn interrupted_consumer_recovers_on_the_same_seat() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const TARGET: &str = "interrupted-receiver";
+    let root = tempfile::tempdir().unwrap();
+    let convention = InboxConvention::new(root.path().to_string_lossy().into_owned());
+    let probe = Probe::new();
+    let mailbox = Arc::new(Mailbox::new(
+        Arc::new(FaultyBackend::new(
+            Arc::new(FileCasBackend::new()),
+            Arc::clone(&probe),
+        )),
+        TARGET.into(),
+        convention.clone(),
+    ));
+    send_to(&convention, TARGET, "a", "accepted");
+    send_to(&convention, TARGET, "a", "interrupted");
+    send_to(&convention, TARGET, "b", "independent");
+    let ends = ["a", "b"].map(|peer| {
+        let unread = mailbox.unread_frames(peer).unwrap();
+        (peer, unread.frames().last().unwrap().end())
+    });
+    let stop = HookAbortSignal::new();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let accepted = Arc::new(Mutex::new(Vec::new()));
+    let worker = {
+        let attempts = Arc::clone(&attempts);
+        let accepted = Arc::clone(&accepted);
+        spawn_inbox_poller(
+            Arc::clone(&mailbox),
+            50,
+            "interrupted-receiver",
+            stop.clone(),
+            move |message| {
+                if message.body == "interrupted" {
+                    assert_ne!(
+                        attempts.fetch_add(1, Ordering::SeqCst),
+                        0,
+                        "injected interruption before acceptance"
+                    );
+                }
+                accepted.lock().unwrap().push(message.body.clone());
+                true
+            },
+        )
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let committed = || {
+        ends.iter()
+            .all(|(peer, end)| mailbox.read_position(peer).unwrap() == Some(*end))
+    };
+    while !committed() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    stop.abort();
+    worker.join().unwrap();
+    assert!(committed());
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    let mut bodies = accepted.lock().unwrap().clone();
+    bodies.sort();
+    assert_eq!(bodies, ["accepted", "independent", "interrupted"]);
+    assert_eq!(probe.acquisitions().len(), 1);
+    assert_eq!(probe.releases().len(), 1);
+    assert_eq!(probe.lock_requests().len(), 1);
 }

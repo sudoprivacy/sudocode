@@ -23,7 +23,7 @@ impl InputDelivery {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputSource {
     Human,
@@ -44,12 +44,61 @@ pub struct InteractionReceipt {
     pub revision: u64,
 }
 
+/// Mailbox provenance scoped to one engine-owned session. Never parsed
+/// from prompt text, a human client ID or an ACP wire submission.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PeerDelivery {
+    pub(crate) session: String,
+    pub(crate) id: String,
+    pub(crate) handling: PeerHandling,
+}
+
+/// The engine can resume a durable, unanswered peer prompt only while
+/// its original turn is still pending in this exact session context.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PromptAdmission {
+    Append,
+    Reconciled,
+    ResumePeer(Arc<PeerDelivery>),
+}
+
+/// The CLI promises terminal handling for initial inputs. Steering and
+/// ACP transfer ownership when the engine durably accepts the input.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum PeerHandling {
+    Immediate,
+    Initial,
+    Retry,
+    AwaitTurn(String),
+}
+
+impl PeerDelivery {
+    pub(crate) fn identity(&self) -> Self {
+        Self {
+            handling: PeerHandling::Immediate,
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn same_record(&self, other: &Self) -> bool {
+        self.session == other.session && self.id == other.id
+    }
+
+    pub(crate) fn pending_turn(&self) -> Option<&str> {
+        match &self.handling {
+            PeerHandling::AwaitTurn(turn) => Some(turn),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnInput {
     pub id: u64,
     pub text: String,
     pub display: String,
     pub source: InputSource,
+    pub peer_delivery: Option<Arc<PeerDelivery>>,
     /// Byte ranges of `display` that were pasted rather than typed.
     pub pasted: Vec<std::ops::Range<usize>>,
     /// Native image blocks travel with the input through queueing and steering.
@@ -62,6 +111,7 @@ pub struct InputView {
     pub id: u64,
     pub display: String,
     pub source: InputSource,
+    pub peer_delivery: Option<Arc<PeerDelivery>>,
     /// Byte ranges of `display` that were pasted rather than typed.
     pub pasted: Vec<std::ops::Range<usize>>,
 }
@@ -69,16 +119,72 @@ pub struct InputView {
 /// How an input was drawn in scrollback. It is saved with the message the
 /// input became, so a restored session draws it exactly as it was shown live:
 /// a sub-agent result as its one-line notice rather than the notification the
-/// model read, a paste dimmed. Never sent to the model.
+/// model read, a paste dimmed. Peer metadata also binds the admission to
+/// the session's stored input. These fields are never sent to the model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InputEcho {
     pub source: InputSource,
+    pub peer_delivery: Option<Arc<PeerDelivery>>,
     pub display: String,
     /// Byte ranges of `display` that were pasted rather than typed.
     pub pasted: Vec<std::ops::Range<usize>>,
 }
 
 impl TurnInput {
+    /// Build the literal prompt and its identity from the same mailbox record.
+    #[must_use]
+    pub fn from_peer(
+        session: &str,
+        record: &crate::mailbox::MailboxRecord,
+        verified: bool,
+    ) -> Self {
+        let text = record.envelope().to_prompt(verified);
+        Self {
+            id: 0,
+            display: text.clone(),
+            text,
+            source: InputSource::Peer,
+            peer_delivery: Some(Arc::new(PeerDelivery {
+                session: session.to_owned(),
+                id: record.delivery_id().to_owned(),
+                handling: PeerHandling::Immediate,
+            })),
+            pasted: Vec::new(),
+            attachments: Vec::new(),
+        }
+    }
+
+    /// Only the native terminal retains an initial receipt through turn end.
+    #[must_use]
+    pub fn from_cli_peer(
+        session: &str,
+        record: &crate::mailbox::MailboxRecord,
+        verified: bool,
+    ) -> Self {
+        let mut input = Self::from_peer(session, record, verified);
+        if let Some(peer) = &mut input.peer_delivery {
+            Arc::make_mut(peer).handling = PeerHandling::Initial;
+        }
+        input
+    }
+
+    /// The existing terminal queue still owns this exact delivery. A
+    /// human submission can now accompany the explicit retry.
+    pub fn retry_peer_turn(&mut self) {
+        if let Some(peer) = &mut self.peer_delivery {
+            if peer.handling == PeerHandling::Initial {
+                Arc::make_mut(peer).handling = PeerHandling::Retry;
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn isolate_peer(&self) -> bool {
+        self.peer_delivery
+            .as_ref()
+            .is_some_and(|peer| peer.handling != PeerHandling::Retry)
+    }
+
     #[must_use]
     #[inline]
     pub fn view(&self) -> InputView {
@@ -86,6 +192,7 @@ impl TurnInput {
             id: self.id,
             display: self.display.clone(),
             source: self.source,
+            peer_delivery: self.peer_delivery.clone(),
             pasted: self.pasted.clone(),
         }
     }
@@ -96,6 +203,7 @@ impl InputView {
     pub fn echo(&self) -> InputEcho {
         InputEcho {
             source: self.source,
+            peer_delivery: self.peer_delivery.clone(),
             display: self.display.clone(),
             pasted: self.pasted.clone(),
         }
@@ -103,6 +211,10 @@ impl InputView {
 }
 
 impl InputEcho {
+    pub(crate) fn is_empty_background(&self) -> bool {
+        self.source == InputSource::Background && self.display.is_empty() && self.pasted.is_empty()
+    }
+
     pub(crate) fn to_json(&self) -> crate::json::JsonValue {
         use crate::json::JsonValue;
         let mut object = std::collections::BTreeMap::from([
@@ -128,6 +240,23 @@ impl InputEcho {
                     .expect("receipt is JSON"),
             );
         }
+        // A view captured in the terminal queue is not a durable
+        // admission. Only the engine selects a persisted handling mode.
+        if let Some(peer) = self.peer_delivery.as_ref().filter(|peer| {
+            matches!(
+                peer.handling,
+                PeerHandling::Immediate | PeerHandling::AwaitTurn(_)
+            )
+        }) {
+            object.insert(
+                "peer_session".into(),
+                JsonValue::String(peer.session.clone()),
+            );
+            object.insert("peer_delivery".into(), JsonValue::String(peer.id.clone()));
+            if let Some(turn) = peer.pending_turn() {
+                object.insert("peer_turn".into(), JsonValue::String(turn.to_owned()));
+            }
+        }
         if !self.pasted.is_empty() {
             let ranges = self
                 .pasted
@@ -149,9 +278,8 @@ impl InputEcho {
 
     /// `None` for a record this build cannot read (a source added later, a
     /// range outside its text), so the message falls back to its text instead
-    /// of failing to load. The record is presentation only and is not kept:
-    /// this build drops it when it next saves the session, as builds older
-    /// than the `inputs` key drop the whole key.
+    /// of failing to load. An older build may discard optional delivery
+    /// metadata. Without it the host cannot recover consumption from text.
     pub(crate) fn from_json(value: &crate::json::JsonValue) -> Option<Self> {
         let object = value.as_object()?;
         let source = match object.get("source")?.as_str()? {
@@ -182,11 +310,36 @@ impl InputEcho {
                 })
                 .collect::<Option<_>>()?,
         };
-        Some(Self {
+        let mut echo = Self {
             source,
+            peer_delivery: None,
             display,
             pasted,
-        })
+        };
+        echo.peer_delivery = match (object.get("peer_session"), object.get("peer_delivery")) {
+            (Some(session), Some(id))
+                if source == InputSource::Peer
+                    || (echo.is_empty_background() && object.contains_key("peer_turn")) =>
+            {
+                let session = session.as_str()?;
+                let id = id.as_str()?;
+                if session.is_empty() || id.is_empty() {
+                    return None;
+                }
+                Some(Arc::new(PeerDelivery {
+                    session: session.into(),
+                    id: id.into(),
+                    handling: match object.get("peer_turn") {
+                        None => PeerHandling::Immediate,
+                        Some(value) => PeerHandling::AwaitTurn(
+                            value.as_str().filter(|turn| !turn.is_empty())?.to_owned(),
+                        ),
+                    },
+                }))
+            }
+            _ => None,
+        };
+        Some(echo)
     }
 }
 

@@ -12,7 +12,7 @@ const app = acp.agent({ name: 'hydra-acp-fixture', version: '1' })
     // An older scode ignores the request and keeps answering peers itself.
     const peerInput = scenario === 'no-peer-input' ? undefined : ctx.params.clientCapabilities?._meta?.sudocode?.peerInput;
     return { protocolVersion: 1, agentCapabilities: { loadSession: scenario !== 'no-load' },
-      ...(peerInput ? { _meta: { sudocode: { peerInput: { version: peerInput.version } } } } : {}) };
+      ...(peerInput ? { _meta: { sudocode: { peerInput: { version: peerInput.version, ackEncoding: peerInput.ackEncoding } } } } : {}) };
   })
   .onRequest(acp.methods.agent.session.new, () => ({ sessionId }))
   .onRequest('_fixture/input-state', value=>value, async ctx=>{

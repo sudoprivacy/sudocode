@@ -260,12 +260,16 @@ impl RuntimeObservationHost for NodeRuntimeHost {
     }
 
     fn online_agents(&self) -> Result<OnlineAgents, String> {
-        let client = self.binding.runtime_client(false)?;
+        // A directory read may be the first operation after the node bundle
+        // arrives. Resolve the same binding as send and preserve its error
+        // while pending. Only teardown must avoid opening a connection.
+        let client = self.binding.runtime_client(true)?;
         // RustService responses are raw JSON, unlike the generic result envelope.
         let payload = client
             .call_with_deadline(
+                // Older nodes reject this field. Never retry as partial presence.
                 "runtime_directory.presence_v1",
-                b"{}",
+                br#"{"require_complete":true}"#,
                 "",
                 Duration::from_secs(2),
             )

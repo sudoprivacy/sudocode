@@ -1,7 +1,8 @@
 import * as path from 'node:path';
+import { CODEX_MAILBOX_SUBMISSION_BYTES } from './mailboxPresentation';
 import { connectRecoveringCodex, CodexRequestError, type CodexConnection, type CodexConnectionConfig } from './codexConnection';
 import { connectedScodeBuild, connectScode, ScodeCleanupUnknownError, type ScodeConnection } from './scodeAcp';
-import { listScodeAgents, requireScodeNodeIdentity, ScodeA2aError } from './scodeA2a';
+import { verifyScodeNodeIdentity, ScodeA2aError } from './scodeA2a';
 import type { ScodeReceiveHealth } from './scodeReceiveHealth';
 import { openCodexMailboxOwner, type CodexMailboxAdmission } from './codexMailboxOwner';
 import type { ScodeMailbox } from './scodeMailbox';
@@ -52,6 +53,8 @@ export interface CodexAutojoinConfig {
   /** Admission of each loaded root's mailbox receiver. The production
    * provider is `codexMailboxAdmission`. */
   mailbox: CodexMailboxAdmission;
+  /** Unversioned embedded callers retain the original recovery contract. */
+  manualInbox?: boolean;
   resolveAgent: (claim: Readonly<CodexAgentClaim>) => Promise<CodexAgentProfile>;
   pollIntervalMs?: number;
   onError?: (error: unknown) => void;
@@ -112,7 +115,7 @@ export async function connectCodexAutojoin(config: CodexAutojoinConfig): Promise
       || !Number.isSafeInteger(config.mailbox.encodedResultBytes) || config.mailbox.encodedResultBytes < 4096
       || config.mailbox.encodedResultBytes > 65536
       || !Number.isSafeInteger(config.mailbox.encodedSubmissionBytes) || config.mailbox.encodedSubmissionBytes < 4096
-      || config.mailbox.encodedSubmissionBytes > 65536
+      || config.mailbox.encodedSubmissionBytes > CODEX_MAILBOX_SUBMISSION_BYTES
       || typeof config.resolveAgent !== 'function'
       || (config.pollIntervalMs !== undefined && (!Number.isFinite(config.pollIntervalMs) || config.pollIntervalMs < 100))) {
     throw new Error('Invalid Codex autojoin configuration');
@@ -178,19 +181,17 @@ export async function connectCodexAutojoin(config: CodexAutojoinConfig): Promise
 
       // Codex is the agent its peers address: the owned scode reports unread
       // peer mail for the mailbox owner instead of answering it with its own model.
-      const connection = await connectScode({ ...profile, env: {
+      const connection = await connectScode({ ...profile, verifyNodeBinding: true, env: {
         ...profile.env,
         SUDOCODE_CODEX_PEER_ATTACHMENT: JSON.stringify({actor:binding.actor,workspace:path.basename(thread.cwd) || 'filesystem root'}),
-      }, onPeerUnread: () => { void owner.mailbox?.evaluate(); },
+      }, onPeerUnread: () => { void owner.mailbox?.evaluate('event'); },
       ...(config.peerPolicy === 'node-namespace' ? {} : { peerInputPeers: config.peers }) });
       owner.connection = connection;
-      // Native audit proves which Agent was actually loaded. A copied profile
-      // cannot quietly attach every root to the same credential/receiver.
-      const result = await listScodeAgents(connection);
-      requireScodeNodeIdentity(connection,result,binding.actor);
+      // Validate the actual executor before it can wake a native root.
+      await verifyScodeNodeIdentity(connection, binding.actor);
       // The file name is the binding's durable wake identity.
       const mailbox = await openCodexMailboxOwner({ actor: binding.actor, threadId: thread.id, connection, native,
-        wakeJournal: path.join(config.stateDirectory, `${thread.id}.callback.jsonl.wake.jsonl`), admission: config.mailbox });
+        wakeJournal: path.join(config.stateDirectory, `${thread.id}.callback.jsonl.wake.jsonl`), admission: config.mailbox, manualInbox: config.manualInbox });
       owner.mailbox = mailbox;
       owner.verified = true;
       void mailbox.evaluate();

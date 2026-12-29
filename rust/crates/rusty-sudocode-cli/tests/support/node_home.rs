@@ -66,6 +66,119 @@ impl NodeHome {
         let home = self.root.to_string_lossy().into_owned();
         [("HOME", home.clone()), ("USERPROFILE", home)]
     }
+
+    pub fn provision_streams(&self) {
+        provision_streams(&self.root);
+    }
+}
+
+pub const STREAM_EXPERIMENT: (&str, &str) = ("SUDOCODE_EXPERIMENT_VFS_PEER_STREAMS", "1");
+
+/// Mark only a disposable home whose identities were minted for a fresh pair.
+pub fn provision_streams(home: &Path) {
+    let path = home.join(".nexus/run/node.json");
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(record["version"], 1);
+    record["version"] = serde_json::json!(2);
+    record["peer_storage"] = serde_json::json!("vfs-stream-v1");
+    std::fs::write(path, record.to_string()).unwrap();
+}
+
+/// An independent authenticated reader, never shared with the child under test.
+pub struct StreamActor {
+    pub name: String,
+    pub endpoint: String,
+    pub bundle: PathBuf,
+}
+
+impl StreamActor {
+    pub fn fixture(variable: &str) -> Self {
+        let bundle = std::env::var(variable).expect("minted stream fixture");
+        Self {
+            name: runtime::nexus_mailbox::AgentCredential::load(&bundle)
+                .unwrap()
+                .agent,
+            endpoint: std::env::var("NEXUS_A2A_TEST_ENDPOINT").unwrap(),
+            bundle: PathBuf::from(bundle),
+        }
+    }
+
+    pub fn peer_fixture(variable: &str) -> Self {
+        let mut peer = Self::fixture(variable);
+        if let Ok(other) = std::env::var("NEXUS_A2A_TEST_PEER_ENDPOINT") {
+            assert_ne!(peer.endpoint, other, "cross-node peers must be distinct");
+            peer.endpoint = other;
+        }
+        peer
+    }
+
+    fn dial(&self) -> std::sync::Arc<nexus_vfs_client::NexusVfsClient> {
+        let credential =
+            runtime::nexus_mailbox::AgentCredential::load(&self.bundle.to_string_lossy()).unwrap();
+        runtime::nexus_mailbox::Config {
+            endpoint: self.endpoint.clone(),
+            agent: credential.agent,
+            tls: credential.tls,
+        }
+        .connect()
+        .unwrap()
+    }
+
+    pub fn mailbox(&self) -> runtime::mailbox::Mailbox {
+        let backend = runtime::fs_backend::NexusVfsFsBackend::from_arc_mtls(
+            self.dial(),
+            String::new(),
+            "root",
+        );
+        runtime::mailbox::Mailbox::over_migrated_nexus(
+            std::sync::Arc::new(backend),
+            self.name.clone(),
+        )
+    }
+
+    pub fn assert_handoff(&self, peer: &Self, expected: u64) {
+        let owner = self.claim_at(&peer.name, expected);
+        if self.endpoint == peer.endpoint {
+            return;
+        }
+        // Keep the same client identity across both nodes. An independent
+        // receiver there must be excluded until the first one releases.
+        let other = Self {
+            name: self.name.clone(),
+            endpoint: peer.endpoint.clone(),
+            bundle: self.bundle.clone(),
+        };
+        assert!(std::sync::Arc::new(other.mailbox())
+            .try_receive()
+            .unwrap()
+            .is_none());
+        drop(owner);
+        drop(other.claim_at(&peer.name, expected));
+        eprintln!("VFS_CROSS_NODE_HANDOFF_OK position={expected}");
+    }
+
+    fn claim_at(&self, peer: &str, expected: u64) -> runtime::mailbox::MailboxReceiver {
+        let mailbox = std::sync::Arc::new(self.mailbox());
+        let owner = mailbox
+            .try_receive()
+            .unwrap()
+            .expect("child released its receiver");
+        let page = owner.unread_frames(peer).unwrap();
+        assert_eq!(page.start(), expected, "durable position after child exit");
+        assert!(page.frames().is_empty(), "consumed input must stay retired");
+        let register =
+            runtime::mailbox::InboxConvention::new("").reader_path(&self.name, peer, &self.name);
+        let inspect = self.dial();
+        for path in [&register, &format!("{register}.seen")] {
+            assert_eq!(
+                inspect.stat(path, "").err().map(|e| e.kind()),
+                Some(std::io::ErrorKind::NotFound),
+                "unexpected legacy state at {path}"
+            );
+        }
+        owner
+    }
 }
 
 impl Drop for NodeHome {

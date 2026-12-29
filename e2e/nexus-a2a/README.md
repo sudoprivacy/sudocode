@@ -95,6 +95,56 @@ and verifies that the receiver displays the sender's message. CI runs this
 workflow against the daemon release pinned in Cargo.lock. Failures include
 daemon log tails; set `NEXUS_A2A_KEEP_WORK=1` to retain the temporary data and logs.
 
+## Paired VFS peer stream qualification
+
+The Windows integration branch builds the service and client against one
+exact Nexus VFS revision in disposable checkouts. The release dependency
+declarations remain intact. These cases require the paired source and an
+isolated authenticated daemon. They use fresh identities for each journey.
+
+* `live_migrated_peer_receipt` exercises the receiver directly and checks
+  ownership, replay and delivery across a change of receiving instance.
+* `live_streams_repl_consumes_offline_frame` sends before launching the
+  native terminal and waits for its mock-backed turn to answer and exit.
+* `live_streams_acp_pending_offer_and_handoff` exercises the real ACP stdio
+  server. It checks version refusal, late credential publication, a changed
+  storage declaration, an idempotent send, a long offer, redelivery and commit.
+  After the first handoff at position 2, the new receiver waits on the contact
+  directory and the empty stream together. A delayed append must yield a VFS
+  hint. A timeout followed by a successful scan still fails the check. The
+  receiver then reads the new input and commits it before handoff at position 3.
+* `live_streams_host_consumption` requires the TypeScript SDK test bundle
+  (`npm ci`, then `npm run build` under `sdk/typescript`). Two real ACP children
+  exchange messages through the node. The production Codex and Claude adapters
+  see scripted native queue/history pages and a fixture Claude transcript.
+  Queuing, claiming hook output and storing truncated text must leave the head
+  unread. Each adapter closes and its ACP child exits before the native
+  fixture records the complete input. A new adapter and child reload the
+  same ACP session, verify the same frame and delivery IDs and commit once
+  without submitting another wake. Independent receivers then check both
+  durable positions. No installed Codex or Claude Code application is used.
+
+Native discovery watches the directory while each tail blocks independently.
+ACP watches that directory together with up to 128 admitted empty streams.
+An offered head never serves as an idle target. The worker drops its owner
+lock before waiting so the host can acknowledge input and renew its lease.
+Every hint is advisory. The one-second reconciliation interval also covers
+remaining peers, missed events, route changes and legacy backends.
+
+All three host cases open a new authenticated receiver after the child releases
+ownership. They verify the exact durable position and absence of legacy
+reader files. Codex and Claude Code wakeups on separate machines require
+their own host evidence.
+
+The two-node run repeats the host cases with one process on the joiner
+and the peer on the founder. While the joiner holds the receiver
+lease, the same identity must fail to acquire it through the founder.
+After release a fresh connection through the founder must observe exactly
+the same consumed position and an empty pending prefix. Both daemons run
+on the same Windows runner. Both admit the new WAL format only on their
+disposable stores. A keyed append requires every member to opt in. Once a
+zone adopts that format, the previous release cannot reopen its data.
+
 ## Prereqs
 
 - Rust toolchain and Bash. The harness runs Rust integration tests and real PTYs

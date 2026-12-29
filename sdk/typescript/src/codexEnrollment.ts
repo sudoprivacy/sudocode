@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import * as path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { connectScode, type ScodeAcpConfig } from './scodeAcp';
-import { listScodeAgents, requireScodeNodeIdentity } from './scodeA2a';
+import { verifyScodeNodeIdentity } from './scodeA2a';
 import { CodexEnrollmentError, type CodexAgentProfile } from './codexAutojoin';
 import { canonicalWorkspace, ENROLLED_ACTOR, identifier, type CodexAgentClaim } from './codexBindings';
 import { ADAPTER_CLOSE_LIMIT_MS, COMPLETION_LIMIT_MS, runEnrollmentCommand } from './enrollmentCommand';
@@ -334,12 +334,11 @@ async function completeEnrollment(grant: OperatorGrant, claim: CodexAgentClaim, 
   }
   const connection=await connectScode({...profile,signal,
     ...(profile.closeTimeoutMs===undefined ? {} : {closeTimeoutMs:Math.min(profile.closeTimeoutMs,ADAPTER_CLOSE_LIMIT_MS)}),
-    ...(saved ? {acpSessionId:saved.sessionId} : {})});
+    ...(saved ? {acpSessionId:saved.sessionId} : {}),verifyNodeBinding:true});
   try {
     // Persist the actual native SID before any subsequent validation/close.
     if(!saved)createRecord(sessionFile,{sessionId:connection.sessionId,workspace});
-    const listed=await listScodeAgents(connection);
-    requireScodeNodeIdentity(connection,listed,claim.actor);
+    await verifyScodeNodeIdentity(connection,claim.actor);
     const configFile=path.join(actorDirectory,'profile.json');
     settleProfile(configFile,{...profile,acpSessionId:connection.sessionId});
     await connection.close();

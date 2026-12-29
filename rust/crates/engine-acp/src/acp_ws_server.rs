@@ -63,14 +63,31 @@ async fn handle_ws(socket: WebSocket, state: AppState) {
 
     let (sink, stream) = socket.split();
 
-    // Adapt Stream<Item=Result<Message, axum::Error>> -> Stream<Item=io::Result<String>>
+    // Lines can keep its outgoing half alive after input ends. Tie the
+    // connection's lifetime to the socket so a quiet peer needs no final
+    // outgoing notification to release its routes and receiver.
+    let (ended, disconnected) = tokio::sync::oneshot::channel();
     let incoming: std::pin::Pin<Box<dyn futures::Stream<Item = std::io::Result<String>> + Send>> =
-        Box::pin(stream.filter_map(|result| async {
-            match result {
-                Ok(Message::Text(t)) => Some(Ok(t.to_string())),
-                _ => None,
-            }
-        }));
+        Box::pin(futures::stream::unfold(
+            (stream, ended),
+            |(mut stream, ended)| async move {
+                while let Some(message) = stream.next().await {
+                    match message {
+                        Ok(Message::Text(text)) => {
+                            return Some((Ok(text.to_string()), (stream, ended)));
+                        }
+                        Ok(Message::Close(_)) => break,
+                        Ok(_) => continue,
+                        Err(error) => {
+                            eprintln!("[acp-ws] read error: {error}");
+                            break;
+                        }
+                    }
+                }
+                let _ = ended.send(());
+                None
+            },
+        ));
 
     // Adapt Sink<Message, Error=axum::Error> -> Sink<String, Error=io::Error>
     let outgoing: std::pin::Pin<
@@ -84,10 +101,13 @@ async fn handle_ws(socket: WebSocket, state: AppState) {
 
     let transport = agent_client_protocol::Lines::new(outgoing, incoming);
 
-    if let Err(e) =
-        run_acp_on_transport(&state.config, Arc::clone(&state.registry), transport).await
-    {
-        eprintln!("[acp-ws] transport error: {e}");
+    tokio::select! {
+        _ = disconnected => {}
+        result = run_acp_on_transport(&state.config, Arc::clone(&state.registry), transport) => {
+            if let Err(e) = result {
+                eprintln!("[acp-ws] transport error: {e}");
+            }
+        }
     }
 
     eprintln!("[acp-ws] client disconnected");

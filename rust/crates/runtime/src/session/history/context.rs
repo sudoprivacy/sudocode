@@ -120,6 +120,19 @@ impl ContextHistory {
             .ok_or_else(|| invalid("context missing"))
     }
 
+    pub(crate) fn peer_admission(
+        &mut self,
+        peer: &crate::turn_input::PeerDelivery,
+        text: &str,
+        live: &[ConversationMessage],
+    ) -> io::Result<crate::turn_input::PromptAdmission> {
+        self.check()?;
+        self.history.refresh()?;
+        self.history
+            .graph()
+            .peer_admission(&self.context, peer, text, live)
+    }
+
     pub(crate) fn committed_interactions(
         &mut self,
         candidates: &[crate::turn_input::InteractionReceipt],

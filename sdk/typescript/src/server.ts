@@ -96,7 +96,7 @@ async function main(): Promise<void> {
       + '  Use --native-argv JSON_ARGV instead of --native-codex to preserve an official wrapper command.\n'
       + '  --native-env-file PRIVATE_JSON pins the complete native environment, including CODEX_HOME.\n'
       + '  --peer-policy node-namespace explicitly accepts peer DATA from the verified Node namespace; default: allowlist.\n'
-      + '  The profile reads admitted peer frames through scode_inbox and wakes an idle root.\n'
+      + '  New profiles wake an idle root and confirm complete native inputs. The A2A tools are scode_agent_list and scode_send.\n'
       + 'scode-acp-bridge --bind-codex --config FILE --binding EXISTING_MAPPING_FILE  (prepare only, while bridge is stopped)\n'
       + 'scode-acp-bridge --recover-codex-binding THREAD_ID --config FILE [--original-grant FILE]  (verify a completed enrollment or finish SDK setup from an issued receipt while the owner is stopped)\n'
       + 'scode-acp-bridge --codex --config FILE  (global Codex MCP entry)\n'

@@ -96,6 +96,7 @@ impl<R> QueuedInput<R> {
                 text: text.into(),
                 display: display.into(),
                 source,
+                peer_delivery: None,
                 pasted: Vec::new(),
                 attachments: Vec::new(),
             },
@@ -387,7 +388,9 @@ impl<R> TurnInputCoordinator<R> {
     /// Esc: flush what is queued, interrupt for a message that is held, or
     /// cancel.
     pub fn escape(&mut self) -> Escape {
-        if !self.has_pending_input() {
+        // A retained initial receipt still belongs to this turn. It must
+        // never turn cancellation into a flush of an empty queue.
+        if !self.has_pending_followup() {
             return Escape::Cancel;
         }
         if self.escape_interrupts() {
@@ -420,6 +423,25 @@ impl<R> TurnInputCoordinator<R> {
         self.steering.keys().any(|id| !self.initial.contains(id))
     }
 
+    /// A callback for another origin or another rendering cannot retire this input.
+    #[must_use]
+    pub fn matches_view(&self, input: &InputView) -> bool {
+        self.steering.get(&input.id).is_some_and(|item| {
+            let pending = &item.input;
+            pending.source == input.source
+                && pending.peer_delivery == input.peer_delivery
+                && pending.display == input.display
+                && pending.pasted == input.pasted
+        })
+    }
+
+    pub(crate) fn commit_view(&mut self, input: &InputView) -> Option<R> {
+        if !self.matches_view(input) {
+            return None;
+        }
+        self.committed(input.id)
+    }
+
     pub fn committed(&mut self, id: u64) -> Option<R> {
         self.initial.remove(&id);
         self.steering.remove(&id).and_then(|input| input.receipt)
@@ -430,6 +452,11 @@ impl<R> TurnInputCoordinator<R> {
     #[must_use]
     pub fn is_initial(&self, id: u64) -> bool {
         self.initial.contains(&id)
+    }
+
+    #[must_use]
+    pub fn has_initial_deliveries(&self) -> bool {
+        !self.awaiting_completion.is_empty()
     }
 
     /// The REPL acknowledges steering at input commit, but a message that
@@ -499,6 +526,11 @@ impl<R> TurnInputCoordinator<R> {
     /// refusal can arrive after `TurnComplete`; ids make that reply idempotent.
     pub fn recover_uncommitted(&mut self) {
         self.initial.clear();
+        // Only admitted peer prompts can be retried alongside a new human
+        // input. Unadmitted items must keep their original isolation.
+        for item in self.awaiting_completion.values_mut() {
+            item.input.retry_peer_turn();
+        }
         // Merge by input ID, preserving order across partial admission. An
         // unanswered receipt keeps the mailbox reader on this delivery.
         self.steering.append(&mut self.awaiting_completion);
@@ -585,11 +617,12 @@ impl<R> TurnInputCoordinator<R> {
         if self.queue.front().is_none_or(|item| item.is_command) {
             return None;
         }
-        // Keep each durable decision in its own initial admission. If another
-        // context has consumed it, retiring that receipt cannot discard human
-        // text or attachments from the same batch. Ordinary chat still batches.
+        // A recovered peer record or interaction can end without a model
+        // call. Never let that retire unrelated text or attachments.
         let count = match self.queue.iter().position(|item| {
-            item.is_command || matches!(item.input.source, QueuedKind::Interaction(_))
+            item.is_command
+                || item.input.isolate_peer()
+                || matches!(item.input.source, QueuedKind::Interaction(_))
         }) {
             Some(0) => 1,
             Some(index) => index,

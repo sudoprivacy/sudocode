@@ -62,7 +62,13 @@ async fn a_configured_agent_loads_without_a_bundle_and_resolves_it_in_the_same_p
     let server = MockAnthropicService::spawn()
         .await
         .expect("start model spy");
-    let (workspace, agents) = pending_workspace(&server.base_url(), AGENT);
+    // Own the endpoint. A closed port can take longer to refuse a Windows
+    // connection than the presence RPC's deadline. A listening socket with
+    // no TLS responder lets us observe the dial and the deadline separately.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = listener.local_addr().unwrap().to_string();
+    let (workspace, agents) = pending_workspace_on_node(&server.base_url(), AGENT, &endpoint);
 
     let mut client = spawn_stdio_client(&workspace);
     client
@@ -110,15 +116,33 @@ async fn a_configured_agent_loads_without_a_bundle_and_resolves_it_in_the_same_p
     // Local fixture only: no live mint or daemon. Once these files exist, the
     // same loaded session must reach the actual node transport instead of
     // retaining a stale unavailable error or selecting disk.
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "no node dial before the bundle exists"
+    );
     node_home::write_untrusted_credential(&agents, AGENT);
-    for (method, params) in [
-        ("_sudocode/a2a/agent_list", json!({"sessionId": sid})),
-        (
-            "_sudocode/a2a/send",
-            json!({"sessionId": sid, "to": "node-peer", "message": "AFTER_BUNDLE_DISTINCT_OPERATION", "summary": "reach the selected node transport"}),
-        ),
-    ] {
-        let content = expect_tool_error(&mut client, method, params, "connect").await;
+    let discovery = expect_tool_error(
+        &mut client,
+        "_sudocode/a2a/agent_list",
+        json!({"sessionId": sid}),
+        "agent presence unavailable: Call exceeded its transport deadline",
+    )
+    .await;
+    let (connection, _) = listener
+        .accept()
+        .expect("the selected node received a dial");
+    // Exercise a real connection failure on the same binding for send.
+    drop(listener);
+    drop(connection);
+    let send = expect_tool_error(
+        &mut client,
+        "_sudocode/a2a/send",
+        json!({"sessionId": sid, "to": "node-peer", "message": "AFTER_BUNDLE_DISTINCT_OPERATION", "summary": "reach the selected node transport"}),
+        "connect",
+    )
+    .await;
+    for content in [discovery, send] {
         assert!(
             !content.contains("ask the node owner to mint"),
             "stale binding: {content}"
@@ -275,6 +299,405 @@ async fn live_pending_node_recovers_send_and_the_original_receiver() {
     client.shutdown().await;
     node_home::assert_no_disk_mailboxes_below(&workspace.root);
     workspace.cleanup();
+}
+
+#[tokio::test]
+#[ignore = "fresh authenticated peer streams from e2e/nexus-a2a/run.sh"]
+async fn live_streams_acp_pending_offer_and_handoff() {
+    let actor = node_home::StreamActor::fixture("NEXUS_A2A_TEST_PENDING_CREDENTIAL");
+    let peer = node_home::StreamActor::peer_fixture("NEXUS_A2A_TEST_CERT_DIR");
+    assert_ne!(actor.name, peer.name);
+    let model = MockAnthropicService::spawn().await.unwrap();
+    let host = actor
+        .endpoint
+        .split_once("://")
+        .map_or(actor.endpoint.as_str(), |(_, h)| h);
+    let (workspace, agents) = pending_workspace_on_node(&model.base_url(), &actor.name, host);
+    let path = workspace.home.join(".nexus/run/node.json");
+    let legacy = fs::read(&path).unwrap();
+    node_home::provision_streams(&workspace.home);
+    let streams = fs::read(&path).unwrap();
+
+    // Even a valid v2 record cannot silently select legacy progress with
+    // the experiment off. No agent has a usable credential here yet.
+    let mut disabled = spawn_stdio_client(&workspace);
+    let id = open_pending_node_session(&mut disabled, &workspace).await;
+    set_session_mode(&mut disabled, &id, "workspace-write").await;
+    expect_tool_error(
+        &mut disabled,
+        "_sudocode/a2a/agent_list",
+        json!({"sessionId": id}),
+        "experimental.vfsPeerStreams",
+    )
+    .await;
+    disabled.shutdown().await;
+
+    let mut client = super::spawn_stdio_client_with_args_and_env(
+        &workspace,
+        &[],
+        &[node_home::STREAM_EXPERIMENT],
+    );
+    super::negotiate_offers(&mut client, json!({"version":3})).await;
+    let sid = super::open_direct_session(&mut client, &workspace.root).await;
+    set_session_mode(&mut client, &sid, "workspace-write").await;
+    let directory = json!({"sessionId": sid});
+    expect_tool_error(
+        &mut client,
+        "_sudocode/a2a/agent_list",
+        directory.clone(),
+        "ask the node owner to mint",
+    )
+    .await;
+    // A real v1 record arriving while this process waits for a credential
+    // must not switch it to the register protocol.
+    fs::write(&path, legacy).unwrap();
+    publish_pending_node_bundle(&agents, &actor.name, &actor.bundle);
+    expect_tool_error(
+        &mut client,
+        "_sudocode/a2a/agent_list",
+        directory.clone(),
+        "peer storage changed",
+    )
+    .await;
+    fs::write(&path, streams).unwrap();
+
+    let outbound = format!("OUTGOING-{sid}");
+    let (_, sent) = client
+        .send_request(
+            "_sudocode/a2a/send",
+            json!({"sessionId":sid,"to":peer.name,"message":outbound,"summary":"direct stream send"}),
+        )
+        .await;
+    assert!(sent.get("error").is_none(), "{sent}");
+    assert_ne!(sent["result"]["isError"], true, "{sent}");
+    let observer = peer.mailbox();
+    let log = observer.read_conversation(&actor.name).unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].from, actor.name);
+    assert_eq!(log[0].body, outbound);
+    assert!(log[0].send_id.is_some());
+    // Replay the original bytes from a second connection. If the tool
+    // appended without a durable key, this would create another frame.
+    actor.mailbox().send(log[0].clone()).unwrap();
+    assert_eq!(observer.read_conversation(&actor.name).unwrap().len(), 1);
+
+    let incoming = format!("OFFLINE-{}-END", "一条消息".repeat(240));
+    observer
+        .send(super::peer_envelope(&peer.name, &actor.name, &incoming))
+        .unwrap();
+    super::await_unread(&mut client, &sid).await;
+    let offer = |ack: Vec<String>| {
+        json!({
+            "sessionId":sid,"threadId":"native-stream","maxBytes":8000,"ack":ack
+        })
+    };
+    let method = "_sudocode/session/peer_offer";
+    let (_, first) = client.send_request(method, offer(vec![])).await;
+    let frame = &first["result"]["frames"][0];
+    assert_eq!(frame["complete"], true, "{first}");
+    let text = first["result"]["text"].as_str().unwrap();
+    assert!(text.contains(&incoming), "truncated peer offer");
+    let tokens = super::offer_tokens(text, "ack");
+    assert_eq!(tokens.len(), 1);
+    let (_, retry) = client.send_request(method, offer(vec![])).await;
+    let repeated = &retry["result"]["frames"][0];
+    assert_eq!(repeated["redelivery"], true);
+    assert_eq!(repeated["deliveryIds"], frame["deliveryIds"]);
+    assert_eq!(repeated["frameId"], frame["frameId"]);
+    let (_, committed) = client.send_request(method, offer(tokens)).await;
+    assert_eq!(
+        committed["result"]["commits"][0]["status"], "committed",
+        "{committed}"
+    );
+    assert_eq!(committed["result"]["unread"], 0);
+    let (_, closed) = client.send_request("session/close", directory).await;
+    assert!(closed.get("error").is_none(), "{closed}");
+    actor.assert_handoff(&peer, 2);
+    // Exercise the same passive wait after the real host releases the seat.
+    // A fallback poll, timeout or transport error must not pass as a hint.
+    let mailbox = std::sync::Arc::new(actor.mailbox());
+    let owner = mailbox.try_receive().unwrap().unwrap();
+    let contacts = owner.list_conversations().unwrap();
+    assert!(contacts.contains(&peer.name));
+    assert!(owner.unread_frames(&peer.name).unwrap().frames().is_empty());
+    let wait = owner.prepare_wait(contacts, vec![peer.name.clone()]);
+    let incoming = format!("ON-WATCH-{sid}");
+    let record = super::peer_envelope(&peer.name, &actor.name, &incoming);
+    let started = std::time::Instant::now();
+    std::thread::scope(|scope| {
+        let parked = scope.spawn(move || wait.wait(&runtime::HookAbortSignal::new()));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!parked.is_finished());
+        observer.send(record).unwrap();
+        assert!(parked.join().unwrap(), "missing VFS change hint");
+    });
+    let elapsed = started.elapsed();
+    let page = owner.unread_frames(&peer.name).unwrap();
+    assert_eq!(page.start(), 2);
+    assert_eq!(page.frames().len(), 1);
+    let frame = &page.frames()[0];
+    assert_eq!(frame.records()[0].envelope().body, incoming);
+    assert_eq!(
+        owner.commit_through(&peer.name, 2, frame.end()).unwrap(),
+        runtime::mailbox::CommitOutcome::Committed
+    );
+    drop(owner);
+    actor.assert_handoff(&peer, 3);
+    eprintln!("VFS_STREAM_PASSIVE_HINT_OK elapsed={elapsed:?}");
+    if actor.endpoint != peer.endpoint {
+        crash_before_commit(&mut client, &workspace, &actor, &peer).await;
+    } else {
+        client.shutdown().await;
+    }
+    assert!(model
+        .captured_requests()
+        .await
+        .iter()
+        .all(|r| r.path != "/v1/messages"));
+    node_home::assert_no_disk_mailboxes_below(&workspace.root);
+    workspace.cleanup();
+    eprintln!("VFS_STREAM_ACP_HANDOFF_OK");
+}
+
+fn wall_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+}
+
+/// A transport error is not a busy lease. Retry only confirmed contention
+/// and never substitute a forced release for a dead owner's natural expiry.
+async fn receive_after_crash(
+    mailbox: &std::sync::Arc<runtime::mailbox::Mailbox>,
+) -> (runtime::mailbox::MailboxReceiver, usize, Duration) {
+    let start = std::time::Instant::now();
+    let wall = wall_ms();
+    let mut busy = 0;
+    let mut slowest = Duration::ZERO;
+    loop {
+        let requested = start.elapsed();
+        let claim = mailbox.try_receive();
+        let answered = start.elapsed();
+        slowest = slowest.max(answered.saturating_sub(requested));
+        if busy == 0 || answered >= Duration::from_secs(58) || !matches!(claim, Ok(None)) {
+            let granted = matches!(claim, Ok(Some(_)));
+            eprintln!(
+                "VFS_CRASH_CLAIM start_ms={wall} now_ms={} requested={requested:?} \
+                 answered={answered:?} slowest={slowest:?} busy={busy} granted={granted}",
+                wall_ms()
+            );
+        }
+        if let Some(owner) = claim.unwrap() {
+            return (owner, busy, start.elapsed());
+        }
+        busy += 1;
+        assert!(start.elapsed() < Duration::from_secs(60), "lease expired");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+async fn crash_before_commit(
+    client: &mut AcpTestClient,
+    workspace: &TestWorkspace,
+    actor: &node_home::StreamActor,
+    peer: &node_home::StreamActor,
+) {
+    let opening = wall_ms();
+    let sid = super::open_direct_session(client, &workspace.root).await;
+    set_session_mode(client, &sid, "workspace-write").await;
+    let first = format!("OFFERED-{sid}");
+    let second = format!("OFFLINE-{sid}");
+    let send = |body| {
+        peer.mailbox()
+            .send(super::peer_envelope(&peer.name, &actor.name, body))
+            .unwrap();
+    };
+    send(&first);
+    super::await_unread(client, &sid).await;
+    let (_, offer) = client
+        .send_request(
+            "_sudocode/session/peer_offer",
+            json!({"sessionId":sid,"threadId":"crash","maxBytes":8000}),
+        )
+        .await;
+    let frame = &offer["result"]["frames"][0];
+    assert_eq!(frame["complete"], true, "{offer}");
+    let text = offer["result"]["text"].as_str().unwrap();
+    assert!(text.contains(&first));
+    let id = frame["deliveryIds"][0].as_str().unwrap();
+    assert!(!id.is_empty());
+
+    // Reuse the identity on the other node, while the child is still alive.
+    let remote = node_home::StreamActor {
+        name: actor.name.clone(),
+        bundle: actor.bundle.clone(),
+        endpoint: peer.endpoint.clone(),
+    };
+    let mailbox = std::sync::Arc::new(remote.mailbox());
+    assert!(mailbox.try_receive().unwrap().is_none());
+    let Transport::Stdio { child, .. } = &mut client.transport else {
+        panic!("expected an isolated stdio child");
+    };
+    assert!(child.try_wait().unwrap().is_none());
+    child.kill().await.unwrap();
+    assert!(!child.wait().await.unwrap().success());
+    eprintln!(
+        "VFS_CRASH_EXIT opening_ms={opening} exited_ms={}",
+        wall_ms()
+    );
+    send(&second);
+    let (owner, busy, elapsed) = receive_after_crash(&mailbox).await;
+    assert!(busy > 0, "expected contention after the crash");
+    for (start, body) in [(3, first), (4, second)] {
+        let page = owner.unread_frames(&peer.name).unwrap();
+        assert_eq!(page.start(), start);
+        assert_eq!(page.frames().len(), 1);
+        let frame = &page.frames()[0];
+        assert_eq!(frame.end(), start + 1);
+        assert_eq!(frame.records().len(), 1);
+        let record = &frame.records()[0];
+        assert_eq!(record.envelope().body, body);
+        assert_eq!(record.delivery_id() == id, start == 3);
+        assert_eq!(
+            owner
+                .commit_through(&peer.name, start, frame.end())
+                .unwrap(),
+            runtime::mailbox::CommitOutcome::Committed
+        );
+    }
+    drop(owner);
+    actor.assert_handoff(peer, 5);
+    eprintln!("VFS_CRASH_BEFORE_COMMIT_OK position=5 busy={busy} elapsed={elapsed:?}");
+}
+
+/// Only native host history is scripted. Node authentication, ACP, wake
+/// delivery, receipt matching and cursor handoff all use production code.
+#[tokio::test]
+#[ignore = "requires the SDK test bundle and two fresh authenticated stream actors"]
+async fn live_streams_host_consumption() {
+    let model = MockAnthropicService::spawn().await.unwrap();
+    let codex = node_home::StreamActor::fixture("NEXUS_A2A_TEST_CODEX_CREDENTIAL");
+    let claude = node_home::StreamActor::peer_fixture("NEXUS_A2A_TEST_CLAUDE_CREDENTIAL");
+    let provision = |actor: &node_home::StreamActor| {
+        let host = actor
+            .endpoint
+            .split_once("://")
+            .map_or(actor.endpoint.as_str(), |(_, h)| h);
+        let (workspace, agents) = pending_workspace_on_node(&model.base_url(), &actor.name, host);
+        node_home::provision_streams(&workspace.home);
+        publish_pending_node_bundle(&agents, &actor.name, &actor.bundle);
+        let config = json!({
+            "actor": actor.name, "workspace": workspace.root,
+            "env": {
+                "SUDO_CODE_CONFIG_HOME": workspace.config_home,
+                "HOME": workspace.home, "USERPROFILE": workspace.home,
+                "SCODE_LOG_PATH": workspace.log_path(),
+            }
+        });
+        (workspace, config)
+    };
+    let (left, codex_config) = provision(&codex);
+    let (right, claude_config) = provision(&claude);
+    let mut acp = super::command_for(&left, "sonnet", "workspace-write");
+    acp.arg("acp");
+    let command = acp.as_std();
+    let argv: Vec<_> = std::iter::once(command.get_program())
+        .chain(command.get_args())
+        .map(|arg| arg.to_str().unwrap())
+        .collect();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../sdk/typescript/dist/testing/streamHostIntegration.cjs");
+    assert!(script.is_file(), "build the SDK test bundle first");
+    let (flag, value) = node_home::STREAM_EXPERIMENT;
+    let pair = json!({"scodeArgv":argv, "codex":codex_config, "claude":claude_config}).to_string();
+    let status = super::isolated_command(&left, Path::new("node"))
+        .arg(script)
+        .arg(&pair)
+        .env(flag, value)
+        .status()
+        .await
+        .unwrap();
+    assert!(status.success(), "SDK host pair exited with {status}");
+    codex.assert_handoff(&claude, 2);
+    claude.assert_handoff(&codex, 2);
+    // CI can join the same real streams with two stock native hosts. A
+    // second handoff must observe exactly two new frames and no unread tail.
+    if let Some(config) = std::env::var_os("SCODE_NATIVE_PAIR_CONFIG") {
+        let runner = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../sdk/typescript/test/fixtures/nativeHostPair.cjs");
+        let proof = left.root.join("claude-acp-exit.json");
+        let status = super::isolated_command(&left, Path::new("node"))
+            .arg(&runner)
+            .arg(&config)
+            .arg(&pair)
+            .arg(&proof)
+            .env(flag, value)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success(), "native host pair exited with {status}");
+        codex.assert_handoff(&claude, 4);
+        let exit: Value = serde_json::from_slice(&fs::read(proof).unwrap()).unwrap();
+        let code = exit["exitCode"].as_u64().unwrap();
+        if code != 0 {
+            // The frontend can terminate its ACP descendant without a close
+            // handshake. Only a witnessed abnormal process exit permits the
+            // crash path. Never steal the lease or treat an RPC error as busy.
+            let mailbox = std::sync::Arc::new(claude.mailbox());
+            let (owner, busy, elapsed) = receive_after_crash(&mailbox).await;
+            drop(owner);
+            eprintln!("VFS_NATIVE_CRASH_RECOVERY exit={code} busy={busy} elapsed={elapsed:?}");
+        }
+        claude.assert_handoff(&codex, 4);
+        eprintln!("VFS_NATIVE_HOST_HANDOFF_OK positions=4,4");
+
+        // No receiver for Claude is running. The native Codex model must
+        // discover the offline peer and append once through its two MCP tools.
+        let proof = left.root.join("codex-model-send.json");
+        let status = super::isolated_command(&left, Path::new("node"))
+            .arg(runner)
+            .arg(config)
+            .arg(pair)
+            .arg(&proof)
+            .arg("host-tools")
+            .env(flag, value)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success(), "native model send exited with {status}");
+        let sent: Value = serde_json::from_slice(&fs::read(proof).unwrap()).unwrap();
+        codex.assert_handoff(&claude, 5);
+        let mailbox = std::sync::Arc::new(claude.mailbox());
+        let owner = mailbox.try_receive().unwrap().unwrap();
+        let page = owner.unread_frames(&codex.name).unwrap();
+        assert_eq!(page.start(), 4);
+        assert_eq!(page.frames().len(), 1);
+        let frame = &page.frames()[0];
+        assert_eq!(frame.end(), 5);
+        assert_eq!(frame.records().len(), 1);
+        let envelope = frame.records()[0].envelope();
+        assert_eq!(envelope.from, codex.name);
+        assert_eq!(envelope.to, claude.name);
+        assert_eq!(envelope.body, sent["message"].as_str().unwrap());
+        assert_eq!(
+            owner.commit_through(&codex.name, 4, frame.end()).unwrap(),
+            runtime::mailbox::CommitOutcome::Committed
+        );
+        drop(owner);
+        claude.assert_handoff(&codex, 5);
+        eprintln!("VFS_NATIVE_CODEX_TOOLS_OK positions=5,5");
+    }
+    assert!(model
+        .captured_requests()
+        .await
+        .iter()
+        .all(|r| r.path != "/v1/messages"));
+    for workspace in [left, right] {
+        node_home::assert_no_disk_mailboxes_below(&workspace.root);
+        workspace.cleanup();
+    }
+    eprintln!("VFS_STREAM_HOST_CONSUMPTION_OK");
 }
 
 fn publish_pending_node_bundle(agents: &Path, actor: &str, bundle: &Path) {

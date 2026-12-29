@@ -426,5 +426,327 @@ async fn acp_host_context_refreshes_queued_turns_and_fails_closed() {
     }
 }
 
+// Hold a real turn at the host-context boundary. A wire submit can reuse
+// the public spelling of a peer ID, but cannot accept or recall that input.
+async fn check_peer_admission(client: &mut AcpTestClient, session: &str, peer_id: &str) {
+    const INPUT: &str = "_sudocode/session/input";
+    let (_, submitted) = client
+        .send_request(INPUT, submission(session, peer_id))
+        .await;
+    let receipt = &submitted["result"];
+    let pending = receipt["state"]["pending"]
+        .as_array()
+        .expect("pending inputs");
+    assert_eq!(pending.len(), 2, "{submitted}");
+    assert_eq!(pending[0]["source"], "peer");
+    assert_eq!(pending[1]["source"], "human");
+    assert!(pending.iter().all(|input| input["clientId"] == peer_id));
+    assert_ne!(pending[0]["id"], receipt["id"]);
+    assert_eq!(pending[1]["id"], receipt["id"]);
+    let (_, retry) = client
+        .send_request(INPUT, submission(session, peer_id))
+        .await;
+    assert_eq!(retry["result"]["id"], receipt["id"], "one human admission");
+    let (_, recalled) = client
+        .send_request(INPUT, json!({"sessionId":session,"action":"recall"}))
+        .await;
+    assert_eq!(recalled["result"]["recalled"].as_array().unwrap().len(), 1);
+    assert_eq!(recalled["result"]["state"]["pending"], json!([pending[0]]));
+    let (_, forged) = client
+        .send_request(
+            INPUT,
+            json!({
+                "sessionId": session, "action": "confirm_commit",
+                "id": pending[0]["id"], "clientId": peer_id, "source": "peer"
+            }),
+        )
+        .await;
+    assert!(
+        forged.get("error").is_some(),
+        "no wire authority to confirm a peer"
+    );
+}
+
+async fn commit_peer_with_context(
+    client: &mut AcpTestClient,
+    session: &str,
+    expected: &str,
+    request: Value,
+) {
+    answer_context(client, request, A).await;
+    let (_, committed) = client
+        .recv_until(RECV_TIMEOUT, |value| {
+            value["method"] == "_sudocode/session/input_update"
+                && value["params"]["update"]["kind"] == "committed"
+        })
+        .await
+        .expect("a durable peer input");
+    assert_eq!(committed["params"]["sessionId"], session);
+    let update = &committed["params"]["update"];
+    assert_eq!(update["source"], "peer");
+    assert_eq!(update["clientId"], expected);
+    input_finished(client, "turn_complete").await;
+}
+
+/// Default ACP ownership must distinguish two identical legacy records just as
+/// the explicit v2 and v3 consumers do. No model call before host admission.
+#[tokio::test]
+async fn acp_native_peer_commit_is_bound_to_the_record_and_origin() {
+    use std::io::Write;
+    const AGENT: &str = "native-input-receiver";
+    const PEER: &str = "native-input-sender";
+    const MARKER: &str = "LEGACY-RECORD-ORIGIN-4681";
+    let server = MockAnthropicService::spawn().await.expect("model fixture");
+    let workspace = TestWorkspace::new("acp-native-peer-commit");
+    workspace.create();
+    workspace.write_sudocode_json(&server.base_url());
+    pin_agent_name(&workspace.root, AGENT);
+    let mut client = spawn_stdio_client(&workspace);
+    scenario_initialize(&mut client).await;
+    let session = session_id_of(
+        &session_new_with_meta(
+            &mut client,
+            &workspace.root,
+            json!({"hostContext":{"version":1}}),
+        )
+        .await,
+    );
+    let root = runtime::mailbox::local_pair_root_in(&workspace.config_home);
+    let sender = runtime::mailbox::Mailbox::workspace_local(&root, PEER.into());
+    let inbox = runtime::mailbox::Mailbox::workspace_local(&root, AGENT.into());
+    sender.ensure_conversation(AGENT).unwrap();
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(sender.transcript_path(AGENT))
+        .unwrap();
+    let line = format!(
+        "{}\n",
+        json!({
+            "from": PEER, "to": AGENT, "delivery": "queue",
+            "body": format!("{MARKER} PARITY_SCENARIO:single_turn_text")
+        })
+    );
+    file.write_all(line.repeat(2).as_bytes()).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    let denied = context_request(&mut client, &session).await;
+    let unread = inbox.unread_frames(PEER).unwrap();
+    assert_eq!(unread.frames().len(), 2);
+    let keys: Vec<_> = unread
+        .frames()
+        .iter()
+        .map(|frame| format!("peer:{}", frame.records()[0].delivery_id()))
+        .collect();
+    assert_ne!(keys[0], keys[1]);
+    check_peer_admission(&mut client, &session, &keys[0]).await;
+    client
+        .send_raw(&json!({"jsonrpc":"2.0","id":denied["id"],
+        "error":{"code":-32603,"message":"context unavailable"}}))
+        .await;
+    input_finished(&mut client, "error").await;
+    let (_, held) = client
+        .send_request(
+            "_sudocode/session/input",
+            json!({
+                "sessionId":session, "action":"snapshot"
+            }),
+        )
+        .await;
+    assert_eq!(held["result"]["state"]["paused"], true, "{held}");
+    assert_eq!(held["result"]["state"]["pending"][0]["clientId"], keys[0]);
+    assert!(server.captured_requests().await.is_empty());
+    assert_eq!(inbox.read_position(PEER).unwrap().unwrap_or(0), 0);
+
+    client
+        .send_request_no_wait(
+            "_sudocode/session/input",
+            json!({
+                "sessionId":session, "action":"flush"
+            }),
+        )
+        .await;
+    let retry = context_request(&mut client, &session).await;
+    commit_peer_with_context(&mut client, &session, &keys[0], retry).await;
+    let second = context_request(&mut client, &session).await;
+    assert!(inbox.read_position(PEER).unwrap().unwrap_or(0) <= unread.frames()[0].end());
+    commit_peer_with_context(&mut client, &session, &keys[1], second).await;
+    let end = unread.frames()[1].end();
+    timeout(RECV_TIMEOUT, async {
+        while inbox.read_position(PEER).unwrap() != Some(end) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the two durable inputs retire the full prefix");
+    let calls = server.captured_requests().await;
+    assert_eq!(calls.len(), 2);
+    for (i, call) in calls.iter().enumerate() {
+        let body: Value = serde_json::from_str(&call.raw_body).unwrap();
+        let messages = body["messages"].to_string();
+        assert_eq!(messages.matches(MARKER).count(), i + 1);
+        assert!(
+            !messages.contains(&keys[0]),
+            "the recalled human input never ran"
+        );
+    }
+    client.shutdown().await;
+    workspace.cleanup();
+}
+
+// Restore the pre-commit mailbox state between real process lifetimes. The
+// saved session is never edited. Recreating an identical legacy frame at its
+// original position lets us exercise a lost cursor write deterministically.
+async fn deliver_replayed_frame(
+    client: &mut AcpTestClient,
+    workspace: &TestWorkspace,
+    agent: &str,
+) -> String {
+    use std::io::Write;
+    const PEER: &str = "peer-replay-source";
+    let root = runtime::mailbox::local_pair_root_in(&workspace.config_home);
+    let sender = runtime::mailbox::Mailbox::workspace_local(&root, PEER.into());
+    let inbox = runtime::mailbox::Mailbox::workspace_local(&root, agent.into());
+    sender.ensure_conversation(agent).unwrap();
+    assert_eq!(inbox.read_position(PEER).unwrap().unwrap_or(0), 0);
+    let line = format!(
+        "{}\n",
+        json!({
+            "from": PEER, "to": agent, "kind": "message", "delivery": "queue",
+            "body": "RESTORE-PEER-28D7 PARITY_SCENARIO:single_turn_text"
+        })
+    );
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(sender.transcript_path(agent))
+        .unwrap();
+    file.write_all(line.as_bytes()).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+
+    let (_, event) = client
+        .recv_until(RECV_TIMEOUT, |v| {
+            v["method"] == "_sudocode/session/input_update"
+                && v["params"]["update"]["kind"] == "committed"
+                && v["params"]["update"]["source"] == "peer"
+        })
+        .await
+        .expect("engine must confirm this peer record");
+    let id = event["params"]["update"]["clientId"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("peer:")
+        .expect("peer record identity")
+        .to_owned();
+    assert_eq!(id.len(), 64);
+    input_finished(client, "turn_complete").await;
+    timeout(RECV_TIMEOUT, async {
+        while inbox.read_position(PEER).unwrap() != Some(line.len() as u64) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the peer cursor must advance even on recovery");
+    id
+}
+
+async fn replay_committed_peer(history: &str) {
+    const AGENT: &str = "peer-replay-owner";
+    let server = MockAnthropicService::spawn().await.expect("model fixture");
+    let workspace = TestWorkspace::new("acp-cold-peer-receipt");
+    workspace.create();
+    workspace.write_sudocode_json(&server.base_url());
+    pin_agent_name(&workspace.root, AGENT);
+    let spawn = || {
+        spawn_stdio_client_with_args_and_env(
+            &workspace,
+            &[],
+            &[("SUDOCODE_EXPERIMENT_SHARED_SESSION_HISTORY", history)],
+        )
+    };
+    let root = runtime::mailbox::local_pair_root_in(&workspace.config_home);
+    let mut first = spawn();
+    scenario_initialize(&mut first).await;
+    let session = scenario_session_new(&mut first, &workspace.root).await;
+    let id = deliver_replayed_frame(&mut first, &workspace, AGENT).await;
+    first.shutdown().await;
+    let calls = server.captured_requests().await;
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].raw_body.contains("RESTORE-PEER-28D7"));
+    assert!(
+        !calls[0].raw_body.contains(&id),
+        "private receipt reached the model"
+    );
+    let before = read_session_transcript(&workspace.root, &session);
+    assert!(before.contains(&id));
+    assert!(before.contains("peer_delivery"));
+
+    fs::rename(&root, workspace.root.join("first-mailbox")).unwrap();
+    let mut resumed = spawn();
+    scenario_initialize(&mut resumed).await;
+    let (_, loaded) = resumed
+        .send_request(
+            "session/load",
+            json!({
+                "sessionId": session, "cwd": workspace.root.to_string_lossy(), "mcpServers": []
+            }),
+        )
+        .await;
+    assert!(loaded.get("error").is_none(), "{loaded}");
+    assert_eq!(
+        deliver_replayed_frame(&mut resumed, &workspace, AGENT).await,
+        id
+    );
+    resumed.shutdown().await;
+    let after = read_session_transcript(&workspace.root, &session);
+    assert_eq!(
+        after.matches("RESTORE-PEER-28D7").count(),
+        before.matches("RESTORE-PEER-28D7").count(),
+        "a second prompt was stored"
+    );
+    assert_eq!(
+        server.captured_requests().await.len(),
+        1,
+        "replay called the model"
+    );
+
+    // Even a byte-for-byte copy of the original turn is not a receipt for
+    // the new session. The fork must consume the identical frame itself.
+    fs::rename(&root, workspace.root.join("resumed-mailbox")).unwrap();
+    let mut branch = spawn();
+    scenario_initialize(&mut branch).await;
+    let fork = fork_session(
+        &mut branch,
+        &workspace.root,
+        json!({
+            "sessionId": session, "cwd": workspace.root.to_string_lossy()
+        }),
+    )
+    .await;
+    let fork_id = session_id_of(&fork);
+    assert_ne!(fork_id, session);
+    assert!(read_session_transcript(&workspace.root, &fork_id).contains("RESTORE-PEER-28D7"));
+    assert_eq!(
+        deliver_replayed_frame(&mut branch, &workspace, AGENT).await,
+        id
+    );
+    branch.shutdown().await;
+    assert_eq!(
+        server.captured_requests().await.len(),
+        2,
+        "fork borrowed its parent's receipt"
+    );
+    workspace.cleanup();
+}
+
+#[tokio::test]
+async fn acp_cold_peer_receipt_legacy_transcript() {
+    replay_committed_peer("0").await;
+}
+
+#[tokio::test]
+async fn acp_cold_peer_receipt_shared_record_log() {
+    replay_committed_peer("1").await;
+}
+
 #[path = "acp_host_operations.rs"]
 mod operations;

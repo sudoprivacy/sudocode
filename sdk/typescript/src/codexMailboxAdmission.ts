@@ -1,14 +1,14 @@
 import { z } from 'zod';
+import { CODEX_MAILBOX_SUBMISSION_BYTES } from './mailboxPresentation';
 import { requestCodexMailboxPage } from './codexMailboxWake';
 import type { CodexConnection } from './codexConnection';
 import type { CodexMailboxAdmission } from './codexMailboxOwner';
 
-/** Encoded bytes of one `scode_inbox` result and of one `thread/queue/add`
- * submission. Codex truncates a tool result to the tool's `output_token_limit`,
- * else to the model's policy, whose fallback is 10,000 bytes; the encoded
- * result bounds the text the model sees. The native mailbox fixture saw
- * presentations at 4096, 16384 and 32768 bytes arrive byte-for-byte. */
+/** MCP output is subject to the model's tool-output policy. The native queue
+ * carries user input independently. Only a targeted whole-frame read can
+ * spend the larger bound. See the native wide-input and host-receipt cases. */
 export const CODEX_MAILBOX_PRESENTATION_BYTES = 8192;
+export { CODEX_MAILBOX_SUBMISSION_BYTES };
 
 const page = z.object({ data: z.array(z.unknown()), nextCursor: z.string().nullish() });
 
@@ -23,7 +23,7 @@ export function codexMailboxAdmission(): CodexMailboxAdmission {
   const admitted = new WeakMap<object, Set<string>>();
   return {
     encodedResultBytes: CODEX_MAILBOX_PRESENTATION_BYTES,
-    encodedSubmissionBytes: CODEX_MAILBOX_PRESENTATION_BYTES,
+    encodedSubmissionBytes: CODEX_MAILBOX_SUBMISSION_BYTES,
     async qualified(native: CodexConnection, threadId: string) {
       const server = native.initialized;
       if (!native.connected || !server || typeof server !== 'object') return false;

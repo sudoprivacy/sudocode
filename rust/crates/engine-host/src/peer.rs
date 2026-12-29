@@ -17,10 +17,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
-use runtime::agent_mailbox::MailboxEnvelope;
 use runtime::fs_backend::NexusVfsFsBackend;
-use runtime::mailbox::Mailbox;
-use runtime::nexus_mailbox::Config;
+use runtime::mailbox::{Mailbox, MailboxRecord};
+use runtime::nexus_mailbox::{Config, NodeRecord};
 use runtime::FsBackend;
 use runtime::HookAbortSignal;
 
@@ -36,13 +35,14 @@ enum NodeState {
     },
     Ready {
         config: Config,
-        backend: Arc<dyn FsBackend>,
+        backend: Arc<NexusVfsFsBackend>,
         client: Arc<nexus_vfs_client::NexusVfsClient>,
     },
 }
 
 struct NodeBinding {
     agent: String,
+    peer_streams: bool,
     state: Mutex<NodeState>,
     /// Serializes this process's one automatic join for the Agent.
     join_gate: Mutex<()>,
@@ -52,14 +52,37 @@ struct NodeBinding {
 }
 
 impl NodeBinding {
-    fn new(agent: &str, endpoint: Option<String>, error: Option<String>) -> Self {
+    fn new(
+        agent: &str,
+        peer_streams: bool,
+        endpoint: Option<String>,
+        error: Option<String>,
+    ) -> Self {
         Self {
             agent: agent.to_string(),
+            peer_streams,
             state: Mutex::new(NodeState::Pending { endpoint, error }),
             join_gate: Mutex::new(()),
             join_attempted: AtomicBool::new(false),
             join_error: Mutex::new(None),
         }
+    }
+
+    fn selected_record(&self) -> Result<NodeRecord, String> {
+        let record = NodeRecord::load()?.ok_or_else(|| {
+            "the selected node record is no longer available; A2A remains on the node namespace"
+                .to_string()
+        })?;
+        if record.uses_peer_streams() != self.peer_streams {
+            return Err(
+                "the node's peer storage changed; restart the session before using A2A".into(),
+            );
+        }
+        Ok(record)
+    }
+
+    fn config(&self) -> Result<Config, String> {
+        Config::from_record(self.selected_record()?, &self.agent)
     }
 
     fn with_join_error(&self, error: String) -> String {
@@ -100,14 +123,11 @@ impl NodeBinding {
             return;
         }
         // A missing bundle, or one an interrupted issuance left unconfirmed.
-        let needed = runtime::nexus_mailbox::NodeRecord::load()
-            .ok()
-            .flatten()
-            .is_some_and(|record| {
-                let agents = record.agents_dir();
-                !runtime::nexus_mailbox::credential_present(agents, &self.agent)
-                    || runtime::nexus_mailbox::joining_marker(agents, &self.agent).exists()
-            });
+        let needed = self.selected_record().is_ok_and(|record| {
+            let agents = record.agents_dir();
+            !runtime::nexus_mailbox::credential_present(agents, &self.agent)
+                || runtime::nexus_mailbox::joining_marker(agents, &self.agent).exists()
+        });
         if !needed {
             return;
         }
@@ -118,12 +138,8 @@ impl NodeBinding {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reason);
         }
         // Report the outcome now rather than at the next receiver poll.
-        let (resolved, refreshed) = match Config::from_node_record(&self.agent) {
-            Ok(Some(config)) => (Some(config.endpoint), None),
-            Ok(None) => (
-                None,
-                Some("the selected node record is unavailable".to_string()),
-            ),
+        let (resolved, refreshed) = match self.config() {
+            Ok(config) => (Some(config.endpoint), None),
             Err(error) => (None, Some(self.with_join_error(error))),
         };
         let mut state = self
@@ -138,7 +154,7 @@ impl NodeBinding {
         }
     }
 
-    fn backend(&self) -> Result<Arc<dyn FsBackend>, String> {
+    fn backend(&self) -> Result<Arc<NexusVfsFsBackend>, String> {
         let mut state = self
             .state
             .lock()
@@ -148,15 +164,13 @@ impl NodeBinding {
             NodeState::Ready { backend, .. } => return Ok(Arc::clone(backend)),
         };
         let resolved = (|| -> Result<_, String> {
-            let config = Config::from_node_record(&self.agent)?.ok_or_else(|| {
-                "the selected node record is no longer available; A2A remains on the node namespace".to_string()
-            })?;
+            let config = self.config()?;
             endpoint = Some(config.endpoint.clone());
             let client = config.connect()?;
             // The node authenticates the presented agent certificate. Keep
             // the existing cert-only backend; no per-request token or local
             // identity reference is substituted for that server verification.
-            let backend: Arc<dyn FsBackend> = Arc::new(NexusVfsFsBackend::from_arc_mtls(
+            let backend = Arc::new(NexusVfsFsBackend::from_arc_mtls(
                 Arc::clone(&client),
                 String::new(),
                 "root",
@@ -239,7 +253,7 @@ impl Peer {
 
     /// Start the receiver for this session's inbox.
     ///
-    /// The loop is [`runtime::mailbox::spawn_inbox_poller`], shared with the
+    /// The loop is [`runtime::mailbox::spawn_inbox_record_poller`], shared with the
     /// co-hosted agent. Nothing is provisioned first: a conversation is
     /// provisioned by whichever side sends first, and its read position lives
     /// in the conversation, so the same agent reached again resumes where it
@@ -247,23 +261,13 @@ impl Peer {
     pub fn spawn_receiver(
         &self,
         abort: HookAbortSignal,
-        sink: impl Fn(&MailboxEnvelope) -> bool + Send + Sync + 'static,
+        sink: impl Fn(&MailboxRecord) -> bool + Send + Sync + 'static,
     ) -> JoinHandle<()> {
-        match self {
-            Self::Node(node) => runtime::mailbox::spawn_inbox_poller(
-                Arc::clone(&node.mailbox),
-                INBOX_WAIT_MS,
-                "nexus-a2a",
-                abort,
-                sink,
-            ),
-            Self::Disk(name) => runtime::mailbox::spawn_local_poller(
-                &runtime::mailbox::local_pair_root(),
-                name.clone(),
-                abort,
-                sink,
-            ),
-        }
+        let (wait_ms, label) = match self {
+            Self::Node(_) => (INBOX_WAIT_MS, "nexus-a2a"),
+            Self::Disk(_) => (runtime::mailbox::LOCAL_POLL_BLOCK_MS, "local-inbox"),
+        };
+        runtime::mailbox::spawn_inbox_record_poller(self.mailbox(), wait_ms, label, abort, sink)
     }
 }
 
@@ -321,29 +325,40 @@ pub fn node(agent: &str) -> Option<Arc<Node>> {
     if let Some(decided) = nodes.get(agent) {
         return decided.clone();
     }
-    let resolved = Config::from_node_record(agent);
+    let record = NodeRecord::load();
     // A dangling record symlink is still a configured namespace. So is an
     // unreadable path: neither is permission to deliver to a different disk.
-    let absent = matches!(&resolved, Ok(None)) && !runtime::nexus_mailbox::node_record_present();
+    let absent = matches!(&record, Ok(None)) && !runtime::nexus_mailbox::node_record_present();
     let decided = if absent {
         None
     } else {
-        let (endpoint, error) = match resolved {
-            Ok(Some(config)) => (Some(config.endpoint), None),
+        // Pin storage before resolving credentials. Missing PEMs are
+        // recoverable in place, a change of consumer protocol is not.
+        let (peer_streams, endpoint, error) = match record {
+            Ok(Some(record)) => {
+                let streams = record.uses_peer_streams();
+                match Config::from_record(record, agent) {
+                    Ok(config) => (streams, Some(config.endpoint), None),
+                    Err(error) => (streams, None, Some(error)),
+                }
+            }
             Ok(None) => (
+                false,
                 None,
                 Some("the selected node record is unavailable".to_string()),
             ),
-            Err(error) => (None, Some(error)),
+            Err(error) => (false, None, Some(error)),
         };
-        let binding = Arc::new(NodeBinding::new(agent, endpoint, error));
+        let binding = Arc::new(NodeBinding::new(agent, peer_streams, endpoint, error));
         let resolving = Arc::clone(&binding);
         // The binding is a certificate-only mTLS connection: the node
         // authenticated every writer and stamped each `from`.
-        let mailbox = Arc::new(
-            Mailbox::daemon_resolving(agent.to_string(), move || resolving.backend())
-                .with_authenticated_senders(true),
-        );
+        let mailbox = Arc::new(if peer_streams {
+            Mailbox::migrated_nexus_resolving(agent.to_string(), move || resolving.backend())
+        } else {
+            Mailbox::daemon_resolving(agent.to_string(), move || Ok(resolving.backend()?))
+                .with_authenticated_senders(true)
+        });
         Some(Arc::new(Node { binding, mailbox }))
     };
     nodes.insert(agent.to_string(), decided.clone());
@@ -364,7 +379,7 @@ impl Node {
     /// Resolve only when a configured Nexus model mount needs it.
     #[inline]
     pub fn fs(&self) -> Result<Arc<dyn FsBackend>, String> {
-        self.binding.backend()
+        Ok(self.binding.backend()?)
     }
 
     #[inline]

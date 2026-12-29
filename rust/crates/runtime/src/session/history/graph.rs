@@ -10,7 +10,7 @@ use super::{
     RecordOutcome,
 };
 use crate::json::JsonValue;
-use crate::turn_input::{InputSource, InteractionReceipt};
+use crate::turn_input::{InputSource, InteractionReceipt, PeerDelivery, PromptAdmission};
 use crate::{ContentBlock, ConversationMessage, MessageRole, Session};
 
 #[derive(Clone, Default)]
@@ -31,14 +31,19 @@ impl MessageChain {
         }
     }
 
+    fn chunks_from_tail(&self) -> impl Iterator<Item = &[String]> {
+        std::iter::successors(Some(self), |chain| chain.prefix.as_deref())
+            .map(|chain| chain.tail.as_slice())
+    }
+
     fn ids(&self) -> Vec<String> {
-        let mut chunks = vec![self.tail.as_slice()];
-        let mut prefix = self.prefix.as_deref();
-        while let Some(chain) = prefix {
-            chunks.push(chain.tail.as_slice());
-            prefix = chain.prefix.as_deref();
-        }
-        chunks.into_iter().rev().flatten().cloned().collect()
+        self.chunks_from_tail()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .flatten()
+            .cloned()
+            .collect()
     }
 }
 
@@ -71,6 +76,9 @@ struct Context {
     base_commit: String,
     projection: Projection,
     unsealed: BTreeSet<String>,
+    // At most one initial command owns a terminal receipt in this context.
+    // Only an original append can provide it, never a restored projection.
+    pending_peer: Option<String>,
     open_tools: BTreeMap<String, String>,
     inherited_unfinished: bool,
 }
@@ -98,6 +106,36 @@ pub struct HistoryGraph {
     // Derived from committed inputs, including inputs outside the current
     // projection. Empty histories allocate no receipt index.
     interaction_receipts: HashSet<InteractionReceipt>,
+    // Derived only from the initial transcript and original appends. A
+    // compacted view cannot mint a new delivery or erase its source record.
+    peers: PeerIndex,
+}
+
+#[derive(Default)]
+struct PeerIndex(HashMap<Arc<PeerDelivery>, Option<String>>);
+
+impl PeerIndex {
+    fn original(&self, peer: &PeerDelivery) -> io::Result<Option<&str>> {
+        self.0
+            .get(peer)
+            .map(|entry| {
+                entry
+                    .as_deref()
+                    .ok_or_else(|| invalid("ambiguous peer input receipt"))
+            })
+            .transpose()
+    }
+
+    fn observe(&mut self, id: &str, message: &ConversationMessage) {
+        if let Some(peer) = message.peer_claim() {
+            // An ambiguous history never authorizes consumption. Indexing
+            // changes no pre-existing record outcome or transcript bytes.
+            self.0
+                .entry(Arc::new(peer.identity()))
+                .and_modify(|existing| *existing = None)
+                .or_insert_with(|| Some(id.to_owned()));
+        }
+    }
 }
 
 fn interaction_receipts(
@@ -398,6 +436,7 @@ impl HistoryGraph {
                 base_commit,
                 projection,
                 unsealed: BTreeSet::new(),
+                pending_peer: None,
                 open_tools: open,
                 inherited_unfinished,
             },
@@ -465,6 +504,15 @@ impl HistoryGraph {
             metadata: Arc::new(metadata),
         };
         self.session_id = Some(session.session_id);
+        for (id, node) in &nodes {
+            if node
+                .message
+                .peer_claim()
+                .is_some_and(|peer| peer.pending_turn().is_none())
+            {
+                self.peers.observe(id, &node.message);
+            }
+        }
         self.messages = nodes;
         self.interaction_receipts = receipts;
         self.contexts.insert(
@@ -474,6 +522,7 @@ impl HistoryGraph {
                 base_commit: record.id.clone(),
                 projection: projection.clone(),
                 unsealed: BTreeSet::new(),
+                pending_peer: None,
                 open_tools: BTreeMap::new(),
                 inherited_unfinished: false,
             },
@@ -526,6 +575,14 @@ impl HistoryGraph {
                 let Ok((open, origins)) = tool_changes(&message, id, &context.open_tools) else {
                     return Ok(rejected("tool_association_invalid"));
                 };
+                if message
+                    .peer_claim()
+                    .is_some_and(|peer| peer.pending_turn().is_some())
+                {
+                    context.pending_peer = Some(id.clone());
+                } else {
+                    self.peers.observe(id, &message);
+                }
                 self.messages.insert(
                     id.clone(),
                     MessageNode {
@@ -717,6 +774,18 @@ impl HistoryGraph {
                 if !context.open_tools.is_empty() {
                     return Ok(rejected("context_has_unfinished_tools"));
                 }
+                if let Some(id) = context.pending_peer.take() {
+                    if let Some(node) = self.messages.get(&id) {
+                        if node
+                            .message
+                            .peer_claim()
+                            .and_then(|peer| peer.pending_turn())
+                            == Some(trace_id.as_str())
+                        {
+                            self.peers.observe(&id, &node.message);
+                        }
+                    }
+                }
             }
             HistoryEvent::Initialize { .. }
             | HistoryEvent::OpenContext { .. }
@@ -785,6 +854,48 @@ impl HistoryGraph {
     #[must_use]
     pub(crate) fn has_interaction_receipt(&self, receipt: InteractionReceipt) -> bool {
         self.interaction_receipts.contains(&receipt)
+    }
+
+    pub(crate) fn peer_admission(
+        &self,
+        context: &str,
+        peer: &PeerDelivery,
+        text: &str,
+        live: &[ConversationMessage],
+    ) -> io::Result<PromptAdmission> {
+        if self.session_id.as_deref() != Some(peer.session.as_str()) {
+            return Err(invalid("peer receipt is for a different session"));
+        }
+        let Some(id) = self.peers.original(peer)? else {
+            // Only a Message event sets pending_peer. A projection, a
+            // fork, or a completed sibling cannot supply a retry target.
+            let current = self
+                .contexts
+                .get(context)
+                .ok_or_else(|| invalid("context missing"))?;
+            let Some(pending) = &current.pending_peer else {
+                return Ok(PromptAdmission::Append);
+            };
+            let tail = current
+                .projection
+                .chain
+                .chunks_from_tail()
+                .flat_map(|chunk| chunk.iter().rev())
+                .take_while(|id| current.unsealed.contains(*id))
+                .map(|id| (id, &self.messages.get(id).expect("indexed message").message))
+                .take_while(|(id, message)| *id == pending || message.peer_claim().is_none())
+                .map(|(id, message)| (Some(id.as_str()), message));
+            return ConversationMessage::pending_peer_admission(tail, live, peer, text)
+                .map_err(invalid);
+        };
+        if !self
+            .messages
+            .get(id)
+            .is_some_and(|node| node.message.confirms_peer(peer, text))
+        {
+            return Err(invalid("peer receipt does not match the durable input"));
+        }
+        Ok(PromptAdmission::Reconciled)
     }
 
     pub fn message_head(&self, context: &str) -> io::Result<Option<&str>> {

@@ -1,6 +1,6 @@
 //! Connection-level ACP peer input negotiation and mailbox selection.
 
-use crate::peer_offer::{LegacyEntry, PeerOfferError};
+use crate::peer_offer::{LegacyEntry, PeerOfferError, ACK_ENCODING_VERSION};
 use agent_client_protocol::Error;
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -8,8 +8,13 @@ use std::collections::BTreeSet;
 /// ACP metadata key for client-owned peer input.
 pub const PEER_INPUT_META_KEY: &str = "peerInput";
 
-/// The connection's negotiated peer input protocol, its optional v3 sender set,
-/// and for v3 how an offer's `maxBytes` counts its text.
+#[derive(Default)]
+pub(crate) struct PeerScan {
+    pub(crate) contacts: Vec<String>,
+    pub(crate) idle: Vec<String>,
+}
+
+/// The connection's peer input protocol, optional sender set and v3 offer contract.
 #[derive(Default, PartialEq, Eq, Serialize)]
 pub(crate) struct PeerInput {
     pub(crate) version: u64,
@@ -17,6 +22,8 @@ pub(crate) struct PeerInput {
     peers: Option<BTreeSet<String>>,
     #[serde(rename = "textBytes", skip_serializing_if = "Option::is_none")]
     text_bytes: Option<&'static str>,
+    #[serde(rename = "ackEncoding", skip_serializing_if = "Option::is_none")]
+    ack_encoding: Option<&'static str>,
 }
 
 impl PeerInput {
@@ -44,11 +51,27 @@ impl PeerInput {
                 Ok(peers)
             })
             .transpose()?;
-        let text_bytes = (version == PEER_INPUT_OFFERS).then_some(crate::peer_offer::TEXT_BYTES);
+        // Older v3 clients understand offers but cannot distinguish a change
+        // in receipt identity from a new delivery. Refuse before session/load.
+        let offers = version == PEER_INPUT_OFFERS;
+        if offers
+            && fields
+                .and_then(|m| m.get("ackEncoding"))
+                .and_then(serde_json::Value::as_str)
+                != Some(ACK_ENCODING_VERSION)
+        {
+            return Err(Error::new(
+                -32602,
+                format!(
+                    "Client-owned peer input requires {ACK_ENCODING_VERSION}. Update scode and its bridge together, then resume the original session."
+                ),
+            ));
+        }
         Ok(Self {
             version,
             peers,
-            text_bytes,
+            text_bytes: offers.then_some(crate::peer_offer::TEXT_BYTES),
+            ack_encoding: offers.then_some(ACK_ENCODING_VERSION),
         })
     }
 
@@ -84,34 +107,45 @@ impl PeerInput {
         Ok(())
     }
 
+    pub(crate) fn send_only(&self) -> bool {
+        self.peers.as_ref().is_some_and(BTreeSet::is_empty)
+    }
+
     pub(crate) fn visit_unread(
         &self,
-        mailbox: &runtime::mailbox::Mailbox,
-        mut visit: impl FnMut(String, u64, &[runtime::mailbox::MailboxFrame]),
-    ) -> Result<(), String> {
-        if self.peers.as_ref().is_some_and(BTreeSet::is_empty) {
-            return Ok(());
+        receiver: Option<&runtime::mailbox::MailboxReceiver>,
+        mut visit: impl FnMut(String, u64, &[runtime::mailbox::MailboxFrame], bool),
+    ) -> Result<PeerScan, String> {
+        if self.send_only() {
+            return Ok(PeerScan::default());
         }
-        for peer in mailbox
-            .list_conversations()?
-            .into_iter()
-            .filter(|p| self.admits(p))
-        {
-            let unread = mailbox.unread_frames(&peer)?;
+        let receiver = receiver.ok_or("no active mailbox receiver")?;
+        let verified = receiver.authenticates_senders();
+        // Compare the complete visible directory on rearm, but only watch
+        // streams the negotiated route admits and actually found empty.
+        let contacts = receiver.list_conversations()?;
+        let mut idle = Vec::new();
+        for peer in contacts.iter().filter(|p| self.admits(p)) {
+            let Some(unread) = receiver.inspect_unread(peer)? else {
+                continue;
+            };
             let frames = unread.frames();
+            if frames.is_empty() {
+                idle.push(peer.clone());
+            }
             // Registers only commit contiguous prefixes. Preserve a frame whose sender
             // disagrees with its conversation, and everything after it, for the owner.
             let end = if self.peers.is_some() {
                 frames
                     .iter()
-                    .position(|frame| frame.records().iter().any(|r| r.envelope().from != peer))
+                    .position(|frame| frame.records().iter().any(|r| r.envelope().from != *peer))
                     .unwrap_or(frames.len())
             } else {
                 frames.len()
             };
-            visit(peer, unread.start(), &frames[..end]);
+            visit(peer.clone(), unread.start(), &frames[..end], verified);
         }
-        Ok(())
+        Ok(PeerScan { contacts, idle })
     }
 }
 

@@ -69,10 +69,16 @@ const DT_DIR_SETATTR: i32 = DT_DIR as i32;
 /// path-composition test stayed green.
 const DT_LINK_SETATTR: i32 = 6;
 
+type CallCancellation = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
 enum VfsOp {
     ReadVersioned {
         request: proto::ReadVersionedRequest,
         resp: mpsc::SyncSender<Result<Option<VersionedContent>, ConditionalContentError>>,
+    },
+    WriteStreamOnce {
+        request: proto::WriteStreamOnceRequest,
+        resp: mpsc::SyncSender<Result<u64, ConditionalContentError>>,
     },
     WriteIfVersion {
         request: proto::WriteIfVersionRequest,
@@ -118,6 +124,7 @@ enum VfsOp {
         payload: Vec<u8>,
         auth_token: String,
         deadline: std::time::Instant,
+        cancel: Option<CallCancellation>,
         resp: mpsc::SyncSender<io::Result<Vec<u8>>>,
     },
     /// Append one frame to a `DT_STREAM`; returns the offset it landed at.
@@ -312,6 +319,14 @@ impl NexusVfsClient {
                                     .await;
                                     let _ = resp.send(result);
                                 }
+                                VfsOp::WriteStreamOnce { request, resp } => {
+                                    let result = conditional_content::write_stream_once(
+                                        &mut client,
+                                        deadlined(request, OP_DEADLINE),
+                                    )
+                                    .await;
+                                    let _ = resp.send(result);
+                                }
                                 VfsOp::WriteIfVersion { request, resp } => {
                                     let result = conditional_content::write_if_version(
                                         &mut client,
@@ -455,12 +470,13 @@ impl NexusVfsClient {
                                     payload,
                                     auth_token,
                                     deadline,
+                                    cancel,
                                     resp,
                                 } => {
                                     // The wire header starts after readiness.
                                     // One absolute clock also covers the lazy
                                     // TLS/HTTP2 queue and the final response.
-                                    let result = tokio::time::timeout_at(
+                                    let call = tokio::time::timeout_at(
                                         tokio::time::Instant::from_std(deadline),
                                         async {
                                             let remaining = deadline.saturating_duration_since(
@@ -491,9 +507,16 @@ impl NexusVfsClient {
                                                 })
                                             }
                                         },
-                                    )
-                                    .await
-                                    .unwrap_or_else(|_| {
+                                    );
+                                    let reply = match cancel {
+                                        None => call.await,
+                                        Some(stop) => tokio::select! {
+                                            biased;
+                                            () = stop => Ok(Err(io::ErrorKind::Interrupted.into())),
+                                            response = call => response,
+                                        },
+                                    };
+                                    let result = reply.unwrap_or_else(|_| {
                                         Err(io::Error::new(
                                             io::ErrorKind::TimedOut,
                                             "Call exceeded its transport deadline",
@@ -686,6 +709,33 @@ impl NexusVfsClient {
             .map_err(|_| conditional_handoff_failed(&broken_pipe()))?;
         wait_for_reply(&receiver, OP_DEADLINE + HANDOFF_GRACE)
             .map_err(|error| conditional_handoff_failed(&error))?
+    }
+
+    /// Submit the same request bytes across reconnects. There is no implicit retry.
+    ///
+    /// # Errors
+    /// A missing reply after handoff leaves the commit unknown.
+    pub fn write_stream_once(
+        &self,
+        path: &str,
+        content: &[u8],
+        request_id: &[u8],
+        auth_token: &str,
+    ) -> Result<u64, ConditionalContentError> {
+        let (resp, receiver) = mpsc::sync_channel(1);
+        self.tx
+            .send(VfsOp::WriteStreamOnce {
+                request: proto::WriteStreamOnceRequest {
+                    path: path.to_owned(),
+                    content: content.to_vec(),
+                    auth_token: auth_token.to_owned(),
+                    request_id: request_id.to_vec(),
+                },
+                resp,
+            })
+            .map_err(|_| conditional_handoff_failed(&broken_pipe()))?;
+        wait_for_reply(&receiver, OP_DEADLINE + HANDOFF_GRACE)
+            .map_err(|error| ConditionalContentError::Unknown(error.to_string()))?
     }
 
     /// Submit a conditional replacement once. A lost handoff reply is Unknown.
@@ -993,6 +1043,29 @@ impl NexusVfsClient {
         auth_token: &str,
         timeout: Duration,
     ) -> io::Result<Vec<u8>> {
+        self.dispatch_call(method, payload, auth_token, timeout, None)
+    }
+
+    /// For an advisory wait, interrupt the local request on the same
+    /// transport task. An interrupted call says nothing about remote state.
+    pub fn call_with_cancellation(
+        &self,
+        method: &str,
+        payload: &[u8],
+        auth_token: &str,
+        cancel: Option<CallCancellation>,
+    ) -> io::Result<Vec<u8>> {
+        self.dispatch_call(method, payload, auth_token, OP_DEADLINE, cancel)
+    }
+
+    fn dispatch_call(
+        &self,
+        method: &str,
+        payload: &[u8],
+        auth_token: &str,
+        timeout: Duration,
+        cancel: Option<CallCancellation>,
+    ) -> io::Result<Vec<u8>> {
         if timeout.is_zero() || timeout > OP_DEADLINE {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1006,6 +1079,7 @@ impl NexusVfsClient {
                 payload: payload.to_vec(),
                 auth_token: auth_token.to_owned(),
                 deadline: std::time::Instant::now() + timeout,
+                cancel,
                 resp: resp_tx,
             })
             .map_err(|_| broken_pipe())?;

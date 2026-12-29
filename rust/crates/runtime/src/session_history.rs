@@ -320,6 +320,9 @@ pub(super) struct HistoryReplay {
     nodes: BTreeMap<String, HistoryNode>,
     head: Option<String>,
     genesis: Option<String>,
+    // Indexed by the checkpoint itself. A sibling branch's successful
+    // terminal turn cannot confirm an abandoned prompt on this branch.
+    peer_terminals: BTreeMap<String, String>,
     receipts: Vec<crate::MaintenanceUsageReceipt>,
 }
 
@@ -537,6 +540,15 @@ impl HistoryReplay {
         );
         let mut session = crate::Session::from_json(&JsonValue::Object(metadata))
             .map_err(|error| error.to_string())?;
+        // A context-replacing view can trim the display traversal before
+        // the receipt. Follow the same physical ancestry as completions.
+        if !self.peer_terminals.is_empty() {
+            self.visit_ancestry(head, |id| {
+                if let Some(turn) = self.peer_terminals.get(id) {
+                    session.legacy_peer_turns.insert(turn.clone());
+                }
+            })?;
+        }
         crate::session::merge_maintenance_receipts(&mut session.maintenance_usage, &self.receipts);
         Ok(session.with_history_head(head.map(str::to_owned)))
     }
@@ -628,6 +640,12 @@ fn replay_checkpoint(
                 .unwrap_or(false),
         )
         .map_err(SessionError::Format)?;
+    if let Some(turn) = object
+        .get("completed_peer_turn")
+        .and_then(JsonValue::as_str)
+    {
+        replay.peer_terminals.insert(id.to_owned(), turn.to_owned());
+    }
     Ok(())
 }
 
@@ -741,27 +759,33 @@ pub(super) fn ancestry(
 ) -> Result<Vec<String>, crate::SessionError> {
     let replay = parse(&mut reader)?;
     let mut ancestors = Vec::new();
-    let mut seen = BTreeSet::new();
-    let mut cursor = head;
-    while let Some(id) = cursor {
-        if !seen.insert(id) {
-            return Err(crate::SessionError::Format(
-                "cycle in session history".into(),
-            ));
-        }
-        ancestors.push(id.to_owned());
-        cursor = match replay.nodes.get(id) {
-            Some(HistoryNode::Message { message, .. }) => message
-                .history
-                .as_ref()
-                .and_then(|identity| identity.parent_id.as_deref()),
-            Some(HistoryNode::Checkpoint { parent, .. }) => parent.as_deref(),
-            None => {
-                return Err(crate::SessionError::Format(
-                    "session ancestor missing".into(),
-                ))
-            }
-        };
-    }
+    replay
+        .visit_ancestry(head, |id| ancestors.push(id.to_owned()))
+        .map_err(crate::SessionError::Format)?;
     Ok(ancestors)
+}
+
+impl HistoryReplay {
+    fn visit_ancestry(
+        &self,
+        head: Option<&str>,
+        mut visit: impl FnMut(&str),
+    ) -> Result<(), String> {
+        let mut seen = BTreeSet::new();
+        let mut cursor = head;
+        while let Some(id) = cursor {
+            if !seen.insert(id) {
+                return Err("cycle in session history".into());
+            }
+            visit(id);
+            cursor = match self.nodes.get(id).ok_or("session ancestor missing")? {
+                HistoryNode::Message { message, .. } => message
+                    .history
+                    .as_ref()
+                    .and_then(|identity| identity.parent_id.as_deref()),
+                HistoryNode::Checkpoint { parent, .. } => parent.as_deref(),
+            };
+        }
+        Ok(())
+    }
 }

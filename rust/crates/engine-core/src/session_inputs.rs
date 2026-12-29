@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use engine_events::{
-    ContentBlock, EngineCommand, EngineEvent, InputAction, InputState, PendingInput, PromptContext,
-    TurnInput,
+    ContentBlock, EngineCommand, EngineEvent, InputAction, InputSource, InputState, PendingInput,
+    PromptContext, TurnInput,
 };
 use runtime::turn_input::TurnInputInbox;
 use serde_json::{json, Value};
@@ -18,9 +18,16 @@ struct Receipt {
     context: Option<PromptContext>,
 }
 
+/// The session already retains admission IDs for retries. Record the durable
+/// callback on the same entry, independently of the current queue projection.
+struct Admission {
+    id: u64,
+    committed: bool,
+}
+
 struct State {
     queue: TurnInputCoordinator<Receipt>,
-    accepted: HashMap<String, u64>,
+    accepted: HashMap<(InputSource, String), Admission>,
     revision: u64,
     native: bool,
     background_watched: bool,
@@ -83,7 +90,8 @@ impl State {
         let mut recalled = Vec::with_capacity(items.len());
         for item in items {
             let meta = item.receipt.expect("session input receipt");
-            self.accepted.remove(&meta.client_id);
+            self.accepted
+                .remove(&(InputSource::Human, meta.client_id.clone()));
             let mut content = vec![json!({"type":"text", "text": item.input.text})];
             content.extend(
                 item.input
@@ -130,7 +138,7 @@ impl State {
         &mut self,
         client_id: String,
         draft: Option<Value>,
-        mut input: TurnInput,
+        input: TurnInput,
         delivery: engine_events::InputDelivery,
         context: Option<PromptContext>,
         inbox: Option<&TurnInputInbox>,
@@ -141,33 +149,66 @@ impl State {
         if input.text.trim().is_empty() && input.attachments.is_empty() {
             return Err("input must contain text or an attachment".into());
         }
-        if let Some(id) = self.accepted.get(&client_id) {
-            Ok(*id)
+        let receipt = Receipt {
+            client_id,
+            draft,
+            context,
+        };
+        let (id, _) = self.schedule(input, receipt, delivery, inbox);
+        Ok(id)
+    }
+
+    /// Return the session-assigned input ID and whether the admission is new.
+    /// The origin belongs to the engine, even when the client supplies its ID.
+    fn schedule(
+        &mut self,
+        mut input: TurnInput,
+        receipt: Receipt,
+        delivery: engine_events::InputDelivery,
+        inbox: Option<&TurnInputInbox>,
+    ) -> (u64, bool) {
+        let key = (input.source, receipt.client_id.clone());
+        if let Some(admission) = self.accepted.get(&key) {
+            return (admission.id, false);
+        }
+        input.id = 0;
+        if input.source == InputSource::Human && delivery.is_steer() {
+            self.queue.resume();
+        }
+        let item = QueuedInput {
+            input,
+            receipt: Some(receipt),
+            is_command: false,
+        };
+        let id = if delivery.is_steer() && self.queue.can_deliver() {
+            let input = self.queue.steer(item);
+            let id = input.id;
+            self.admit(vec![input], inbox);
+            id
         } else {
-            // Identity is allocated by the session, never trusted from the wire.
-            input.id = 0;
-            let item = QueuedInput {
-                input,
-                receipt: Some(Receipt {
-                    client_id: client_id.clone(),
-                    draft,
-                    context,
-                }),
-                is_command: false,
-            };
-            if item.input.source == engine_events::InputSource::Human && delivery.is_steer() {
-                self.queue.resume();
-            }
-            let id = if delivery.is_steer() && self.queue.can_deliver() {
-                let input = self.queue.steer(item);
-                let id = input.id;
-                self.admit(vec![input], inbox);
-                id
-            } else {
-                self.queue.enqueue(item).id
-            };
-            self.accepted.insert(client_id, id);
-            Ok(id)
+            self.queue.enqueue(item).id
+        };
+        self.accepted.insert(
+            key,
+            Admission {
+                id,
+                committed: false,
+            },
+        );
+        (id, true)
+    }
+
+    fn commit(&mut self, input: &engine_events::InputView) {
+        let Some(receipt) = self.queue.commit_view(input) else {
+            return;
+        };
+        let key = (input.source, receipt.client_id);
+        if let Some(entry) = self
+            .accepted
+            .get_mut(&key)
+            .filter(|entry| entry.id == input.id)
+        {
+            entry.committed = true;
         }
     }
 
@@ -199,43 +240,58 @@ impl State {
             }
             _ => None,
         };
-        if let Some((client_id, text, display, source)) = notification {
-            if self.accepted.contains_key(&client_id) {
-                return false;
-            }
-            let item = QueuedInput {
-                input: TurnInput {
-                    id: 0,
-                    text,
-                    display,
-                    source,
-                    pasted: Vec::new(),
-                    attachments: Vec::new(),
-                },
-                receipt: Some(Receipt {
-                    client_id: client_id.clone(),
-                    draft: None,
-                    context: None,
-                }),
-                is_command: false,
-            };
-            // A completion is steered like a human steer: into the running
-            // turn at its next model boundary, or queued when no turn can take
-            // it. The REPL decides the same way. A turn that closes first
-            // refuses the admit, and the input goes back to the queue.
-            let id = if self.queue.can_deliver() {
-                let input = self.queue.steer(item);
-                let id = input.id;
-                let inbox = self.inbox.clone();
-                self.admit(vec![input], inbox.as_ref());
-                id
-            } else {
-                self.queue.enqueue(item).id
-            };
-            self.accepted.insert(client_id, id);
-            return true;
+        let Some((client_id, text, display, source)) = notification else {
+            return false;
+        };
+        let input = TurnInput {
+            id: 0,
+            text,
+            display,
+            source,
+            peer_delivery: None,
+            pasted: Vec::new(),
+            attachments: Vec::new(),
+        };
+        let receipt = Receipt {
+            client_id,
+            draft: None,
+            context: None,
+        };
+        // Completions steer at the next model boundary or return to the queue.
+        let inbox = self.inbox.clone();
+        let (_, admitted) = self.schedule(
+            input,
+            receipt,
+            engine_events::InputDelivery::Steer,
+            inbox.as_ref(),
+        );
+        admitted
+    }
+
+    fn prepare_action(&mut self, action: &InputAction) -> Result<(), String> {
+        if self.lifecycle_held.is_some_and(|owner| {
+            matches!(
+                owner,
+                Lifecycle::Host {
+                    allow_inputs: false,
+                    ..
+                }
+            )
+        }) && matches!(
+            action,
+            InputAction::Submit { .. } | InputAction::Flush | InputAction::FlushOrCancel
+        ) {
+            return Err("Session control is changing; input was not admitted".into());
         }
-        false
+        if !matches!(
+            action,
+            InputAction::AcquireLifecycle { .. }
+                | InputAction::ReleaseLifecycle { .. }
+                | InputAction::ConfirmCommit { .. }
+        ) {
+            self.native = true;
+        }
+        Ok(())
     }
 
     fn admit(&mut self, inputs: Vec<TurnInput>, inbox: Option<&TurnInputInbox>) {
@@ -265,26 +321,7 @@ impl SessionInputs {
         inbox: Option<&TurnInputInbox>,
     ) -> Result<(Value, Option<InputState>, bool), String> {
         let mut state = self.lock();
-        if state.lifecycle_held.is_some_and(|owner| {
-            matches!(
-                owner,
-                Lifecycle::Host {
-                    allow_inputs: false,
-                    ..
-                }
-            )
-        }) && matches!(
-            action,
-            InputAction::Submit { .. } | InputAction::Flush | InputAction::FlushOrCancel
-        ) {
-            return Err("Session control is changing; input was not admitted".into());
-        }
-        if !matches!(
-            action,
-            InputAction::AcquireLifecycle { .. } | InputAction::ReleaseLifecycle { .. }
-        ) {
-            state.native = true;
-        }
+        state.prepare_action(&action)?;
         let mut cancel = false;
         let mut receipt = json!({});
         match action {
@@ -323,6 +360,17 @@ impl SessionInputs {
                 receipt["recalled"] = state.recall_human();
             }
             InputAction::Snapshot => {}
+            InputAction::ConfirmCommit {
+                source,
+                client_id,
+                id,
+            } => {
+                let committed = state
+                    .accepted
+                    .get(&(source, client_id))
+                    .is_some_and(|entry| entry.id == id && entry.committed);
+                return Ok((Value::Bool(committed), None, false));
+            }
             InputAction::AcquireLifecycle {
                 token,
                 allow_inputs,
@@ -524,13 +572,11 @@ impl SessionInputs {
                 }
                 let _ = state.queue.turn_started();
             }
-            EngineEvent::InputCommitted(input) => {
-                state.queue.committed(input.id);
-            }
+            EngineEvent::InputCommitted(input) => state.commit(input),
             EngineEvent::InteractionDeliveryReturned(receipt) => {
-                for (_, receipt) in state.queue.return_interaction(*receipt) {
+                for (view, receipt) in state.queue.return_interaction(*receipt) {
                     if let Some(receipt) = receipt {
-                        state.accepted.remove(&receipt.client_id);
+                        state.accepted.remove(&(view.source, receipt.client_id));
                     }
                 }
             }
@@ -569,10 +615,12 @@ impl SessionInputs {
         }
         let inputs = state.queue.drain_next()?.inputs;
         state.active_turn_id = inputs.first().map(|input| input.id);
+        // After drain_next, queued follow-ups precede the active batch in
+        // entries(). Only the active input owns this turn's host context.
         let mut context = state
             .queue
             .entries()
-            .next()
+            .find(|(item, _)| Some(item.input.id) == state.active_turn_id)
             .and_then(|(item, _)| item.receipt.as_ref())
             .map_or_default(|receipt| {
                 receipt.context.clone().unwrap_or_else(|| PromptContext {

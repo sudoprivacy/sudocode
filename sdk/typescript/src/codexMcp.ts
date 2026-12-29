@@ -19,9 +19,11 @@ import { completeIssuedCodexEnrollment, readCompletedCodexEnrollment } from './c
 import { validateCodexConnectionConfig, CodexCleanupUnknownError, type CodexConnectionConfig } from './codexConnection';
 import { PEER_INPUT_VERSION, ScodeCleanupUnknownError } from './scodeAcp';
 import { registerCommandShutdown } from './lifecycle';
+import { CURRENT_MAILBOX_PROFILE, usesManualInbox, type MailboxProfileVersion } from './mailboxPresentation';
 import { registerScodeMcpTools } from './mcpTools';
+import { readBridgeStatus, registerBridgeStatus } from './bridgeStatus';
 import { timeout } from './timeout';
-import { relayCodexMcp } from './codexMcpRelay';
+import { OWNER_RECOVERY, relayCodexMcp } from './codexMcpRelay';
 import { prepareWindowsOwnerTask, startWindowsOwnerTask, type WindowsCodexOwnerPreparation } from './windowsCodexOwner';
 import { ScodeA2aError } from './scodeA2a';
 import { runCodexUserEntry } from './codexLaunch';
@@ -29,7 +31,7 @@ import { assertWorkspace, bindProfile, canonicalWorkspace, identifier, readBindi
   type CodexBinding } from './codexBindings';
 
 export interface CodexMcpConfig {
-  version: 1;
+  version: MailboxProfileVersion;
   mode: 'codex-autojoin';
   native: CodexConnectionConfig;
   stateDirectory: string;
@@ -37,8 +39,7 @@ export interface CodexMcpConfig {
   peers: string[];
   peerPolicy?: 'allowlist' | 'node-namespace';
   /** Marks the file as a mailbox profile and names the scode `peerInput`
-   * protocol its receivers speak: peer frames are read through `scode_inbox`,
-   * and an idle root is woken with one queued turn. */
+   * protocol its receivers speak. The owner verifies durable queued inputs. */
   peerInputVersion: typeof PEER_INPUT_VERSION;
   /** Explicit operator-owned adapter to the existing authorized enrollment path. */
   enrollmentArgv: string[];
@@ -80,7 +81,7 @@ export function prepareCodexMcp(file: string, nativeCommand: string | string[] |
       || !statSync(codexArgv[0]).isFile() || !statSync(entry).isFile())throw new Error('Existing absolute native executable/entry and private config paths are required');
   const parent = path.dirname(file);
   mkdirSync(parent,{recursive:true,mode:0o700});
-  const config: CodexMcpConfig = {version:1,mode:'codex-autojoin',native,
+  const config: CodexMcpConfig = {version:CURRENT_MAILBOX_PROFILE,mode:'codex-autojoin',native,
     stateDirectory:path.join(parent,'codex-agents'),auditLog:path.join(parent,'codex-network.jsonl'),
     peers,peerPolicy,peerInputVersion:PEER_INPUT_VERSION,enrollmentArgv,
     endpoint:{port,token:randomBytes(32).toString('hex')}};
@@ -238,7 +239,8 @@ function mailboxProfileRecovery(stateDirectory: string): string {
 type CodexRuntimeFile = Omit<CodexMcpConfig, 'peerInputVersion'> & {peerInputVersion?: unknown};
 
 function validateRuntimeShape(config: CodexRuntimeFile): void {
-  if (config?.version !== 1 || config.mode !== 'codex-autojoin'
+  usesManualInbox(config?.version);
+  if (config.mode !== 'codex-autojoin'
       || !path.isAbsolute(config.stateDirectory) || !path.isAbsolute(config.auditLog)
       || !Array.isArray(config.enrollmentArgv) || !config.enrollmentArgv.length
       || config.enrollmentArgv.some(arg => typeof arg !== 'string' || !arg || arg.includes('\0'))
@@ -278,13 +280,19 @@ function equal(a: unknown, b: string): boolean {
     && timingSafeEqual(Buffer.from(a),Buffer.from(b));
 }
 
+class OwnerHandshakeError extends Error {
+  constructor(reason: string, readonly transient = false) {
+    super(reason + '. ' + OWNER_RECOVERY);
+  }
+}
+
 /** Exactly one bounded header precedes the standard MCP newline stream. */
 function readHeader(socket: Socket): Promise<unknown> {
   return new Promise((resolve,reject) => {
     let buffer = Buffer.alloc(0);
     const cleanup = () => {socket.removeListener('data',data);socket.removeListener('error',error);socket.removeListener('end',end);socket.removeListener('close',end);};
     const error = (error: Error) => {cleanup();reject(error);};
-    const end = () => error(new Error('Local bridge closed before authentication'));
+    const end = () => error(new OwnerHandshakeError('Local bridge closed before authentication', true));
     const data = (bytes: Buffer) => {
       buffer = Buffer.concat([buffer,bytes]);
       const newline = buffer.indexOf(10);
@@ -318,6 +326,8 @@ export async function enroll(argv: string[], claim: CodexAgentClaim): Promise<Co
 export async function runCodexMcpOwner(file: string, mailbox?: CodexMailboxAdmission, presentation?: CodexMailboxPresentation): Promise<void> {
   if (presentation && !mailbox) throw new Error('Presentation measurement requires a caller-supplied mailbox admission');
   const {config,sha256} = readMailboxProfile(file);
+  const manualInbox = usesManualInbox(config.version);
+  if (presentation && !manualInbox) throw new Error('Inbox measurement requires a recovery profile');
   const admission = mailbox ?? codexMailboxAdmission();
   const audit = (entry: unknown) => appendFileSync(config.auditLog,JSON.stringify({
     ...entry as object,at:new Date().toISOString(),provenance:'codex-autojoin-owner',pid:process.pid,
@@ -334,6 +344,9 @@ export async function runCodexMcpOwner(file: string, mailbox?: CodexMailboxAdmis
   let stopping: Promise<void> | undefined;
   let lastInventory: string | undefined;
   const sockets = new Set<Socket>();
+  // Keep observers and incomplete handshakes in the cleanup set only.
+  // An operator polling health must never extend the frontend idle timer.
+  const frontends = new Set<Socket>();
   let finish = () => {};
   const finished = new Promise<void>(resolve=>{finish=resolve;});
   const stop = (reason: string) => stopping ??= (async()=>{
@@ -356,10 +369,10 @@ export async function runCodexMcpOwner(file: string, mailbox?: CodexMailboxAdmis
   const scheduleExit = () => {
     clearTimeout(idleTimer);
     if (stopping) return;
-    if(!sockets.size)idleTimer=setTimeout(()=>{
+    if(!frontends.size)idleTimer=setTimeout(()=>{
       void (async()=>{
         await network?.refresh();
-        if(sockets.size)return;
+        if(frontends.size)return;
         if(network?.canRetire)await stop('no_qualified_native_roots');
         else scheduleExit();
       })().catch(()=>scheduleExit());
@@ -367,37 +380,61 @@ export async function runCodexMcpOwner(file: string, mailbox?: CodexMailboxAdmis
   };
   const listener = createServer(socket=>{
     if (stopping) { socket.destroy(); return; }
-    sockets.add(socket);clearTimeout(idleTimer);
+    sockets.add(socket);
     socket.on('error',()=>{});
-    socket.once('close',()=>{sockets.delete(socket);scheduleExit();});
+    socket.once('close', () => {
+      sockets.delete(socket);
+      if (frontends.delete(socket)) scheduleExit();
+    });
     void (async()=>{
       const hello = await timeout(readHeader(socket),3000,'Local MCP authentication') as {
-        token?: unknown; configSha256?: unknown; registrationId?: unknown;
+        profile?: {token?: unknown; sha256?: unknown}; registrationId?: unknown; role?: unknown;
+        token?: unknown; configSha256?: unknown;
       };
-      if(!equal(hello?.token,config.endpoint.token) || !equal(hello?.configSha256,sha256)) {
+      // Scope credentials to this handshake so legacy owners also reject new
+      // connections before they can register an observer as a frontend.
+      if (!equal(hello?.profile?.token, config.endpoint.token) || !equal(hello?.profile?.sha256, sha256)) {
+        // Older clients can only report EOF. Leave a local diagnostic when
+        // the legacy credentials match. Never welcome them or echo secrets.
+        if (hello?.profile === undefined && equal(hello?.token, config.endpoint.token)
+            && equal(hello?.configSha256, sha256)) {
+          observe({phase:'incompatible_client', reason:'legacy_handshake', recovery:OWNER_RECOVERY});
+        }
         throw new Error('Local MCP owner configuration/authentication mismatch');
       }
       const registrationId = hello.registrationId;
       if (registrationId !== undefined && !identifier(registrationId)) throw new Error('Invalid MCP registration ID');
-      const measurement = presentation?.attach(registrationId, mailbox?.existingBinding?.threadId);
-      if (measurement) socket.once('close', measurement.close);
-      // This public ID identifies the registration used by this particular
-      // stdio client. It confers no mailbox or thread authority.
+      if (stopping || socket.destroyed) { socket.destroy(); return; }
+      const { role } = hello;
+      if (role !== 'frontend' && !(role === 'observer' && registrationId === undefined)) {
+        throw new Error('Invalid MCP connection role');
+      }
       const server = new McpServer({name:'nexus-scode',version:'1.0.0',
         ...(registrationId ? { description: 'SCode registration ' + registrationId } : {})});
-      if (measurement) server.server.registerCapabilities(measurement.capabilities);
-      registerScodeMcpTools(server,async extra=>{
-        if(!network)throw new ScodeA2aError('Native inventory is not ready; no A2A command was submitted','not_submitted');
-        // A resumed root may precede the periodic poll. Finish its attachment
-        // before tool admission; this never retries an actual task or send.
-        await network.refresh();
-        return {connection:network.connectionFor(extra._meta?.threadId),nativeThreadId:extra._meta?.threadId as string,
-          mailbox:network.mailboxFor(extra._meta?.threadId),
-          auditLog:config.auditLog};
-      },undefined,()=>({mode:'codex-autojoin',ownerPid:process.pid,agents:network?.status()??[],
-        state:waitingForProxyExitPid!==undefined?'waiting_for_proxy_exit':network?'observing':'connecting',
-        waitingForProxyExitPid,frontendPresence:'not inferred; ownership follows loaded native roots'}), true, measurement?.read);
-      socket.write(JSON.stringify({ready:true,registrationId})+'\n');
+      if (role === 'observer') {
+        // Selected only by the local authenticated handshake. No tool, thread
+        // binding or mailbox presentation can turn a frontend into an observer.
+        registerBridgeStatus(server, () => ({
+          mode: 'codex-autojoin', ownerPid: process.pid, agents: network?.status() ?? [],
+          state: waitingForProxyExitPid !== undefined ? 'waiting_for_proxy_exit' : network ? 'observing' : 'connecting',
+          waitingForProxyExitPid, frontendPresence: 'not inferred; ownership follows loaded native roots',
+        }));
+      } else {
+        frontends.add(socket);
+        clearTimeout(idleTimer);
+        const measurement = presentation?.attach(registrationId, mailbox?.existingBinding?.threadId);
+        if (measurement) {
+          socket.once('close', measurement.close);
+          server.server.registerCapabilities(measurement.capabilities);
+        }
+        registerScodeMcpTools(server, async extra => {
+          if (!network) throw new ScodeA2aError('Native inventory is not ready; no A2A command was submitted', 'not_submitted');
+          await network.refresh();
+          return {connection:network.connectionFor(extra._meta?.threadId),nativeThreadId:extra._meta?.threadId as string,
+            mailbox:network.mailboxFor(extra._meta?.threadId), auditLog:config.auditLog};
+        }, manualInbox, measurement?.read);
+      }
+      socket.write(JSON.stringify({ready:true,registrationId,role})+'\n');
       await server.connect(new StdioServerTransport(socket,socket));
       socket.resume();
     })().catch(()=>socket.destroy());
@@ -411,7 +448,7 @@ export async function runCodexMcpOwner(file: string, mailbox?: CodexMailboxAdmis
     process.on('uncaughtExceptionMonitor',onCrash);
     scheduleExit();
     networkTask = connectCodexAutojoin({native:config.native,stateDirectory:config.stateDirectory,peers:config.peers,
-      peerPolicy:config.peerPolicy,mailbox:admission,
+      peerPolicy:config.peerPolicy,mailbox:admission,manualInbox,
       onClosed:()=>{void stop('native_connection_closed').catch(error=>observe({phase:'cleanup_unknown',error:String(error)}));},
       onProxyExitWait:pid=>{waitingForProxyExitPid=pid;},
       onInventory:observation=>{
@@ -468,38 +505,57 @@ async function connectMcpOwner(config: CodexMcpConfig, sha256: string, file: str
       }
     }
   }
-  return authenticateOwner(socket, config, sha256, registrationId);
+  return authenticateOwner(socket, config, sha256, {role:'frontend', registrationId});
 }
 
 async function authenticateOwner(socket: Socket, config: CodexMcpConfig, sha256: string,
-  registrationId?: string): Promise<Socket> {
+  mode: {role: 'frontend'; registrationId?: string} | {role: 'observer'; registrationId?: never}): Promise<Socket> {
   socket.on('error',()=>{});
   try {
     const welcome=readHeader(socket);
-    socket.write(JSON.stringify({token:config.endpoint.token,configSha256:sha256,registrationId})+'\n');
-    const reply = await timeout(welcome,3000,'Local MCP owner handshake') as {ready?:unknown;registrationId?:unknown};
-    if(reply?.ready!==true || reply.registrationId!==registrationId)throw new Error('Invalid local MCP owner or registration');
+    socket.write(JSON.stringify({profile:{token:config.endpoint.token,sha256},...mode})+'\n');
+    const reply = await timeout(welcome,3000,'Local MCP owner handshake') as {
+      ready?: unknown; registrationId?: unknown; role?: unknown;
+    };
+    if (reply?.ready !== true || reply.registrationId !== mode.registrationId || reply.role !== mode.role) {
+      throw new OwnerHandshakeError('Invalid local MCP owner, connection role or registration');
+    }
     return socket;
-  } catch (error) { socket.destroy(); throw error; }
+  } catch (error) {
+    socket.destroy();
+    if (error instanceof OwnerHandshakeError) throw error;
+    const code = (error as NodeJS.ErrnoException)?.code;
+    // JSON parse errors can include arbitrary fragments of the remote header.
+    throw new OwnerHandshakeError('Local MCP owner handshake failed', code === 'ECONNRESET' || code === 'EPIPE');
+  }
 }
 
 /** Read the existing owner without entering its election or enrollment path. */
 export async function observeCodexOwner(file: string) {
+  return codexOwnerObservation(await readCodexOwnerStatus(file));
+}
+
+/** Full diagnostics require the local owner profile. Never route via the frontend. */
+export async function readCodexOwnerStatus(file: string) {
   const {config, sha256} = readMailboxProfile(file);
   const socket = await dial(config.endpoint.port, AbortSignal.timeout(3000));
   const client = new Client({name: 'scode-owner-observer', version: '1'});
   try {
-    await authenticateOwner(socket, config, sha256);
+    await authenticateOwner(socket, config, sha256, {role:'observer'});
     const transport = new StdioServerTransport(socket, socket);
     const ready = client.connect(transport);
     socket.resume();
     await timeout(ready, 5000, 'Owner initialization');
-    const reply = await client.callTool({name: 'scode_status', arguments: {}}, undefined, {timeout: 5000});
-    const content = reply.content;
-    if (reply.isError || !Array.isArray(content) || content.length !== 1 || content[0]?.type !== 'text') {
+    const caps = client.getServerCapabilities();
+    if (caps?.tools || !caps?.resources) throw new Error('Expected an observation-only owner connection');
+    const status = await readBridgeStatus(client);
+    if (status.mode !== 'codex-autojoin' || !Array.isArray(status.agents)
+      || typeof status.ownerPid !== 'number' || !Number.isSafeInteger(status.ownerPid) || status.ownerPid <= 0
+      || (status.waitingForProxyExitPid !== undefined && typeof status.waitingForProxyExitPid !== 'number')) {
       throw new Error('Owner status unavailable');
     }
-    return codexOwnerObservation(JSON.parse(content[0].text));
+    return { ...status, state: status.state, ownerPid: status.ownerPid, waitingForProxyExitPid: status.waitingForProxyExitPid,
+      agents: status.agents as ReturnType<CodexAutojoin['status']> };
   } finally {
     socket.destroy();
     await client.close();
@@ -524,7 +580,7 @@ export async function runCodexMcp(file: string, entry: string, registrationId?: 
       catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
         if (performance.now() >= deadline || !(code === 'ECONNRESET' || code === 'EPIPE'
-            || (error instanceof Error && error.message === 'Local bridge closed before authentication'))) throw error;
+            || (error instanceof OwnerHandshakeError && error.transient))) throw error;
         await delay(100, undefined, {signal});
       }
     }

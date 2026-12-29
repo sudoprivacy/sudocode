@@ -154,6 +154,8 @@ tail = b''
 closing = None
 quit_sent = False
 quit_keys = b'/exit\r'
+typed = b''
+echo = b''
 next_key_at = None
 trace_path = os.environ.get('NATIVE_LIFECYCLE_PTY_TRACE')
 
@@ -207,16 +209,28 @@ try:
             data = b''
         if data:
             take(data)
+            if typed:
+                echo = (echo + data)[-16000:]
         if update_prompt_visible(tail):
             trace('unsafe_update_prompt')
             break
         if close_requested.is_set() and closing is None:
             closing = time.monotonic()
             trace('close_received')
-        if closing is not None and not quit_sent and '›'.encode() in tail:
+        prompt = '❯' if os.environ.get('NATIVE_LIFECYCLE_HOST') == 'claude' else '›'
+        if closing is not None and not quit_sent and prompt.encode() in tail:
             # Match typed keys, not one burst that the native paste detector
             # correctly treats as a multiline draft rather than a command.
+            # A previous prompt can still be in the tail during a repaint.
+            # Wait for fresh echo after each key before committing the next
+            # one. ConPTY emits either a redrawn prefix or one changed cell.
+            # In particular, never press Enter on the default "/" menu.
+            if typed and typed not in echo and not re.search(
+                    rb'(?:^|\x1b\[[0-9;?]*[a-zA-Z])' + typed[-1:] + rb'(?=\x1b|\r|\n|$)', echo):
+                continue
             if next_key_at is None or time.monotonic() >= next_key_at:
+                echo = b''
+                typed += quit_keys[:1]
                 send(quit_keys[:1])
                 quit_keys = quit_keys[1:]
                 next_key_at = time.monotonic() + 0.04

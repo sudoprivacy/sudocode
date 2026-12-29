@@ -30,14 +30,7 @@ pub const UNIFIED_SEND_RECIPIENT: &str = "team-lead";
 ///
 /// Exported for the same reason as the recipient: the test that reads this
 /// body must not carry a second copy of it.
-/// The name a local sender gives itself.
-///
-/// Without nexus there is exactly one mailbox identity — the coordinator the
-/// REPL polls as — and `Mailbox::poll` skips envelopes whose `from` is its own
-/// id, so that a shared read/write stream does not echo. A local peer must
-/// therefore say who it is via the `sender` field, which is what that field is
-/// for. Over nexus the session identity answers instead and this is unused.
-pub const LOCAL_PEER_SENDER: &str = "peer-bot";
+pub const UNIFIED_SEND_BODY: &str = "hello from unified send PARITY_SCENARIO:single_turn_text";
 
 /// Who the `cohost_reply` scenario answers.
 ///
@@ -49,7 +42,6 @@ pub const COHOST_REPLY_TO: &str = "operator";
 /// What it answers with. Distinctive enough that finding it cannot be chance.
 pub const COHOST_REPLY_BODY: &str = "PONG from the co-host";
 
-pub const UNIFIED_SEND_BODY: &str = "hello from unified send PARITY_SCENARIO:single_turn_text";
 pub const DEFAULT_MODEL: &str = "claude-sonnet-4-6";
 pub const PROSE_PREVIEW_DOC: &str = "ProseStart 中文 e\u{301} 💻 ordinary text with **bold words**, `inline code`, and a [link](https://example.com). More ordinary prose wraps across several rows while the input stays available. ProseDone.";
 
@@ -566,7 +558,20 @@ async fn handle_connection(
         socket.write_all(response.as_bytes()).await?;
         return Ok(());
     }
-    let Some(scenario) = detect_scenario(&request) else {
+    // A missing scenario is also the deterministic provider rejection used
+    // by recovery tests. Capture the attempted input before replying so
+    // retries can be checked against every request the provider received.
+    let scenario = detect_scenario(&request);
+    let path_for_count = path.clone();
+    requests.lock().await.push(CapturedRequest {
+        method,
+        path,
+        headers,
+        scenario: scenario.map_or("missing_scenario", Scenario::name).to_owned(),
+        stream: request.stream,
+        raw_body,
+    });
+    let Some(scenario) = scenario else {
         // A malformed fixture is a non-retryable request error, not a dropped
         // connection that makes clients spend minutes retrying transport I/O.
         let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"missing parity scenario"}}"#;
@@ -574,16 +579,6 @@ async fn handle_connection(
         socket.write_all(response.as_bytes()).await?;
         return Ok(());
     };
-
-    let path_for_count = path.clone();
-    requests.lock().await.push(CapturedRequest {
-        method,
-        path,
-        headers,
-        scenario: scenario.name().to_string(),
-        stream: request.stream,
-        raw_body,
-    });
 
     if scenario == Scenario::ToolConcurrency
         && pending_concurrency_calls(&request).is_empty()
@@ -1048,15 +1043,26 @@ fn concurrency_prelude(calls: &[ConcurrencyCall]) -> Option<&str> {
 
 fn detect_scenario(request: &MessageRequest) -> Option<Scenario> {
     // Check messages for explicit PARITY_SCENARIO markers first.
-    let from_marker = request.messages.iter().rev().find_map(|message| {
-        message.content.iter().rev().find_map(|block| match block {
-            InputContentBlock::Text { text } => text
+    let from_marker = request
+        .messages
+        .iter()
+        .rev()
+        .flat_map(|message| message.content.iter().rev())
+        .find_map(|block| {
+            let InputContentBlock::Text { text } = block else {
+                return None;
+            };
+            let name = text
                 .split_whitespace()
-                .find_map(|token| token.strip_prefix(SCENARIO_PREFIX))
-                .and_then(Scenario::parse),
-            _ => None,
+                .find_map(|token| token.strip_prefix(SCENARIO_PREFIX))?;
+            // Explicitly reject a new turn even when an older completed
+            // turn carried a valid marker. A newer valid retry still wins.
+            match name {
+                "missing_scenario" => Some(None),
+                _ => Scenario::parse(name).map(Some),
+            }
         })
-    });
+        .flatten();
     // Keep the deliberate cancellation delay; otherwise a checkpoint request
     // must not replay a task scenario from the history it is summarizing.
     if from_marker != Some(Scenario::DelayedText)
@@ -1944,11 +1950,12 @@ fn build_stream_body(request: &MessageRequest, scenario: Scenario) -> String {
         Scenario::ForkSubagentRecursionGuardRoundtrip => stream_fork_guard,
         Scenario::LlmCompactionRoundtrip => stream_llm_compaction_roundtrip,
         Scenario::DeferredToolRoundtrip => stream_deferred_tool_roundtrip,
-        Scenario::UnifiedSendRoundtrip => stream_unified_send_roundtrip,
+        Scenario::UnifiedSendRoundtrip | Scenario::UnifiedSendFromNamedPeer => {
+            stream_unified_send_roundtrip
+        }
         Scenario::CohostReply => stream_cohost_reply,
         Scenario::CohostShellPwd => stream_cohost_shell_pwd,
         Scenario::CohostReadThenReply => stream_cohost_read_then_reply,
-        Scenario::UnifiedSendFromNamedPeer => stream_unified_send_from_named_peer,
         Scenario::DeferredMcpToolRoundtrip => stream_deferred_mcp,
         Scenario::SubagentDelegationParent => stream_delegation,
         Scenario::SubagentCalcChild => stream_subagent_calc_child,
@@ -2699,22 +2706,6 @@ fn stream_cohost_read_then_reply(request: &MessageRequest, _scenario: Scenario) 
     }
 }
 
-fn stream_unified_send_from_named_peer(request: &MessageRequest, _scenario: Scenario) -> String {
-    match latest_tool_result(request) {
-        Some((tool_output, _)) => {
-            final_text_sse(&format!("unified send roundtrip complete: {tool_output}"))
-        }
-        // `sender` supplied, which is how a local peer gets a name of its own.
-        None => tool_use_sse(
-            "toolu_unified_send_named",
-            "send",
-            &[&format!(
-                r#"{{"to":"{UNIFIED_SEND_RECIPIENT}","message":"{UNIFIED_SEND_BODY}","summary":"greeting test","sender":"{LOCAL_PEER_SENDER}"}}"#
-            )],
-        ),
-    }
-}
-
 fn stream_deferred_mcp(request: &MessageRequest, _scenario: Scenario) -> String {
     match latest_tool_result(request) {
         Some((tool_output, _)) => final_text_sse(&format!(
@@ -3406,18 +3397,20 @@ fn build_message_response(request: &MessageRequest, scenario: Scenario) -> Messa
                 json!({}),
             ),
         },
-        Scenario::UnifiedSendRoundtrip => match latest_tool_result(request) {
-            Some((tool_output, _)) => text_message_response(
-                "msg_unified_send_final",
-                &format!("unified send roundtrip complete: {tool_output}"),
-            ),
-            None => tool_message_response(
-                "msg_unified_send_tool",
-                "toolu_unified_send",
-                "send",
-                json!({"to": UNIFIED_SEND_RECIPIENT, "message": UNIFIED_SEND_BODY, "summary": "greeting test"}),
-            ),
-        },
+        Scenario::UnifiedSendRoundtrip | Scenario::UnifiedSendFromNamedPeer => {
+            match latest_tool_result(request) {
+                Some((tool_output, _)) => text_message_response(
+                    "msg_unified_send_final",
+                    &format!("unified send roundtrip complete: {tool_output}"),
+                ),
+                None => tool_message_response(
+                    "msg_unified_send_tool",
+                    "toolu_unified_send",
+                    "send",
+                    json!({"to": UNIFIED_SEND_RECIPIENT, "message": UNIFIED_SEND_BODY, "summary": "greeting test"}),
+                ),
+            }
+        }
         Scenario::CohostShellPwd => {
             let results = tool_results_by_name(request);
             let (shell, command) = cohost_shell_pwd_command();
@@ -3479,18 +3472,6 @@ fn build_message_response(request: &MessageRequest, scenario: Scenario) -> Messa
                 "toolu_cohost_reply",
                 "send",
                 json!({"to": COHOST_REPLY_TO, "message": COHOST_REPLY_BODY, "summary": "reply"}),
-            ),
-        },
-        Scenario::UnifiedSendFromNamedPeer => match latest_tool_result(request) {
-            Some((tool_output, _)) => text_message_response(
-                "msg_unified_send_named_final",
-                &format!("unified send roundtrip complete: {tool_output}"),
-            ),
-            None => tool_message_response(
-                "msg_unified_send_named_tool",
-                "toolu_unified_send_named",
-                "send",
-                json!({"to": UNIFIED_SEND_RECIPIENT, "message": UNIFIED_SEND_BODY, "summary": "greeting test", "sender": LOCAL_PEER_SENDER}),
             ),
         },
         Scenario::DeferredMcpToolRoundtrip => match latest_tool_result(request) {

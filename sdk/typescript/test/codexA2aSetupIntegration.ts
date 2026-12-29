@@ -16,7 +16,7 @@ const windows = process.platform === 'win32';
 const system = (name: string): string => path.join(process.env.SystemRoot!, 'System32', name);
 const codexArgv = [process.execPath, path.join(root, 'test/fixtures/codex-a2a-setup-cli.mjs')];
 const enrollArgv = [process.execPath, path.join(root, 'test/fixtures/nexus-enroll-initialize.mjs')];
-const TOOLS = ['scode_agent_list', 'scode_inbox', 'scode_send', 'scode_status'];
+const TOOLS = ['scode_agent_list', 'scode_send'];
 
 interface Result {
   ok: boolean; frontend: string; state: string; changed: string[]; verified: string[]; notVerified: string[];
@@ -332,7 +332,7 @@ async function main(): Promise<void> {
       schtasks('/Delete', '/TN', asUser, '/F');
       assertTask(taskOf(first), fresh, server);
     }
-    assert.deepEqual({ ...runtime, endpoint: undefined }, { version: 1, mode: 'codex-autojoin', native: { codexArgv },
+    assert.deepEqual({ ...runtime, endpoint: undefined }, { version: 2, mode: 'codex-autojoin', native: { codexArgv },
       stateDirectory: path.join(fresh.configRoot, 'codex', 'codex-agents'), auditLog: path.join(fresh.configRoot, 'codex', 'codex-network.jsonl'),
       peers: [], peerPolicy: 'node-namespace', peerInputVersion: 3,
       enrollmentArgv: [process.execPath, server, '--enroll-codex', '--config', path.join(fresh.configRoot, 'operator', 'operator.json')], endpoint: undefined });
@@ -341,7 +341,8 @@ async function main(): Promise<void> {
     assert.deepEqual(calls(fresh), ['app-server daemon start', 'app-server proxy', 'mcp add nexus_scode'],
       'the background server is started, asked once through the proxy, then the entry is registered');
     assert.deepEqual(approved(fresh), [], 'no permission is granted unless asked for');
-    assert.match(first.instructions.join(' '), /Codex asks before it calls scode_inbox, scode_send, scode_agent_list, scode_status/);
+    assert.match(first.instructions.join(' '), /Codex asks before it calls scode_send, scode_agent_list\./);
+    assert.match(first.instructions.join(' '), /Native wake is independent of tool approval/);
     assert.equal(first.next[0].argv.at(-1), '--approve-tools');
     assert.match(first.instructions.join(' '), /approvals_reviewer=user/);
     assert.match(first.notVerified.join(' '), /No Codex session was started/);
@@ -357,6 +358,24 @@ async function main(): Promise<void> {
     if (windows) {
       // A task that was deleted, or changed by hand, is put back by the same command.
       const name = taskOf(first);
+      // A matching first action must not hide a second one. Reuse the same
+      // triggerless fixture action twice and never run the malformed task.
+      const original = fresh.config + '.windows-owner.xml';
+      const plan = fs.readFileSync(original, 'utf16le');
+      const action = /<Exec>[\s\S]*?<\/Exec>/.exec(plan)![0];
+      const extra = path.join(fresh.home, 'extra-action.xml');
+      fs.writeFileSync(extra, plan.replace('</Actions>', () => action + '</Actions>'), 'utf16le');
+      schtasks('/Create', '/TN', name, '/XML', extra, '/F');
+      try {
+        const refused = await setup(fresh);
+        assert.equal(refused.state, 'failed', JSON.stringify(refused));
+        assert.match(refused.error ?? '', /must have one executable action/);
+        assert.deepEqual(refused.changed, []);
+        assert.equal(schtasks('/Query', '/TN', name, '/XML').match(/<Exec>/g)?.length, 2);
+        assert.equal(toml(fresh), before);
+      } finally {
+        schtasks('/Create', '/TN', name, '/XML', original, '/F');
+      }
       schtasks('/Delete', '/TN', name, '/F');
       const repaired = await setup(fresh);
       assert.equal(repaired.state, 'installed', JSON.stringify(repaired));
@@ -371,12 +390,23 @@ async function main(): Promise<void> {
       assert.equal(toml(fresh), before);
     }
 
+    // Only an existing profile continues to offer the recovery tool.
+    const profileBytes = fs.readFileSync(fresh.config);
+    const recovery = { ...JSON.parse(profileBytes.toString()), version: 1 };
+    fs.writeFileSync(fresh.config, JSON.stringify(recovery));
+    const kept = await setup(fresh);
+    assert.equal(kept.state, 'already_installed');
+    assert.deepEqual(JSON.parse(fs.readFileSync(fresh.config, 'utf8')), recovery);
+    assert.match(kept.instructions.join(' '), /Codex asks before it calls scode_inbox, scode_send, scode_agent_list\./);
+    assert.deepEqual(approved(fresh), []);
+    fs.writeFileSync(fresh.config, profileBytes);
+
     // Tool approvals are written only on request, appended to whatever the user has.
     fs.appendFileSync(fresh.toml, '\n[mcp_servers.other]\ncommand = "/bin/other"\n');
     const allowed = await setup(fresh, ['--approve-tools']);
     assert.equal(allowed.state, 'installed', JSON.stringify(allowed));
     assert.equal(allowed.changed.length, 1);
-    assert.match(allowed.changed[0], /allowed Codex to call scode_agent_list, scode_inbox, scode_send, scode_status without asking/);
+    assert.match(allowed.changed[0], /allowed Codex to call scode_agent_list, scode_send without asking/);
     assert.deepEqual(approved(fresh), TOOLS);
     assert(toml(fresh).includes('[mcp_servers.other]\ncommand = "/bin/other"\n'), 'the user\'s other servers stay');
     assertRegistered(fresh, server);
@@ -392,6 +422,8 @@ async function main(): Promise<void> {
     const busy = await setup(fresh, [], { entry: newerServer, port: false });
     assert.equal(busy.state, 'refused');
     assert.equal(busy.changedAnything, false);
+    assert.equal(busy.error, 'Cannot verify the process on the Codex bridge port');
+    assert.match(busy.instructions.join(' '), /same package and configuration.*scode a2a update/);
     assert.match(busy.instructions.join(' '), /Close every Codex session\. Wait about two minutes/);
     assert.match(busy.instructions.join(' '), /did not answer a status request, so the conversations that are still loaded cannot be named/);
     assertRegistered(fresh, server);
@@ -763,7 +795,7 @@ async function main(): Promise<void> {
       standIn(lone, ((await codexServer([])).address() as net.AddressInfo).port);
       schtasks('/Run', '/TN', taskOf(alone));
       await until('the scheduled task did not start the owner', () => listening(lone.port));
-      // From here the port is left alone: every connection restarts the owner's idle timer.
+      // Observe task exit independently of port probes or authenticated frontends.
       const unused = observedOwner(lone);
       const unusedHost = headlessHost(unused);
       assert(unusedHost > 0);

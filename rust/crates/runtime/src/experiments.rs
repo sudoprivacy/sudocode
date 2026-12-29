@@ -45,6 +45,8 @@ pub enum Experiment {
     SharedSessionHistory,
     /// Session-owned question/review/approval lifecycle under acceptance.
     NonblockingInteractions,
+    /// Accept an owner-provisioned node with VFS-managed peer progress.
+    VfsPeerStreams,
 }
 
 /// Settings keys of experiments that graduated. A settings file that still
@@ -58,6 +60,7 @@ impl Experiment {
         Experiment::McpConfigServers,
         Experiment::SharedSessionHistory,
         Experiment::NonblockingInteractions,
+        Experiment::VfsPeerStreams,
     ];
 
     /// Key under `"experimental"` in `settings.json` (camelCase, like
@@ -69,6 +72,7 @@ impl Experiment {
             Experiment::McpConfigServers => "mcpConfigServers",
             Experiment::SharedSessionHistory => "sharedSessionHistory",
             Experiment::NonblockingInteractions => "nonblockingInteractions",
+            Experiment::VfsPeerStreams => "vfsPeerStreams",
         }
     }
 
@@ -80,6 +84,7 @@ impl Experiment {
             Experiment::McpConfigServers => "MCP_CONFIG_SERVERS",
             Experiment::SharedSessionHistory => "SHARED_SESSION_HISTORY",
             Experiment::NonblockingInteractions => "NONBLOCKING_INTERACTIONS",
+            Experiment::VfsPeerStreams => "VFS_PEER_STREAMS",
         }
     }
 
@@ -91,7 +96,9 @@ impl Experiment {
         match self {
             Experiment::CoordinatorMode => Some("SUDOCODE_COORDINATOR_MODE"),
             Experiment::McpConfigServers => Some("SUDOCODE_ENABLE_MCP"),
-            Experiment::SharedSessionHistory | Experiment::NonblockingInteractions => None,
+            Experiment::SharedSessionHistory
+            | Experiment::NonblockingInteractions
+            | Experiment::VfsPeerStreams => None,
         }
     }
 }

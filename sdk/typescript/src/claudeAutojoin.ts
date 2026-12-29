@@ -1,4 +1,5 @@
 import * as fs from 'node:fs';
+import { homedir } from 'node:os';
 import * as path from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -7,6 +8,7 @@ import { retryableEnrollment } from './codexAutojoin';
 import { enroll } from './codexMcp';
 import { serveScodeMcp } from './mcp';
 import { registerCommandShutdown } from './lifecycle';
+import { usesManualInbox, type MailboxProfileVersion } from './mailboxPresentation';
 import { openClaudeDelivery } from './claudeDelivery';
 import { takeClaudeDeliveries } from './claudeWake';
 
@@ -24,7 +26,7 @@ import { takeClaudeDeliveries } from './claudeWake';
  * attachment uses.
  */
 export interface ClaudeAutojoinConfig {
-  version: 1;
+  version: MailboxProfileVersion;
   mode: 'claude-autojoin';
   /** Private directory: bindings, and per session its spool and delivery log. */
   stateDirectory: string;
@@ -40,13 +42,14 @@ export function readClaudeAutojoinConfig(file: string): ClaudeAutojoinConfig {
 }
 
 export function validateClaudeAutojoinConfig(config: ClaudeAutojoinConfig): ClaudeAutojoinConfig {
-  if (!config || config.version !== 1 || config.mode !== 'claude-autojoin'
+  usesManualInbox(config?.version);
+  if (config.mode !== 'claude-autojoin'
       || typeof config.stateDirectory !== 'string' || !path.isAbsolute(config.stateDirectory)
       || typeof config.auditLog !== 'string' || !path.isAbsolute(config.auditLog)
       || !Array.isArray(config.enrollmentArgv) || !config.enrollmentArgv.length
       || config.enrollmentArgv.some(arg => typeof arg !== 'string' || !arg || arg.includes('\0'))
       || !path.isAbsolute(config.enrollmentArgv[0]) || config.peerPolicy !== 'node-namespace') {
-    throw new Error('Claude autojoin config requires version:1, mode claude-autojoin, absolute stateDirectory/auditLog, '
+    throw new Error('Claude autojoin config requires mode claude-autojoin, absolute stateDirectory/auditLog, '
       + 'an absolute enrollmentArgv and peerPolicy node-namespace');
   }
   return config;
@@ -84,7 +87,8 @@ export async function runClaudeMcp(file: string, environment: NodeJS.ProcessEnv 
   const bindings = readBindings(bindingDirectory);
   await settleInterruptedBindings(bindingDirectory, bindings);
   const binding = await claimBinding(bindingDirectory, bindings, { id: sessionId, cwd: workspace, frontend: 'claude' });
-  const delivery = openClaudeDelivery({ stateDirectory: config.stateDirectory, sessionId, actor: binding.actor,
+  const delivery = openClaudeDelivery({ manualInbox: usesManualInbox(config.version), stateDirectory: config.stateDirectory, sessionId, actor: binding.actor,
+    projects: path.join((environment.CLAUDE_CONFIG_DIR ?? path.join(homedir(), '.claude')).normalize('NFC'), 'projects'),
     spool: claudeWakeSpool(config, sessionId) });
   try {
     await serveScodeMcp({ auditLog: config.auditLog, claude: delivery }, async () => {
@@ -143,5 +147,5 @@ export function claudeDeliver(file: string, input: string, environment: NodeJS.P
   const event = hookInput(input);
   const spool = claudeWakeSpool(config, String(event.session_id ?? ''));
   if (event.event === 'unlink' || typeof event.file_path !== 'string' || !samePath(event.file_path, spool)) return undefined;
-  return takeClaudeDeliveries(spool);
+  return takeClaudeDeliveries(spool, usesManualInbox(config.version));
 }

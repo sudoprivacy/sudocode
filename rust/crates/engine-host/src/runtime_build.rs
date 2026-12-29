@@ -1003,7 +1003,7 @@ fn agent_directory_reader(
     Arc::new(move || {
         let _workspace = runtime::WorkspaceRootScope::enter(&root);
         let _mailbox = mailbox.clone().map(runtime::mailbox::MailboxScope::enter);
-        tools::collect_agent_directory(false, fs.as_ref(), observation.as_deref(), None)
+        tools::collect_agent_directory(fs.as_ref(), observation.as_deref())
     })
 }
 

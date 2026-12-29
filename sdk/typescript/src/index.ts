@@ -2,6 +2,7 @@ export * from './scodeAcp';
 export * from './scodeA2a';
 export * from './scodeMailbox';
 export * from './mcp';
+export { BRIDGE_STATUS_URI, readBridgeStatus } from './bridgeStatus';
 export { connectCodex, CodexRequestError, CodexCleanupUnknownError } from './codexConnection';
 export type { CodexConnection, CodexConnectionConfig, CodexNotification, CodexRequestOutcome } from './codexConnection';
 export * from './codexAutojoin';

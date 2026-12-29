@@ -115,7 +115,6 @@ impl HookAbortSignal {
 
     pub fn abort(&self) {
         self.aborted.store(true, Ordering::SeqCst);
-        self.notify.notify_waiters();
         self.wake_parked();
     }
 
@@ -128,6 +127,7 @@ impl HookAbortSignal {
     }
 
     fn wake_parked(&self) {
+        self.notify.notify_waiters();
         let (lock, wake) = &*self.parked;
         drop(lock.lock().unwrap_or_else(PoisonError::into_inner));
         wake.notify_all();
@@ -186,17 +186,15 @@ impl HookAbortSignal {
     /// If already aborted, resolves immediately.
     pub async fn cancelled(&self) {
         loop {
+            // Subscribe before checking both the flag and turn generation.
+            // Both abort and reset notify us, including while an RPC parks.
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
             if self.is_aborted() {
                 return;
             }
-
-            // `Notify::notify_waiters` intentionally does not retain a permit.
-            // Poll as well as waiting so an abort between the check above and
-            // subscription cannot strand a turn forever.
-            tokio::select! {
-                () = self.notify.notified() => {}
-                () = tokio::time::sleep(Duration::from_millis(50)) => {}
-            }
+            notified.await;
         }
     }
 }

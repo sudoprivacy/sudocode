@@ -17,7 +17,8 @@ process.on('disconnect', () => process.exit(1));
 wake = openCodexMailboxWake({ ...config,
   qualified: async () => true, // Private fixture permission, never admission evidence.
   offer: async () => config.offer,
-  native: { request(method, params) {
+  native: { initialized: { transport: 'fixture-ipc' }, get connected() { return process.connected; },
+    request(method, params) {
     return new Promise((resolve, reject) => {
       const id = ++sequence;
       pending.set(id, { resolve, reject });

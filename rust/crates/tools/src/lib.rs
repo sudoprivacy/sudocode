@@ -95,6 +95,7 @@ pub mod testing {
         fs: &std::sync::Arc<dyn runtime::FsBackend>,
         subagent_type: &str,
         prompt: &str,
+        provision_session: impl FnOnce(&std::path::Path),
     ) -> Result<PreparedPaths, String> {
         let input = crate::AgentInput {
             description: format!("store-{subagent_type}"),
@@ -109,20 +110,23 @@ pub mod testing {
             auth_mode: None,
             permission_mode: None,
         };
-        crate::prepare_agent_job(input, None, fs).map(|prepared| PreparedPaths {
-            agent_id: prepared.manifest.agent_id.clone(),
-            manifest_file: prepared.manifest.manifest_file.clone(),
-            output_file: prepared.manifest.output_file.clone(),
+        let prepared = crate::prepare_agent_job(input, None, fs)?;
+        provision_session(&prepared.job.session_path);
+        let session = crate::open_agent_session(&prepared.job)?;
+        Ok(PreparedPaths {
+            agent_id: prepared.manifest.agent_id,
+            manifest_file: prepared.manifest.manifest_file,
+            output_file: prepared.manifest.output_file,
+            session,
         })
     }
 
-    /// The three paths a prepared job put on the filesystem. The manifest's own
-    /// fields are private — deliberately, they are wire shape — so the seam
-    /// hands back exactly what a store test needs to look for.
+    /// Prepared store paths and the worker session opened on the same backend.
     pub struct PreparedPaths {
         pub agent_id: String,
         pub manifest_file: String,
         pub output_file: String,
+        pub session: runtime::Session,
     }
 
     /// Test seam for `build_forked_messages`. Produces the same
@@ -488,8 +492,15 @@ fn read_manifest_from_store(agent_id: &str, fs: &dyn FsBackend) -> Result<AgentO
 }
 
 fn read_agent_manifest(agent_id: &str, fs: &dyn FsBackend) -> Result<Option<AgentOutput>, String> {
-    let store = agent_store_dir(fs)?;
-    let manifest_path = store_path(&store, &format!("{agent_id}.json"), fs);
+    read_agent_manifest_in(&agent_store_dir(fs)?, agent_id, fs)
+}
+
+fn read_agent_manifest_in(
+    store: &std::path::Path,
+    agent_id: &str,
+    fs: &dyn FsBackend,
+) -> Result<Option<AgentOutput>, String> {
+    let manifest_path = store_path(store, &format!("{agent_id}.json"), fs);
     let contents = match fs.read_to_string(&manifest_path.to_string_lossy()) {
         Ok(contents) => contents,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1599,22 +1610,14 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: "agent_list",
             description: concat!(
-                "List reachable peer Agents and this session's subagent tasks. ",
-                "Copy a row's `send_to` exactly into `send.to`. A peer address queues ",
-                "messages durably, including while that peer is offline. ",
-                "A subagent address selects that task; `task_id` is its task handle. ",
-                "`active` is true for a peer seen online and for a running subagent task; ",
-                "false means not seen online or not running. ",
-                "Read-only discovery; it starts nothing."
+                "List peers and this session's subagent tasks. Copy `name` exactly into `send.to`. ",
+                "`active` means a peer was seen online or a task has a running endpoint. ",
+                "Offline peers accept durable messages. Inactive tasks cannot receive. ",
+                "Discovery starts no work and consumes no messages or results."
             ),
             input_schema: json!({
                 "type": "object",
-                "properties": {
-                    "active_only": {
-                        "type": "boolean",
-                        "description": "When true, list only peers seen online and running subagent tasks."
-                    }
-                },
+                "properties": {},
                 "additionalProperties": false
             }),
             required_permission: PermissionMode::ReadOnly,
@@ -1682,14 +1685,8 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
             }),
             required_permission: PermissionMode::ReadOnly,
         },
-        // ── send_message ──────────────────────────────────────────────
-        // ONE outbound-message tool. Where it delivers is a property of the
-        // PROCESS, not of the name the model picks: when the host wired a
-        // nexus-A2A sender, `CliToolExecutor` routes it to the peer's
-        // replicated DT_STREAM inbox; otherwise it lands in the workspace
-        // mailbox below. Two names for those two destinations is what let a
-        // cross-machine reply be written silently to local disk and reported
-        // as sent, so there is deliberately only one.
+        // One outbound tool. The session supplies the sender, and the
+        // resolved address selects the task endpoint or peer conversation.
         ToolSpec {
             name: "send",
             description: concat!(
@@ -1705,14 +1702,9 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
                 "A pid that has already exited is an error — its message cannot be \
                  delivered, so use `agent_list` to find a live agent (or a name, \
                  whose inbox holds the message until it next runs). ",
-                "`to: \"*\"` broadcasts to all teammates (structured messages CANNOT be broadcast). ",
-                "`message` accepts a plain string (pass `summary` too so the UI has a preview) ",
-                "or a structured object {type: shutdown_request|shutdown_response|plan_approval_response, ...}. ",
-                "Live delivery: `shutdown_request` calls abort() on the target subagent's ",
-                "HookAbortSignal via the process-wide agent-abort registry, so an in-process ",
-                "background subagent stops on its next tool-loop check. Plain-text messages sent ",
-                "to a running background subagent are picked up by its multi-turn loop at the end ",
-                "of its current turn and become its next user-turn prompt. ",
+                "`to: \"*\"` broadcasts to teammates. Send plain text with a short preview. ",
+                "The host supplies the sender. Messages cannot cancel tasks or grant permissions. ",
+                "A running background subagent reads messages at its next turn boundary. ",
                 "When replying to a peer, call this ONLY if you have something to say — ",
                 "staying silent lets the conversation end instead of bouncing forever."
             ),
@@ -1728,32 +1720,12 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
                         "description": "Recipient: agent name, pid, or \"*\" for broadcast."
                     },
                     "message": {
-                        "description": "Plain text (string) or a structured message object.",
-                        "oneOf": [
-                            { "type": "string" },
-                            {
-                                "type": "object",
-                                "properties": {
-                                    "type": {
-                                        "type": "string",
-                                        "enum": ["shutdown_request", "shutdown_response", "plan_approval_response"]
-                                    },
-                                    "request_id": { "type": "string" },
-                                    "approve": { "type": "boolean" },
-                                    "reason": { "type": "string" },
-                                    "feedback": { "type": "string" }
-                                },
-                                "required": ["type"]
-                            }
-                        ]
+                        "type": "string", "minLength": 1,
+                        "description": "Plain text for the recipient."
                     },
                     "summary": {
                         "type": "string",
-                        "description": "A 5-10 word summary shown as a preview in the UI. Supply it whenever `message` is plain text."
-                    },
-                    "sender": {
-                        "type": "string",
-                        "description": "Optional sender name; defaults to \"team-lead\" for the main agent. Ignored on an agent-to-agent network, where the node stamps the authenticated sender."
+                        "description": "A short preview for the UI. Required for direct messages."
                     }
                 },
                 "required": ["to", "message"],
@@ -1995,9 +1967,6 @@ fn execute_tool_with_enforcer(
             input,
             fs.as_ref(),
             ctx.and_then(|ctx| ctx.runtime_observation.as_deref()),
-            ctx.and_then(|ctx| ctx.permission_sink.as_ref())
-                .map(runtime::PermissionPromptSink::attention)
-                .as_deref(),
         ),
         // Defense in depth: the specs are already hidden when the host owns
         // scheduling, so refuse a stale/rogue call rather than persisting a
@@ -2006,6 +1975,7 @@ fn execute_tool_with_enforcer(
         "CronCreate" => from_value::<CronCreateInput>(input).and_then(run_cron_create),
         "CronDelete" => from_value::<CronDeleteInput>(input).and_then(run_cron_delete),
         "CronList" => run_cron_list(input.clone()),
+        "send" if !input.is_object() => Err("send expects an object".to_string()),
         "send" => from_value::<SendMessageInput>(&normalize_send_input(input))
             .and_then(|input| run_send_message(input, fs)),
         _ => Err(format!("unsupported tool: {name}")),
@@ -2164,6 +2134,33 @@ pub fn list_agent_snapshots_from_store_with(
     backgrounded_only: bool,
     fs: &dyn FsBackend,
 ) -> Result<Vec<AgentSnapshot>, String> {
+    let scope = if backgrounded_only {
+        SnapshotScope::Running
+    } else {
+        SnapshotScope::All
+    };
+    scan_agent_snapshots(fs, scope)
+}
+
+enum SnapshotScope {
+    Running,
+    All,
+    // Every saved handle reserves its address, even after exit. Incomplete
+    // enumeration could make a task look like an unambiguous peer.
+    Directory,
+}
+
+fn running_task(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "backgrounded" | "running"
+    )
+}
+
+fn scan_agent_snapshots(
+    fs: &dyn FsBackend,
+    scope: SnapshotScope,
+) -> Result<Vec<AgentSnapshot>, String> {
     let store = agent_store_dir(fs)?;
     let listing = match fs.readdir(&store.to_string_lossy()) {
         Ok(listing) => listing,
@@ -2172,23 +2169,24 @@ pub fn list_agent_snapshots_from_store_with(
     };
     let mut out = Vec::new();
     for entry in listing {
-        if entry.is_dir
-            || std::path::Path::new(&entry.name).extension() != Some(std::ffi::OsStr::new("json"))
-        {
+        let Some(id) = entry.name.strip_suffix(".json") else {
+            continue;
+        };
+        if entry.is_dir && !matches!(scope, SnapshotScope::Directory) {
             continue;
         }
-        let path = store_path(&store, &entry.name, fs);
-        let Ok(text) = fs.read_to_string(&path.to_string_lossy()) else {
-            continue;
+        let manifest = match read_agent_manifest_in(&store, id, fs) {
+            Ok(Some(manifest)) => manifest,
+            Err(error) if matches!(scope, SnapshotScope::Directory) => return Err(error),
+            Err(_) | Ok(None) => continue,
         };
-        let Ok(manifest) = serde_json::from_str::<AgentOutput>(&text) else {
+        if matches!(scope, SnapshotScope::Directory) && manifest.agent_id != id {
+            return Err(format!(
+                "agent manifest name does not match task address '{id}'"
+            ));
+        }
+        if matches!(scope, SnapshotScope::Running) && !running_task(&manifest.status) {
             continue;
-        };
-        if backgrounded_only {
-            let status = manifest.status.trim().to_ascii_lowercase();
-            if status != "backgrounded" && status != "running" {
-                continue;
-            }
         }
         out.push(AgentSnapshot {
             agent_id: manifest.agent_id,
@@ -2240,7 +2238,6 @@ pub struct AgentListRow {
 /// session spawned live in ITS store, which for a co-hosted agent is a subtree
 /// of the VFS and not a directory on the daemon's disk.
 pub fn collect_agent_list(
-    active_only: bool,
     online: &std::collections::BTreeSet<String>,
     fs: &dyn FsBackend,
 ) -> Result<Vec<AgentListRow>, String> {
@@ -2251,16 +2248,30 @@ pub fn collect_agent_list(
     // session itself, and an agent is not its own peer.
     let mut peers = mailbox.list_recipients()?;
     peers.retain(|name| name != mailbox.self_id());
-    // The sub-agent store is a local dir; a read failure there is soft — an empty
-    // worker list is a reasonable degrade, and the peers above are the tool's point.
-    let subagents = list_agent_snapshots_from_store_with(true, fs).unwrap_or_default();
-    let active_tasks = global_agent_runtimes()
-        .lock()
-        .map_err(|_| "subagent runtime registry is unavailable")?
+    let mut subagents = scan_agent_snapshots(fs, SnapshotScope::Directory)?;
+    let saved: std::collections::BTreeSet<_> = subagents
         .iter()
-        .filter_map(|(id, runtime)| runtime.mailbox_root.as_ref().map(|_| id.clone()))
+        .map(|task| task.agent_id.as_str())
         .collect();
-    let mut rows = merge_agent_list(&peers, online, subagents, &active_tasks, active_only);
+    let active_tasks = {
+        let runtimes = global_agent_runtimes()
+            .lock()
+            .map_err(|_| "subagent runtime registry is unavailable")?;
+        for name in &peers {
+            if saved.contains(name.as_str()) || runtimes.contains_key(name) {
+                return Err(ambiguous_address(name));
+            }
+        }
+        runtimes
+            .iter()
+            .filter_map(|(id, runtime)| runtime.mailbox_root.as_ref().map(|_| id.clone()))
+            .collect()
+    };
+    subagents.retain(|task| running_task(&task.status));
+    for task in &subagents {
+        runtime::mailbox::validate_recipient(&task.agent_id)?;
+    }
+    let mut rows = merge_agent_list(&peers, online, subagents, &active_tasks);
     for row in rows.iter_mut().filter(|row| row.kind == "peer") {
         match mailbox
             .description_store(&row.name)
@@ -2290,7 +2301,6 @@ pub fn merge_agent_list(
     online: &std::collections::BTreeSet<String>,
     subagents: Vec<AgentSnapshot>,
     active_tasks: &std::collections::BTreeSet<String>,
-    active_only: bool,
 ) -> Vec<AgentListRow> {
     use std::collections::BTreeMap;
     let mut rows: BTreeMap<(String, String), AgentListRow> = BTreeMap::new();
@@ -2337,9 +2347,6 @@ pub fn merge_agent_list(
     }
 
     let mut out: Vec<AgentListRow> = rows.into_values().collect();
-    if active_only {
-        out.retain(|r| r.active);
-    }
     // Active first, then by name for stable output.
     out.sort_by(|a, b| {
         b.active
@@ -2351,44 +2358,71 @@ pub fn merge_agent_list(
     out
 }
 
+/// The wire name is always the destination. Display labels and local task
+/// details belong to the navigator, where they cannot shadow a peer address.
+#[derive(Serialize)]
+struct AgentAddress<'a> {
+    name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<&'a str>,
+    active: bool,
+}
+
 fn run_agent_list(
     input: &Value,
     fs: &dyn FsBackend,
     host: Option<&dyn runtime::runtime_status::RuntimeObservationHost>,
-    attention: Option<&runtime::attention::AttentionState>,
 ) -> Result<String, String> {
-    let active_only = input
-        .get("active_only")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    with_settled_sends(
-        &runtime::mailbox::sending_mailbox(),
-        collect_agent_directory(active_only, fs, host, attention).and_then(to_pretty_json),
-    )
+    if !input.as_object().is_some_and(serde_json::Map::is_empty) {
+        return Err("agent_list takes an empty object".into());
+    }
+    let rows = directory_rows(fs, host)?;
+    let agents: Vec<_> = rows
+        .iter()
+        .map(|row| AgentAddress {
+            name: &row.send_to,
+            description: row
+                .description
+                .as_deref()
+                .or(row.attachment.as_deref())
+                .or(row.role.as_deref())
+                .or_else(|| (row.name != row.send_to).then_some(row.name.as_str())),
+            active: row.active,
+        })
+        .collect();
+    to_pretty_json(json!({ "agents": agents }))
 }
 
-/// Read-only directory shared by the model tool and engine navigation.
-/// The caller supplies the same filesystem and mailbox scope as tool dispatch.
+/// UI navigation keeps its richer labels while sharing the same lookup.
 pub fn collect_agent_directory(
-    active_only: bool,
     fs: &dyn FsBackend,
     host: Option<&dyn runtime::runtime_status::RuntimeObservationHost>,
-    attention: Option<&runtime::attention::AttentionState>,
 ) -> Result<Value, String> {
-    // A peer the zone's presence does not name was not seen online.
-    let online = host
-        .and_then(|host| {
-            host.online_agents()
-                .map_err(|error| tracing::warn!(%error, "agent presence unavailable"))
-                .ok()
-        })
-        .map_or_default(|presence| presence.online.into_iter().collect());
-    let agents = collect_agent_list(active_only, &online, fs)?;
-    Ok(json!({
-        "agents": agents,
-        "count": agents.len(),
-        "attention": attention.map(|state| json!({"scope":"current_session", "state":state})),
-    }))
+    let agents = directory_rows(fs, host)?;
+    Ok(json!({ "agents": agents, "count": agents.len() }))
+}
+
+fn directory_rows(
+    fs: &dyn FsBackend,
+    host: Option<&dyn runtime::runtime_status::RuntimeObservationHost>,
+) -> Result<Vec<AgentListRow>, String> {
+    let online = match host {
+        Some(host) => {
+            let presence = host
+                .online_agents()
+                .map_err(|error| format!("agent presence unavailable: {error}"))?;
+            if presence.version != 1 {
+                return Err("unsupported agent presence version".into());
+            }
+            presence.online.into_iter().collect()
+        }
+        None if runtime::mailbox::sending_mailbox().authenticates_senders() => {
+            return Err("agent presence unavailable for the authenticated mailbox".into());
+        }
+        // Standalone filesystem mailboxes have no online observation source.
+        None => std::collections::BTreeSet::new(),
+    };
+    collect_agent_list(&online, fs)
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -2830,23 +2864,8 @@ fn run_cron_list(_input: Value) -> Result<String, String> {
 
 // ── SendMessage ────────────────────────────────────────────────────
 
-/// Best-effort sanitizer for a recipient name used in a mailbox path.
-/// Recipient names can be arbitrary strings from the model — collapse
-/// anything outside `[A-Za-z0-9_-]` to `_` so a name can't traverse out
-/// of the mailbox root or address another conversation.
-fn sanitize_recipient(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
-    for ch in name.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
-            out.push(ch);
-        } else {
-            out.push('_');
-        }
-    }
-    if out.is_empty() {
-        out.push('_');
-    }
-    out
+fn ambiguous_address(name: &str) -> String {
+    format!("ambiguous agent address '{name}': both a peer and a subagent task")
 }
 
 /// Normalize `pid` → `task_id` for the unified `pid_kill` and
@@ -2871,11 +2890,6 @@ fn normalize_pid_input(input: &Value) -> Value {
 /// [`MailboxEnvelope`](runtime::spawn_task) that carries the text on the
 /// wire — so a model that has seen either will reach for it. Accepting it is
 /// input normalization, not a second advertised name.
-///
-/// Public because the nexus-A2A intercept in `CliToolExecutor` reads the tool
-/// input before dispatch reaches the arm below, and both destinations must
-/// accept exactly the same input or the field a model chose would decide
-/// where its message went.
 #[must_use]
 pub fn normalize_send_input(input: &Value) -> Value {
     let mut v = input.clone();
@@ -2958,119 +2972,77 @@ fn normalize_agent_spawn_input(input: &Value) -> Value {
     v
 }
 
-/// Who this message is from: an explicit `sender`, else the session's own
-/// identity, else `TEAM_LEAD_NAME`.
-///
-/// Mirrors CC-fork's `getAgentName() || TEAM_LEAD_NAME`, with the session
-/// mailbox answering `getAgentName()`. The three levels line up with
-/// [`runtime::mailbox::sending_mailbox`]'s own: a caller that knows its name
-/// (a subagent) says so, a session with an A2A identity carries it, and a
-/// plain local coordinator is `team-lead` as it always has been.
-///
-/// Consulting the mailbox is not optional. `from` is the address a recipient
-/// replies to — the convention turns it straight back into a path — so a
-/// name that is not this agent's sends the answer somewhere this agent does
-/// not read. Defaulting to `TEAM_LEAD_NAME` did exactly that: a
-/// cross-machine send stamped `from: "team-lead"` whatever the session's
-/// identity, and the peer's reply addressed `/agents/team-lead/chat-with-me`.
-fn resolve_sender(input: &SendMessageInput, mailbox: &runtime::mailbox::Mailbox) -> String {
-    if let Some(explicit) = input
-        .sender
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return explicit.to_string();
-    }
-    if mailbox.self_id().trim().is_empty() {
-        return TEAM_LEAD_NAME.to_string();
-    }
-    mailbox.self_id().to_string()
-}
-
-/// Build one envelope and deliver it through `mailbox`.
-///
-/// Every branch of `send` — point-to-point, broadcast, the structured kinds —
-/// funnels here, so this is the one place that turns a recipient into a
-/// destination: the name goes through the session's convention, and the same
-/// call reaches a JSONL file or a replicated `DT_STREAM` depending on what the
-/// session is.
-///
-/// The mailbox is a parameter rather than something this resolves, because a
-/// broadcast calls this once per recipient and they must all be the same
-/// session's. Resolving inside would also re-read the workspace root per
-/// recipient for an answer that cannot change mid-send.
+/// Both direct and broadcast delivery use the bound mailbox identity.
 fn write_envelope(
     mailbox: &runtime::mailbox::Mailbox,
     recipient: &str,
     input: &SendMessageInput,
-    text: &str,
-    summary: Option<&str>,
-    kind: &str,
-    request_id: Option<&str>,
 ) -> Result<PathBuf, String> {
-    let recipient_sanitized = sanitize_recipient(recipient);
     let envelope = MailboxEnvelope {
         send_id: None,
         delivery: input.delivery,
-        from: resolve_sender(input, mailbox),
+        from: mailbox.self_id().to_owned(),
         to: recipient.to_string(),
-        body: text.to_string(),
-        summary: summary.map(str::to_string),
-        // Left for the transport to stamp, on either convention — see
-        // `Mailbox::send`. This used to say a sender's clock was deliberately
-        // omitted over nexus because a DT_STREAM's raft offset is the ordering
-        // authority. The premise holds and the conclusion does not: the offset
-        // orders frames inside the stream, but it never reaches the receiving
-        // model, so it cannot answer the question a receiver actually faces —
-        // whether these bytes are ones it has already answered. Delivery is
-        // at-least-once, so that question is routine, and the send time is the
-        // only field that separates a re-delivery (same timestamp) from a peer
-        // repeating itself (a later one).
+        body: input.message.clone(),
+        summary: input.summary.clone(),
+        // Mailbox::send stamps the send time and logical send ID once.
         timestamp: 0,
         color: None,
-        kind: kind.to_string(),
-        request_id: request_id.map(str::to_string),
+        kind: mailbox_kinds::MESSAGE.to_string(),
+        request_id: None,
     };
-    let mut envelope = envelope;
-    envelope.to.clone_from(&recipient_sanitized);
     // The path the convention resolved, not a reconstruction of it. It reaches
     // the model as `mailbox_path`, so it has to be where the envelope actually
     // went — under nexus that is a replicated stream, not a file.
-    let path = PathBuf::from(mailbox.transcript_path(&recipient_sanitized));
+    let path = PathBuf::from(mailbox.transcript_path(recipient));
     mailbox.send(envelope).map(|()| path)
-}
-
-fn generate_request_id(prefix: &str, target: &str) -> String {
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or_default(|d| d.as_secs());
-    let target_slug = sanitize_recipient(target);
-    format!("{prefix}_{target_slug}_{ts:x}")
 }
 
 /// A known subagent task requires a live entry in this process's registry.
 /// Manifests identify saved tasks; peer names keep durable offline delivery.
 fn resolve_task_destination(to: &str, fs: &dyn FsBackend) -> Result<Option<String>, String> {
-    {
-        let runtimes = global_agent_runtimes()
-            .lock()
-            .map_err(|_| "subagent runtime registry is unavailable")?;
-        if let Some(runtime) = runtimes.get(to) {
-            return runtime
-                .mailbox_root
-                .clone()
-                .map(Some)
-                .ok_or_else(|| format!("subagent task '{to}' has no registered message endpoint"));
+    runtime::mailbox::validate_recipient(to)?;
+    let endpoint = global_agent_runtimes()
+        .lock()
+        .map_err(|_| "subagent runtime registry is unavailable")?
+        .get(to)
+        .map(|runtime| runtime.mailbox_root.clone());
+    // No registry guard across manifest reads or a remote presence probe.
+    if endpoint.is_none() && read_agent_manifest(to, fs)?.is_none() {
+        return Ok(None);
+    }
+    if runtime::mailbox::sending_mailbox().has_recipient(to)? {
+        return Err(ambiguous_address(to));
+    }
+    if let Some(root) = endpoint {
+        return root
+            .map(Some)
+            .ok_or_else(|| format!("subagent task '{to}' has no registered message endpoint"));
+    }
+    Err(format!(
+        "subagent task '{to}' has no active runtime in this process. \
+         Use `agent_list` for an addressable peer, or `pid_output` for its saved result."
+    ))
+}
+
+/// Validate peer text before ACP admission and again after any tool hooks.
+///
+/// # Errors
+/// Invalid recipients, empty bodies and unlabelled direct messages are refused.
+pub fn validate_send(to: &str, message: &str, summary: Option<&str>) -> Result<(), String> {
+    if to.trim().is_empty() {
+        return Err("to must not be empty".to_string());
+    }
+    if message.is_empty() {
+        return Err("message must not be empty".to_string());
+    }
+    if to != "*" {
+        runtime::mailbox::validate_recipient(to)?;
+        if summary.unwrap_or_default().trim().is_empty() {
+            return Err("summary is required for a direct message".to_string());
         }
     }
-    if read_agent_manifest(to, fs)?.is_some() {
-        return Err(format!(
-            "subagent task '{to}' has no active runtime in this process. \
-             Use `agent_list` for an addressable peer, or `pid_output` for its saved result."
-        ));
-    }
-    Ok(None)
+    Ok(())
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -3078,16 +3050,7 @@ fn run_send_message(
     mut input: SendMessageInput,
     fs: &Arc<dyn FsBackend>,
 ) -> Result<String, String> {
-    if input.to.trim().is_empty() {
-        return Err("to must not be empty".to_string());
-    }
-    if input.to.contains(['@', ':', '/', '\\']) {
-        return Err(format!(
-            "to must be an agent name exactly as `agent_list` shows it in `send_to`, or \"*\"; \
-             got '{}'",
-            input.to
-        ));
-    }
+    validate_send(&input.to, &input.message, input.summary.as_deref())?;
     // Resolve once: a task exiting after this decision must not change its
     // destination into the peer namespace during this send.
     let task_root = if input.to == "*" {
@@ -3096,28 +3059,17 @@ fn run_send_message(
         resolve_task_destination(&input.to, fs.as_ref())?
     };
 
-    // Optional task-framing: when the caller supplied context/constraints/
-    // acceptance (a task hand-off, not a chat message) and `message` is plain
-    // text, prepend the same Context/Constraints/Acceptance block write_plan and
-    // agent_spawn use, so a handed-off task carries identical structure. Chat
-    // messages omit the fields and are untouched; structured messages ignore it.
-    {
-        let framing = compose_optional_task_framing(
-            input.context.as_deref(),
-            input.constraints.as_deref(),
-            input.acceptance.as_deref(),
-        );
-        if let (Some(framing), Some(text)) = (framing, input.message.as_str()) {
-            input.message = Value::String(format!("{framing}\n{text}"));
-        }
+    // Task framing changes only the text of the message.
+    if let Some(framing) = compose_optional_task_framing(
+        input.context.as_deref(),
+        input.constraints.as_deref(),
+        input.acceptance.as_deref(),
+    ) {
+        input.message = format!("{framing}\n{}", input.message);
     }
 
-    // Resolve the destination once: live in-process tasks read workspace-local
-    // conversations; named peers keep the session's shared mailbox.
-    // A running in-process subagent reads the workspace-local mailbox.
-    // The standalone session mailbox lives under the config home so separate
-    // scode processes can talk across workspaces; using it for a spawned pid
-    // reports a successful send into a conversation the worker never drains.
+    // A spawned task reads a workspace-local conversation. A named peer
+    // uses the session's shared mailbox, including when the peer is offline.
     let peer = runtime::mailbox::sending_mailbox();
     let mailbox = if let Some(root) = task_root {
         // A running in-process subagent reads the workspace-local mailbox, not
@@ -3132,23 +3084,17 @@ fn run_send_message(
         // holds the message until that peer first runs.
         Arc::clone(&peer)
     };
-    let sender = resolve_sender(&input, &mailbox);
-
-    // ── Plain text branch ──────────────────────────────────────────
-    let result = if let Some(text) = input.message.as_str() {
-        send_plain_message(&input, &mailbox, &sender, text)
-    } else {
-        send_structured_message(&input, &mailbox, &sender)
-    };
-    with_settled_sends(&peer, result)
+    if mailbox.self_id().trim().is_empty() {
+        return Err("send requires a bound mailbox identity".to_string());
+    }
+    with_settled_sends(&peer, send_plain_message(&input, &mailbox))
 }
 
 /// Add how queued sends have ended since the model last heard, one line each.
 ///
 /// A send whose delivery could not be confirmed is queued and retried on its
-/// own, and the model was told not to resend it, so a later `send` or
-/// `agent_list` result is where it learns whether that send arrived. A JSON
-/// result keeps parsing: the lines go in its `earlier_queued_sends` array.
+/// own. Only a later send consumes these outcomes. JSON receipts carry the
+/// lines in their `earlier_queued_sends` array.
 fn with_settled_sends(
     mailbox: &runtime::mailbox::Mailbox,
     result: Result<String, String>,
@@ -4226,20 +4172,16 @@ struct CronDeleteInput {
     cron_id: String,
 }
 
-// SendMessage input. `message` is a JSON `Value` because it accepts
-// either a plain string or a structured object — validated inside
-// `run_send_message`, not by serde, so we can produce the
-// fork-compatible error messages verbatim.
+// Reject control fields and sender overrides before resolving a destination.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SendMessageInput {
     #[serde(default)]
     delivery: runtime::turn_input::InputDelivery,
     to: String,
-    message: Value,
+    message: String,
     #[serde(default)]
     summary: Option<String>,
-    #[serde(default)]
-    sender: Option<String>,
     #[serde(default)]
     context: Option<String>,
     #[serde(default)]
@@ -4247,11 +4189,6 @@ struct SendMessageInput {
     #[serde(default, alias = "how_to_verify")]
     acceptance: Option<String>,
 }
-
-/// Default sender name used when the caller doesn't supply one.
-/// Matches `sudoprivacy/claude-code`'s `TEAM_LEAD_NAME` for the main
-/// agent path.
-const TEAM_LEAD_NAME: &str = "team-lead";
 
 #[derive(Debug, Serialize)]
 struct WebFetchOutput {
@@ -4402,6 +4339,7 @@ pub struct AgentRunTelemetry {
 #[derive(Clone)]
 struct AgentJob {
     manifest: AgentOutput,
+    session_path: PathBuf,
     prompt: String,
     system_prompt: SystemPrompt,
     allowed_tools: BTreeSet<String>,
@@ -4435,10 +4373,7 @@ struct AgentJob {
     fs: Arc<dyn FsBackend>,
     /// Signal wired into the subagent's `ConversationRuntime` via
     /// `with_hook_abort_signal`. Registered by name in
-    /// [`global_agent_runtimes`] so
-    /// `SendMessage(shutdown_request)` can look it up and call
-    /// `.abort()` for live delivery — mirrors CC-fork's
-    /// `task.abortController.abort()`.
+    /// [`global_agent_runtimes`] for explicit task cancellation.
     abort_signal: HookAbortSignal,
     /// The parent turn's workspace root, captured at spawn time. The worker
     /// thread re-enters it before it does anything (see
@@ -4580,7 +4515,7 @@ impl SubagentLink {
     }
 
     /// Report the end of the run from the manifest it persisted. `aborted`
-    /// means the agent was stopped from outside (cancel / shutdown request),
+    /// means the owning session cancelled the agent,
     /// used only if no terminal manifest could be read.
     fn emit_finished(&self, fallback: &AgentOutput, aborted: bool, fs: &dyn FsBackend) {
         // The manifest is in the store, so it is read on the store's filesystem —
@@ -5680,6 +5615,7 @@ fn prepare_agent_job(
         .unwrap_or(PermissionMode::WorkspaceWrite);
     let job = AgentJob {
         fs: Arc::clone(fs),
+        session_path: agent_session_path(&output_dir, &manifest.agent_id, fs.as_ref()),
         manifest: manifest.clone(),
         prompt: prompt_body,
         system_prompt,
@@ -5792,9 +5728,7 @@ fn auto_background_threshold() -> Option<Duration> {
 /// paths without a live LLM.
 ///
 /// Semantics — when the auto-bg threshold is `Some(d)`:
-/// 1. Register the abort signal in the process-wide registry (so
-///    `SendMessage(shutdown_request)` reaches the still-running worker
-///    if the parent hands out its `agent_id`).
+/// 1. Register the abort signal so the owning session can cancel the worker.
 /// 2. Register the agent with the completion registry so a subsequent
 ///    `TaskOutput(agent_id, block=true)` can await it.
 /// 3. Spawn the work on a fresh thread (parallels the tokio-backed
@@ -5925,7 +5859,7 @@ fn spawn_agent_job(job: AgentJob) -> Result<(), String> {
     let handle = tokio::runtime::Handle::try_current()
         .map_err(|_| String::from("no tokio runtime available for spawning agent"))?;
     // Register the subagent's abort signal BEFORE the thread starts so a
-    // `SendMessage(shutdown_request)` racing the spawn still finds an entry.
+    // cancellation racing the spawn still finds an entry.
     let registration = register_agent_job(&job)?;
     handle.spawn_blocking(move || {
         let _registration = registration;
@@ -6024,6 +5958,10 @@ fn run_agent_job_returning_text(job: &AgentJob) -> Result<String, String> {
                 observer,
                 permission_sink.as_mut(),
             )?;
+            // Cancellation is a host result, never a property of peer text.
+            if summary.cancelled && !job.abort_signal.is_aborted() {
+                return Err("subagent turn was interrupted before consumption".into());
+            }
             let (turn_tokens, turn_tool_uses) = telemetry_from_turn(&summary);
             cumulative_telemetry.total_tokens = cumulative_telemetry
                 .total_tokens
@@ -6035,7 +5973,6 @@ fn run_agent_job_returning_text(job: &AgentJob) -> Result<String, String> {
         },
     );
 
-    persist_agent_session(&job.manifest, conv_runtime.session(), job.fs.as_ref());
     let final_text = final_text?;
 
     // Fold telemetry into the on-disk manifest BEFORE any downstream
@@ -6275,24 +6212,8 @@ fn run_agent_summarizer(job: &AgentJob, final_text: &str) -> Result<String, Stri
 /// [`run_agent_job_returning_text`] so integration tests can drive it
 /// deterministically with a fake `run_turn_fn`.
 ///
-/// Contract per iteration:
-/// 1. Call `run_turn_fn(current_prompt)` — the ONE-turn primitive
-///    (does its own tool loop internally, returns the assistant's
-///    final text). Errors bubble up.
-/// 2. If `abort_signal.is_aborted()` → exit with the last final text.
-///    This catches both `shutdown_request` (abort registry flipped
-///    mid-turn, `run_turn` returned early with `cancelled: true`) and
-///    any out-of-band `HookAbortSignal::abort()`.
-/// 3. Drain any new envelopes that arrived on the agent's mailbox
-///    since the last drain.
-/// 4. If new envelopes include a `shutdown_request`, exit cleanly —
-///    the sender already flipped the abort registry before writing,
-///    but reading it just-in-case belts-and-suspenders past the
-///    small race window in step 2 where the envelope landed AFTER
-///    `run_turn` returned but BEFORE the abort flag was checked.
-/// 5. Else, if there ARE new envelopes, synthesise the next
-///    user-turn prompt from them and loop.
-/// 6. Else (no new envelopes) → exit with the last final text.
+/// Only a completed, uncancelled turn can consume a pending batch. Legacy
+/// envelopes are input data too. Only the host abort signal cancels the loop.
 ///
 /// A hard `max_multi_turns` cap prevents runaway if the parent
 /// keeps sending mail forever — mirrors the tool-loop iteration cap
@@ -6310,33 +6231,20 @@ where
     let mut current_prompt = initial_prompt;
     let mut last_final_text = String::new();
     let mut pending = runtime::mailbox::PendingMessages::default();
-    let mut is_shutdown_pending = false;
 
     for _turn_index in 0..max_multi_turns {
-        last_final_text = run_turn_fn(current_prompt.clone())?;
-        std::mem::take(&mut pending).acknowledge()?;
-
-        if is_shutdown_pending || abort_signal.is_aborted() {
+        if abort_signal.is_aborted() {
             return Ok(last_final_text);
         }
+        last_final_text = run_turn_fn(current_prompt.clone())?;
+        if abort_signal.is_aborted() {
+            return Ok(last_final_text);
+        }
+        std::mem::take(&mut pending).acknowledge()?;
 
         pending = mailbox.read_pending()?;
         let new_envelopes: Vec<_> = pending.messages().cloned().collect();
         if !new_envelopes.is_empty() {
-            let has_shutdown = new_envelopes
-                .iter()
-                .any(|env| env.kind == runtime::agent_mailbox::kinds::SHUTDOWN_REQUEST);
-            if has_shutdown
-                && new_envelopes
-                    .iter()
-                    .all(|env| env.kind == runtime::agent_mailbox::kinds::SHUTDOWN_REQUEST)
-            {
-                pending.acknowledge()?;
-                return Ok(last_final_text);
-            }
-            // A shutdown in a mixed batch cannot acknowledge ordinary messages
-            // before their turn succeeds. Process that batch, then stop.
-            is_shutdown_pending = has_shutdown;
             current_prompt = runtime::agent_mailbox::compose_next_turn_from_envelopes(
                 &new_envelopes,
                 mailbox.authenticates_senders(),
@@ -6394,12 +6302,7 @@ fn build_agent_runtime(
         .clone()
         .ok_or_else(|| "subagent has no resolved model".to_string())?;
     let allowed_tools = job.allowed_tools.clone();
-    // Persist the child's own transcript using the parent's filesystem; it
-    // may live in a store that has no path on the host filesystem.
-    let session = Session::new()
-        .with_child_todos()
-        .with_messages(job.inherited_messages.clone())
-        .with_fs_backend(Arc::clone(&job.fs));
+    let session = open_agent_session(job)?;
     // Use the config captured at spawn time instead of re-loading from disk.
     // This ensures the subagent thread inherits the parent's auth tokens and
     // provider configuration, preventing 401 Unauthorized errors when the CWD
@@ -8545,29 +8448,37 @@ fn store_path(dir: &std::path::Path, name: &str, fs: &dyn FsBackend) -> std::pat
     std::path::PathBuf::from(fs.join_path(&dir.to_string_lossy(), name))
 }
 
-/// Persist the sub-agent's conversation session to disk, keyed by its unique
-/// `agent_id`, so `pid_output` can read the result and it is available for debug.
-/// It is never resumed by name - sub-agents are throwaway (or forked).
-fn persist_agent_session(manifest: &AgentOutput, session: &Session, fs: &dyn FsBackend) {
-    let Ok(store) = agent_store_dir(fs) else {
-        return;
-    };
-    let path = agent_session_path(&store, &manifest.agent_id, fs);
-    if let Err(e) = session.save_to_path(&path) {
-        eprintln!("sudocode: failed to persist agent session: {e}");
-        return;
+/// Bind the worker to its own durable transcript before it reads mail. The
+/// normal Session writer then persists each prompt before inference. A failed
+/// append fails that turn, so the mailbox batch stays available for recovery.
+fn open_agent_session(job: &AgentJob) -> Result<Session, String> {
+    let path = &job.session_path;
+    let fs = job.fs.as_ref();
+    let store = fs
+        .standalone_session_fs(&path.to_string_lossy())
+        .map_err(|e| e.to_string())?
+        .unwrap_or_else(|| Arc::clone(&job.fs));
+    // with_fs_backend requires a persistence binding. Without it even a
+    // co-hosted task would quietly save its transcript through the host FS.
+    let session = Session::new()
+        .with_child_todos()
+        .with_messages(job.inherited_messages.clone())
+        .with_persistence_path(path.clone())
+        .with_fs_backend(store);
+    // Publish the path only after a successful initial checkpoint. Include
+    // inherited fork history before any follow-up can extend this session.
+    session.save_to_path(path).map_err(|e| e.to_string())?;
+    let raw = fs
+        .read_to_string(&job.manifest.manifest_file)
+        .map_err(|e| e.to_string())?;
+    let mut saved: AgentOutput = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    if saved.agent_id != job.manifest.agent_id || saved.manifest_file != job.manifest.manifest_file
+    {
+        return Err("subagent manifest changed while opening its session".into());
     }
-    let outcome = (|| {
-        let raw = fs
-            .read_to_string(&manifest.manifest_file)
-            .map_err(|e| e.to_string())?;
-        let mut saved: AgentOutput = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-        saved.session_file = Some(path.to_string_lossy().into_owned());
-        write_agent_manifest(&saved, fs)
-    })();
-    if let Err(e) = outcome {
-        eprintln!("sudocode: failed to record agent transcript path: {e}");
-    }
+    saved.session_file = Some(path.to_string_lossy().into_owned());
+    write_agent_manifest(&saved, fs)?;
+    Ok(session)
 }
 
 /// A fresh agent id, unique even when two spawns land in the same clock tick.
@@ -10188,7 +10099,7 @@ mod tests {
         let active_tasks = std::collections::BTreeSet::from(["pid-123".to_string()]);
         // The zone's presence names bob, and an Agent that is not a peer here.
         let online = std::collections::BTreeSet::from(["bob".to_string(), "carol".to_string()]);
-        let rows = super::merge_agent_list(&peers, &online, subagents, &active_tasks, false);
+        let rows = super::merge_agent_list(&peers, &online, subagents, &active_tasks);
         let by: std::collections::BTreeMap<_, _> =
             rows.iter().map(|r| (r.name.as_str(), r)).collect();
 
@@ -10210,8 +10121,11 @@ mod tests {
         assert_eq!(by["researcher"].send_to, "pid-123");
         assert_eq!(by["researcher"].role.as_deref(), Some("Explore"));
 
-        // active_only keeps the online peer and nothing else here.
-        let active = super::merge_agent_list(&peers, &online, Vec::new(), &active_tasks, true);
+        // Clients can select active rows from the same snapshot.
+        let active: Vec<_> = super::merge_agent_list(&peers, &online, Vec::new(), &active_tasks)
+            .into_iter()
+            .filter(|row| row.active)
+            .collect();
         assert_eq!(
             active.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
             ["bob"]
@@ -14693,9 +14607,9 @@ impl ToolInvocation<'_> {
 fn send_plain_message(
     input: &SendMessageInput,
     mailbox: &runtime::mailbox::Mailbox,
-    sender: &str,
-    text: &str,
 ) -> Result<String, String> {
+    let sender = mailbox.self_id();
+    let text = &input.message;
     // Broadcast
     if input.to == "*" {
         let summary = input.summary.as_deref();
@@ -14705,7 +14619,7 @@ fn send_plain_message(
         // "nobody" — a broadcast reporting success over zero recipients is
         // the silent kind of failure.
         let mut recipients = mailbox.list_recipients()?;
-        // Never echo to sender.
+        // Validate the whole peer namespace before the first broadcast append.
         recipients.retain(|r| r != sender);
         if recipients.is_empty() {
             return to_pretty_json(json!({
@@ -14715,15 +14629,7 @@ fn send_plain_message(
             }));
         }
         for r in &recipients {
-            write_envelope(
-                mailbox,
-                r,
-                input,
-                text,
-                summary,
-                mailbox_kinds::MESSAGE,
-                None,
-            )?;
+            write_envelope(mailbox, r, input)?;
         }
         return to_pretty_json(json!({
             "success": true,
@@ -14741,19 +14647,7 @@ fn send_plain_message(
             }
         }));
     }
-    // Point-to-point plain text
-    if input.summary.as_deref().unwrap_or("").trim().is_empty() {
-        return Err("summary is required when message is a string".to_string());
-    }
-    let path = write_envelope(
-        mailbox,
-        &input.to,
-        input,
-        text,
-        input.summary.as_deref(),
-        mailbox_kinds::MESSAGE,
-        None,
-    )?;
+    let path = write_envelope(mailbox, &input.to, input)?;
     to_pretty_json(json!({
         "success": true,
         "message": format!("Message sent to {}'s inbox", input.to),
@@ -14764,152 +14658,6 @@ fn send_plain_message(
             "content": text,
             "mailbox_path": path.display().to_string(),
         }
-    }))
-}
-
-fn send_structured_message(
-    input: &SendMessageInput,
-    mailbox: &runtime::mailbox::Mailbox,
-    sender: &str,
-) -> Result<String, String> {
-    // ── Structured branch ──────────────────────────────────────────
-    if input.to == "*" {
-        return Err("structured messages cannot be broadcast (to: \"*\")".to_string());
-    }
-    let obj = input
-        .message
-        .as_object()
-        .ok_or_else(|| "message must be a string or a structured object".to_string())?;
-    let msg_type = obj
-        .get("type")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "structured message requires a `type` field".to_string())?;
-
-    match msg_type {
-        "shutdown_request" => send_shutdown_request(input, mailbox, sender, obj),
-        "shutdown_response" => {
-            if input.to != TEAM_LEAD_NAME {
-                return Err(format!("shutdown_response must be sent to \"{TEAM_LEAD_NAME}\""));
-            }
-            let request_id = obj
-                .get("request_id")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| "shutdown_response requires `request_id`".to_string())?;
-            let approve = obj.get("approve").and_then(serde_json::Value::as_bool).unwrap_or(false);
-            let reason = obj.get("reason").and_then(|v| v.as_str());
-            if !approve && reason.map_or("", str::trim).is_empty() {
-                return Err(
-                    "reason is required when rejecting a shutdown request".to_string(),
-                );
-            }
-            let body = json!({
-                "type": "shutdown_response",
-                "request_id": request_id,
-                "from": sender,
-                "approve": approve,
-                "reason": reason,
-            })
-            .to_string();
-            write_envelope(
-                mailbox,
-                &input.to,
-                input,
-                &body,
-                None,
-                mailbox_kinds::SHUTDOWN_RESPONSE,
-                Some(request_id),
-            )?;
-            to_pretty_json(json!({
-                "success": true,
-                "message": if approve {
-                    format!("Shutdown approved. Sent confirmation to {}.", input.to)
-                } else {
-                    format!("Shutdown rejected. Reason sent to {}.", input.to)
-                },
-                "request_id": request_id,
-            }))
-        }
-        "plan_approval_response" => {
-            let request_id = obj
-                .get("request_id")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| "plan_approval_response requires `request_id`".to_string())?;
-            let approve = obj.get("approve").and_then(serde_json::Value::as_bool).unwrap_or(false);
-            let feedback = obj.get("feedback").and_then(|v| v.as_str());
-            let body = json!({
-                "type": "plan_approval_response",
-                "request_id": request_id,
-                "from": sender,
-                "approve": approve,
-                "feedback": feedback,
-            })
-            .to_string();
-            write_envelope(
-                mailbox,
-                &input.to,
-                input,
-                &body,
-                None,
-                mailbox_kinds::PLAN_APPROVAL_RESPONSE,
-                Some(request_id),
-            )?;
-            to_pretty_json(json!({
-                "success": true,
-                "message": if approve {
-                    format!("Plan approved for {}. They will receive the approval.", input.to)
-                } else {
-                    format!("Plan rejected for {}.", input.to)
-                },
-                "request_id": request_id,
-            }))
-        }
-        other => Err(format!(
-            "unknown structured message type: {other} (expected one of: shutdown_request, shutdown_response, plan_approval_response)"
-        )),
-    }
-}
-
-fn send_shutdown_request(
-    input: &SendMessageInput,
-    mailbox: &runtime::mailbox::Mailbox,
-    sender: &str,
-    obj: &serde_json::Map<String, Value>,
-) -> Result<String, String> {
-    let reason = obj.get("reason").and_then(|v| v.as_str());
-    let request_id = generate_request_id("shutdown", &input.to);
-    let body = json!({
-        "type": "shutdown_request",
-        "request_id": request_id,
-        "from": sender,
-        "reason": reason,
-    })
-    .to_string();
-    write_envelope(
-        mailbox,
-        &input.to,
-        input,
-        &body,
-        None,
-        mailbox_kinds::SHUTDOWN_REQUEST,
-        Some(&request_id),
-    )?;
-    // Live delivery: mirrors CC-fork's
-    // `handleShutdownApproval` → `task.abortController.abort()`
-    // path in `src/tools/SendMessageTool/SendMessageTool.ts:357`.
-    // A background subagent whose HookAbortSignal is registered
-    // here stops on its next `abort_signal.is_aborted()` check
-    // in the tool loop — no polling required. Foreground /
-    // synchronous subagents already share the parent's abort
-    // signal; the registry lookup for those may return the
-    // parent's signal, which is safe because the parent is
-    // itself the caller.
-    let aborted = abort_registered_agent(&input.to);
-    to_pretty_json(json!({
-        "success": true,
-        "message": format!("Shutdown request sent to {}. Request ID: {}", input.to, request_id),
-        "request_id": request_id,
-        "target": input.to,
-        "live_abort_signaled": aborted,
     }))
 }
 

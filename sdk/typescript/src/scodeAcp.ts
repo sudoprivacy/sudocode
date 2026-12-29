@@ -6,6 +6,7 @@ import { ReadableStream, TransformStream, WritableStream } from 'node:stream/web
 import * as acp from '@agentclientprotocol/sdk';
 import { timeout } from './timeout';
 import { observeScodeInput, type ScodeReceiveHealth } from './scodeReceiveHealth';
+import { peerInputContract, requirePeerInput } from './peerInput';
 
 export type {
   ContentBlock, InitializeResponse, PromptResponse, RequestPermissionRequest,
@@ -34,7 +35,7 @@ export interface ScodeQuestionResponse {
 }
 
 /** The scode `peerInput` protocol of a client that owns its peer mailbox. */
-export const PEER_INPUT_VERSION = 3;
+export const PEER_INPUT_VERSION = peerInputContract.version;
 
 export interface ScodePeerUnread {
   sessionId: string;
@@ -82,6 +83,8 @@ export interface ScodeAcpConfig {
   scodeArgv: string[];
   workspace: string;
   env?: Record<string, string | null | undefined>;
+  /** Ask a capable host to verify its bound Node mailbox during session registration. */
+  verifyNodeBinding?: boolean;
   /** A supplied native ID must load successfully; never fall back to session/new. */
   acpSessionId?: string;
   startupTimeoutMs?: number;
@@ -96,10 +99,10 @@ export interface ScodeAcpConfig {
   onQuestion?: (request: ScodeQuestionRequest, signal: AbortSignal) => Promise<ScodeQuestionResponse>;
   /** This client is the agent its peers address: it owns the session's peer
    * mailbox, so peer messages never start a turn of the scode session. scode
-   * reports only unread counts here; the client obtains the text and forwards
-   * its model's acknowledgements with `_sudocode/session/peer_offer`. Requires
-   * a scode that echoes `peerInput` version 3; any other would answer every
-   * peer itself, so it is refused. */
+   * reports unread counts here. The client obtains the text and commits
+   * verified input with `_sudocode/session/peer_offer`. Requires
+   * a scode that confirms client ownership and delivery-bound receipts
+   * before a session can be opened or resumed. */
   onPeerUnread?: (event: ScodePeerUnread) => void | Promise<void>;
   /** Restrict offers and unread notifications to these senders. An empty list
    * admits none. Requires `onPeerUnread`. */
@@ -114,7 +117,7 @@ const SCODE_ACP_OPTIONS: Record<keyof ScodeAcpConfig, 'profile' | 'program'> = {
   scodeArgv: 'profile', workspace: 'profile', env: 'profile', acpSessionId: 'profile',
   startupTimeoutMs: 'profile', closeTimeoutMs: 'profile', protocolLog: 'profile', stderrLog: 'profile',
   signal: 'program', onProtocol: 'program', onError: 'program', onPermission: 'program',
-  onQuestion: 'program', onPeerUnread: 'program', peerInputPeers: 'program',
+  onQuestion: 'program', onPeerUnread: 'program', peerInputPeers: 'program', verifyNodeBinding: 'program',
 };
 
 /** The options a profile file holds: how scode is launched and which session
@@ -130,6 +133,8 @@ export interface ScodeConnection {
   readonly receiveHealth: ScodeReceiveHealth;
   readonly executable: string;
   readonly initialized: acp.InitializeResponse;
+  /** The host's response for this new or loaded session, validated by the owner. */
+  readonly nodeBinding?: unknown;
   readonly exited: Promise<{ code: number | null; signal: ChildProcess['signalCode'] }>;
   request<T = unknown>(method: string, params?: unknown): Promise<T>;
   notify(method: string, params?: unknown): Promise<void>;
@@ -386,37 +391,40 @@ export async function connectScode(
     const initialized = await timeout(request<acp.InitializeResponse>(acp.methods.agent.initialize, {
       protocolVersion: 1,
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false,
-        ...(peerOwned ? { _meta: { sudocode: { peerInput: { version: PEER_INPUT_VERSION,
+        ...(peerOwned ? { _meta: { sudocode: { peerInput: { ...peerInputContract,
           ...(requestedPeers === undefined ? {} : {peers: requestedPeers}) } } } } : {}) },
     }), startupMs, 'ACP initialize');
-    const peerInput = (initialized._meta?.sudocode as { peerInput?: { version?: number; peers?: unknown } } | undefined)?.peerInput;
-    if (peerOwned && peerInput?.version !== PEER_INPUT_VERSION) {
-      // With any other answer the session would answer its peers itself as well.
-      const answered = peerInput?.version === undefined ? 'no version' : `version ${JSON.stringify(peerInput.version)}`;
-      throw new Error(`Client-owned peer input requires peerInput version ${PEER_INPUT_VERSION} and this scode answered ${answered}; update scode`);
-    }
+    const peerInput = peerOwned ? requirePeerInput(initialized) : undefined;
     if (requestedPeers !== undefined && (!Array.isArray(peerInput?.peers)
         || peerInput.peers.length !== requestedPeers.length
         || [...peerInput.peers].sort().some((name, i) => name !== requestedPeers[i]))) {
       throw new Error('scode did not confirm the requested peer allowlist');
     }
+    const direct = (initialized._meta?.sudocode as { directA2a?: { nodeBinding?: unknown } } | undefined)?.directA2a;
+    const bindingRequest = config.verifyNodeBinding && direct?.nodeBinding === 1
+      ? { _meta: { sudocode: { nodeBinding: { version: 1 } } } } : {};
+    let sessionMeta: unknown;
     if (config.acpSessionId) {
       if (!initialized.agentCapabilities?.loadSession) {
         throw new Error('Agent cannot load the supplied native session; refusing fresh-session fallback');
       }
       sessionId = config.acpSessionId;
-      await timeout(request(acp.methods.agent.session.load, { sessionId, cwd: config.workspace, mcpServers: [] }), startupMs, 'ACP session/load');
+      const loaded = await timeout(request<acp.LoadSessionResponse>(acp.methods.agent.session.load,
+        { sessionId, cwd: config.workspace, mcpServers: [], ...bindingRequest }), startupMs, 'ACP session/load');
+      sessionMeta = loaded?._meta;
     } else {
       const created = await timeout(request<acp.NewSessionResponse>(acp.methods.agent.session.new, {
-        cwd: config.workspace, mcpServers: [],
+        cwd: config.workspace, mcpServers: [], ...bindingRequest,
       }), startupMs, 'ACP session/new');
       sessionId = created.sessionId;
+      sessionMeta = created._meta;
     }
     if (!sessionId || !child.pid || stopped) {
       throw new Error('scode did not establish a live native ACP session');
     }
     return {
       pid: child.pid, sessionId, initialized, exited,
+      nodeBinding: (sessionMeta as { sudocode?: { nodeBinding?: unknown } } | undefined)?.sudocode?.nodeBinding,
       get closed() { return stopped || !!closePromise; },
       get receiveHealth() { return {...receiveHealth,...(stopped||closePromise?{state:'closed' as const}:{}),
         ...(receiveHealth.lastError?{lastError:{...receiveHealth.lastError}}:{})}; },

@@ -4,19 +4,21 @@ import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
-import { atomicWrite, attachment, attachmentEnvironment, findWindowsCommand, journalLine, notAttached, prepareSharedSetup, recordAttachment,
-  samePath, setupConfigRoot, setupFailure, SetupStop, shellWord, splitShellWords, windowsCommandArgv, windowsCommandStop,
+import { atomicWrite, attachment, attachmentEnvironment, checkSetupProfile, configuredMailbox, findWindowsCommand, journalLine, notAttached, prepareSharedSetup, recordAttachment,
+  requireSetupBinding, samePath, sameWords, setupConfigRoot, setupFailure, SetupStop, shellWord, splitShellWords, windowsCommandArgv, windowsCommandStop,
   type SetupOptions, type SetupResult, type SetupStep } from './a2aSetup';
 import { readBindings } from './codexBindings';
+import { mcpToolNames } from './mcpTools';
+import { CURRENT_MAILBOX_PROFILE, usesManualInbox } from './mailboxPresentation';
 import { codexMcpInstallationCommands, mailboxProfileDefect, observeCodexOwner, prepareCodexMcp, unpresentedPeerMessageCheck,
   type CodexMcpConfig } from './codexMcp';
 import { checkCodexNative } from './codexSetup';
+import { OWNER_RECOVERY } from './codexMcpRelay';
 import { prepareWindowsOwnerTask, registerWindowsOwnerTask, systemExecutable, windowsOwnerAction, windowsOwnerTaskName,
   windowsOwnerTaskStanding } from './windowsCodexOwner';
 
 const execute = promisify(execFile);
 const SERVER = 'nexus_scode';
-const TOOLS = ['scode_inbox', 'scode_send', 'scode_agent_list', 'scode_status'] as const;
 const DEFAULT_PORT = 23262;
 
 export interface CodexSetupOptions extends SetupOptions {
@@ -27,7 +29,7 @@ export interface CodexSetupOptions extends SetupOptions {
   port?: number;
   /** Install a launcher at this `codex` path, for users who start Codex with `-c approvals_reviewer=user`. */
   commandEntry?: string;
-  /** Let Codex call the bridge's four tools without asking. */
+  /** Approve only the messaging tools available to this attachment profile. */
   approveTools?: boolean;
 }
 
@@ -104,12 +106,6 @@ async function ownerTaskStanding(configFile: string, entry: string): Promise<Sta
   return standing === 'other' ? 'ours_other_sdk' : standing;
 }
 
-/** Whether two command lines are the same, word by word; a path may differ the way `samePath` allows. */
-function sameWords(a: readonly string[], b: readonly string[]): boolean {
-  return a.length === b.length && a.every((word, index) => word === b[index]
-    || (path.isAbsolute(word) && path.isAbsolute(b[index]) && samePath(word, b[index])));
-}
-
 /** Why a move has to wait: what the running bridge of the other package still
  * serves, asked of that bridge itself. Nothing is stopped here. */
 async function bridgeInUse(configFile: string, stateDirectory: string, serverRunning: boolean, callerArgv: string[]): Promise<SetupStop> {
@@ -117,11 +113,10 @@ async function bridgeInUse(configFile: string, stateDirectory: string, serverRun
   let owner: Awaited<ReturnType<typeof observeCodexOwner>> | undefined;
   try { owner = await observeCodexOwner(configFile); } catch { /* It does not answer; say so. */ }
   if (!owner) {
-    return new SetupStop('refused', 'Codex sessions are still open on the old bridge', [
-      'The bridge that serves the open Codex sessions is still running, and it cannot be replaced while any session uses it.',
-      'Close every Codex session. Wait about two minutes: Codex unloads the conversations and the bridge stops by itself.',
-      resume,
-      'The running bridge did not answer a status request, so the conversations that are still loaded cannot be named here.'],
+    return new SetupStop('refused', 'Cannot verify the process on the Codex bridge port', [
+      'The listener did not answer a status request, so the conversations that are still loaded cannot be named here.',
+      OWNER_RECOVERY,
+      'If the port stays busy, check which process owns it before trying again. No process was stopped.'],
     [{ why: 'Run again once every Codex session is closed', argv: callerArgv }]);
   }
   const again: SetupStep = { why: 'Run again once the old bridge has stopped', argv: callerArgv };
@@ -190,7 +185,11 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
     journal = path.join(root, 'setup.jsonl');
     const codexDirectory = path.join(root, 'codex');
     const configFile = codexBridgeConfig(root);
-    const existing = existsSync(configFile) ? JSON.parse(readFileSync(configFile, 'utf8')) as CodexMcpConfig : undefined;
+    const original = existsSync(configFile) ? readFileSync(configFile) : undefined;
+    const existing = original ? JSON.parse(original.toString('utf8')) as CodexMcpConfig : undefined;
+    const version = existing === undefined ? CURRENT_MAILBOX_PROFILE : existing?.version;
+    const manualInbox = usesManualInbox(version);
+    const tools = mcpToolNames(manualInbox);
     const node = process.execPath;
     const run = async (argv: string[], record = true): Promise<{ stdout: string; stderr: string }> => {
       if (record) journalLine(journal!, { frontend: 'codex', step: 'codex-cli', argv });
@@ -303,11 +302,7 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
     }
 
     // The bridge's owner serves every open session. Nothing of it is replaced while it runs.
-    if (existing && (existing.mode !== 'codex-autojoin' || !samePath(existing.stateDirectory, path.join(codexDirectory, 'codex-agents')))) {
-      throw new SetupStop('refused', 'The Codex bridge config in the config root is not one this command wrote', [
-        `${configFile} exists but does not keep its state under ${codexDirectory}.`,
-        'Move that file aside, or choose another folder with --config-root, then run again.']);
-    }
+    if (existing) requireSetupBinding(root, 'codex', configFile, path.join(codexDirectory, 'codex-agents'), existing);
     // The bridge starts nothing from a config that is not a mailbox profile, and this command rewrites none.
     const defect = existing && mailboxProfileDefect(configFile, existing);
     if (existing && defect) {
@@ -337,8 +332,9 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
     const moving = registered === 'ours_other_sdk' || launched === 'ours_other_sdk';
     const task: Standing = process.platform === 'win32' ? await ownerTaskStanding(configFile, options.entry) : 'current';
     if (options.update && !moving && task === 'current') {
+      checkSetupProfile(configFile, original);
       return { ok: true, frontend: 'codex', state: 'already_installed', changed,
-        verified: [`the "${SERVER}" MCP entry, read back through codex mcp get`], notVerified: [],
+        verified: [`the "${SERVER}" MCP entry, read back through codex mcp get`, configuredMailbox(version)], notVerified: [],
         instructions: ['Codex is already attached through this SDK; nothing was changed.'], next: [], journal };
     }
     // Codex's own background server is what the bridge reads the open conversations from.
@@ -390,6 +386,7 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
       : existing?.native.env?.CODEX_HOME !== undefined && pinnedHome && samePath(existing.native.env.CODEX_HOME, pinnedHome)
         ? existing.native.env : ownerEnvironment;
     // The bridge config. Its folder keeps every conversation's identity, so it is never recreated.
+    checkSetupProfile(configFile, original);
     if (!existing) {
       journalLine(journal, { frontend: 'codex', step: 'config', file: configFile });
       prepareCodexMcp(configFile, ownerEnvironment ? { codexArgv: codex, env: ownerEnvironment } : codex, shared.enrollmentArgv, [],
@@ -402,6 +399,7 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
         enrollmentArgv: shared.enrollmentArgv }, null, 2) + '\n', 0o600);
       changed.push(`updated bridge config ${configFile}`);
     }
+    const saved = readFileSync(configFile);
     const commands = codexMcpInstallationCommands(configFile, options.entry);
 
     let socket = await serverSocket(environment);
@@ -457,8 +455,8 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
       if (await registration() !== 'current') throw new Error(`The "${SERVER}" entry read back from Codex is not the one this command registers`);
       changed.push(`${registered === 'absent' ? 'registered' : 'moved'} the "${SERVER}" MCP entry in ${codexConfig}`);
     }
-    const wanted = new Set<string>([...kept].filter(tool => (TOOLS as readonly string[]).includes(tool)));
-    if (options.approveTools) for (const tool of TOOLS) wanted.add(tool);
+    const wanted = new Set<string>([...kept].filter(tool => tools.includes(tool)));
+    if (options.approveTools) for (const tool of tools) wanted.add(tool);
     const toml = existsSync(codexConfig) ? readFileSync(codexConfig, 'utf8') : '';
     const missing = [...wanted].filter(tool => !new RegExp(`^\\s*\\[mcp_servers\\.nexus_scode\\.tools\\.${tool}\\]\\s*$`, 'm').test(toml)).sort();
     if (missing.length) {
@@ -474,8 +472,9 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
       const newly = missing.filter(tool => !kept.has(tool));
       if (newly.length) changed.push(`allowed Codex to call ${newly.join(', ')} without asking, in ${codexConfig} (previous copy: ${backup})`);
     }
-    const approved = approvedTools(existsSync(codexConfig) ? readFileSync(codexConfig, 'utf8') : '');
-    const unapproved = TOOLS.filter(tool => !approved.has(tool));
+    const configured = approvedTools(existsSync(codexConfig) ? readFileSync(codexConfig, 'utf8') : '');
+    const approved = new Set(tools.filter(tool => configured.has(tool)));
+    const unapproved = tools.filter(tool => !approved.has(tool));
 
     // The launcher: only one of ours is moved, and a new one is written only where the caller named it.
     if (launcher !== undefined && launched !== 'current' && (launched === 'ours_other_sdk' || options.commandEntry !== undefined)) {
@@ -490,6 +489,7 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
     const hasLauncher = launcherStanding(launcher) === 'current';
 
     // Which installation this is, for a later update run from another shell. The bridge config keeps the codex command.
+    checkSetupProfile(configFile, saved);
     recordAttachment(root, 'codex', { home: pinnedHome ?? null });
     const state = !changed.length ? 'already_installed' : moving ? 'moved_to_this_sdk' : 'installed';
     journalLine(journal, { frontend: 'codex', step: 'done', state, entry: options.entry, home: pinnedHome ?? null });
@@ -503,8 +503,10 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
       'In a Codex session, call the tool scode_agent_list. A list of agents means the session has joined. An answer of "not_submitted" names what is still missing, and the bridge keeps retrying by itself.',
       'Other agents then see the session in their agent list as "Codex · <machine> · <folder>".');
     if (unapproved.length && !options.update) {
-      instructions.push(`Codex asks before it calls ${unapproved.join(', ')}. Until those are allowed, a message cannot wake an idle session: choose "always allow" the first time each is asked, or run the command under "next".`);
-      next.push({ why: 'Allow the bridge\'s four tools now, so messages can wake an idle session', argv: [...callerArgv.filter(arg => arg !== '--approve-tools'), '--approve-tools'] });
+      instructions.push(`Codex asks before it calls ${unapproved.join(', ')}. Native wake is independent of tool approval.`
+        + (manualInbox ? ' Mailbox reads and acknowledgments may pause for approval.' : ''));
+      next.push({ why: manualInbox ? 'Allow the bridge\'s messaging and recovery tools without prompting'
+          : 'Allow agent discovery and messaging without prompting', argv: [...callerArgv.filter(arg => arg !== '--approve-tools'), '--approve-tools'] });
     }
     if (!hasLauncher && !options.update) {
       instructions.push('If you start Codex with "-c approvals_reviewer=user", Codex runs a private server the bridge cannot see. Start it without that option'
@@ -513,7 +515,7 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
     if (state !== 'already_installed' && !options.update) instructions.push('Running this same command again is safe and reports the current state.');
     return {
       ok: true, frontend: 'codex', state, changed,
-      verified: [...shared.verified, `bridge config ${configFile} (port ${port})`,
+      verified: [...shared.verified, `bridge config ${configFile} (port ${port})`, configuredMailbox(version),
         `Codex's background server is running, and the bridge will reach the same one (${socket})`,
         ...(taskName !== undefined ? [`the bridge's scheduled task ${taskName}, read back from Windows`] : []),
         `the "${SERVER}" MCP entry, read back through codex mcp get`,

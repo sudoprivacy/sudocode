@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { codexMailboxAdmission, CODEX_MAILBOX_PRESENTATION_BYTES } from '../src/codexMailboxAdmission';
-import { requestCodexMailboxPage } from '../src/codexMailboxWake';
+import { codexMailboxAdmission, CODEX_MAILBOX_PRESENTATION_BYTES, CODEX_MAILBOX_SUBMISSION_BYTES } from '../src/codexMailboxAdmission';
+import { mailboxSubmissionTextBudget, requestCodexMailboxPage } from '../src/codexMailboxWake';
 import { CodexRequestError, type CodexConnection } from '../src/codexConnection';
 
 type Reply = (method: string, params: any) => unknown;
@@ -33,7 +33,12 @@ const stock: Reply = (method, params) => {
 async function main(): Promise<void> {
   const admission = codexMailboxAdmission();
   assert.equal(admission.encodedResultBytes, CODEX_MAILBOX_PRESENTATION_BYTES);
-  assert.equal(admission.encodedSubmissionBytes, CODEX_MAILBOX_PRESENTATION_BYTES);
+  assert.equal(admission.encodedSubmissionBytes, CODEX_MAILBOX_SUBMISSION_BYTES);
+  assert.equal(admission.encodedResultBytes, 8192);
+  assert.equal(admission.encodedSubmissionBytes, 262144);
+  assert.throws(() => mailboxSubmissionTextBudget('actor', 'thread', 262145), /submission budget/);
+  assert.equal(mailboxSubmissionTextBudget('actor', 'thread', 262144)
+    - mailboxSubmissionTextBudget('actor', 'thread', 65536), 262144 - 65536);
 
   const a = server(stock);
   assert.equal(await admission.qualified(a.native, 'root'), true);

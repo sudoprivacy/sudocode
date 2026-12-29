@@ -78,6 +78,10 @@ CLIENT_BUNDLE="$(authon_mint "live-probe")" || { daemon_logs; exit 1; }
 echo "   $CLIENT_BUNDLE"
 DIRECT_SENDER_BUNDLE="$(authon_mint "direct-sender")" || { daemon_logs; exit 1; }
 DIRECT_RECEIVER_BUNDLE="$(authon_mint "direct-receiver")" || { daemon_logs; exit 1; }
+STREAM_RECEIVER_BUNDLE="$(authon_mint "stream-receiver")" || { daemon_logs; exit 1; }
+STREAM_SENDER_BUNDLE="$(authon_mint "stream-sender")" || { daemon_logs; exit 1; }
+STREAM_LEGACY_BUNDLE="$(authon_mint "stream-legacy")" || { daemon_logs; exit 1; }
+mint_stream_hosts || { daemon_logs; exit 1; }
 
 echo "== 4. restart TLS-on =="
 authon_boot
@@ -152,7 +156,8 @@ fi
 
 echo "== [deterministic] restart the owned daemon and retain WAL history/cursors =="
 authon_stop KILL
-authon_boot
+# Only the freshly created single-founder fixture opts into the WAL format.
+NEXUS_ALLOW_STORAGE_UPGRADE=true authon_boot
 authon_wait_log "Zone '$AUTHON_ZONE' registered" 45
 wait_for_writable_leader
 NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$CLIENT_BUNDLE" \
@@ -185,6 +190,30 @@ NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$CLIENT_BUNDLE" \
 echo "== [deterministic] rename is native: files replace, streams refuse =="
 NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$CLIENT_BUNDLE" \
   "${CARGO_TEST[@]}" live_rename_replaces_files_and_refuses_streams -- --ignored --nocapture
+
+# Use independent actors so the incompatible legacy contact cannot affect
+# another fixture's inbox. Exercise the upgraded WAL immediately after restart.
+echo "== [deterministic] one durable receiver with authenticated native and ACP readers =="
+stream_migration_status=0
+SCODE_GLOBAL_CONFIG_DIR="$(native_path "$AUTHON_DATA_DIR/migrated-receiver-config")" \
+  NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$STREAM_SENDER_BUNDLE" \
+  NEXUS_A2A_STREAM_LEGACY_BUNDLE="$STREAM_LEGACY_BUNDLE" \
+  NEXUS_A2A_STREAM_PEER_BUNDLE="$STREAM_RECEIVER_BUNDLE" \
+  "${CARGO_TEST[@]}" live_migrated_peer_receipt -- --ignored --exact --nocapture \
+  || stream_migration_status=$?
+
+stream_host_status=0
+exercise_stream_hosts "$ENDPOINT" || stream_host_status=$?
+echo "== [deterministic] regular file and framed stream tails over the authenticated Read RPC =="
+stream_tail_status=0
+NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$CLIENT_BUNDLE" \
+  "${CARGO_TEST[@]}" live_filesystem_stream_read_and_append_preserve_all_frames -- --ignored --exact --nocapture \
+  || stream_tail_status=$?
+if (( stream_migration_status || stream_host_status || stream_tail_status )); then
+  echo "stream failures (migration=$stream_migration_status, hosts=$stream_host_status, tails=$stream_tail_status)" >&2
+  exit 1
+fi
+
 # The seam the round-trip above leaves out. That one drives `Mailbox` directly,
 # so it proves the transport while saying nothing about whether the tool reaches
 # it, nor whether a receiver surfaces what arrives - and a `send` that wrote a

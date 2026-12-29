@@ -2495,7 +2495,7 @@ enum CoordinatorEvent {
     /// turn has completed or the user explicitly cancelled it, which makes
     /// the channel back-pressured rather than a place messages accumulate behind the
     /// cursor. Dropping the sender is a refusal and re-delivers.
-    PeerMessage(runtime::agent_mailbox::MailboxEnvelope, mpsc::Sender<()>),
+    PeerMessage(runtime::mailbox::MailboxRecord, mpsc::Sender<()>),
     SubagentCompleted {
         prompt: String,
         display: String,
@@ -2507,7 +2507,7 @@ enum CoordinatorEvent {
         prompt: String,
         display: String,
     },
-    InputCommitted(u64),
+    InputCommitted(engine_events::InputView),
     InputDeferred(Vec<engine_events::TurnInput>),
     InteractionDeliveryReturned(engine_events::InteractionReceipt),
     PumpQueue,
@@ -2531,21 +2531,21 @@ enum ReplTurnOutcome {
 /// thread here is the point: it is the back-pressure that keeps the cursor and
 /// the consumer in step.
 ///
-/// Refuse delivery when the coordinator drops the receipt or shuts down. In
-/// particular, closing the engine must not acknowledge an interrupted turn.
+/// The coordinator sends only a terminal receipt. Shutdown drops receipts
+/// for unfinished inputs. A later shutdown must not revoke a receipt already
+/// sent to a receiver that has yet to resume.
 ///
 /// `wrap` packs the message and its receipt into the REPL coordinator's event.
 fn peer_turn_sink<E: Send + 'static>(
     tx: mpsc::Sender<E>,
-    wrap: impl Fn(runtime::agent_mailbox::MailboxEnvelope, mpsc::Sender<()>) -> E + Send + Sync,
-    stop: runtime::HookAbortSignal,
-) -> impl Fn(&runtime::agent_mailbox::MailboxEnvelope) -> bool + Send + Sync {
+    wrap: impl Fn(runtime::mailbox::MailboxRecord, mpsc::Sender<()>) -> E + Send + Sync,
+) -> impl Fn(&runtime::mailbox::MailboxRecord) -> bool + Send + Sync {
     move |msg| {
         let (ack_tx, ack_rx) = mpsc::channel();
         if tx.send(wrap(msg.clone(), ack_tx)).is_err() {
             return false;
         }
-        ack_rx.recv().is_ok() && !stop.is_aborted()
+        ack_rx.recv().is_ok()
     }
 }
 
@@ -3237,7 +3237,7 @@ fn run_repl_iocraft_dispatch(
     // an inbox nothing is polling. `attach` reuses the session's selected
     // mailbox, including a pending binding that this receiver retries.
     let peer = engine_host::peer::attach(&session_agent_name);
-    let peer_session_id = cli.lifecycle.session_handle().id;
+    let mut peer_session_id = cli.lifecycle.session_handle().id;
     // Scheduled jobs fire through this same mailbox, so a job this agent
     // created comes back into this coordinator like a peer message. Started
     // before the UI takes keys: its Scheduled tab runs a job now through this
@@ -3369,7 +3369,7 @@ fn run_repl_iocraft_dispatch(
                 }
                 match &event {
                     EngineEvent::InputCommitted(input) => {
-                        let _ = completion_tx.send(CoordinatorEvent::InputCommitted(input.id));
+                        let _ = completion_tx.send(CoordinatorEvent::InputCommitted(input.clone()));
                     }
                     EngineEvent::InputDeferred(inputs) => {
                         let _ = completion_tx.send(CoordinatorEvent::InputDeferred(inputs.clone()));
@@ -3463,11 +3463,7 @@ fn run_repl_iocraft_dispatch(
     let peer_verified = peer.mailbox().authenticates_senders();
     let mailbox_receiver = peer.spawn_receiver(
         mailbox_abort.clone(),
-        peer_turn_sink(
-            coord_tx.clone(),
-            CoordinatorEvent::PeerMessage,
-            mailbox_abort.clone(),
-        ),
+        peer_turn_sink(coord_tx.clone(), CoordinatorEvent::PeerMessage),
     );
     // Coordinator loop on the current thread. All events arrive through
     // `coord_rx` — no timeout-based polling needed.
@@ -3557,12 +3553,15 @@ fn run_repl_iocraft_dispatch(
                     queue.turn_failing();
                 }
             }
-            CoordinatorEvent::InputCommitted(id) => {
+            CoordinatorEvent::InputCommitted(input) => {
                 let mut queue = coord.lock().unwrap();
-                if let Some(receipt) = queue.commit_for_turn(id) {
+                if !queue.matches_view(&input) {
+                    continue;
+                }
+                if let Some(receipt) = queue.commit_for_turn(input.id) {
                     let _ = receipt.send(());
                 }
-                repl_ui_cmd.pending_input_remove(id);
+                repl_ui_cmd.pending_input_remove(input.id);
             }
             CoordinatorEvent::InteractionDeliveryReturned(receipt) => {
                 for (input, _) in coord.lock().unwrap().return_interaction(receipt) {
@@ -3592,10 +3591,12 @@ fn run_repl_iocraft_dispatch(
                 }
                 if let CoordinatorEvent::TurnComplete(outcome) = event {
                     let mut queue = coord.lock().unwrap();
+                    let failed = matches!(outcome, ReplTurnOutcome::Failed);
+                    let paused_peer = failed && queue.has_initial_deliveries();
                     // Keep failed deliveries in the paused queue. Dropping
                     // their receipts would turn every mailbox retry into a
                     // fresh model turn with another copy in the history.
-                    if !matches!(outcome, ReplTurnOutcome::Failed) {
+                    if !failed {
                         for receipt in queue.complete_initial_deliveries() {
                             let _ = receipt.send(());
                         }
@@ -3604,6 +3605,11 @@ fn run_repl_iocraft_dispatch(
                         queue.finish_turn();
                     } else {
                         queue.finish_failed_turn();
+                    }
+                    if paused_peer && queue.is_paused() {
+                        drop(queue);
+                        repl_output
+                            .println("Peer input paused after failure. Esc retries the queue.");
                     }
                 }
                 if let Some(h) = runner_handle.take() {
@@ -3695,30 +3701,50 @@ fn run_repl_iocraft_dispatch(
                 // share human input's scheduling: steer active work or queue the next
                 // turn. Keep their origin distinct in the UI and history.
                 let mut delivery = engine_events::InputDelivery::Steer;
-                let (prompt, display, kind, ack) = match event {
-                    CoordinatorEvent::PeerMessage(msg, ack) => {
+                let queued = match event {
+                    CoordinatorEvent::PeerMessage(record, ack) => {
+                        let msg = record.envelope();
                         delivery = msg.delivery;
-                        // A scheduled job's message arrives through the same
-                        // inbox; only its origin differs.
-                        let kind = if msg.kind == runtime::agent_mailbox::kinds::SCHEDULED {
-                            input_queue::QueuedKind::Scheduled
+                        if msg.kind == runtime::agent_mailbox::kinds::SCHEDULED {
+                            let prompt = msg.to_prompt(peer_verified);
+                            input_queue::QueuedInput::new(
+                                prompt.clone(),
+                                prompt,
+                                input_queue::QueuedKind::Scheduled,
+                                Some(ack),
+                            )
                         } else {
-                            input_queue::QueuedKind::Peer
-                        };
-                        let prompt = runtime::agent_mailbox::compose_next_turn_from_envelopes(
-                            &[msg],
-                            peer_verified,
-                        );
-                        (prompt.clone(), prompt, kind, Some(ack))
+                            // The coordinator follows session changes between
+                            // turns. Never take the live execution lock to steer.
+                            input_queue::QueuedInput {
+                                input: engine_events::TurnInput::from_cli_peer(
+                                    &peer_session_id,
+                                    &record,
+                                    peer_verified,
+                                ),
+                                receipt: Some(ack),
+                                is_command: false,
+                            }
+                        }
                     }
                     CoordinatorEvent::SubagentCompleted { prompt, display } => {
-                        (prompt, display, input_queue::QueuedKind::Subagent, None)
+                        input_queue::QueuedInput::new(
+                            prompt,
+                            display,
+                            input_queue::QueuedKind::Subagent,
+                            None,
+                        )
                     }
                     CoordinatorEvent::BackgroundTaskCompleted { prompt, display } => {
-                        (prompt, display, input_queue::QueuedKind::Background, None)
+                        input_queue::QueuedInput::new(
+                            prompt,
+                            display,
+                            input_queue::QueuedKind::Background,
+                            None,
+                        )
                     }
                     CoordinatorEvent::InteractionInput(input) => {
-                        (input.text, input.display, input.source, None)
+                        input_queue::QueuedInput::new(input.text, input.display, input.source, None)
                     }
                     _ => unreachable!(),
                 };
@@ -3731,7 +3757,7 @@ fn run_repl_iocraft_dispatch(
                     {
                         stage_turn_input(
                             &coord,
-                            input_queue::QueuedInput::new(prompt, display.clone(), kind, ack),
+                            queued,
                             engine_events::InputDelivery::Queue,
                             &commands,
                             &repl_ui_cmd,
@@ -3739,16 +3765,7 @@ fn run_repl_iocraft_dispatch(
                         let _ = coord_tx.send(CoordinatorEvent::PumpQueue);
                         continue;
                     }
-                    let next =
-                        coord
-                            .lock()
-                            .unwrap()
-                            .submit_when_idle(input_queue::QueuedInput::new(
-                                prompt,
-                                display.clone(),
-                                kind,
-                                ack,
-                            ));
+                    let next = coord.lock().unwrap().submit_when_idle(queued);
                     for echo in &next.echoes {
                         echo_input(&repl_output, echo);
                     }
@@ -3767,13 +3784,7 @@ fn run_repl_iocraft_dispatch(
                     } else {
                         engine_events::InputDelivery::Queue
                     };
-                    stage_turn_input(
-                        &coord,
-                        input_queue::QueuedInput::new(prompt, display.clone(), kind, ack),
-                        delivery,
-                        &commands,
-                        &repl_ui_cmd,
-                    );
+                    stage_turn_input(&coord, queued, delivery, &commands, &repl_ui_cmd);
                 }
             }
             CoordinatorEvent::Human(input_event) => match input_event {
@@ -4180,6 +4191,7 @@ fn run_repl_iocraft_dispatch(
                                 .lifecycle
                                 .session_handle()
                                 .id;
+                            peer_session_id.clone_from(&session_id);
                             questions.refresh(session_id, &commands, &repl_ui_cmd);
                         }
                         continue;
@@ -4265,11 +4277,8 @@ fn run_repl_iocraft_dispatch(
                             repl_ui_cmd.begin_turn();
                         }
                         repl_ui_cmd.set_cache_tip(cli.cache_ttl_tip());
-                        questions.refresh(
-                            cli.lifecycle.session_handle().id,
-                            &commands,
-                            &repl_ui_cmd,
-                        );
+                        peer_session_id = cli.lifecycle.session_handle().id;
+                        questions.refresh(peer_session_id.clone(), &commands, &repl_ui_cmd);
                         // A queue held for this picker goes on once it closes.
                         if pending_slash_selection.is_none() && !coord.lock().unwrap().is_running()
                         {

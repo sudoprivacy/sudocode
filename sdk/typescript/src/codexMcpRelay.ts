@@ -4,6 +4,12 @@ import { isDeepStrictEqual } from 'node:util';
 import { STDIO_DEFAULT_MAX_BUFFER_SIZE } from '@modelcontextprotocol/sdk/shared/stdio.js';
 import { timeout } from './timeout';
 
+// Shared by startup, reconnection, the owner audit and setup. The peer's
+// header is untrusted. Never print it or derive recovery commands from it.
+export const OWNER_RECOVERY = 'Check that the Codex bridge and its owner use the same package and configuration. '
+  + 'For setup-managed upgrades, save your work first. Close every Codex session. Wait about two minutes '
+  + 'for the old bridge to exit, then run "scode a2a update" before resuming.';
+
 type Id = number | string;
 interface Message {
   id?: Id;
@@ -155,7 +161,7 @@ export async function relayCodexMcp(first: Socket, connect: (signal: AbortSignal
           });
           const [, result] = await timeout(Promise.all([write(socket, init.bytes), response]), 3000, 'MCP reinitialization');
           target.resume = undefined;
-          if (!isDeepStrictEqual(result, negotiated)) throw new Error('MCP owner initialization changed; frontend reinitialization required');
+          if (!isDeepStrictEqual(result, negotiated)) throw new Error('MCP owner initialization changed; frontend reinitialization required. ' + OWNER_RECOVERY);
           if (initialized) await write(socket, initialized.bytes);
         }
         if (stopped) { socket.destroy(); return; }

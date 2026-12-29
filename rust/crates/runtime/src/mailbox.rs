@@ -1186,9 +1186,6 @@ impl Mailbox {
     /// Returns an error when the backend cannot acquire the seat.
     pub fn try_receive(self: &Arc<Self>) -> Result<Option<MailboxReceiver>, String> {
         if let MailboxBackend::Stream(resolve) = &self.backend {
-            const {
-                assert!(a2a::RemoteReceiver::LEASE_SECONDS as u64 * 1000 >= SEAT_LEASE_MS);
-            }
             let backend = resolve()?;
             let requested = std::time::Instant::now();
             let Some(owner) = backend.receive_streams(&self.self_id)? else {
@@ -2445,10 +2442,10 @@ fn is_unfenced(epoch: &u64) -> bool {
 /// agent goes without a receiver after an instance dies without releasing. It
 /// is enforced by the backend lock manager. This client never steals a seat
 /// based on a timestamp stored in the cursor file.
-const SEAT_LEASE_MS: u64 = 30_000;
+const SEAT_LEASE_MS: u64 = a2a::RemoteReceiver::LEASE_SECONDS as u64 * 1000;
 
-/// Renew once the lease is half spent, so a renewal has a full half-lease to
-/// be retried in before anyone else may claim the seat.
+/// Renew halfway through the service lease. A late or failed renewal
+/// invalidates the local seat even if the server still excludes contenders.
 ///
 /// This is the receiver's one standing replicated write: one per agent per
 /// renewal, however many conversations it tails.
@@ -2466,6 +2463,7 @@ const SEAT_RENEW_MS: u64 = SEAT_LEASE_MS / 2;
 /// fenced register write closes the commit side, and delivery cannot be fenced
 /// at all.
 const LEASE_SAFETY_MARGIN_MS: u64 = 10_000;
+const _: () = assert!(SEAT_RENEW_MS + LEASE_SAFETY_MARGIN_MS < SEAT_LEASE_MS);
 
 /// Bound reconciliation after a lost hint, a route change or a failed wait.
 /// Legacy backends without directory watches poll at the same interval.

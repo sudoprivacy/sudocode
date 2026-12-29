@@ -11,7 +11,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 120
     env:
-      VFS_HEAD: '926cf04f512a0e19d4956e48c59dc7cfa8fe5897'
+      VFS_HEAD: '35ccc22fa33498fda8b4939d631cdd83dc4f4d1c'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
@@ -195,7 +195,7 @@ jobs:
           for name, dep in deps.items():
               if not isinstance(dep, dict) or dep.get("git") != repo:
                   continue
-              assert dep["tag"] == "v0.8.29-rc.25"
+              assert dep["tag"] == "v0.8.29-rc.26"
               package = dep.get("package", name)
               assert package not in linked
               linked[package] = root / paths[package]
@@ -229,6 +229,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked -p nexus-vfs-client --test metadata_visibility
+          cargo test --locked -p nexus-vfs-client --test unary
           cargo test --locked -p runtime --test fs_backend_vfs -- --exact regular_file_aliases_retain_byte_tail_cursors dt_stream_append_frames_read_back_deframed stream_links_preserve_complete_reads_and_append_payloads
           cargo test --locked -p runtime --test fs_backend_vfs -- --exact local_workspace_paths_and_virtual_paths_share_one_authorized_object local_workspace_spelling_preserves_authorization_and_rejects_path_escape
       - name: Check lease, delivery and append reconciliation
@@ -395,6 +396,7 @@ jobs:
           grep -F 'VFS_CROSS_NODE_HANDOFF_OK position=2' "$log"
           grep -F 'VFS_CROSS_NODE_HANDOFF_OK position=3' "$log"
           grep -F 'VFS_CRASH_BEFORE_COMMIT_OK position=5' "$log"
+          grep -F 'VFS_RENEWED_EXCLUSIVE position=3' "$log"
           grep -F 'VFS_CROSS_NODE_HANDOFF_OK position=5' "$log"
           grep -F 'VFS_STREAM_PASSIVE_HINT_OK' "$log"
           grep -F 'VFS_STREAM_REPL_HANDOFF_OK' "$log"

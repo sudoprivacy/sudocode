@@ -3,10 +3,11 @@ import * as path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { z } from 'zod';
 import type { ScodeConnection } from './scodeAcp';
-import { mailboxTextBudget, openScodeMailbox, scodeMailboxHeads, type ScodeMailbox, type ScodeMailboxHead } from './scodeMailbox';
+import { mailboxTextBudget, openScodeMailbox, scodeInboxInput, scodeMailboxHeads,
+  type ScodeInboxInput, type ScodeMailbox, type ScodeMailboxHead, type ScodeMailboxOffer } from './scodeMailbox';
 import { journalHash, openCodexJournal } from './codexJournal';
 import { CLAUDE_MAILBOX_SUBMISSION_BYTES as NATIVE_HOOK_BYTES, MAILBOX_DELIVERY_PROVENANCE } from './mailboxPresentation';
-import { appendClaudeDelivery, createExclusive, prepareClaudeDelivery } from './claudeWake';
+import { appendClaudeDelivery, createExclusive, prepareClaudeDelivery, retireClaudeDelivery } from './claudeWake';
 import { beforeClaudeSubmission, claudeBoundary, claudeStoredInputs, claudeSubmission } from './claudeTranscript';
 import { bindMailboxConsumption, mailboxEvidence, mailboxHeadKey, mailboxSubmissionProof, MailboxSubmissions } from './mailboxConsumption';
 
@@ -171,6 +172,17 @@ export function openClaudeDelivery(options: { manualInbox: boolean; stateDirecto
     }
   };
   let early: NodeJS.Timeout | undefined;
+  const releasePending = (commits: ScodeMailboxOffer['commits']) => {
+    let heads: ScodeMailboxHead[] | undefined;
+    try { heads = retireClaudeDelivery(spool, commits); }
+    catch (error) {
+      throw new Error('Mailbox commit returned but the pending Claude hook could not be checked. Inspect the spool before recovery. Do not repeat the ACK.', {cause:error});
+    }
+    // An unclaimed mixed manual presentation is obsolete as a whole.
+    // Release its spacing so the still-unread peers can be offered alone.
+    for (const head of heads ?? []) presented.delete(headId(head));
+    return !!heads;
+  };
   const cancelEarly = () => { clearTimeout(early); early = undefined; };
   const evaluate = (mode: 'normal' | 'after-commit' | 'receipt' = 'normal',
     stillAttached?: () => boolean): Promise<void> => {
@@ -199,6 +211,9 @@ export function openClaudeDelivery(options: { manualInbox: boolean; stateDirecto
         });
         if (canCommit && (offer.fragments || attached.consumption.hasConfirmedHead(offer, confirmed))) {
           const progress = await attached.consumption.commit(confirmed, currentOwner);
+          // Closing drains an already issued commit before the writer
+          // relinquishes its claim. A successor has a different journal.
+          if (progress && journal === log && owns()) releasePending(progress.commits);
           if (!currentOwner()) return;
           // Only the verified range result is evidence. A reply, spool write
           // or empty unread hint must never produce this observation.
@@ -300,14 +315,31 @@ export function openClaudeDelivery(options: { manualInbox: boolean; stateDirecto
       } catch (error) { process.stderr.write(`Delivery epoch not renewed: ${String(error)}\n`); }
     },
     attach(connection, confirmed) {
-      const opened = openScodeMailbox(connection, sessionId, RESULT_BYTES, maxTextBytes, wholeTextBytes, 'utf8');
+      const opened = openScodeMailbox(connection, sessionId, RESULT_BYTES, maxTextBytes, wholeTextBytes, 'utf8',
+        ({commits, unread}) => {
+          if (owns() && releasePending(commits) && unread) void evaluate('after-commit');
+        });
       const consumption = bindMailboxConsumption(opened, { actor, threadId: sessionId, acpSessionId: connection.sessionId },
         async () => {
           if (closed || mailbox?.raw !== opened || !owns() || connection.closed) throw new Error('Claude mailbox owner changed');
         });
       mailbox = { raw: opened, consumption, confirmed };
       void evaluate();
-      return opened;
+      return {
+        ...opened,
+        async inbox(input: ScodeInboxInput) {
+          const request = scodeInboxInput.parse(input);
+          if (!request.ack?.length) return opened.inbox(request);
+          // A manual ACK must observe any in-flight spool append. Do not
+          // let an evaluation using an earlier offer append after the ACK.
+          const task = chain.then(() => {
+            if (closed || !log || !owns() || mailbox?.raw !== opened) throw new Error('Claude mailbox owner changed');
+            return opened.inbox(request);
+          });
+          chain = task.then(() => {}, () => {});
+          return task;
+        },
+      };
     },
     detach: release,
     unread(count) {

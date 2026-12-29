@@ -3,6 +3,7 @@ import { closeSync, createReadStream, fsyncSync, linkSync, mkdirSync, openSync, 
   realpathSync, unlinkSync, writeSync } from 'node:fs';
 import { rename } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 import * as path from 'node:path';
 import { SCODE_PROFILE_OPTIONS, type ScodeAcpConfig } from './scodeAcp';
 
@@ -54,6 +55,17 @@ export function assertWorkspace(binding: CodexBinding, workspace: unknown): void
   if (canonicalWorkspace(workspace) !== binding.canonicalWorkspace
       || canonicalWorkspace(binding.workspace) !== binding.canonicalWorkspace) {
     throw new Error('Native root workspace differs from its durable binding');
+  }
+}
+
+/** An enrollment can fill in a previously unknown profile, but a running
+ * attachment cannot change the claim its mailbox and journal belong to. */
+export function assertBindingContinuation(original: CodexBinding, next: CodexBinding): void {
+  const keys = ['version', 'origin', 'threadId', 'actor', 'operationId', 'workspace',
+    'canonicalWorkspace', 'configFile', 'acp', 'workspaceBinding'] as const;
+  if (keys.some(key => original[key] !== undefined && !isDeepStrictEqual(original[key], next[key]))
+      || (original.state === 'ready' && !isDeepStrictEqual(original, next))) {
+    throw new Error('Completed enrollment differs from a previously frozen binding');
   }
 }
 
@@ -179,33 +191,40 @@ export async function writeBinding(directory: string, binding: CodexBinding, cre
   }
 }
 
+/** One root's binding, checked. `file` is its name in the directory. */
+export function readBinding(directory: string, file: string): CodexBinding {
+  const binding = JSON.parse(readFileSync(path.join(directory, file), 'utf8')) as CodexBinding;
+  if (typeof binding.canonicalWorkspace !== 'string' || !path.isAbsolute(binding.canonicalWorkspace)) {
+    throw new Error(`Durable Codex binding lacks a canonical workspace; operator migration required: ${file}`);
+  }
+  if (binding.version !== 2) throw new Error(`Durable Codex binding requires explicit operator migration: ${file}`);
+  if (!identifier(binding.threadId) || file !== `${binding.threadId}.json`
+      || typeof binding.actor !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(binding.actor)
+      || !identifier(binding.operationId)
+      || typeof binding.workspace !== 'string' || !path.isAbsolute(binding.workspace)
+      || !['enrollment', 'existing'].includes(binding.origin)
+      || !['pending', 'provisioning', 'ready', 'recovery_required'].includes(binding.state)
+      || (binding.state === 'ready' && (!binding.configFile || !path.isAbsolute(binding.configFile)
+        || !binding.acp || !sessionId(binding.acp.sessionId) || !path.isAbsolute(binding.acp.workspace)
+        || !path.isAbsolute(binding.acp.canonicalWorkspace)))
+      || (binding.origin === 'existing' && binding.state !== 'ready')
+      || (binding.origin === 'enrollment' && !binding.workspaceBinding && binding.acp && binding.acp.canonicalWorkspace !== binding.canonicalWorkspace)) {
+    throw new Error(`Invalid durable Codex binding: ${file}`);
+  }
+  if (binding.workspaceBinding) {
+    if (!binding.acp) throw new Error(`Operator workspace binding lacks ACP context: ${file}`);
+    assertWorkspaceBinding(binding, binding.acp.canonicalWorkspace, binding.workspaceBinding);
+  }
+  return binding;
+}
+
 export function readBindings(directory: string): Map<string, CodexBinding> {
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const result = new Map<string, CodexBinding>();
   const actors = new Set<string>();
   for (const file of readdirSync(directory).filter(file => file.endsWith('.json'))) {
-    const binding = JSON.parse(readFileSync(path.join(directory, file), 'utf8')) as CodexBinding;
-    if (typeof binding.canonicalWorkspace !== 'string' || !path.isAbsolute(binding.canonicalWorkspace)) {
-      throw new Error(`Durable Codex binding lacks a canonical workspace; operator migration required: ${file}`);
-    }
-    if (binding.version !== 2) throw new Error(`Durable Codex binding requires explicit operator migration: ${file}`);
-    if (!identifier(binding.threadId) || file !== `${binding.threadId}.json`
-        || typeof binding.actor !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(binding.actor)
-        || !identifier(binding.operationId)
-        || typeof binding.workspace !== 'string' || !path.isAbsolute(binding.workspace) || actors.has(binding.actor)
-        || !['enrollment', 'existing'].includes(binding.origin)
-        || !['pending', 'provisioning', 'ready', 'recovery_required'].includes(binding.state)
-        || (binding.state === 'ready' && (!binding.configFile || !path.isAbsolute(binding.configFile)
-          || !binding.acp || !sessionId(binding.acp.sessionId) || !path.isAbsolute(binding.acp.workspace)
-          || !path.isAbsolute(binding.acp.canonicalWorkspace)))
-        || (binding.origin === 'existing' && binding.state !== 'ready')
-        || (binding.origin === 'enrollment' && !binding.workspaceBinding && binding.acp && binding.acp.canonicalWorkspace !== binding.canonicalWorkspace)) {
-      throw new Error(`Invalid or duplicate durable Codex binding: ${file}`);
-    }
-    if (binding.workspaceBinding) {
-      if (!binding.acp) throw new Error(`Operator workspace binding lacks ACP context: ${file}`);
-      assertWorkspaceBinding(binding, binding.acp.canonicalWorkspace, binding.workspaceBinding);
-    }
+    const binding = readBinding(directory, file);
+    if (actors.has(binding.actor)) throw new Error(`Duplicate durable Codex binding: ${file}`);
     actors.add(binding.actor); result.set(binding.threadId, binding);
   }
   return result;
@@ -216,6 +235,16 @@ export interface NativeRoot { id: string; cwd: string; frontend: 'codex' | 'clau
 
 /** The enrollment authority's answer for one claim (see enrollCodexAgent). */
 export interface ProvisionedAgent { actor: string; configFile: string; workspaceBinding?: CodexWorkspaceBinding }
+
+/** Verify a completed operator result before changing either the running
+ * claim or its durable record. Recovery and the first enrollment agree. */
+export function completedBinding(binding: CodexBinding, result: ProvisionedAgent, profile?: ScodeAcpConfig): CodexBinding {
+  if (result.actor !== binding.actor || !path.isAbsolute(result.configFile)) throw new Error('Enrollment returned another actor or a nonabsolute profile');
+  const restored: CodexBinding = { ...binding, state: 'ready', configFile: result.configFile };
+  bindProfile(restored, profile ?? readProfile(result.configFile), result.workspaceBinding);
+  assertBindingContinuation(binding, restored);
+  return restored;
+}
 
 /** Names operator enrollment issues: `<frontend>-<32 hex>` (before readable
  * names) or `<frontend>-<workspace slug>-<8 hex>`. */
@@ -266,10 +295,7 @@ export async function provisionBinding(directory: string, binding: CodexBinding,
   try {
     const profile = await resolveAgent(Object.freeze({ version: 1, actor: binding.actor,
       operationId: binding.operationId, threadId: binding.threadId, workspace: binding.workspace }));
-    if (profile.actor !== binding.actor || !path.isAbsolute(profile.configFile)) throw new Error('Enrollment returned another actor or a nonabsolute profile');
-    binding.configFile = profile.configFile;
-    bindProfile(binding, readProfile(profile.configFile), profile.workspaceBinding);
-    binding.state = 'ready';
+    Object.assign(binding, completedBinding(binding, profile));
     await writeBinding(directory, binding);
   } catch (error) {
     binding.state = retryable(error) ? 'pending' : 'recovery_required';

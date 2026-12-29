@@ -1,6 +1,5 @@
 import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
-import { isDeepStrictEqual } from 'node:util';
 import { createHash, timingSafeEqual, randomBytes, randomUUID } from 'node:crypto';
 import { appendFileSync, readFileSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { connect, createServer, type Server, type Socket } from 'node:net';
@@ -27,7 +26,7 @@ import { OWNER_RECOVERY, relayCodexMcp } from './codexMcpRelay';
 import { prepareWindowsOwnerTask, startWindowsOwnerTask, type WindowsCodexOwnerPreparation } from './windowsCodexOwner';
 import { ScodeA2aError } from './scodeA2a';
 import { runCodexUserEntry } from './codexLaunch';
-import { assertWorkspace, bindProfile, canonicalWorkspace, identifier, readBindings, readProfile, writeBinding,
+import { assertWorkspace, bindProfile, canonicalWorkspace, completedBinding, identifier, readBindings, readProfile, writeBinding,
   type CodexBinding } from './codexBindings';
 
 export interface CodexMcpConfig {
@@ -147,15 +146,20 @@ export async function prepareExistingCodexBinding(file: string, existing: Existi
   });
 }
 
+/** Recovery relies on what this package's own adapter promises about a repeated operation. */
+export function requireSdkEnrollment(argv: string[]): void {
+  if (argv.length !== 5 || !path.isAbsolute(argv[1]) || argv[2] !== '--enroll-codex'
+      || argv[3] !== '--config' || !path.isAbsolute(argv[4])) {
+    throw new Error('Binding recovery requires the configured SDK enrollment operator');
+  }
+}
+
 /** Settle one original binding from the configured operator's completed records. */
 export async function recoverCompletedCodexBinding(file: string, threadId: string, originalGrant?: string) {
   if (!identifier(threadId)) throw new Error('An original Codex thread ID is required');
   const {config} = readMailboxProfile(file);
   const argv = config.enrollmentArgv;
-  if (argv.length !== 5 || !path.isAbsolute(argv[1]) || argv[2] !== '--enroll-codex'
-      || argv[3] !== '--config' || !path.isAbsolute(argv[4])) {
-    throw new Error('Binding recovery requires the configured SDK enrollment operator');
-  }
+  requireSdkEnrollment(argv);
   return withStoppedOwner(config, async () => {
     const binding = readBindings(config.stateDirectory).get(threadId);
     if (!binding || binding.origin !== 'enrollment' || !['recovery_required','ready'].includes(binding.state)) {
@@ -169,14 +173,7 @@ export async function recoverCompletedCodexBinding(file: string, threadId: strin
       await completeIssuedCodexEnrollment(argv[4],originalGrant,claim);
     }
     const {result,profile} = readCompletedCodexEnrollment(argv[4],claim);
-    const restored: CodexBinding = {...binding, state:'ready', configFile:result.configFile};
-    bindProfile(restored, profile, result.workspaceBinding);
-    if ((binding.configFile !== undefined && binding.configFile !== restored.configFile)
-        || (binding.acp !== undefined && !isDeepStrictEqual(binding.acp, restored.acp))
-        || (binding.workspaceBinding !== undefined && !isDeepStrictEqual(binding.workspaceBinding, restored.workspaceBinding))
-        || (binding.state === 'ready' && !isDeepStrictEqual(binding, restored))) {
-      throw new Error('Completed enrollment differs from a previously frozen binding');
-    }
+    const restored = completedBinding(binding, result, profile);
     if (binding.state !== 'ready') await writeBinding(config.stateDirectory, restored);
     return {state:'ready',threadId,actor,operationId,acpSessionId:profile.acpSessionId};
   });

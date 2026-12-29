@@ -1,0 +1,85 @@
+// VaultUseService: the use of an owner's secrets by the agents of a user
+// runtime.
+//
+// An agent never receives a secret. The owner grants an agent an operation:
+// one HTTP request to one target that carries one secret. The agent names the
+// operation and the runtime performs it: the runtime reads the secret, sends
+// the request and returns the parts of the response the operation names.
+//
+// The owner defines operations and grants in the runtime's grants file
+// (`serve-user --vault-grants`). A runtime with no grants file grants nothing.
+
+syntax = "proto3";
+
+package nexus.vault.v1;
+
+service VaultUseService {
+  // The operations the calling agent holds a grant for that has not expired.
+  rpc ListOperations(ListOperationsRequest) returns (ListOperationsResponse);
+
+  // Perform one granted operation.
+  //
+  // OK: the target answered; the response carries its status. The request was
+  // performed whatever that status is.
+  // PERMISSION_DENIED, INVALID_ARGUMENT, FAILED_PRECONDITION: the runtime sent
+  // nothing.
+  // Any other outcome, a lost connection to the runtime included: the request
+  // may have been performed.
+  rpc Use(UseRequest) returns (UseResponse);
+}
+
+message ListOperationsRequest {}
+
+message ListOperationsResponse {
+  repeated Operation operations = 1;
+}
+
+message Operation {
+  string id = 1;
+  // The secret the request carries, as `namespace/key`. Never its value.
+  string secret_ref = 2;
+  string method = 3;
+  // `scheme://host[:port]`.
+  string origin = 4;
+  string path = 5;
+  // The JSON body fields a use supplies: name -> the pattern the whole value
+  // must match. A use supplies exactly these fields.
+  map<string, string> body = 6;
+  // The response headers a use returns.
+  repeated string response_headers = 7;
+  // The fields of the response's JSON body a use returns, as RFC 6901 pointers.
+  repeated string response_json_fields = 8;
+  // When the grant expires, as an RFC 3339 timestamp.
+  string expires_at = 9;
+}
+
+message UseRequest {
+  // The id of a granted operation.
+  string operation = 1;
+  // The operation's body fields.
+  map<string, string> body = 2;
+}
+
+message UseResponse {
+  // The HTTP status of the target's response.
+  uint32 status = 1;
+  // The named response headers the response carried: lower-case name -> value.
+  map<string, string> headers = 2;
+  // The named JSON fields the response body holds: pointer -> the value as
+  // JSON text.
+  map<string, string> json_fields = 3;
+  // Whether the body was read for `json_fields`.
+  JsonFields json = 4;
+  // The named headers and JSON fields left out of this response because the
+  // target returned the secret in them.
+  repeated string withheld = 5;
+}
+
+enum JsonFields {
+  // The body was read as JSON, or the operation names no JSON field.
+  JSON_FIELDS_READ = 0;
+  // The body is longer than the operation's limit and was not read.
+  JSON_FIELDS_BODY_TOO_LARGE = 1;
+  // The body did not arrive whole or is not JSON.
+  JSON_FIELDS_BODY_UNREADABLE = 2;
+}

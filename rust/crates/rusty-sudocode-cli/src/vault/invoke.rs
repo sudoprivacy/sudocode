@@ -1,79 +1,69 @@
-//! `vault_use`: checks a request against its configured operation, then
-//! refuses, because the backend has no per-agent credential-use authority yet
-//! (nexi-lab/nexus-vfs#579). It reads no credential and opens no connection.
+//! `vault_use`: has the owner's runtime perform one operation it grants this
+//! agent, and returns the parts of the response the operation names. The
+//! runtime checks the request, holds the secret and sends the request.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use regex::Regex;
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
+use service_host::vault_use::{self, proto, CallError};
 
 use super::settings;
-use super::Refusal;
-
-const UNAVAILABLE: &str = "vault_use is unavailable: the backend has no per-agent \
-                           credential-use authority yet \
-                           (https://github.com/nexi-lab/nexus-vfs/issues/579)";
+use super::{connect, refused, Refusal};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UseInput {
     operation: String,
     #[serde(default)]
-    params: BTreeMap<String, String>,
-    #[serde(default)]
     body: BTreeMap<String, String>,
 }
 
-/// Always a refusal: the first problem with the request, else `use_unavailable`.
-pub(super) fn run(cwd: &Path, input: Result<Map<String, Value>, Refusal>) -> Refusal {
-    admit(cwd, input)
-        .err()
-        .unwrap_or_else(|| Refusal::new("use_unavailable", UNAVAILABLE))
-}
-
-fn admit(cwd: &Path, input: Result<Map<String, Value>, Refusal>) -> Result<(), Refusal> {
+pub(super) fn run(
+    cwd: &Path,
+    input: Result<Map<String, Value>, Refusal>,
+) -> Result<Value, Refusal> {
     let settings = settings::load(cwd)?;
     let input: UseInput = serde_json::from_value(Value::Object(input?))
         .map_err(|error| Refusal::invalid_input(format!("vault_use input: {error}")))?;
-    let operation = settings
-        .operations
-        .iter()
-        .find(|operation| operation.id == input.operation)
-        .ok_or_else(|| {
-            Refusal::new(
-                "unknown_operation",
-                format!("no Vault operation `{}` is configured", input.operation),
-            )
-        })?;
-    exactly(&operation.id, "params", &operation.params, &input.params)?;
-    exactly(&operation.id, "body", &operation.body, &input.body)
+    let client = connect(&settings)?;
+    match vault_use::perform(&client, &input.operation, input.body) {
+        Ok(response) => Ok(describe(&response)),
+        Err(CallError::Refused { why, message }) => Err(refused(why, message)),
+        Err(CallError::Unknown(detail)) => Err(Refusal::new(
+            "outcome_unknown",
+            format!(
+                "operation `{}` may have been performed: its outcome is unknown. Check its \
+                 target before repeating it. Detail: {detail}",
+                input.operation
+            ),
+        )),
+    }
 }
 
-/// `given` names exactly the `declared` fields, each matching its pattern.
-fn exactly(
-    id: &str,
-    field: &str,
-    declared: &BTreeMap<String, Regex>,
-    given: &BTreeMap<String, String>,
-) -> Result<(), Refusal> {
-    if let Some(name) = given.keys().find(|name| !declared.contains_key(*name)) {
-        return Err(Refusal::invalid_input(format!(
-            "operation `{id}` declares no {field} `{name}`"
-        )));
-    }
-    for (name, pattern) in declared {
-        let Some(value) = given.get(name) else {
-            return Err(Refusal::invalid_input(format!(
-                "operation `{id}` requires {field} `{name}`"
-            )));
-        };
-        if !pattern.is_match(value) {
-            return Err(Refusal::invalid_input(format!(
-                "operation `{id}` {field} `{name}` does not match its declared pattern"
-            )));
-        }
-    }
-    Ok(())
+/// The runtime's answer: the target's status and the named parts of its
+/// response, each JSON field as its value.
+fn describe(response: &proto::UseResponse) -> Value {
+    let json_fields: BTreeMap<&str, Value> = response
+        .json_fields
+        .iter()
+        .map(|(pointer, text)| {
+            let value = serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.clone()));
+            (pointer.as_str(), value)
+        })
+        .collect();
+    let json = match proto::JsonFields::try_from(response.json) {
+        Ok(proto::JsonFields::Read) => "read",
+        Ok(proto::JsonFields::BodyTooLarge) => "body_too_large",
+        Ok(proto::JsonFields::BodyUnreadable) => "body_unreadable",
+        Err(_) => "unrecognized",
+    };
+    json!({
+        "status": response.status,
+        "headers": response.headers.iter().collect::<BTreeMap<_, _>>(),
+        "jsonFields": json_fields,
+        "json": json,
+        "withheld": response.withheld,
+    })
 }

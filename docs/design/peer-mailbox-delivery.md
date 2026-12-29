@@ -72,8 +72,8 @@ describes.
 
 | Component | Holds | Does |
 |---|---|---|
-| Nexus mailbox | Each message as a record in a conversation transcript. Per conversation, this Agent's reader register: a frame offset fenced by its own conditional write, written under the Agent's one receiver seat | The only durable copy of a peer message and of how far each conversation was read |
-| Owned scode session | The mailbox reader, its credentials and the Agent's acknowledgement key | Offers whole frames, verifies acknowledgement tokens and commits register prefixes. Starts no turn (`peerInput` version 3) |
+| Nexus mailbox | Conversation transcripts and each participant's durable position | Stores messages and conditionally advances consumption under the Agent's receiver lease |
+| Owned scode session | The mailbox reader, its credentials and the Agent's acknowledgement key | Offers whole frames, verifies acknowledgement tokens and commits contiguous prefixes. Starts no turn (`peerInput` version 3) |
 | Codex attachment (shared owner) | Per bound thread: the binding and its delivery submission log | Submits budgeted deliveries into the thread's queue; verifies native history and commits the frame |
 | Claude Code bridge | Per session: the binding, its delivery submission log and its spool | Appends budgeted deliveries to the spool; verifies the session transcript and commits the frame |
 | Native Codex / Claude Code | The thread or session, its turns and its input queue | Runs the thread or session |
@@ -112,12 +112,16 @@ envelope field and skip newer records they cannot interpret. Pending sends
 remain in the existing local outbox during a link outage. VFS alone retains
 the durable record of successful keyed writes.
 
-The released dependency pin still selects the legacy writer. Activating the
-remote adapter requires the qualified VFS release, a durable stream and a
-coordinated cutover with old writers drained and legacy history reconciled.
-This change grants no new authority over ACP session control or reader
-progress. An append receipt establishes storage only. A host must independently
-confirm consumption.
+The [node record and client opt-in](nexus-peer-attach.md#vfs-peer-streams-on-an-isolated-node)
+select the storage contract for both sending and receiving. The attachment
+profile independently selects the host's recovery tools. Changing a profile
+does not convert the mailbox.
+
+This candidate needs the paired VFS source to build. The released dependency
+pin lacks the stream receipt and receiver APIs. Keep the stream experiment
+on isolated nodes until a compatible release is qualified, old writers have
+drained and legacy history has been reconciled. An append receipt proves
+storage only. The host must independently confirm consumption.
 
 ## One receiving instance for push and pull
 
@@ -138,13 +142,11 @@ same uncommitted batch. After a process exit, delivery resumes from durable
 progress. A host that performed a side effect before confirming an input
 must tolerate seeing that input again.
 
-With the released dependency, native tails still claim conditional reader
-registers and remember committed send IDs in the legacy store. Those calls
-must stay confined to the legacy branch during migration.
-
-The opt-in stream adapter is a separate follow-up pending a compatible VFS
-release. It takes the same authenticated head and commits the same proof
-for either delivery style. A native tail can park on the existing blocking
+Only the legacy backend uses separate reader registers and remembers
+committed send IDs in the legacy store. The stream adapter keeps each
+participant's position on the transcript. Both push and pull take the
+same authenticated head and commit the same proof.
+A native tail can park on the existing blocking
 read outside the shared dispatcher. It discards the wake bytes, then reads
 the authoritative head under the active receiver. No stream tail writes
 a reader register or a seen file. An incompatible head holds only that
@@ -312,11 +314,12 @@ supplies it, so the host sends the original request on that connection.
 ## Offers and acknowledgements
 
 A frame is the mailbox's commit unit. On a stream backend it is one committed
-append, which may hold several records. On a file backend it is one line. The
-reader register is the offset of the end of a frame. A frame's `frameId` is its
-conversation, start and end. A message's `deliveryId` resolves to the frame
+append, which may hold several records. On a file backend it is one line.
+The durable position marks the start of the next unread frame. The `frameId`
+combines conversation, start and end. A message's `deliveryId` resolves to the frame
 that contains it, and every read and acknowledgement is of whole frames.
-Frames have no size limit: a large frame is read in windows.
+An accepted frame can span multiple presentation windows. A window alone
+cannot advance the position through a partial frame.
 
 Profile 2 reads and confirms frames inside the adapter. The following manual
 recovery protocol applies to profile 1. After delivery, the model can use
@@ -325,11 +328,11 @@ next frames. It selects its binding from the native host's thread or session,
 like every attachment tool. It takes an optional `ack` list of tokens and does
 two things:
 
-1. It commits what `ack` covers. For each conversation, scode advances the
-   register over the longest run of frames, starting at the register, whose
-   tokens are all in `ack`.
+1. It commits what `ack` covers. For each conversation, scode advances over
+   the longest run of frames starting at the durable position whose tokens
+   are all in `ack`.
 2. It offers the next frames. For each conversation with unread frames, it
-   returns whole frames after the register while the whole encoded result
+   returns whole frames from the updated position while the whole encoded result
    stays within `maxBytes`: every conversation, header, token, record field
    and escape counts. If the first peer frame would require windows, scode
    checks the first unread frame of each conversation in directory order.
@@ -450,8 +453,8 @@ session the worker releases the seat. A replacement checks durable progress
 even when the unread count has stayed the same. An in-flight presentation
 can be repeated after ownership changes.
 
-Under that same seat a commit advances a register only from the start of the
-acknowledged run. A register at or beyond the end already covers the run.
+Under that same seat a commit advances the position only from the start of the
+acknowledged run. A position at or beyond the end already covers the run.
 Another position or loss of ownership refuses advancement. Each conversation
 commits independently. If ownership lapses during a call, the response must
 withhold the body and preserve any confirmed conversation outcomes.
@@ -927,7 +930,7 @@ Response:
 }
 ```
 
-- `commits[].status` is `committed`, `already` (the register is past the
+- `commits[].status` is `committed`, `already` (the position covers the
   range) or `refused`. A refusal has a `reason`: `lease_lost` or
   `position_moved`.
 - An `ack` token that matches no unread frame and no entry in `legacy`
@@ -976,7 +979,7 @@ Errors are JSON-RPC errors with `data.reason`:
 
 An error observed at a known point includes `data.phase`. The values are
 `prepare` (request and binding setup), `read` (initial unread scan), `commit`
-(register advancement), `refresh` (unread scan after ACK processing), and
+(position advancement), `refresh` (unread scan after ACK processing), and
 `present` (rendering the requested offer or window). An interrupted worker or
 transport may have no phase.
 
@@ -986,7 +989,7 @@ conversation and range. A missing report leaves that range unconfirmed.
 
 Two mailbox operations back it:
 
-- `offer_frames(peer, max_bytes)` reads whole frames after the register
+- `offer_frames(peer, max_bytes)` reads whole frames from the durable position
   without moving it, and keeps each record's `MailboxRecord` identity
   (`deliveryId` and position).
 - `commit_through(peer, start, end)` performs the lease-held conditional

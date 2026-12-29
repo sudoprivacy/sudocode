@@ -136,8 +136,10 @@ planned conversion. A connected client does not watch the record for edits.
 
 On a fresh stream namespace, the native REPL and ACP peer offers use the
 same authenticated receiver. The node holds the consumption position for
-each participant on `/conversations/<cid>/transcript`. Resending an ordinary
-message with the original identity and bytes returns its original append.
+each participant on `/conversations/<cid>/transcript`. Retrying the original
+ticket with the same actor and bytes returns its original offset while the
+receipt is retained. If the receipt has expired, the [outbox stops automatic
+retry and reports an unknown outcome](peer-mailbox-delivery.md#outbound-writes-during-migration).
 The receiver can offer the same input again until a matching receipt commits.
 Reopening the session can therefore recover from an interrupted presentation.
 An acknowledgement only advances that consumer. A reply needs a separate send.

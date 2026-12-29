@@ -8,6 +8,10 @@ jobs:
   sdk:
     runs-on: windows-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [windows-setup, remaining]
     defaults:
       run:
         working-directory: sdk/typescript
@@ -19,4 +23,57 @@ jobs:
         with:
           node-version: '20'
       - run: npm ci
-      - run: npm test
+      - run: npm run build
+      - run: npm run check
+      - name: Run every SDK fixture across two isolated Windows workers
+        env:
+          FIXTURE_GROUP: ${{ matrix.group }}
+        run: |
+          # Split only this reviewed test manifest. Keep the SDK checkout clean
+          # for the package provenance test, which must run last on its worker.
+          if ((git rev-parse HEAD:sdk/typescript/scripts/test-fixtures.cjs) -ne 'b097afa62e8aff6afbc9b42260cc71888138f64d') {
+            throw 'Recheck SDK fixture inventory before splitting it'
+          }
+          @'
+          const fs = require('node:fs');
+          const os = require('node:os');
+          const path = require('node:path');
+          const { spawn } = require('node:child_process');
+          const manifest = fs.readFileSync('scripts/test-fixtures.cjs', 'utf8');
+          const all = Array.from(manifest.matchAll(/\['([a-zA-Z0-9/]+\.cjs)'\]/g), m => m[1]);
+          const setup = 'dist/testing/codexA2aSetupIntegration.cjs';
+          const dedicated = process.env.FIXTURE_GROUP === 'windows-setup';
+          if (!process.env.npm_execpath || all.length !== 19 || new Set(all).size !== 19 ||
+              !all.includes(setup) || all.at(-1) !== 'test/portable.cjs') throw Error('Unexpected SDK manifest');
+          const group = all.filter(name => (name === setup) === dedicated);
+          console.log(JSON.stringify({group: process.env.FIXTURE_GROUP, fixtures: group}));
+          const seen = new Set();
+          if (dedicated) setInterval(() => {
+            for (const dir of fs.readdirSync(os.tmpdir()).filter(n => /^codex-a2a-setup-\w+$/.test(n))) {
+              const root = path.join(os.tmpdir(), dir);
+              try {
+                for (const instance of fs.readdirSync(root)) {
+                  if (seen.has(instance) || !fs.existsSync(path.join(root, instance, 'node-data'))) continue;
+                  seen.add(instance);
+                  console.log(JSON.stringify({setupHomeObserved: instance}));
+                }
+              } catch (err) { if (err.code !== 'ENOENT') throw err; }
+            }
+          }, 10000).unref();
+          (async () => {
+            for (const name of group) {
+              const start = performance.now();
+              console.log(JSON.stringify({sdkStart: name}));
+              await new Promise((resolve, reject) => {
+                const child = spawn(process.execPath, [name], { stdio: 'inherit' });
+                child.once('error', reject);
+                child.once('close', (code, signal) => {
+                  console.log(JSON.stringify({sdkTest: name, code, signal, seconds: (performance.now()-start)/1000}));
+                  if (code === 0) resolve();
+                  else reject(Error(name + ' exited with ' + (signal || code)));
+                });
+              });
+            }
+          })().catch(error => { console.error(error); process.exitCode = 1; });
+          '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP\run-suites.cjs" -Encoding utf8NoBOM
+          npm exec --offline --call 'node "%RUNNER_TEMP%\run-suites.cjs"'

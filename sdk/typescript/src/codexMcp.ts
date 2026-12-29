@@ -146,15 +146,20 @@ export async function prepareExistingCodexBinding(file: string, existing: Existi
   });
 }
 
+/** Recovery relies on what this package's own adapter promises about a repeated operation. */
+export function requireSdkEnrollment(argv: string[]): void {
+  if (argv.length !== 5 || !path.isAbsolute(argv[1]) || argv[2] !== '--enroll-codex'
+      || argv[3] !== '--config' || !path.isAbsolute(argv[4])) {
+    throw new Error('Binding recovery requires the configured SDK enrollment operator');
+  }
+}
+
 /** Settle one original binding from the configured operator's completed records. */
 export async function recoverCompletedCodexBinding(file: string, threadId: string, originalGrant?: string) {
   if (!identifier(threadId)) throw new Error('An original Codex thread ID is required');
   const {config} = readMailboxProfile(file);
   const argv = config.enrollmentArgv;
-  if (argv.length !== 5 || !path.isAbsolute(argv[1]) || argv[2] !== '--enroll-codex'
-      || argv[3] !== '--config' || !path.isAbsolute(argv[4])) {
-    throw new Error('Binding recovery requires the configured SDK enrollment operator');
-  }
+  requireSdkEnrollment(argv);
   return withStoppedOwner(config, async () => {
     const binding = readBindings(config.stateDirectory).get(threadId);
     if (!binding || binding.origin !== 'enrollment' || !['recovery_required','ready'].includes(binding.state)) {

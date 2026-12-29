@@ -57,7 +57,14 @@ export interface ScodeMcpFrame {
   claude?: ClaudeDelivery;
 }
 
+/** Attachment waits for a command that somebody has to run. Until its result is
+ * there, each attempt only reads local records. */
+export class ScodeRecoveryRequiredError extends Error {
+  constructor(detail: string, readonly argv: readonly string[]) { super(detail); }
+}
+
 const ATTACH_RETRY_MAX_MS = 60_000;
+const RECOVERY_CHECK_MS = 5_000;
 
 /** One MCP stdio server owns one existing native session and its full CLI. */
 export async function runScodeMcp(file: string, lifecycle: {
@@ -92,6 +99,7 @@ export async function serveScodeMcp(frame: ScodeMcpFrame, resolve: () => Promise
   let ownerLease: ReceiverOwnerLease | undefined;
   let cleanupUnknown: unknown;
   let ownerError: string | undefined;
+  let recovery: readonly string[] | undefined;
   let initialized = false;
   let observed: { updates: unknown[]; bytes: number; truncated: boolean } | undefined;
   let stopping: Promise<void> | undefined;
@@ -121,14 +129,16 @@ export async function serveScodeMcp(frame: ScodeMcpFrame, resolve: () => Promise
     ownerTask = (async () => {
       let attachRetryMs = 1000;
       while (!abort.signal.aborted && !config) {
-        try { config = await resolve(); }
+        try { config = await resolve(); recovery = undefined; }
         catch (error) {
+          const known = recovery !== undefined && ownerError === String(error);
           ownerError = String(error);
-          audit({ phase: 'attach_error', error: ownerError });
-          await delay(attachRetryMs, undefined, { signal: abort.signal }).catch(error => {
+          recovery = error instanceof ScodeRecoveryRequiredError ? error.argv : undefined;
+          if (!recovery || !known) audit({ phase: 'attach_error', error: ownerError, ...(recovery ? { recovery } : {}) });
+          await delay(recovery ? RECOVERY_CHECK_MS : attachRetryMs, undefined, { signal: abort.signal }).catch(error => {
             if (!abort.signal.aborted) throw error;
           });
-          attachRetryMs = Math.min(ATTACH_RETRY_MAX_MS, attachRetryMs * 2);
+          if (!recovery) attachRetryMs = Math.min(ATTACH_RETRY_MAX_MS, attachRetryMs * 2);
         }
       }
       if (abort.signal.aborted || !config) return;
@@ -213,7 +223,9 @@ export async function serveScodeMcp(frame: ScodeMcpFrame, resolve: () => Promise
     registerScodeMcpTools(server, () => {
       claude?.called();
       if (!scode || scode.closed) throw new ScodeA2aError(
-        `Not attached to the agent network yet (${ownerError ?? 'attaching'}); original session recovery continues in the background`, 'not_submitted');
+        `Not attached to the agent network yet (${ownerError ?? 'attaching'}); ${recovery
+          ? `it stays detached until this command succeeds, and then attaches by itself: ${JSON.stringify(recovery)}`
+          : 'original session recovery continues in the background'}`, 'not_submitted');
       return { connection: scode, auditLog: frame.auditLog, ...(claude ? { nativeThreadId: claude.threadId, mailbox } : {}) };
     }, async (connection, text) => {
       if (promptActive) return { isError: true, content: [{ type: 'text' as const, text: 'busy: a foreground prompt is already running' }] };
@@ -237,7 +249,8 @@ export async function serveScodeMcp(frame: ScodeMcpFrame, resolve: () => Promise
       return { pid: scode?.pid, acpSessionId: config?.acpSessionId, closed: !scode || scode.closed,
         build: connectedScodeBuild(scode),
         ...(!config ? { outcome: 'not_submitted', error: `Not attached to the agent network yet (${ownerError ?? 'attaching'})` }
-          : { error: ownerError }), notifications: 'recovering-same-session', automaticCommandRetry: false,
+          : { error: ownerError }), ...(recovery ? { notifications: 'recovery-required', recovery }
+            : { notifications: 'recovering-same-session' }), automaticCommandRetry: false,
         ...(claude ? { delivery: claude.status() } : {}) };
     }, !!claude);
     server.server.onclose = onEof;

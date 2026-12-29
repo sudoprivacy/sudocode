@@ -414,7 +414,16 @@ workspaces. Preparation refuses a running global owner or an existing mapping.
 It does not start a receiver; the previous owner must exit in the coordinated
 window before the normal global entry loads that same actor/session.
 
-For an enrollment marked `recovery_required`, first complete the original
+When `scode_status` in a Claude Code session says `recovery-required`, run the
+command in its `recovery` field:
+`scode-acp-bridge --recover-claude-binding SESSION_ID --config FILE`. It finishes
+the session's original enrollment and issues no second credential. The running
+session then attaches within seconds, without a restart. If the operation may
+have been sent and the Node operator has no receipt for it, the command fails
+and the session stays detached. If the command says that the enrollment did not
+finish, run it again.
+
+For a Codex enrollment marked `recovery_required`, first complete the original
 operator operation. Once the shared owner exits, run
 `scode-acp-bridge --recover-codex-binding THREAD_ID --config GLOBAL_FILE`
 with its installed runtime configuration. The command verifies the completed

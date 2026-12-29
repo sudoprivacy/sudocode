@@ -50,6 +50,7 @@ async function main() {
   const presentation = new CodexMailboxPresentation();
   let selectedClient: Client | undefined;
   const calls: any[] = [], queue: any[] = [];
+  let recoveryQueue: 'page-two' | 'missing-end' | 'foreign' | undefined;
   endpoint.on('connection', socket => socket.on('message', bytes => {
     try {
       const call = JSON.parse(bytes.toString()); calls.push(call);
@@ -70,9 +71,16 @@ async function main() {
       }
       else if (call.method === 'thread/loaded/list') result = { data: [...(loaded ? [threadId] : []), ...(otherLoaded ? [otherThread] : [])], nextCursor: null };
       else if (call.method === 'thread/read') result = { thread: { id: call.params.threadId, cwd: directory,
-        status: { type: 'idle' }, parentThreadId: null, threadSource: 'user', ephemeral: false, canAcceptDirectInput: true, turns: [] } };
+        status: { type: recoveryQueue ? 'active' : 'idle' }, parentThreadId: null, threadSource: 'user', ephemeral: false, canAcceptDirectInput: true, turns: [] } };
       else if (call.method === 'thread/turns/list') result = call.params.cursor ? { data: [{ id: 'old-native-turn', status: 'completed',
         items: [{ type: 'userMessage', clientId: earlierInput }] }], nextCursor: null } : { data: [], nextCursor: 'page-two' };
+      else if (call.method === 'thread/queue/list' && recoveryQueue) {
+        const foreign = [{id:'human',clientUserMessageId:'human-input'},
+          {id:'unbound',clientUserMessageId:'scode-wake:other:unbound:1'}];
+        result = call.params.cursor ? {data:queue,nextCursor:null}
+          : recoveryQueue === 'missing-end' ? {data:foreign}
+          : {data:foreign,nextCursor:recoveryQueue === 'page-two' ? 'queued-wake' : null};
+      }
       else if (call.method === 'thread/queue/list') result = { data: queue, nextCursor: null };
       else if (call.method === 'thread/queue/add') {
         assert.equal(rows(wakeJournal).at(-1).value.clientId, call.params.clientUserMessageId);
@@ -195,6 +203,25 @@ async function main() {
     assert.equal(offers()[0].params.maxBytes, mailboxSubmissionTextBudget(actor, threadId, 4096),
       'the queue bound less its provenance and identity is the whole encoded text budget');
     assert.equal((await call('scode_inbox', {}, '44444444-4444-4444-4444-444444444444')).isError, true);
+    // Recovery must not hand a queued manual offer to the preceding turn.
+    // Include an unrelated native request and another agent's lookalike ID.
+    const logged = hash(wakeJournal), ackCount = () => offers().filter(row => row.params.ack).length;
+    recoveryQueue = 'page-two';
+    const queuedRead = await call('scode_inbox');
+    assert.equal(queuedRead.isError, true);
+    assert.match(JSON.stringify(queuedRead.content), /mailbox_input_queued/);
+    assert.doesNotMatch(JSON.stringify(queuedRead.content), /Peer body|fixture-ack/);
+    assert.equal((await call('scode_inbox', {ack:['fixture-ack']})).isError, true);
+    assert.equal(ackCount(), 0, 'no early ACK reaches scode');
+    recoveryQueue = 'missing-end';
+    const partial = await call('scode_inbox');
+    assert.equal(partial.isError, true);
+    assert.match(JSON.stringify(partial.content), /queue boundary/);
+    assert.equal(hash(wakeJournal), logged);
+    recoveryQueue = 'foreign';
+    assert.match(JSON.stringify((await call('scode_inbox')).content), /Peer body/);
+    recoveryQueue = undefined;
+    console.log('PASS active manual recovery: page-two owner only, no ACK, incomplete inventory held, foreign input unaffected');
     const peer = await call('scode_inbox');
     assert.deepEqual(peer.content, [{ type: 'text', text: 'Peer body 🧪\n⟦ack fixture-ack⟧' }]);
     await call('scode_inbox', { ack: ['fixture-ack'] });

@@ -1,7 +1,7 @@
 import type { CodexConnection } from './codexConnection';
 import type { MailboxScodeUpgrade } from './codexBindings';
 import { mailboxSubmissionTextBudget, openCodexMailboxWake } from './codexMailboxWake';
-import { mailboxTextBudget, openScodeMailbox, scodeMailboxHeads, type ScodeMailbox } from './scodeMailbox';
+import { mailboxTextBudget, openScodeMailbox, scodeInboxInput, scodeMailboxHeads, type ScodeMailbox } from './scodeMailbox';
 import { bindMailboxConsumption } from './mailboxConsumption';
 import type { ScodeConnection } from './scodeAcp';
 
@@ -42,8 +42,8 @@ export async function openCodexMailboxOwner(options: {
     raw = openScodeMailbox(connection, threadId, encodedResultBytes, windowBytes, wholeBytes);
     const mailbox: ScodeMailbox = {
       async inbox(input) {
-        await requireQualified();
-        const result = await raw!.inbox(input);
+        const request = scodeInboxInput.parse(input);
+        const result = await wake!.recover(() => raw!.inbox(request));
         void wake?.evaluate('event');
         return result;
       },

@@ -337,6 +337,18 @@ Only a claim, a different current head for that peer, or absence from a
 complete inventory allows another peer to replace it. A hook claim alone
 cannot advance the unread position.
 
+In Codex profile 1, a busy turn can outlive the arrival of a queued wake.
+Reading and acknowledging that frame from the busy turn would still leave
+the original native input queued for a later turn. The owner serializes
+manual recovery with wake submission. While the thread is active it checks
+all native queue pages against the submission IDs in the binding's journal,
+including those from before an owner restart. An exact match returns
+`mailbox_input_queued` before any manual read or ACK. Let the queued input
+arrive. Even an ACK can return another batch, so the hold covers that call
+too. Other users' queue items and a wake-like prefix alone cannot trigger it.
+An incomplete queue observation fails the check. Idle recovery remains
+available for a stopped queue. No queue item is edited or deleted.
+
 Each offered frame is presented as:
 
 ```

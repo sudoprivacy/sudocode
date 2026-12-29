@@ -14,7 +14,7 @@
 //! between offers, such as its position in this offer. Window boundaries use
 //! the body. Tokens also bind the ordered records behind that rendering.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::hash::BuildHasher;
 
@@ -512,6 +512,19 @@ fn frame_id_end(frame_id: &str) -> Option<(&str, u64)> {
     let (start, end) = range.split_once('-')?;
     let end: u64 = end.parse().ok()?;
     (start.parse::<u64>().ok()? < end).then_some((conversation, end))
+}
+
+/// Forget a presentation hint only when that conversation's observed
+/// position covers the entire frame. Neither a requested ACK nor absence
+/// from a bounded scan or a rendered window proves progress.
+pub(crate) fn retain_pending_offers(offered: &mut HashSet<String>, positions: &[(String, u64)]) {
+    if offered.is_empty() || positions.is_empty() {
+        return;
+    }
+    let through: HashMap<_, _> = positions.iter().map(|(p, n)| (p.as_str(), *n)).collect();
+    offered.retain(|id| {
+        !frame_id_end(id).is_some_and(|(peer, end)| through.get(peer).is_some_and(|n| end <= *n))
+    });
 }
 
 /// A frame or a legacy entry, reduced to what the presentation needs.
@@ -1290,6 +1303,29 @@ mod tests {
                     .to_owned()
             })
             .collect()
+    }
+
+    #[test]
+    fn redelivery_hints_follow_only_observed_consumer_positions() {
+        let head = frame("a", 0, 40, "first").frame_id();
+        let suffix = frame("a", 40, 80, "second").frame_id();
+        let deferred = frame("b", 0, 40, "deferred").frame_id();
+        let mut offered = HashSet::from([head, suffix.clone(), deferred.clone()]);
+        retain_pending_offers(&mut offered, &[("a".into(), 39), ("other".into(), 99)]);
+        assert_eq!(offered.len(), 3);
+        retain_pending_offers(&mut offered, &[("a".into(), 40)]);
+        assert_eq!(offered, HashSet::from([suffix, deferred.clone()]));
+        retain_pending_offers(&mut offered, &[("a".into(), 100)]);
+        assert_eq!(offered, HashSet::from([deferred]));
+        // A long-lived route keeps the deferred frame, not the history
+        // of unrelated contacts that continue to make progress.
+        for i in 0..4096 {
+            offered.insert(frame("c", i, i + 1, "new").frame_id());
+            retain_pending_offers(&mut offered, &[("c".into(), i + 1)]);
+            assert_eq!(offered.len(), 1);
+        }
+        retain_pending_offers(&mut offered, &[("b".into(), 40)]);
+        assert!(offered.is_empty());
     }
 
     #[test]

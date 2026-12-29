@@ -50,6 +50,9 @@ async function main() {
   const presentation = new CodexMailboxPresentation();
   let selectedClient: Client | undefined;
   const calls: any[] = [], queue: any[] = [];
+  // Retain all submissions for restart and duplicate checks. The native
+  // queue lists only entries it has yet to present.
+  let presented = 0;
   let recoveryQueue: 'page-two' | 'missing-end' | 'foreign' | undefined;
   endpoint.on('connection', socket => socket.on('message', bytes => {
     try {
@@ -77,11 +80,11 @@ async function main() {
       else if (call.method === 'thread/queue/list' && recoveryQueue) {
         const foreign = [{id:'human',clientUserMessageId:'human-input'},
           {id:'unbound',clientUserMessageId:'scode-wake:other:unbound:1'}];
-        result = call.params.cursor ? {data:queue,nextCursor:null}
+        result = call.params.cursor ? {data:queue.slice(presented),nextCursor:null}
           : recoveryQueue === 'missing-end' ? {data:foreign}
           : {data:foreign,nextCursor:recoveryQueue === 'page-two' ? 'queued-wake' : null};
       }
-      else if (call.method === 'thread/queue/list') result = { data: queue, nextCursor: null };
+      else if (call.method === 'thread/queue/list') result = { data: queue.slice(presented), nextCursor: null };
       else if (call.method === 'thread/queue/add') {
         assert.equal(rows(wakeJournal).at(-1).value.clientId, call.params.clientUserMessageId);
         const presentation = rows(path.join(directory, 'acp.jsonl')).filter(row => row.method === 'peer_offer_result').at(-1).response.text;
@@ -222,13 +225,23 @@ async function main() {
     assert.match(JSON.stringify((await call('scode_inbox')).content), /Peer body/);
     recoveryQueue = undefined;
     console.log('PASS active manual recovery: page-two owner only, no ACK, incomplete inventory held, foreign input unaffected');
+    const idleOffers = offers().length;
+    for (const args of [{}, {ack:['fixture-ack']}]) {
+      const held = await call('scode_inbox', args);
+      assert.equal(held.isError, true);
+      assert.match(JSON.stringify(held.content), /mailbox_input_queued/);
+    }
+    assert.equal(offers().length, idleOffers, 'no manual ACP read or ACK while this idle thread has the input queued');
+    assert.equal(hash(wakeJournal), logged);
+    assert.equal(queue.length, 1);
+    presented = 1;
     const peer = await call('scode_inbox');
     assert.deepEqual(peer.content, [{ type: 'text', text: 'Peer body 🧪\n⟦ack fixture-ack⟧' }]);
     await call('scode_inbox', { ack: ['fixture-ack'] });
     const deadline = performance.now() + 5000;
     while ((await status())[0].mailbox?.state !== 'idle' && performance.now() < deadline) await pause(20);
     assert.equal((await status())[0].mailbox?.state, 'idle');
-    assert.equal(queue.length, 1, 'reading and ACKing cannot spend another wake slot while the first is queued');
+    assert.equal(queue.length, 1, 'dequeue, manual read and ACK cannot spend another wake slot');
     fs.writeFileSync(path.join(directory, 'qualified'), 'no');
     const before = offers().length;
     assert.equal((await call('scode_inbox', { ack: ['fixture-ack'] })).isError, true);

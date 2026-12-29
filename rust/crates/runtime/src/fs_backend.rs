@@ -218,6 +218,12 @@ pub fn prompt_workspace<'a>(fs: &dyn FsBackend, root: &'a str) -> &'a str {
 /// A migrated stream binds a producer's request ID to one exact frame.
 /// An error, including Unsupported, never permits an ordinary append.
 pub trait StreamAppender: Send + Sync {
+    /// Next record offset on the authorized transcript, before first submission.
+    ///
+    /// # Errors
+    /// Refuse non-streams and unavailable observations. Never invent a tail.
+    fn observed_tail(&self, path: &str) -> io::Result<u64>;
+
     /// Return the original frame offset, including zero on a fresh stream.
     ///
     /// # Errors
@@ -2712,6 +2718,18 @@ fn verify_link(
 }
 
 impl StreamAppender for NexusVfsFsBackend {
+    fn observed_tail(&self, path: &str) -> io::Result<u64> {
+        let target = self.authorize_target(path, ResourceAccessKind::Read)?;
+        if target != path || !crate::mailbox::is_conversation_transcript_path(path) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let stat = self.remote_stat(&target)?;
+        if stat.entry_type != i32::from(DT_STREAM) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(stat.size)
+    }
+
     fn write_stream_once(
         &self,
         path: &str,

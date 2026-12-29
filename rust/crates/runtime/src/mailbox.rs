@@ -21,6 +21,7 @@ use crate::agent_mailbox::MailboxEnvelope;
 use crate::fs_backend::{FsBackend, StreamAppender};
 use crate::send_outbox::StreamRequest;
 use kernel::kernel::conditional_content::ConditionalContentError;
+use kernel::kernel::KernelError::StreamReceiptExpired;
 
 /// Whether `path` is a log a send APPENDS to — a conversation's transcript.
 ///
@@ -1473,13 +1474,19 @@ impl Mailbox {
         // Never choose a different protocol based on an RPC error.
         let (backend, streams) = match self.backend.for_send() {
             Ok(backend) => backend,
-            Err(error) => return Err(self.persist_unsent(&envelope, error, 0)),
+            Err(error) => return Err(self.persist_unsent(&envelope, error, 0, !existing_send_id)),
         };
         let writer = self.peer_writer(backend.as_ref(), streams.as_deref(), &envelope);
-        let prepared = self.prepare(backend.as_ref(), &envelope.to, &path);
         if let Some(appender) = writer {
-            return self.send_once(appender, &path, &envelope, prepared);
+            return self.send_once(
+                backend.as_ref(),
+                appender,
+                &path,
+                envelope,
+                !existing_send_id,
+            );
         }
+        let prepared = self.prepare(backend.as_ref(), &envelope.to, &path);
 
         // Provision on BOTH branches. It used to happen only on the framed one,
         // so over a host FS the conversation was never indexed: the recipient
@@ -1584,36 +1591,70 @@ impl Mailbox {
         }
     }
 
-    fn send_once(
+    fn prepare_stream(
         &self,
+        backend: &dyn FsBackend,
         appender: &dyn StreamAppender,
         path: &str,
-        envelope: &MailboxEnvelope,
-        prepared: Result<bool, Unsent>,
+        to: &str,
+        fresh: bool,
+    ) -> Result<Option<u64>, Unsent> {
+        self.ensure_provisioned(backend, to)?;
+        if fresh {
+            return appender
+                .observed_tail(path)
+                .map(Some)
+                .map_err(|error| Unsent::io(format_args!("observe {path}"), &error));
+        }
+        if !Self::classify(backend, path)? {
+            return Err(Unsent {
+                message: format!("expected a durable stream at {path}"),
+                refused: true,
+            });
+        }
+        Ok(None)
+    }
+
+    fn send_once(
+        &self,
+        backend: &dyn FsBackend,
+        appender: &dyn StreamAppender,
+        path: &str,
+        mut envelope: MailboxEnvelope,
+        fresh: bool,
     ) -> Result<(), String> {
-        let request = StreamRequest::new(path, envelope)?;
-        let id = envelope.send_id.as_deref().unwrap_or_default();
-        let uncertain = match prepared {
+        self.retry_outbox(Some(&envelope.to))?;
+        match self.prepare_stream(backend, appender, path, &envelope.to, fresh) {
             Err(error) if error.refused => return Err(error.message),
-            Err(error) => format!("not sent yet: {}", error.message),
-            Ok(false) => return Err(format!("expected a durable stream at {path}")),
-            Ok(true) => {
-                self.retry_outbox(Some(&envelope.to))?;
-                match request.submit(appender, id) {
-                    Ok(_) => return Ok(()),
-                    Err(ConditionalContentError::Unknown(reason)) => {
-                        format!("delivery unknown: {reason}")
-                    }
-                    Err(error) => return Err(format!("keyed append to {path} failed: {error}")),
-                }
+            Err(error) => return Err(self.queue_stream(&envelope, error.message, fresh)),
+            Ok(Some(tail)) => StreamRequest::issue(&mut envelope, tail)?,
+            Ok(None) => {}
+        }
+        let request = StreamRequest::new(path, &envelope)?;
+        let id = envelope.send_id.as_deref().unwrap_or_default();
+        // A crash between transmission and reply must leave the exact bytes
+        // and the issued ticket recoverable, even on the very first attempt.
+        let _pass = self
+            .outbox_pass
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.outbox.enqueue(&envelope, Some(request.clone()), 1)?;
+        let result = match request.submit(appender, &envelope) {
+            Ok(_) => Ok(()),
+            Err(ConditionalContentError::Unknown(reason)) => {
+                return Err(format!(
+                    "delivery unknown: {reason}, queued as send {id} for automatic retry with the same id. Do not resend it yourself."
+                ));
             }
+            Err(ConditionalContentError::Failed(StreamReceiptExpired)) => Err(format!(
+                "delivery unknown for send {id}: receipt expired. Do not resend it yourself."
+            )),
+            Err(error) => Err(format!("keyed append to {path} failed: {error}")),
         };
-        // Only the writer's receipt proves this specific payload committed.
-        // A transcript lookup by id would miss a collision with different bytes.
-        Err(match self.outbox.enqueue(envelope, Some(request), 1) {
-            Ok(()) => format!("{uncertain}, queued as send {id} for automatic retry with the same id. Do not resend it yourself."),
-            Err(error) => format!("{uncertain}, retry could not be queued for send {id}: {error}. Check delivery before any new send."),
-        })
+        if let Err(error) = self.outbox.finish(id, &request) {
+            tracing::warn!(%error, %id, "could not retire the exact stream request");
+        }
+        result
     }
 
     /// Provision the conversation with `to` and say whether its transcript at
@@ -1640,18 +1681,40 @@ impl Mailbox {
         if !retried {
             return unsent.message;
         }
-        self.persist_unsent(envelope, unsent.message, 1)
+        self.persist_unsent(envelope, unsent.message, 1, false)
     }
 
-    fn persist_unsent(&self, envelope: &MailboxEnvelope, message: String, attempts: u32) -> String {
+    fn persist_unsent(
+        &self,
+        envelope: &MailboxEnvelope,
+        message: String,
+        attempts: u32,
+        fresh: bool,
+    ) -> String {
+        if matches!(&self.backend, MailboxBackend::Stream(_)) {
+            return self.queue_stream(envelope, message, fresh);
+        }
+        Self::queued_message(
+            envelope,
+            message,
+            self.outbox.enqueue(envelope, None, attempts),
+        )
+    }
+
+    fn queue_stream(&self, envelope: &MailboxEnvelope, message: String, fresh: bool) -> String {
+        let request = StreamRequest::new(&self.transcript_path(&envelope.to), envelope)
+            .and_then(|r| if fresh { r.reserve(envelope) } else { Ok(r) });
+        let queued = request.and_then(|r| self.outbox.enqueue(envelope, Some(r), 0));
+        Self::queued_message(envelope, message, queued)
+    }
+
+    fn queued_message(
+        envelope: &MailboxEnvelope,
+        message: String,
+        result: Result<(), String>,
+    ) -> String {
         let send_id = envelope.send_id.as_deref().unwrap_or_default();
-        // Preserve the exact encoding and path even on the first failure
-        // to resolve a migrated node. An older client cannot submit this
-        // record as a new unkeyed append after restart.
-        let request = matches!(&self.backend, MailboxBackend::Stream(_))
-            .then(|| StreamRequest::new(&self.transcript_path(&envelope.to), envelope))
-            .transpose();
-        match request.and_then(|request| self.outbox.enqueue(envelope, request, attempts)) {
+        match result {
             Ok(()) => format!(
                 "not sent yet: {message}; it is queued as send {send_id} and will be retried \
                  automatically with the same id — do not resend it yourself"
@@ -1877,7 +1940,21 @@ impl Mailbox {
                         .map(|_| StreamRequest::new(&path, &entry.envelope))
                         .transpose()?,
                 };
-                self.outbox.bind(&mut entry, request)?;
+                let prepared = match (writer, &request) {
+                    (Some(appender), Some(request)) => self.prepare_stream(
+                        backend.as_ref(),
+                        appender,
+                        &path,
+                        &entry.envelope.to,
+                        request.needs_ticket(),
+                    ),
+                    _ => Ok(None),
+                };
+                let Ok(tail) = prepared else {
+                    stalled.push(entry.envelope.to);
+                    continue;
+                };
+                self.outbox.bind(&mut entry, request, tail)?;
             }
             let envelope = &entry.envelope;
             // A downgrade must not replay an unknown keyed write as an
@@ -1898,10 +1975,12 @@ impl Mailbox {
             };
             // No attempt before the stream exists. Never write a raw frame
             // to a byte-addressed transcript.
-            if !matches!(
-                self.prepare(backend.as_ref(), &envelope.to, &path),
-                Ok(true)
-            ) {
+            if !(first_submission && replay.is_some())
+                && !matches!(
+                    self.prepare(backend.as_ref(), &envelope.to, &path),
+                    Ok(true)
+                )
+            {
                 if entry.past_limits(now) {
                     self.outbox.expire(&entry)?;
                 } else {
@@ -1937,8 +2016,13 @@ impl Mailbox {
                 continue;
             }
             let delivered = if let Some((request, writer)) = replay {
-                match request.submit(writer, entry.send_id()) {
+                match request.submit(writer, envelope) {
                     Ok(_) => true,
+                    Err(ConditionalContentError::Failed(StreamReceiptExpired)) => {
+                        entry.attempts = entry.attempts.saturating_add(u32::from(!first_submission));
+                        self.outbox.settle(&entry, SendOutcome::Unknown)?;
+                        continue;
+                    }
                     Err(error) => {
                         tracing::info!(%path, %error, send_id = entry.send_id(), "keyed send still unconfirmed");
                         false

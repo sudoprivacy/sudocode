@@ -11,7 +11,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 120
     env:
-      VFS_HEAD: '3ae3c931dbbd90f61116bf32f1a43e8c42050510'
+      VFS_HEAD: '04f77a2e31127624558f82806f0133409d0f7b9d'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
@@ -234,7 +234,7 @@ jobs:
         if: ${{ !cancelled() && steps.client.outcome == 'success' }}
         working-directory: scode/rust
         run: |
-          cargo test --locked --no-fail-fast -p runtime --test receiver_single_lease --test mailbox_delivery --test mailbox_append_reconcile
+          cargo test --locked --no-fail-fast -p runtime --test receiver_single_lease --test mailbox_delivery --test mailbox_append_reconcile --test send_outbox
       - name: Check ACP, REPL and pending node bindings
         if: ${{ !cancelled() && steps.client.outcome == 'success' }}
         working-directory: scode/rust

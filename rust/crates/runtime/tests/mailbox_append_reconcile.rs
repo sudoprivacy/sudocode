@@ -35,6 +35,8 @@ enum Fault {
     TimeOut,
     /// The append is refused outright.
     Refuse,
+    /// The replica no longer retains the original receipt.
+    Expired,
     /// Nothing is written, and the backend says so.
     NotCommitted,
 }
@@ -122,12 +124,25 @@ impl Faulty {
 // exactly the original wire request before this fixture returns offset zero.
 // The VFS transport suite exercises real server deduplication separately.
 impl StreamAppender for Faulty {
+    fn observed_tail(&self, path: &str) -> io::Result<u64> {
+        self.stopped_at(Step::Classify)?;
+        Ok(self.stat(path)?.len)
+    }
+
     fn write_stream_once(
         &self,
         path: &str,
         data: &[u8],
         id: &[u8],
     ) -> Result<u64, ConditionalContentError> {
+        // Fault injection starts *after* the handoff boundary. A hard exit
+        // here must already leave the exact submitted frame recoverable.
+        let saved = self.outbox("alice").list().unwrap();
+        assert!(saved.iter().any(|entry| {
+            entry.attempts > 0
+                && entry.envelope.send_id.as_deref().map(str::as_bytes) == Some(id)
+                && entry.envelope.to_bytes() == data
+        }));
         let mut calls = self.submitted.lock().unwrap();
         let request = Request {
             path: path.to_owned(),
@@ -142,6 +157,9 @@ impl StreamAppender for Faulty {
         calls.push(request);
         match *self.fault.lock().unwrap() {
             Fault::Refuse => Err(ConditionalContentError::Unsupported),
+            Fault::Expired => Err(ConditionalContentError::Failed(
+                kernel::kernel::KernelError::StreamReceiptExpired,
+            )),
             Fault::CommitThenTimeOut => {
                 assert_eq!(calls.len(), 1);
                 self.inner.append(path, data).unwrap();
@@ -189,6 +207,7 @@ impl FsBackend for Faulty {
             }
             Fault::TimeOut => Err(timed_out()),
             Fault::Refuse => Err(io::Error::new(io::ErrorKind::PermissionDenied, "refused")),
+            Fault::Expired => panic!("a retired request must never reach ordinary append"),
             Fault::NotCommitted => Err(nexus_vfs_client::MutationOutcome::NotCommitted.error(
                 io::ErrorKind::Other,
                 "the append stopped before its frame was sent",
@@ -496,6 +515,80 @@ fn old_pending_requests_do_not_change_protocol_on_upgrade() {
     assert!(faulty.submitted.lock().unwrap().is_empty());
     assert_eq!(faulty.ordinary_appends.load(Ordering::SeqCst), 1);
     assert!(bodies(&bob).is_empty());
+}
+
+#[test]
+fn retired_receipts_stop_immediately_even_after_reopening_a_lost_reply() {
+    for lost_reply in [false, true] {
+        let (alice, bob, faulty) = pair();
+        faulty.keyed.store(true, Ordering::SeqCst);
+        faulty.set(if lost_reply {
+            Fault::CommitThenTimeOut
+        } else {
+            Fault::Expired
+        });
+        let error = alice.send(message("original", 100)).unwrap_err();
+        assert!(error.contains("delivery unknown"), "{error}");
+        assert!(error.contains("Do not resend"), "{error}");
+        drop(alice);
+        let reopened = Mailbox::new(
+            faulty.clone(),
+            "alice".into(),
+            InboxConvention::new("/workspace/mail"),
+        )
+        .with_outbox(faulty.outbox("alice"));
+        faulty.set(Fault::Expired);
+        reopened.retry_outbox(None).unwrap();
+        reopened.retry_outbox(None).unwrap();
+        let calls = faulty.submitted.lock().unwrap();
+        assert!(calls[0].id.starts_with(b"nxw1-0000000000000000-"));
+        let reports = reopened.take_settled_outcomes();
+        if lost_reply {
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0], calls[1]);
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0].outcome, SendOutcome::Unknown);
+            assert_eq!(reports[0].attempts, 2);
+            assert_eq!(bodies(&bob), ["original"]);
+        } else {
+            assert!(error.contains("receipt expired"), "{error}");
+            assert_eq!(calls.len(), 1);
+            assert!(reports.is_empty());
+            assert!(bodies(&bob).is_empty());
+        }
+        assert!(faulty.outbox("alice").list().unwrap().is_empty());
+        assert_eq!(faulty.ordinary_appends.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn offline_reservation_binds_once_and_never_samples_a_new_tail_after_handoff() {
+    let (alice, bob, faulty) = pair();
+    faulty.keyed.store(true, Ordering::SeqCst);
+    faulty.fail_before_append(Some((Step::Classify, io::ErrorKind::Other)));
+    alice.send(message("offline", 110)).unwrap_err();
+    let outbox = faulty.outbox("alice");
+    let pending = outbox.list().unwrap().remove(0);
+    assert_eq!(pending.attempts, 0);
+    assert!(faulty.submitted.lock().unwrap().is_empty());
+    faulty.fail_before_append(None);
+    faulty.set(Fault::CommitThenTimeOut);
+    alice.retry_outbox(None).unwrap();
+    let bound = outbox.list().unwrap().remove(0);
+    assert_eq!(bound.attempts, 1);
+    assert_eq!(bound.send_id(), pending.send_id());
+    assert_ne!(bound.envelope.send_id, pending.envelope.send_id);
+    let nonce = uuid::Uuid::parse_str(pending.send_id()).unwrap().as_u128();
+    let issued = kernel::kernel::stream_delivery::stream_ticket(0, nonce);
+    assert_eq!(bound.envelope.send_id.as_deref(), Some(issued.as_str()));
+    faulty.set(Fault::None);
+    alice.retry_outbox(None).unwrap();
+    let calls = faulty.submitted.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], calls[1]);
+    assert_eq!(calls[0].id, issued.as_bytes());
+    assert!(outbox.list().unwrap().is_empty());
+    assert_eq!(bodies(&bob), ["offline"]);
 }
 
 #[test]

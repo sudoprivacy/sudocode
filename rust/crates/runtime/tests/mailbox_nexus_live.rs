@@ -836,6 +836,20 @@ fn check_keyed_reconnect(endpoint: &str, client: &Arc<NexusVfsClient>, auth: &st
         assert!(read.next_offset > offset);
         offset = read.next_offset;
     }
+    let mut fresh_send = first.clone();
+    fresh_send.send_id = None;
+    fresh_send.body = "fresh after reconnect".into();
+    restored.send(fresh_send).unwrap();
+    let read = client
+        .stream_read_at(&path, offset, true, DELIVERY_WAIT_MS, auth)
+        .unwrap();
+    let issued = MailboxEnvelope::from_bytes(&read.data).unwrap();
+    assert_eq!(issued.body, "fresh after reconnect");
+    let prefix = format!("nxw1-{offset:016x}-");
+    assert!(issued.send_id.as_ref().unwrap().starts_with(&prefix));
+    migrated(dial(endpoint), &agent, auth).send(issued).unwrap();
+    assert_eq!(read.next_offset, offset + 1);
+    offset = read.next_offset;
     assert!(
         client
             .stream_read_at(&path, offset, false, 0, auth)

@@ -635,6 +635,7 @@ except subprocess.TimeoutExpired:
         "6283722865444555127b62148aea36ae74b7e002d6cfe24540afd39fe61f2380",
         "e9be3603ef2402aa7ed98b62b2ad7729418d4f8ebacacafc01401e1aa542d825",
         "f9e36f3eec4e5cd782b6672a39badc2f6a42b24b96efa33cd68926779f0e4237",
+        "d26949c3cc5dfe2c5832d98b44ffbaf4dfacccbfd3a240f19931c40ae8c38772",
     }
     if source_layout not in reviewed_sources:
         print("LOCAL_ACCEPTANCE_RESOURCE_SOURCE_REFUSED=" + canonical({
@@ -2141,8 +2142,15 @@ def local_proof_directory(directory):
     return directory / "checkpoint"
 
 
+def default_output(prefix=""):
+    """A new run's directory. Fixtures build inside it and MSVC's linker cannot
+    open paths over 259 characters, so the head stays out of the path:
+    results/<head> only indexes runs."""
+    return Path.home() / ".nexus/local-acceptance/runs" / (prefix + str(time.time_ns()))
+
+
 def local_output_directories(head):
-    """Discover default outputs and external locators; a locator grants no trust."""
+    """Discover indexed outputs and runs earlier runners kept here; a locator grants no trust."""
     parent = Path.home() / ".nexus/local-acceptance/results" / head
     if not parent.is_dir():
         return []
@@ -2775,7 +2783,7 @@ def perform_check(args, attempt):
     registry = json.loads(tracked(policy_ref, SIGNERS))["signers"]
     if identity not in registry or registry[identity]["platform"] != host()["system"]:
         raise RuntimeError("Enroll this host's public signing key on main before running acceptance")
-    output = Path(args.output or (Path.home() / ".nexus/local-acceptance/results" / head / str(time.time_ns()))).resolve()
+    output = Path(args.output or default_output()).resolve()
     if output == ROOT or ROOT in output.parents:
         raise RuntimeError("Keep acceptance outputs outside the source checkout")
     output.mkdir(parents=True, exist_ok=False)
@@ -3091,9 +3099,9 @@ def defer_check(head, remote, pull, trusted):
     checkout waits. Local acceptance stays pending, and merge stays gated,
     until the signed receipt is published."""
     branch = value("symbolic-ref", "--short", "HEAD")
-    # The check's own output takes the normal results layout; its plan and log
+    # The check's own output takes the default run layout; its plan and log
     # sit beside it.
-    output = (Path.home() / ".nexus/local-acceptance/results" / head / str(time.time_ns())).resolve()
+    output = default_output().resolve()
     plan_output = output.with_name(output.name + "-plan")
     plan_output.mkdir(parents=True)
     publish_plan(head, trusted, remote, plan_output)
@@ -3492,7 +3500,7 @@ def start_pr(args, api=None, context=None):
     branch = value("symbolic-ref", "--short", "HEAD")
     if branch == "main":
         raise RuntimeError("Parallel acceptance requires a frozen non-main source branch")
-    output = Path(args.output or (Path.home() / ".nexus/local-acceptance/results" / head / ("parallel-" + str(time.time_ns())))).resolve()
+    output = Path(args.output or default_output("parallel-")).resolve()
     if output == ROOT or ROOT in output.parents:
         raise RuntimeError("Keep parallel acceptance outputs outside the source checkout")
     if context is None:

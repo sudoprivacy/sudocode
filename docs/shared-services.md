@@ -212,7 +212,7 @@ start requests recover after a retiring owner releases its lifetime lock.
 
 On failure, the harness copies `run/runtime*.log` into the optional `--artifacts`
 directory before removing its temporary root. The managed local acceptance runner
-retains logs under `~/.nexus/local-acceptance/results`; complementary CI retains
+retains logs under `~/.nexus/local-acceptance/runs`; complementary CI retains
 its native evidence. To retain evidence from a direct harness invocation,
 add `--artifacts ./shared-services-evidence` to the command below.
 

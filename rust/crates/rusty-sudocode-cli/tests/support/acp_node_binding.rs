@@ -542,7 +542,10 @@ async fn crash_before_commit(
     assert!(child.try_wait().unwrap().is_none());
     child.kill().await.unwrap();
     assert!(!child.wait().await.unwrap().success());
-    eprintln!("VFS_CRASH_EXIT opening_ms={opening} exited_ms={}", wall_ms());
+    eprintln!(
+        "VFS_CRASH_EXIT opening_ms={opening} exited_ms={}",
+        wall_ms()
+    );
     send(&second);
     let (owner, busy, elapsed) = receive_after_crash(&mailbox).await;
     assert!(busy > 0, "expected contention after the crash");

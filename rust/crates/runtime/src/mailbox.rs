@@ -4738,7 +4738,10 @@ mod tests {
         };
         let client = config.connect().unwrap();
         let backend = NexusVfsFsBackend::from_arc_mtls(client, String::new(), "root");
-        let mailbox = Arc::new(Mailbox::over_migrated_nexus(Arc::new(backend), config.agent));
+        let mailbox = Arc::new(Mailbox::over_migrated_nexus(
+            Arc::new(backend),
+            config.agent,
+        ));
         let owner = Arc::new(mailbox.try_receive().unwrap().unwrap());
         let streams = owner.streams.as_ref().unwrap();
         let contacts = owner.list_conversations().unwrap();

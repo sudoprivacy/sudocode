@@ -353,7 +353,7 @@ export async function connectCodexAutojoin(config: CodexAutojoinConfig): Promise
     if(inventoryError)throw new ScodeA2aError(`Native root inventory unavailable: ${inventoryError}`,'not_submitted');
     const owner = owners.get(threadId);
     // Names the command and this thread only: the local paths are for the operator.
-    if (!closed && owner?.error && owner.binding.state === 'recovery_required') {
+    if (!closed && config.completedAgent && owner?.error && owner.binding.state === 'recovery_required') {
       throw new ScodeA2aError('This conversation is not attached to the agent network: the outcome of its enrollment is unknown, '
         + `so it is not repeated automatically. The user can run scode-acp-bridge --recover-codex-binding ${threadId} --config FILE; `
         + 'the conversation then attaches by itself. scode-acp-bridge --observe-codex-owner --config FILE prints the exact command.', 'not_submitted');

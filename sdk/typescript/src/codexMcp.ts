@@ -545,7 +545,7 @@ export async function observeCodexOwner(file: string) {
     if (reply.isError || !Array.isArray(content) || content.length !== 1 || content[0]?.type !== 'text') {
       throw new Error('Owner status unavailable');
     }
-    return codexOwnerObservation(JSON.parse(content[0].text), threadId =>
+    return codexOwnerObservation(JSON.parse(content[0].text), !sdkEnrollment(config.enrollmentArgv) ? undefined : threadId =>
       [process.execPath, path.resolve(process.argv[1]), '--recover-codex-binding', threadId, '--config', path.resolve(file)]);
   } finally {
     socket.destroy();

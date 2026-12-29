@@ -119,9 +119,13 @@ jobs:
           npm run test:codex-mailbox-protocol | tee codex-protocol.log
           grep -F 'PASS Codex receipt downgrade:' codex-protocol.log
           grep -F 'PASS Codex receipt suffix:' codex-protocol.log
+          grep -F 'PASS Codex prior batch:' codex-protocol.log
           node dist/testing/mcpIntegration.cjs "$(cygpath -aw dist/server.cjs)" --case=receipt-loss | tee claude-reconnect.log
           grep -F 'PASS Claude receipt downgrade:' claude-reconnect.log
           grep -F 'PASS Claude receipt suffix:' claude-reconnect.log
+          grep -F 'PASS Claude late hook: explicit ACK' claude-reconnect.log
+          grep -F 'PASS Claude late hook: native receipt' claude-reconnect.log
+          grep -F 'PASS Claude mixed hook:' claude-reconnect.log
       - name: Verify idle queue ownership through autojoin and the MCP entry
         working-directory: scode/sdk/typescript
         run: |

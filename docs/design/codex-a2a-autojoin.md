@@ -302,7 +302,12 @@ durability on Windows or power-loss acceptance.
 
 A restarted owner turns an interrupted provisioning record into
 `recovery_required`. A failed ready profile keeps its actor/profile and reports
-disconnected. Refresh, unload/reload and restart do not replay sends. Logs and
+disconnected. `--recover-claude-binding SESSION_ID --config FILE` finishes the
+original operation of a Claude Code session: the Node operator answers from its
+receipt, and without one the binding stays `recovery_required`. `scode_status`
+reports `recovery-required` with that exact command, and the running bridge
+attaches once it has succeeded. A starting Claude bridge settles its own
+session's record only, since the directory is shared. Refresh, unload/reload and restart do not replay sends. Logs and
 status distinguish attachment from directory visibility; an unavailable native
 inventory prevents tool admission. A wake error is reported as
 `delivery_blocked`; its frames stay unread in scode's mailbox and a submitted

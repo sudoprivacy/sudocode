@@ -554,8 +554,10 @@ impl MailboxWait {
         }
         let started = std::time::Instant::now();
         if let Some(wait) = self.0 {
-            match wait.wait() {
-                Ok(changed) => return changed,
+            let stopped = stop.clone();
+            match wait.wait_until(async move { stopped.cancelled().await }) {
+                Ok(changed) => return changed && !stop.is_aborted(),
+                Err(_) if stop.is_aborted() => return false,
                 Err(error) => tracing::debug!(?error, "mailbox wait unavailable"),
             }
         }

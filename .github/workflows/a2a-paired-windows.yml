@@ -11,7 +11,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 120
     env:
-      VFS_HEAD: 'a81b7026cc2e0675103d4d99ff7f805a458e7bae'
+      VFS_HEAD: 'df12743e18130d2e42b15a473334ff9362fb5598'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
@@ -86,7 +86,9 @@ jobs:
               "engine-acp/src/acp_sdk_server.rs", "engine-acp/src/peer_input.rs",
               "engine-core/src/input_queue.rs", "tools/src/lib.rs",
               "engine-host/src/peer.rs", "runtime/src/config_schema.rs", "runtime/src/experiments.rs",
-              "runtime/src/fs_backend.rs", "runtime/src/mailbox.rs", "runtime/src/nexus_mailbox.rs",
+              "runtime/src/fs_backend.rs", "runtime/src/hooks.rs", "runtime/src/mailbox.rs", "runtime/src/nexus_mailbox.rs",
+              "runtime/tests/receiver_single_lease.rs", "nexus-vfs-client/src/lib.rs",
+              "nexus-vfs-client/tests/metadata_visibility.rs",
               "runtime/src/send_outbox.rs", "runtime/tests/mailbox_nexus_live.rs",
               "rusty-sudocode-cli/src/main.rs",
               "rusty-sudocode-cli/tests/pty_a2a_overlay.rs",
@@ -180,6 +182,8 @@ jobs:
       - name: Exercise byte logs and streams through kernel aliases
         working-directory: scode/rust
         run: |
+          set -euo pipefail
+          cargo test --locked -p nexus-vfs-client --test metadata_visibility
           cargo test --locked -p runtime --test fs_backend_vfs -- --exact regular_file_aliases_retain_byte_tail_cursors dt_stream_append_frames_read_back_deframed stream_links_preserve_complete_reads_and_append_payloads
       - name: Check lease, delivery and append reconciliation
         if: ${{ !cancelled() && steps.client.outcome == 'success' }}

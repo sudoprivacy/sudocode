@@ -89,6 +89,10 @@ fn check_mailbox_operations(endpoint: &str) {
 
 #[test]
 fn mailbox_setup_observes_the_replica_receipt_through_the_vfs_client() {
+    with_server(delayed_routes(), check_mailbox_operations);
+}
+
+fn delayed_routes() -> tonic::service::Routes {
     let kernel = Arc::new(Kernel::new());
     let setup = OperationContext::new("setup", "root", true, None, true);
     kernel
@@ -97,7 +101,7 @@ fn mailbox_setup_observes_the_replica_receipt_through_the_vfs_client() {
             MountOptions::new(&setup, "memory").with_metastore(Arc::new(DelayedReplica)),
         )
         .unwrap();
-    with_server(routes(kernel), check_mailbox_operations);
+    routes(kernel)
 }
 
 fn routes(kernel: Arc<Kernel>) -> tonic::service::Routes {
@@ -134,6 +138,49 @@ fn with_server(routes: tonic::service::Routes, check: impl FnOnce(&str) + Send +
             server.await.unwrap().unwrap();
             client.unwrap();
         });
+}
+
+#[test]
+fn interrupt_a_parked_call_without_retiring_the_transport() {
+    use axum::extract::{Request, State};
+    use axum::middleware::{self, Next};
+    use axum::response::Response;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    async fn stall_call(
+        State(entered): State<Arc<Notify>>,
+        request: Request,
+        next: Next,
+    ) -> Response {
+        if request.uri().path().ends_with("/Call") {
+            entered.notify_one();
+            // A bounded unresponsive server. Only the client's cancellation
+            // can produce Interrupted before the close phase expires.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        next.run(request).await
+    }
+
+    let entered = Arc::new(Notify::new());
+    let slow = middleware::from_fn_with_state(entered.clone(), stall_call);
+    let service = delayed_routes().into_axum_router().layer(slow);
+    with_server(service.into(), move |endpoint| {
+        let client = NexusVfsClient::connect(endpoint).unwrap();
+        let check = || {
+            let error = client.stat("/shared/blocked", "").unwrap_err();
+            assert_eq!(metadata_visibility(&error), Some(BEHIND));
+        };
+        check();
+        let stop = Box::pin(async move { entered.notified().await });
+        let start = std::time::Instant::now();
+        let error = client
+            .call_with_cancellation("test.wait", b"{}", "", Some(stop))
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        check();
+    });
 }
 
 #[test]

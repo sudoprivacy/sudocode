@@ -2410,9 +2410,10 @@ impl NexusVfsFsBackend {
         let zone = self.zone_context.zone_id().ok_or("missing receiver zone")?;
         let client = Arc::clone(&self.client);
         let credential = self.auth_token.clone();
-        let owner = match a2a::RemoteReceiver::claim_with(move |method, payload| {
-            client.call(method, payload, &credential)
-        }) {
+        let claim = a2a::RemoteReceiver::claim_with_cancellation(move |method, payload, cancel| {
+            client.call_with_cancellation(method, payload, &credential, cancel)
+        });
+        let owner = match claim {
             Ok(owner) => owner,
             Err(a2a::ReceiveError::Busy) => return Ok(None),
             Err(error) => return Err(format!("stream receiver claim: {error:?}")),

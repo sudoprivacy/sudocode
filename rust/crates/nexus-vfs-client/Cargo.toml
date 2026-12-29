@@ -10,7 +10,7 @@ contracts = { workspace = true }
 kernel = { workspace = true }
 lib = { workspace = true, features = ["transport"] }
 tonic = { version = "0.14", features = ["transport", "tls-ring"] }
-tokio = { version = "1", features = ["rt", "net", "time"] }
+tokio = { version = "1", features = ["rt", "net", "time", "macros"] }
 serde_json = { workspace = true }
 
 [dev-dependencies]

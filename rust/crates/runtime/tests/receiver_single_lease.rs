@@ -30,6 +30,39 @@ use runtime::HookAbortSignal;
 const AGENT: &str = "single-lease-receiver";
 const PEERS: [&str; 5] = ["peer-a", "peer-b", "peer-c", "peer-d", "peer-e"];
 
+#[test]
+fn parked_receiver_observes_abort_and_turn_reset_without_a_timer() {
+    use std::future::Future;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Wake, Waker};
+
+    struct Notified(AtomicBool);
+    impl Wake for Notified {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    for reset in [false, true] {
+        let signal = HookAbortSignal::new();
+        let turn = signal.for_current_turn();
+        let notified = Arc::new(Notified(AtomicBool::new(false)));
+        let waker = Waker::from(notified.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut wait = Box::pin(turn.cancelled());
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        if reset {
+            signal.reset();
+            assert!(!signal.is_aborted());
+        } else {
+            signal.abort();
+        }
+        assert!(notified.0.load(Ordering::SeqCst));
+        assert!(wait.as_mut().poll(&mut cx).is_ready());
+        assert!(Box::pin(turn.cancelled()).as_mut().poll(&mut cx).is_ready());
+    }
+}
+
 fn send(convention: &InboxConvention, peer: &str, body: &str) {
     send_to(convention, AGENT, peer, body);
 }

@@ -62,6 +62,13 @@ async function main() {
       },
     });
     const connection = owner.connectionFor(threadId), mailbox = owner.mailboxFor(threadId);
+    // A manual read cannot take the queued wake. Have the native fixture
+    // present that exact input before testing unload during the ACP ACK.
+    await assert.rejects(mailbox.inbox({}), /mailbox_input_queued/);
+    assert.equal(queue.length, 1);
+    const wake = owner.status().find(row => row.threadId === threadId).mailbox;
+    assert.equal(wake.state, 'submitted');
+    assert.equal(queue.shift().clientUserMessageId, wake.clientId);
     const offer = await mailbox.inbox({});
     assert.match(offer.content[0].text, /⟦ack fixture-ack⟧/);
     let ackDone = false, unloadDone = false;

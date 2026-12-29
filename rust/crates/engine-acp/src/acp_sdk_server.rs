@@ -1548,16 +1548,17 @@ impl OfferReceiver {
             return Ok(Default::default());
         }
         let mut hint = UnreadHint::default();
-        let (scan, heads) = route
-            .input()
-            .scan_unread(self.receiver.as_mut(), |peer, _, frames, _| {
-                frames.first().map(|first| {
-                    hint.count = hint
-                        .count
-                        .saturating_add(u64::try_from(frames.len()).unwrap_or(u64::MAX));
-                    (peer, first.start())
-                })
-            })?;
+        let (scan, heads) =
+            route
+                .input()
+                .scan_unread(self.receiver.as_mut(), |peer, _, frames, _| {
+                    frames.first().map(|first| {
+                        hint.count = hint
+                            .count
+                            .saturating_add(u64::try_from(frames.len()).unwrap_or(u64::MAX));
+                        (peer, first.start())
+                    })
+                })?;
         hint.heads = heads.into_iter().flatten().collect();
         if self.reported.as_ref() != Some(&hint) && self.current(registry, &route, stop) {
             route

@@ -138,6 +138,7 @@ jobs:
               "rusty-sudocode-cli/src/main.rs",
               "rusty-sudocode-cli/tests/pty_a2a_overlay.rs",
               "rusty-sudocode-cli/tests/pty_cache_prefix.rs",
+              "rusty-sudocode-cli/tests/acp_integration.rs",
               "rusty-sudocode-cli/tests/pty_agent_duet.rs",
               "rusty-sudocode-cli/tests/support/acp_node_binding.rs",
               "rusty-sudocode-cli/tests/support/node_home.rs",
@@ -427,7 +428,7 @@ jobs:
           grep -F 'VFS_STREAM_RELOAD_OK owners=2 redispatched=0' "$log"
           grep -F 'E2E OK' "$log"
           grep -F 'VFS_DIRECTORY_FIRST_CONTROL refills=2 deferred=2' "$log"
-          grep -F 'VFS_ADMISSION_OK contacts=130 held=128 deferred=2' "$log"
+          grep -F 'VFS_ADMISSION_OK contacts=130 held=128 deferred=2 scoped=1' "$log"
           grep -F 'VFS_STREAM_PASSIVE_HINT_OK' "$log"
           sha256sum rust/Cargo.toml rust/Cargo.lock ../.ci-vfs/Cargo.lock
           git -C ../.ci-vfs diff --exit-code

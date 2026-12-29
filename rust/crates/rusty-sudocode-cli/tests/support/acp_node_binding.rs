@@ -656,11 +656,8 @@ async fn live_streams_fair_admission() {
     let (workspace, agents) = pending_workspace_on_node(&model.base_url(), &actor.name, host);
     node_home::provision_streams(&workspace.home);
     publish_pending_node_bundle(&agents, &actor.name, &actor.bundle);
-    let mut client = super::spawn_stdio_client_with_args_and_env(
-        &workspace,
-        &[],
-        &[node_home::STREAM_EXPERIMENT],
-    );
+    let (mut client, url) =
+        super::spawn_ws_client_with_env(&workspace, &[node_home::STREAM_EXPERIMENT]).await;
     super::negotiate_offers(&mut client, json!({"version":3})).await;
     let sid = super::open_direct_session(&mut client, &workspace.root).await;
     let mut request = json!({"sessionId":sid,"threadId":"scan","maxBytes":131072});
@@ -687,10 +684,30 @@ async fn live_streams_fair_admission() {
         let token = frames[0]["ackToken"].as_str().unwrap();
         request["ack"] = json!([token]);
     }
+    // Open a second route on this worker before closing the first. All
+    // 128 pending proofs belong to contacts excluded by the new route.
+    let mut next = super::connect_ws_client(&url, None).await;
+    super::negotiate_offers(&mut next, json!({"version":3,"peers":[contacts[0]]})).await;
+    let next_sid = super::open_direct_session(&mut next, &workspace.root).await;
+    let scoped = json!({"sessionId":next_sid,"threadId":"restricted","maxBytes":8000});
+    let method = "_sudocode/session/peer_offer";
+    let (_, denied) = next.send_request(method, scoped.clone()).await;
+    assert_eq!(denied["error"]["data"]["reason"], "binding_mismatch");
     let (_, closed) = client
         .send_request("session/close", json!({"sessionId":sid}))
         .await;
     assert!(closed.get("error").is_none(), "{closed}");
+    super::await_unread(&mut next, &next_sid).await;
+    let (_, limited) = next.send_request(method, scoped).await;
+    let view = &limited["result"];
+    assert_eq!(view["unread"], 1, "{limited}");
+    assert_eq!(view["frames"][0]["conversation"], contacts[0]);
+    assert!(view["text"].as_str().unwrap().contains("fourth"));
+    let (_, closed) = next
+        .send_request("session/close", json!({"sessionId":next_sid}))
+        .await;
+    assert!(closed.get("error").is_none(), "{closed}");
+    next.shutdown().await;
     client.shutdown().await;
     let mailbox = std::sync::Arc::new(actor.mailbox());
     let owner = mailbox.try_receive().unwrap().unwrap();
@@ -702,7 +719,7 @@ async fn live_streams_fair_admission() {
     drop(owner);
     node_home::assert_no_disk_mailboxes_below(&workspace.root);
     workspace.cleanup();
-    eprintln!("VFS_ADMISSION_OK contacts=130 held=128 deferred=2");
+    eprintln!("VFS_ADMISSION_OK contacts=130 held=128 deferred=2 scoped=1");
 }
 
 /// Only native host history is scripted. Node authentication, ACP, wake

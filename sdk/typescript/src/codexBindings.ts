@@ -281,7 +281,9 @@ export async function settleInterruptedBindings(directory: string, bindings: Map
   for (const binding of bindings.values()) {
     if (binding.state !== 'provisioning') continue;
     // That owner may have finished since the directory was read.
-    Object.assign(binding, readBinding(directory, `${binding.threadId}.json`));
+    const current = readBinding(directory, `${binding.threadId}.json`);
+    assertBindingContinuation(binding, current);
+    Object.assign(binding, current);
     if (binding.state !== 'provisioning') continue;
     binding.state = 'recovery_required';
     await writeBinding(directory, binding);

@@ -11,7 +11,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 120
     env:
-      VFS_HEAD: '61694ee7d15ab45f2e6516c92c47cc94942dd277'
+      VFS_HEAD: '658b60b07ae5722870f3fbb1173aa5b44968f922'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_INCREMENTAL: '0'

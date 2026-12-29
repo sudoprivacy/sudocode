@@ -114,7 +114,14 @@ jobs:
           PY
       - name: Check the shared SDK receipt protocol and its refusal cases
         working-directory: scode/sdk/typescript
-        run: npm run test:codex-mailbox-protocol
+        run: |
+          set -euo pipefail
+          npm run test:codex-mailbox-protocol | tee codex-protocol.log
+          grep -F 'PASS Codex receipt downgrade:' codex-protocol.log
+          grep -F 'PASS Codex receipt suffix:' codex-protocol.log
+          node dist/testing/mcpIntegration.cjs "$(cygpath -aw dist/server.cjs)" --case=receipt-loss | tee claude-reconnect.log
+          grep -F 'PASS Claude receipt downgrade:' claude-reconnect.log
+          grep -F 'PASS Claude receipt suffix:' claude-reconnect.log
       - name: Verify idle queue ownership through autojoin and the MCP entry
         working-directory: scode/sdk/typescript
         run: |

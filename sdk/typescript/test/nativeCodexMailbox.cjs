@@ -17,7 +17,8 @@ const options = parseArgs({ options: { codex: { type: 'string' }, scode: { type:
   driver: { type: 'string' }, 'process-probe': { type: 'string' }, 'temp-root': { type: 'string' },
   'previous-scode': { type: 'string' }, 'explicit-private-socket': { type: 'boolean', default: false },
   'pair-file': { type: 'string' }, case: { type: 'string', default: 'idle' } } }).values;
-const hostPair = options.case === 'host-pair';
+const hostTools = options.case === 'host-tools';
+const hostPair = options.case === 'host-pair' || hostTools;
 assert.equal(hostPair, !!options['pair-file']);
 const longMailbox = ['real-mailbox', 'real-mailbox-restart'].includes(options.case);
 const defaultLimitProbe = options.case === 'real-mailbox-default-limit';
@@ -124,7 +125,7 @@ const fillBudget = (prefix, suffix, bytes) => {
   return content+'\u0001'.repeat(Math.floor(room/6))+'x'.repeat(room%6)+suffix;
 };
 let phase = 'seed', expectedDelivery, expectedWindow, callIssued = false, server, serverExit, tui, tuiExit, client, wake, realMailbox;
-let nativePairOwner;
+let nativePairOwner, toolProof;
 let sdkOwner, sdkStartupError, receiptWire;
 const sdkRuntime = path.join(root, 'sdk-runtime.json');
 const sdkEntry = path.join(path.dirname(library), 'server.cjs');
@@ -146,8 +147,10 @@ async function prepareHostProfile() {
   assert.equal(manifest.files['dist/server.cjs'].sha256, sha(sdkEntry));
   for (const file of [enrollment, sdkEntry, path.join(__dirname, 'fixtures/scode-direct-a2a-agent.mjs'),
     path.join(__dirname, 'fixtures/independentOffers.mjs')]) receipt.inputs[file] = sha(file);
+  const enroll = hostTools ? [process.execPath, '-e', 'process.exit(1)']
+    : [process.execPath, enrollment, root, 'mailbox-receipt'];
   const commands = require(library).prepareCodexMcp(sdkRuntime, { codexArgv: [options.codex], socket, env },
-    [process.execPath, enrollment, root, 'mailbox-receipt'], [], sdkEntry, port, 'node-namespace');
+    enroll, [], sdkEntry, port, 'node-namespace');
   const profile = JSON.parse(fs.readFileSync(sdkRuntime));
   assert.equal(profile.version, 2);
   assert.equal(profile.peerInputVersion, 3);
@@ -155,7 +158,9 @@ async function prepareHostProfile() {
   assert.deepEqual(commands.registrationArgv.slice(-5), [process.execPath, sdkEntry, '--codex', '--config', sdkRuntime]);
   receipt.profile = { version: profile.version, peerInputVersion: profile.peerInputVersion, hash: sha(sdkRuntime) };
   return '[mcp_servers.nexus_scode]\ncommand = ' + JSON.stringify(process.execPath)
-    + '\nargs = ' + JSON.stringify(commands.registrationArgv.slice(-4)) + '\nrequired = true\n';
+    + '\nargs = ' + JSON.stringify(commands.registrationArgv.slice(-4)) + '\nrequired = true\n'
+    + (hostTools ? '[mcp_servers.nexus_scode.tools.scode_agent_list]\napproval_mode = "approve"\n'
+      + '[mcp_servers.nexus_scode.tools.scode_send]\napproval_mode = "approve"\n' : '');
 }
 
 async function verifyHostProfile(thread, traced, before) {
@@ -354,7 +359,10 @@ const endpoint = http.createServer((req, res) => {
       }
       const id = 'resp_fixture_'+receipt.modelRequests.indexOf(observation);
       const events = [{ type: 'response.created', response: { id } }];
-      if (phase === 'truncation' && observation.truncationUserTurn
+      const toolItem = toolProof?.respond(value, observation, strings);
+      if (toolItem) {
+        events.push({ type: 'response.output_item.done', item: toolItem });
+      } else if (phase === 'truncation' && observation.truncationUserTurn
         || phase === 'delivery' && observation.exactDeliverySeen && (!callIssued || realMailboxCase)) {
         const namespaced = (value.tools ?? []).find(entry => entry.type === 'namespace' && entry.name === 'mcp__mailbox_probe');
         const named = namespaced?.tools?.find(entry => entry.name === 'scode_inbox')
@@ -433,14 +441,15 @@ const endpoint = http.createServer((req, res) => {
       '[analytics]\nenabled = false\n[model_providers.mailbox_fixture]\nname = "Isolated mailbox fixture"\n'+
       'base_url = "http://127.0.0.1:'+endpoint.address().port+'/v1"\nwire_api = "responses"\nenv_key = "NATIVE_MAILBOX_FIXTURE_KEY"\n'+
       '[projects.'+JSON.stringify(work)+']\ntrust_level = "trusted"\n'+
-      (hostPair ? '' : hostProfile ? await prepareHostProfile() : '[mcp_servers.mailbox_probe]\ncommand = '+JSON.stringify(process.execPath)+'\nargs = ['+JSON.stringify(tool)+']\nrequired = true\n'+
+      (hostTools || hostProfile ? await prepareHostProfile() : hostPair ? '' : '[mcp_servers.mailbox_probe]\ncommand = '+JSON.stringify(process.execPath)+'\nargs = ['+JSON.stringify(tool)+']\nrequired = true\n'+
       // Explicit permission for this fixture's sole read tool; never changes
       // global approval policy or a user's MCP server permissions.
       '[mcp_servers.mailbox_probe.tools.scode_inbox]\napproval_mode = "approve"\n'+
       (settingsProbe ? 'output_token_limit = 4096\n' : realMailboxTruncation ? 'output_token_limit = 256\n' : '')+
       '[mcp_servers.mailbox_probe.env]\nNATIVE_MAILBOX_FIXTURE_ROOT = '+JSON.stringify(root)+'\n'), { mode: 0o600, flag: 'wx' });
     receipt.privateConfig = { sha256: sha(path.join(home, 'config.toml')),
-      soleFixtureToolApproval: hostProfile || hostPair ? null : 'approve', approvalPolicy: 'never', sandboxMode: 'read-only' };
+      soleFixtureToolApproval: hostProfile || hostPair ? null : 'approve', approvalPolicy: 'never', sandboxMode: 'read-only',
+      ...(hostTools ? { privateToolApprovals: ['scode_agent_list', 'scode_send'] } : {}) };
     server = spawn(options.codex, ['app-server', '--listen', listen], { cwd: work, env, stdio: ['ignore', 'ignore', 'pipe'] });
     serverExit = once(server, 'close'); server.stderr.on('data', data => { nativeStderr = (nativeStderr+data).slice(-20000); });
     receipt.nativePid = server.pid;
@@ -472,8 +481,12 @@ const endpoint = http.createServer((req, res) => {
     };
     let settingsThread;
     let expectedGeneration;
-    if (settingsProbe || legacyInput) {
-      const params = legacyInput ? { cwd: work, threadSource: 'user', historyMode: 'legacy' }
+    if (settingsProbe || legacyInput || hostTools) {
+      // Create the original private root without starting an unbound frontend.
+      // Its cold TUI resume uses the unmodified on-disk packaged registration.
+      const params = hostTools ? { cwd: work, threadSource: 'user',
+        config: { 'mcp_servers.nexus_scode.enabled': false, thread_unload_delay_secs: 0 } }
+        : legacyInput ? { cwd: work, threadSource: 'user', historyMode: 'legacy' }
         : { cwd: work, threadSource: 'user',
         config: { 'mcp_servers.mailbox_probe.tools.scode_inbox.output_token_limit': 64 } };
       if (settingsResume) {
@@ -524,6 +537,21 @@ const endpoint = http.createServer((req, res) => {
         return (await request('thread/read', { threadId: settingsThread, includeTurns: true })).thread.turns
           .some(turn => turn.id === seed.turn.id && turn.status === 'completed');
       }, 10000, 'Private API-created root completes seed before CLI resume');
+      const unloadSeed = async () => {
+        await request('thread/unsubscribe', { threadId: settingsThread });
+        await wait(async () => {
+          const loaded = await request('thread/loaded/list', {});
+          assert.equal(loaded.nextCursor, null);
+          return !loaded.data.includes(settingsThread);
+        }, 10000, 'The original private thread unloads after its last subscriber leaves');
+      };
+      if (hostTools) {
+        await unloadSeed();
+        toolProof = await require('./fixtures/nativeHostPair.cjs').prepareSend({
+          config: JSON.parse(fs.readFileSync(options['pair-file'])), root, work, threadId: settingsThread,
+          receipt, sdkRuntime, library, lines, wait, stage,
+        });
+      }
       if (settingsResume) {
         const status = async () => {
           const list = await request('mcpServerStatus/list', { threadId: settingsThread, serverName: 'mailbox_probe', detail: 'full' });
@@ -542,14 +570,7 @@ const endpoint = http.createServer((req, res) => {
         const originalGeneration = expectedGeneration;
         const originalRollout = fs.statSync(started.thread.path, { bigint: true });
         assert(originalRollout.isFile() && originalRollout.ino !== 0n);
-        if (coldSettingsResume) {
-          await request('thread/unsubscribe', { threadId: settingsThread });
-          await wait(async () => {
-            const loaded = await request('thread/loaded/list', {});
-            assert.equal(loaded.nextCursor, null);
-            return !loaded.data.includes(settingsThread);
-          }, 10000, 'The original private thread unloads after its last subscriber leaves');
-        }
+        if (coldSettingsResume) await unloadSeed();
         const requestedGeneration = crypto.randomUUID();
         const resumed = await request('thread/resume', { threadId: settingsThread,
           config: { 'mcp_servers.mailbox_probe.tools.scode_inbox.output_token_limit': 4096,
@@ -568,7 +589,7 @@ const endpoint = http.createServer((req, res) => {
         stage('existing-thread-registration-after-resume');
       }
     }
-    if (hostProfile) {
+    if (hostProfile || hostTools) {
       const {auditLog} = JSON.parse(fs.readFileSync(sdkRuntime));
       sdkOwner = runCodexMcpOwner(sdkRuntime);
       sdkOwner.catch(error => { sdkStartupError = error; });
@@ -577,7 +598,7 @@ const endpoint = http.createServer((req, res) => {
         return lines(auditLog).some(row => row.phase === 'native_inventory');
       }, 5000, 'Packaged SDK owner observes its private native server');
     }
-    const tuiAction = settingsProbe || legacyInput ? ['resume', settingsThread] : ['Reply with the isolated fixture seed.'];
+    const tuiAction = settingsProbe || legacyInput || hostTools ? ['resume', settingsThread] : ['Reply with the isolated fixture seed.'];
     // A runner may be ineligible for implicit daemon discovery. Test the
     // fixture-owned endpoint explicitly, retaining the original PID check.
     const target = options['explicit-private-socket'] ? ['--remote', listen] : [];
@@ -717,6 +738,13 @@ const endpoint = http.createServer((req, res) => {
     assert(before.loaded && before.idle && before.queueEmpty && before.epoch !== 'none');
     receipt.before = { ...before, queued: [...before.queued], running: [...before.running], finished: [...before.finished] };
     stage('actual-native-inventory-compatible');
+    if (hostTools) {
+      assert.equal(thread.id, settingsThread);
+      await toolProof.verify(traced, thread, () => endpointFailure ?? sdkStartupError);
+      assert(!endpointFailure, endpointFailure);
+      receipt.status = 'PASS_NATIVE_CODEX_TOOLS';
+      return;
+    }
     if (hostPair) {
       receipt.scope = 'Two native Windows hosts with loopback models and fresh Node actors. SDK direct send, Claude MCP reply.';
       await require('./fixtures/nativeHostPair.cjs').verify({
@@ -1159,7 +1187,7 @@ const endpoint = http.createServer((req, res) => {
       assert(tuiEvents.some(row => row.event === 'exit' && row.returncode === 0)
         && !tuiEvents.some(row => ['terminate', 'kill', 'normal_exit_timeout', 'unsafe_update_prompt'].includes(row.event)), 'TUI must close normally');
     });
-    if (hostProfile && sdkOwner) {
+    if ((hostProfile || hostTools) && sdkOwner) {
       await cleanup('packaged-sdk-owner', async () => { await shutdownCommand(); await sdkOwner; });
       sdkOwner = undefined;
     }

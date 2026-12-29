@@ -602,9 +602,9 @@ async fn live_streams_host_consumption() {
             .join("../../../sdk/typescript/test/fixtures/nativeHostPair.cjs");
         let proof = left.root.join("claude-acp-exit.json");
         let status = super::isolated_command(&left, Path::new("node"))
-            .arg(runner)
-            .arg(config)
-            .arg(pair)
+            .arg(&runner)
+            .arg(&config)
+            .arg(&pair)
             .arg(&proof)
             .env(flag, value)
             .status()
@@ -625,6 +625,42 @@ async fn live_streams_host_consumption() {
         }
         claude.assert_handoff(&codex, 4);
         eprintln!("VFS_NATIVE_HOST_HANDOFF_OK positions=4,4");
+
+        // No receiver for Claude is running. The native Codex model must
+        // discover the offline peer and append once through its two MCP tools.
+        let proof = left.root.join("codex-model-send.json");
+        let status = super::isolated_command(&left, Path::new("node"))
+            .arg(runner)
+            .arg(config)
+            .arg(pair)
+            .arg(&proof)
+            .arg("host-tools")
+            .env(flag, value)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success(), "native model send exited with {status}");
+        let sent: Value = serde_json::from_slice(&fs::read(proof).unwrap()).unwrap();
+        codex.assert_handoff(&claude, 5);
+        let mailbox = std::sync::Arc::new(claude.mailbox());
+        let owner = mailbox.try_receive().unwrap().unwrap();
+        let page = owner.unread_frames(&codex.name).unwrap();
+        assert_eq!(page.start(), 4);
+        assert_eq!(page.frames().len(), 1);
+        let frame = &page.frames()[0];
+        assert_eq!(frame.end(), 5);
+        assert_eq!(frame.records().len(), 1);
+        let envelope = frame.records()[0].envelope();
+        assert_eq!(envelope.from, codex.name);
+        assert_eq!(envelope.to, claude.name);
+        assert_eq!(envelope.body, sent["message"].as_str().unwrap());
+        assert_eq!(
+            owner.commit_through(&codex.name, 4, frame.end()).unwrap(),
+            runtime::mailbox::CommitOutcome::Committed
+        );
+        drop(owner);
+        claude.assert_handoff(&codex, 5);
+        eprintln!("VFS_NATIVE_CODEX_TOOLS_OK positions=5,5");
     }
     assert!(model
         .captured_requests()

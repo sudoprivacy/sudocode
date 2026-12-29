@@ -20,9 +20,11 @@ if (require.main === module) {
   assert.equal(digest(claudeExe), settings.claudeHash);
   const output = fs.mkdtempSync(path.join(temp, 'pair-'));
   const file = path.join(output, 'pair.json');
-  write(file, {...settings, ...JSON.parse(process.argv[3])});
+  const tools = process.argv[5] === 'host-tools';
+  const message = 'Native Codex → offline peer ' + randomUUID();
+  write(file, {...settings, ...JSON.parse(process.argv[3]), message});
   const test = spawnSync(process.execPath, [path.join(__dirname, '../nativeCodexMailbox.cjs'),
-    '--case', 'host-pair', '--pair-file', file, '--codex', codexExe,
+    '--case', tools ? 'host-tools' : 'host-pair', '--pair-file', file, '--codex', codexExe,
     '--explicit-private-socket', '--temp-root', temp, '--output', output,
     '--driver', driver(python, 'nativeCodexTui.windows.py'),
     '--process-probe', driver(python, 'nativeWindowsProcess.py')],
@@ -31,18 +33,135 @@ if (require.main === module) {
   const result = path.join(output, 'receipt.json');
   const r = read(result);
   console.log('NATIVE_PAIR_EVIDENCE', JSON.stringify({sha256:digest(result), status:r.status,
-    nativeVersion:r.nativeVersion, stages:r.stages, cleanup:r.cleanup, pair:r.pair}));
+    nativeVersion:r.nativeVersion, stages:r.stages, cleanup:r.cleanup, pair:r.pair, tools:r.nativeTools}));
   if (r.firstFailure) console.error(r.firstFailure.slice(0, 1800));
+  if (tools && test.status !== 0) {
+    if (r.endpointFailure) console.error(r.endpointFailure.slice(0, 800));
+    console.error('Native send diagnostic', r.nativeStderr?.slice(-900), r.tuiStderr?.slice(-300));
+  }
   assert.equal(test.status, 0);
-  assert.equal(r.status, 'PASS_NATIVE_PAIR');
+  assert.equal(r.status, tools ? 'PASS_NATIVE_CODEX_TOOLS' : 'PASS_NATIVE_PAIR');
   assert.equal(r.inputs[codexExe], settings.codexHash);
   assert.match(r.nativeVersion, /0\.174\.0/);
   assert(r.explicitPrivateSocket && !r.liveEndpointUsed && !r.liveConfigChanged);
   assert(r.cleanup.length >= 3 && r.cleanup.every(row => row.joined));
-  assert(r.pair.claudeJoined && r.pair.codexCommitted && r.pair.claudeToolResult);
-  assert(r.pair.claudeCommitted && Number.isSafeInteger(r.pair.claudeAcpExit));
-  write(process.argv[4], {exitCode:r.pair.claudeAcpExit});
+  if (tools) {
+    assert(r.cleanup.some(row => row.label === 'packaged-sdk-owner'));
+    assert.deepEqual(r.nativeTools.completed, ['agent_list', 'send']);
+    write(process.argv[4], {message});
+  } else {
+    assert(r.pair.claudeJoined && r.pair.codexCommitted && r.pair.claudeToolResult);
+    assert(r.pair.claudeCommitted && Number.isSafeInteger(r.pair.claudeAcpExit));
+    write(process.argv[4], {exitCode:r.pair.claudeAcpExit});
+  }
 }
+
+// A separate root takes the same private actor after both original receivers
+// have joined. Only the native model endpoint issues tool calls. There is no
+// direct SDK send, app-server tool RPC, fake ACP or enrollment in this case.
+exports.prepareSend = async ({config, root, work, threadId, receipt, sdkRuntime, library, lines, wait, stage}) => {
+  const {connectScode, verifyScodeNodeIdentity, prepareExistingCodexBinding, readCodexOwnerStatus} = require(library);
+  const {scodeArgv, codex, claude, message} = config;
+  const profile = {scodeArgv, workspace:codex.workspace, env:{...codex.env,
+    SUDOCODE_EXPERIMENT_VFS_PEER_STREAMS:'1', ANTHROPIC_AUTH_TOKEN:null, ANTHROPIC_BASE_URL:null}};
+  const configFile = path.join(root, 'existing-scode.json');
+  const seed = await connectScode({...profile, verifyNodeBinding:true, onPeerUnread() {}});
+  const acpSessionId = seed.sessionId;
+  try {
+    await seed.request('session/setPermissionMode', {sessionId:acpSessionId, permissionMode:'workspace-write'});
+    await verifyScodeNodeIdentity(seed, codex.actor);
+    write(configFile, {...profile, acpSessionId});
+  } finally {
+    await seed.close();
+    await seed.exited;
+  }
+  const prepared = await prepareExistingCodexBinding(sdkRuntime, {
+    threadId, workspace:work, actor:codex.actor, configFile, acpSessionId,
+  });
+  assert(prepared.prepared && !prepared.startedAgent);
+  receipt.scope = 'Stock Codex TUI with packaged MCP, real ACP and cross-node actors. Private loopback model.';
+  const proof = receipt.nativeTools = {threadId, acpSessionId, modelRequests:[], completed:[]};
+  const commands = () => lines(read(sdkRuntime).auditLog).filter(row => row.provenance === 'external-command');
+  const prompt = 'Discover the private peer and send the fixture message. ' + randomUUID();
+  const names = ['scode_agent_list','scode_send'];
+  const trace = ['call_native_directory','call_native_send'];
+  let armed = false;
+  stage('private-actor-imported-before-cold-resume');
+  return {
+    respond(value, observation, strings) {
+      if (!armed || value.client_metadata?.thread_id !== threadId) return;
+      assert(value.input.some(item => item.role === 'user' && item.content?.some(part => part.text === prompt)));
+      const namespace = value.tools.find(entry => entry.type === 'namespace' && entry.name === 'mcp__nexus_scode');
+      const prefix = 'mcp__nexus_scode__';
+      const exposed = namespace ? namespace.tools.map(t => t.name)
+        : value.tools.filter(t => t.name?.startsWith(prefix)).map(t => t.name.slice(prefix.length));
+      assert.deepEqual(exposed.sort(), names);
+      assert.equal(observation.nativePid, receipt.nativePid);
+      const step = proof.modelRequests.length;
+      assert(step <= 2, 'Unexpected model retry or extra native call');
+      proof.modelRequests.push(observation.sha256);
+      if (step) {
+        const outputs = value.input.filter(item => item.type === 'function_call_output' && item.call_id === trace[step-1]);
+        assert.equal(outputs.length, 1);
+        const rows = commands();
+        assert.equal(rows.length, 2 * step);
+        const [request, result] = rows.slice(-2);
+        const method = names[step-1].slice('scode_'.length);
+        assert.equal(request.phase, 'requested');
+        assert.equal(result.phase, 'returned');
+        assert.equal(request.id, result.id);
+        assert.equal(result.isError, false, 'MCP failure: ' + strings(outputs[0].output).join(' ').slice(0, 300));
+        for (const row of [request, result]) {
+          assert.equal(row.nativeThreadId, threadId);
+          assert.equal(row.method, method);
+          assert.equal(row.sessionId, acpSessionId);
+        }
+        assert.equal(result.nativeAudit.actor, codex.actor);
+        assert.equal(result.nativeAudit.tool, method);
+        if (step === 1) assert(strings(outputs[0].output).some(text => text.includes(claude.actor)), 'Missing target in real directory');
+        proof.completed.push(method);
+      }
+      if (step === 2) { armed = false; return; }
+      return {type:'function_call', id:'fc_native_'+step, call_id:trace[step],
+        ...(namespace ? {namespace:namespace.name} : {}), name:(namespace ? '' : prefix) + names[step],
+        arguments:JSON.stringify(step ? {to:claude.actor, summary:'Offline native proof', message} : {})};
+    },
+    async verify(native, thread, failure) {
+      const inventory = await native.request('mcpServerStatus/list', {threadId, serverName:'nexus_scode', detail:'full'});
+      assert.equal(inventory.data.length, 1);
+      assert.equal(inventory.data[0].runtimeStatus, 'connected');
+      proof.tools = Object.keys(inventory.data[0].tools).sort();
+      assert.deepEqual(proof.tools, names);
+      await wait(async () => {
+        if (failure()) throw new Error(String(failure()));
+        const status = await readCodexOwnerStatus(sdkRuntime);
+        const agent = status.agents.find(row => row.threadId === thread.id);
+        if (agent?.error) throw new Error(agent.error);
+        if (!agent?.receiverAttached) return false;
+        assert.equal(agent.actor, codex.actor);
+        return agent.state === 'connected';
+      }, 18000, 'Real Codex owner and original ACP session');
+      assert.equal(commands().length, 0);
+      stage('native-two-tools-with-live-receiver');
+      armed = true;
+      const started = await native.request('turn/start', {threadId, input:[{type:'text', text:prompt}]});
+      proof.turn = started.turn.id;
+      await wait(async () => {
+        if (failure()) throw new Error(String(failure()));
+        const result = await native.request('thread/read', {threadId, includeTurns:true});
+        const turn = result.thread.turns.find(t => t.id === proof.turn);
+        if (!turn || turn.status === 'inProgress') return false;
+        assert.equal(turn.status, 'completed');
+        return true;
+      }, 30000, 'Model-directed native list and send');
+      assert.deepEqual(proof.completed, ['agent_list', 'send']);
+      assert.equal(commands().length, 4);
+      assert.equal(receipt.requests.filter(r => r.method === 'turn/start').length, 1);
+      assert(!receipt.requests.some(r => ['thread/queue/add', 'mcpServer/tool/call'].includes(r.method)));
+      stage('native-directory-and-send-returned-to-original-model');
+    },
+  };
+};
 
 exports.verify = async ({config, root, thread, before, native, receipt, library, internals, wait, bounded, stage, attach}) => {
   const {connectScode, verifyScodeNodeIdentity, sendScodeMessage, codexMailboxAdmission} = require(library);

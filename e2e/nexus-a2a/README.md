@@ -104,6 +104,12 @@ isolated authenticated daemon. They use fresh identities for each journey.
 
 * `live_migrated_peer_receipt` exercises the receiver directly and checks
   ownership, replay and delivery across a change of receiving instance.
+* `live_streams_fair_admission` fills the isolated founder's receiver
+  with 130 authenticated senders. A directory-first scan refills the
+  same vacancy twice, keeping two contacts waiting. The ACP receiver
+  gives the next two openings to those contacts while preserving the
+  order and identity of outstanding offers. A fresh receiver verifies
+  the five affected positions after shutdown.
 * `live_streams_repl_consumes_offline_frame` sends before launching the
   native terminal and waits for its mock-backed turn to answer and exit.
 * `live_streams_acp_pending_offer_and_handoff` exercises the real ACP stdio

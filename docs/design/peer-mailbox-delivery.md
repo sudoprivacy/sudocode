@@ -289,6 +289,18 @@ conversations. The initial inventory uses scode's directory order.
 
 ### Fairness across bounded inventories
 
+The receiver checks storage capacity before the presentation budget.
+An outstanding proof stays with its contact until commit or handoff.
+If there is no room for a fresh proof, the next serial scan begins with
+the first deferred contact. A busy contact with a second message cannot
+immediately take the slot that its first message just released. Results
+still follow directory order. The original snapshot also remains intact
+for the next watch. Hints, offers and post-commit scans share one name
+in memory on the receiver. This hint grants no permission and records
+no consumption. A new route releases the previous receiver so that
+proofs for now-excluded senders cannot fill the new route's inventory.
+If all slots remain occupied, a new contact still waits for capacity.
+
 Two peers' heads may each fit alone, yet exceed the budget together. If
 the first peer has an unresolved receipt, repeating that same inventory
 can hide the other peer indefinitely. A plain inventory can therefore name

@@ -470,9 +470,15 @@ impl StreamSeat {
         }
     }
 
-    fn read(&self, mailbox: &Mailbox, peer: &str) -> Result<Option<UnreadFrames>, String> {
+    fn read(
+        &self,
+        mailbox: &Mailbox,
+        peer: &str,
+        deferred: &mut Option<String>,
+    ) -> Result<Option<UnreadFrames>, String> {
         self.call(|inbox| {
             if !inbox.has_capacity_for(peer) {
+                deferred.get_or_insert_with(|| peer.to_owned());
                 return Ok(None);
             }
             let (start, data) = match inbox.head(peer, 0) {
@@ -548,6 +554,8 @@ pub struct MailboxReceiver {
     mailbox: Arc<Mailbox>,
     seat: Arc<HeldLease>,
     streams: Option<Arc<StreamSeat>>,
+    // One scheduling hint for serial inventories. Never a durable read position.
+    first_deferred: Option<String>,
 }
 
 /// A one-shot rescan hint, detached from the inbox and its commit authority.
@@ -635,10 +643,55 @@ impl MailboxReceiver {
     /// # Errors
     /// Authentication, ownership, transport and storage errors fail the scan.
     pub fn inspect_unread(&self, peer: &str) -> Result<Option<UnreadFrames>, String> {
+        self.inspect_contact(peer, &mut None)
+    }
+
+    fn inspect_contact(
+        &self,
+        peer: &str,
+        deferred: &mut Option<String>,
+    ) -> Result<Option<UnreadFrames>, String> {
         self.checked(|mailbox| match &self.streams {
-            Some(streams) => streams.read(mailbox, peer),
+            Some(streams) => streams.read(mailbox, peer, deferred),
             None => mailbox.unread_frames(peer).map(Some),
         })
+    }
+
+    /// Inspect an authorized directory snapshot once, returning the mapped
+    /// results in directory order. When outstanding proofs fill the inbox,
+    /// the first contact denied a slot gets first chance on the next scan.
+    /// An incompatible or missing head does not reserve that chance.
+    ///
+    /// # Errors
+    /// A failed read or a lost seat invalidates the entire inventory.
+    pub fn scan_unread<T>(
+        &mut self,
+        contacts: &[String],
+        admits: impl Fn(&str) -> bool,
+        mut map: impl FnMut(&str, &UnreadFrames) -> T,
+    ) -> Result<Vec<T>, String> {
+        let start = self
+            .first_deferred
+            .as_ref()
+            .and_then(|name| contacts.iter().position(|peer| peer == name))
+            .unwrap_or(0);
+        let (before, after) = contacts.split_at(start);
+        let mut deferred = None;
+        let mut rows = Vec::new();
+        let mut inspect = |group: &[String]| -> Result<usize, String> {
+            for peer in group.iter().filter(|peer| admits(peer)) {
+                if let Some(page) = self.inspect_contact(peer, &mut deferred)? {
+                    rows.push(map(peer, &page));
+                }
+            }
+            Ok(rows.len())
+        };
+        let wrap = inspect(after)?;
+        inspect(before)?;
+        self.checked(|_| Ok(()))?;
+        self.first_deferred = deferred;
+        rows.rotate_left(wrap);
+        Ok(rows)
     }
 
     /// Read a delivery snapshot under the seat used for its later commit.
@@ -1204,12 +1257,14 @@ impl Mailbox {
                 mailbox: Arc::clone(self),
                 seat: Arc::new(seat),
                 streams: Some(streams),
+                first_deferred: None,
             }));
         }
         Ok(self.claim_receiver()?.map(|seat| MailboxReceiver {
             mailbox: Arc::clone(self),
             seat,
             streams: None,
+            first_deferred: None,
         }))
     }
 

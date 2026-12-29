@@ -245,6 +245,7 @@ jobs:
           cargo test --locked -p engine-acp --features mailbox --lib
           cargo test --locked -p rusty-sudocode-cli --test pty_a2a_overlay --test pty_node_record -- --test-threads=1
           cargo test --locked -p rusty-sudocode-cli --test acp_integration node_binding:: -- --test-threads=1
+          cargo test --locked -p rusty-sudocode-cli --test acp_integration -- acp_peer_offer acp_peer_inventory acp_peer_window --test-threads=1
       - name: Exercise shared receipt ownership and private subagent sessions
         if: ${{ !cancelled() && steps.client.outcome == 'success' }}
         working-directory: scode/rust
@@ -425,6 +426,8 @@ jobs:
           grep -F 'VFS_STREAM_HOST_CONSUMPTION_OK' "$log"
           grep -F 'VFS_STREAM_RELOAD_OK owners=2 redispatched=0' "$log"
           grep -F 'E2E OK' "$log"
+          grep -F 'VFS_DIRECTORY_FIRST_CONTROL refills=2 deferred=2' "$log"
+          grep -F 'VFS_ADMISSION_OK contacts=130 held=128 deferred=2' "$log"
           grep -F 'VFS_STREAM_PASSIVE_HINT_OK' "$log"
           sha256sum rust/Cargo.toml rust/Cargo.lock ../.ci-vfs/Cargo.lock
           git -C ../.ci-vfs diff --exit-code

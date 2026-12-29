@@ -111,13 +111,13 @@ impl PeerInput {
         self.peers.as_ref().is_some_and(BTreeSet::is_empty)
     }
 
-    pub(crate) fn visit_unread(
+    pub(crate) fn scan_unread<T>(
         &self,
-        receiver: Option<&runtime::mailbox::MailboxReceiver>,
-        mut visit: impl FnMut(String, u64, &[runtime::mailbox::MailboxFrame], bool),
-    ) -> Result<PeerScan, String> {
+        receiver: Option<&mut runtime::mailbox::MailboxReceiver>,
+        mut map: impl FnMut(String, u64, &[runtime::mailbox::MailboxFrame], bool) -> T,
+    ) -> Result<(PeerScan, Vec<T>), String> {
         if self.send_only() {
-            return Ok(PeerScan::default());
+            return Ok((PeerScan::default(), Vec::new()));
         }
         let receiver = receiver.ok_or("no active mailbox receiver")?;
         let verified = receiver.authenticates_senders();
@@ -125,27 +125,27 @@ impl PeerInput {
         // streams the negotiated route admits and actually found empty.
         let contacts = receiver.list_conversations()?;
         let mut idle = Vec::new();
-        for peer in contacts.iter().filter(|p| self.admits(p)) {
-            let Some(unread) = receiver.inspect_unread(peer)? else {
-                continue;
-            };
-            let frames = unread.frames();
-            if frames.is_empty() {
-                idle.push(peer.clone());
-            }
-            // Registers only commit contiguous prefixes. Preserve a frame whose sender
-            // disagrees with its conversation, and everything after it, for the owner.
-            let end = if self.peers.is_some() {
-                frames
-                    .iter()
-                    .position(|frame| frame.records().iter().any(|r| r.envelope().from != *peer))
-                    .unwrap_or(frames.len())
-            } else {
-                frames.len()
-            };
-            visit(peer.clone(), unread.start(), &frames[..end], verified);
-        }
-        Ok(PeerScan { contacts, idle })
+        let rows = receiver.scan_unread(
+            &contacts,
+            |peer| self.admits(peer),
+            |peer, unread| {
+                let frames = unread.frames();
+                if frames.is_empty() {
+                    idle.push(peer.to_owned());
+                }
+                // A scoped offer can only commit a contiguous prefix from its sender.
+                let end = if self.peers.is_some() {
+                    frames
+                        .iter()
+                        .position(|frame| frame.records().iter().any(|r| r.envelope().from != peer))
+                        .unwrap_or(frames.len())
+                } else {
+                    frames.len()
+                };
+                map(peer.to_owned(), unread.start(), &frames[..end], verified)
+            },
+        )?;
+        Ok((PeerScan { contacts, idle }, rows))
     }
 }
 

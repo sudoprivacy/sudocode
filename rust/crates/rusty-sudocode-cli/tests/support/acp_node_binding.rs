@@ -582,6 +582,129 @@ async fn crash_before_commit(
     eprintln!("VFS_CRASH_BEFORE_COMMIT_OK position=5 busy={busy} elapsed={elapsed:?}");
 }
 
+fn fill_receiver(actor: &node_home::StreamActor) -> Vec<String> {
+    use node_home::StreamActor;
+    use runtime::mailbox::CommitOutcome;
+
+    let manifest = fs::read_to_string(std::env::var("NEXUS_A2A_SCAN_BUNDLES").unwrap()).unwrap();
+    let mut senders = std::collections::BTreeMap::new();
+    for bundle in manifest.lines() {
+        let name = runtime::nexus_mailbox::AgentCredential::load(bundle)
+            .unwrap()
+            .agent;
+        let sender = StreamActor {
+            name: name.clone(),
+            bundle: bundle.into(),
+            endpoint: actor.endpoint.clone(),
+        };
+        assert!(senders.insert(name, sender).is_none());
+    }
+    assert_eq!(senders.len(), 130);
+    let send = |name: &str, body: &str| {
+        senders[name]
+            .mailbox()
+            .send(super::peer_envelope(name, &actor.name, body))
+            .unwrap();
+    };
+    for name in senders.keys() {
+        send(name, "initial");
+    }
+    let mailbox = std::sync::Arc::new(actor.mailbox());
+    let owner = mailbox.try_receive().unwrap().unwrap();
+    let contacts = owner.list_conversations().unwrap();
+    assert_eq!(contacts.len(), 130);
+    let hot = &contacts[0];
+    send(hot, "second");
+    send(hot, "third");
+    send(hot, "fourth");
+    send(&contacts[1], "another hot successor");
+
+    // Control: directory-first reads refill the same vacancy twice. The
+    // waiting contacts never obtain a proof even though progress is made.
+    for start in 0..=2 {
+        for (i, name) in contacts.iter().enumerate() {
+            let page = owner.inspect_unread(name).unwrap();
+            if i < 128 {
+                let page = page.unwrap();
+                assert_eq!(page.start(), if i == 0 { start } else { 0 });
+                assert_eq!(page.frames().len(), 1);
+            } else {
+                assert!(page.is_none());
+            }
+        }
+        if start < 2 {
+            assert_eq!(
+                owner.commit_through(hot, start, start + 1).unwrap(),
+                CommitOutcome::Committed
+            );
+        }
+    }
+    drop(owner);
+    eprintln!("VFS_DIRECTORY_FIRST_CONTROL refills=2 deferred=2");
+    contacts
+}
+
+/// Fill the actual proof table, then exercise both directory-first reads
+/// and the serial inventories used by the real ACP worker.
+#[tokio::test]
+#[ignore = "requires the isolated founder and 130 authenticated senders"]
+async fn live_streams_fair_admission() {
+    let actor = node_home::StreamActor::fixture("NEXUS_A2A_SCAN_OWNER");
+    let contacts = fill_receiver(&actor);
+    let model = MockAnthropicService::spawn().await.unwrap();
+    let host = actor.endpoint.split_once("://").unwrap().1;
+    let (workspace, agents) = pending_workspace_on_node(&model.base_url(), &actor.name, host);
+    node_home::provision_streams(&workspace.home);
+    publish_pending_node_bundle(&agents, &actor.name, &actor.bundle);
+    let mut client = super::spawn_stdio_client_with_args_and_env(
+        &workspace,
+        &[],
+        &[node_home::STREAM_EXPERIMENT],
+    );
+    super::negotiate_offers(&mut client, json!({"version":3})).await;
+    let sid = super::open_direct_session(&mut client, &workspace.root).await;
+    let mut request = json!({"sessionId":sid,"threadId":"scan","maxBytes":131072});
+    let mut retained = None;
+    for step in 0..=2 {
+        let (_, response) = client
+            .send_request("_sudocode/session/peer_offer", request.clone())
+            .await;
+        let result = &response["result"];
+        assert_eq!(result["unread"], 128, "{response}");
+        let frames = result["frames"].as_array().unwrap();
+        assert_eq!(frames.len(), 128);
+        for (frame, name) in frames.iter().zip(&contacts[step..step + 128]) {
+            assert_eq!(frame["conversation"], name.as_str());
+            assert_eq!(frame["complete"], true);
+        }
+        let stable = &frames[2 - step];
+        let identity = (stable["deliveryIds"].clone(), stable["ackToken"].clone());
+        if let Some(original) = retained.replace(identity.clone()) {
+            assert_eq!(original, identity);
+            assert_eq!(stable["redelivery"], true);
+            assert_eq!(result["commits"][0]["status"], "committed");
+        }
+        let token = frames[0]["ackToken"].as_str().unwrap();
+        request["ack"] = json!([token]);
+    }
+    let (_, closed) = client
+        .send_request("session/close", json!({"sessionId":sid}))
+        .await;
+    assert!(closed.get("error").is_none(), "{closed}");
+    client.shutdown().await;
+    let mailbox = std::sync::Arc::new(actor.mailbox());
+    let owner = mailbox.try_receive().unwrap().unwrap();
+    for (index, expected) in [(0, 3), (1, 1), (2, 0), (128, 0), (129, 0)] {
+        let page = owner.unread_frames(&contacts[index]).unwrap();
+        assert_eq!(page.start(), expected);
+        assert_eq!(page.frames().len(), 1);
+    }
+    drop(owner);
+    node_home::assert_no_disk_mailboxes_below(&workspace.root);
+    workspace.cleanup();
+    eprintln!("VFS_ADMISSION_OK contacts=130 held=128 deferred=2");
+}
+
 /// Only native host history is scripted. Node authentication, ACP, wake
 /// delivery, receipt matching and cursor handoff all use production code.
 #[tokio::test]

@@ -31,8 +31,10 @@ export function independentOffer(journal, params, redelivery) {
   let unread = 0;
   let nextConversation;
   const noSpans = existsSync(journal + '.no-spans');
-  if ((split && params.firstConversation === 'independent') ||
-      (noSpans && readFileSync(journal + '.no-spans', 'utf8') === 'other-first')) records.reverse();
+  if (split && params.firstConversation === 'independent') records.reverse();
+  if (noSpans && readFileSync(journal + '.no-spans', 'utf8') === 'other-first') {
+    records.sort(([a], [b]) => Number(b === 'independent') - Number(a === 'independent'));
+  }
   for (const [conversation, suffix, label, start = 0] of records) {
     if (burst && start && !existsSync(journal + '.retired-part-0')) break;
     if (suffix === 'two' && (!existsSync(journal + '.two') || (windowed && !short))) continue;

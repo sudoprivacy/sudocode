@@ -18,6 +18,7 @@ export type CodexMailboxHead = z.infer<typeof headSchema>;
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
 const partNumber = z.number().int().nonnegative().safe();
 const offerSchema = z.object({ heads: z.array(headSchema), text: z.string(), receipts: z.array(digest).optional(),
+  followingStarts:mailboxSubmissionProof.shape.followingStarts,
   delivery:z.literal('steer').optional(), part:partNumber.optional(), more:z.literal(true).optional() });
 const keySchema = z.object({ conversation: nonempty, start: z.number().int().nonnegative().safe(), epoch: nonempty, part:partNumber.positive().optional() });
 const slotSchema = z.object({ key: keySchema, n: z.number().int().min(1).max(3), clientId: nonempty,
@@ -344,7 +345,7 @@ export function openCodexMailboxWake(options: {
   encodedSubmissionBytes: number;
   manualInbox?: boolean;
   qualified(): Promise<boolean>;
-  offer(phase: 'inventory' | 'submission', target?: {conversation:string; held:ReadonlySet<string>; confirmed:ReadonlySet<string>}): Promise<{ heads: readonly CodexMailboxHead[]; text: string; receipts?: readonly string[]; delivery?:'steer'; part?:number; more?:true }>;
+  offer(phase: 'inventory' | 'submission', target?: {conversation:string; held:ReadonlySet<string>; confirmed:ReadonlySet<string>}): Promise<{ heads: readonly CodexMailboxHead[]; text: string; receipts?: readonly string[]; followingStarts?:readonly number[]; delivery?:'steer'; part?:number; more?:true }>;
   commit?: ReturnType<typeof bindMailboxConsumption>['commit'];
 }): { evaluate(trigger?: 'event'): Promise<void>; recover<T>(read: () => Promise<T>): Promise<T>;
   notify(event: CodexNotification): void; status(): CodexMailboxWakeStatus; close(): Promise<void> } {
@@ -360,7 +361,7 @@ export function openCodexMailboxWake(options: {
     previous.push(row); slots.set(hash, previous);
     submitted.add([row.clientId], row);
     if (row.delivery) {
-      submitted.addDelivery(row.key, row.delivery.receipts, row);
+      submitted.addDelivery(row.key, row.delivery, row);
     }
   };
   const clientId = (key: z.infer<typeof keySchema>, n: number) => `scode-wake:${options.actor}:${journalHash(key)}:${n}`;
@@ -486,6 +487,7 @@ export function openCodexMailboxWake(options: {
           }
           if (automatic) row.delivery = { textHash: journalHash(params.input[0].text),
             receipts: automatic, ...(inTurn ? {inTurn} : {afterTurn:view.newestTurn}),
+            ...(current.followingStarts && {followingStarts:current.followingStarts}),
             ...(current.more && {more:true}) };
           if (!sameServer()) throw new Error('Native mailbox connection changed before submission');
           log.append(row); remember(row, previous, hash);

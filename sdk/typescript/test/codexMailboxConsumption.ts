@@ -302,6 +302,35 @@ export async function checkStoredDelivery(directory: string, config: CodexConnec
       console.log('PASS Codex receipt downgrade: no manual replay after reopen, original A confirmed, B alone submitted');
     }
 
+    // A shorter verified read can retire only the first frame of an input.
+    // The other original frame then appears under a different budget key.
+    {
+      const name = 'receipt-suffix', file = path.join(directory, name + '.offers');
+      fs.writeFileSync(file + '.range', '225');
+      turns = [];
+      owner = await open(name, 'two-peers');
+      assert.equal((await owner.run()).state, 'submitted');
+      const a = submissions.at(-1)!, count: number = submissions.length;
+      assert.match(a.input[0].text, /first-only[\s\S]*third-only/);
+      await owner.close();
+      fs.writeFileSync(file + '.retired-one', '');
+      fs.writeFileSync(file + '.no-spans', '');
+      owner = await open(name, 'two-peers');
+      const status = await owner.run();
+      assert.equal(submissions.length, count, 'a new unread head cannot replay the suffix of an automatic input');
+      assert.equal(status.state, 'blocked');
+      assert.match(status.error!, /mailbox_recovery_required/);
+      assert.deepEqual(owner.acks(), []);
+      fs.unlinkSync(file + '.no-spans');
+      turns = [terminal(a)];
+      await owner.run('event');
+      assert.deepEqual(owner.acks(), [['trusted-three']]);
+      assert.equal(submissions.length, count);
+      assert.equal(rows(journal).length, 1);
+      await owner.close();
+      console.log('PASS Codex receipt suffix: original second frame confirmed without replay after prefix retirement');
+    }
+
     // Each head fits, but their combined text exceeds the ordinary inventory.
     // The first head is held across a restart until its history is complete.
     {

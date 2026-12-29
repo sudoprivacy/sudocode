@@ -8,9 +8,13 @@ const digest = z.string().regex(/^[0-9a-f]{64}$/);
 // a redundant read. Its absence never authorizes a commit.
 export const mailboxSubmissionProof = z.object({
   textHash: digest, receipts: z.array(digest).min(1), more:z.literal(true).optional(),
+  // The slot key already carries the first start. Only a multi-frame
+  // input can expose a later frame after a shorter commit.
+  followingStarts: z.array(z.number().int().positive().safe()).min(1).optional(),
 });
 
-type Presentation = {text:string; receipts:string[]; part?:number; more?:true; delivery?:'steer'};
+type Proof = z.infer<typeof mailboxSubmissionProof>;
+type Presentation = Omit<Proof, 'textHash'> & {text:string; part?:number; delivery?:'steer'};
 // Head identity locates journal candidates even before a private window
 // read. Only exact receipts are evidence of consumption.
 type Head = Pick<ScodeMailboxHead, 'conversation' | 'start'>;
@@ -31,8 +35,18 @@ export class MailboxSubmissions<T> {
     }
   }
 
-  addDelivery(head: Head, receipts: readonly string[], submission: T) {
-    this.add([mailboxHeadKey(head), ...receipts], submission);
+  addDelivery(head: Head, {receipts, followingStarts}: Proof, submission: T) {
+    const keys = [mailboxHeadKey(head), ...receipts];
+    if (followingStarts) {
+      if (followingStarts.length + 1 !== receipts.length) throw new Error('Incomplete mailbox submission offsets');
+      let previous = head.start;
+      for (const start of followingStarts) {
+        if (start <= previous) throw new Error('Unordered mailbox submission offsets');
+        keys.push(mailboxHeadKey({conversation:head.conversation, start}));
+        previous = start;
+      }
+    }
+    this.add(keys, submission);
   }
 
   // Manual text covers the whole visible batch, including conversations
@@ -91,9 +105,9 @@ export function bindMailboxConsumption(
       ? journalHash([actor, threadId, acpSessionId, frame.frameId, frame.deliveryIds, frame.bytes, frame.body.sha256, frame.ackToken])
       : undefined,
   }));
-  function receipts(offer: ScodeMailboxOffer): string[] {
+  function receipts(offer: ScodeMailboxOffer, ranges = frames(offer)): string[] {
     if (!offer.hostText) return [];
-    const result = frames(offer).flatMap(frame => frame.receipt ? [frame.receipt] : []);
+    const result = ranges.flatMap(frame => frame.receipt ? [frame.receipt] : []);
     // One prompt has one receipt policy. Keep mixed batches recoverable.
     return result.length === offer.frames.length ? result : [];
   }
@@ -127,11 +141,11 @@ export function bindMailboxConsumption(
       if (offer.frames[0].conversation !== conversation) return;
       return (await nextFragment(offer, confirmed, held)).pending;
     }
-    const all = receipts(offer);
+    const ranges = frames(offer), all = receipts(offer, ranges);
     // With no structure we cannot exclude a body that is already on hold.
     if (!all.length) return held.size ? undefined : {text:offer.text, receipts:all};
-    const selected: string[] = [], subset: ScodeMailboxOffer['frames'] = [];
-    for (const [index, frame] of offer.frames.entries()) {
+    const selected: string[] = [], subset: typeof ranges = [];
+    for (const [index, frame] of ranges.entries()) {
       if (frame.conversation !== conversation) continue;
       // A changed earlier frame can hide an already confirmed suffix.
       // Present the new prefix alone, then let commit join the proofs.
@@ -144,7 +158,9 @@ export function bindMailboxConsumption(
     if (!text) throw new Error('Missing verified mailbox bodies');
     // One presentation must preserve every record's scheduling constraint.
     // Legacy, fragmented and mixed offers keep the queued path.
-    return {text, receipts:selected, ...(subset.every(f => f.delivery === 'steer') && {delivery:'steer' as const})};
+    return {text, receipts:selected,
+      ...(subset.length > 1 && {followingStarts:subset.slice(1).map(frame => frame.start)}),
+      ...(subset.every(f => f.delivery === 'steer') && {delivery:'steer' as const})};
   }
   function hasConfirmedHead(offer: ScodeMailboxOffer, confirmed: ReadonlySet<string>) {
     const seen = new Set<string>();

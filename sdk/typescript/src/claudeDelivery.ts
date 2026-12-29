@@ -109,7 +109,7 @@ export function openClaudeDelivery(options: { manualInbox: boolean; stateDirecto
   let lastDelivery: string | undefined;
   const remember = (hash: string, { key, n, delivery }: Slot) => {
     slots.set(hash, n);
-    if (delivery) submissions.addDelivery(key, delivery.receipts, delivery);
+    if (delivery) submissions.addDelivery(key, delivery, delivery);
     lastDelivery = `${hash}:${n}`;
     return lastDelivery;
   };
@@ -241,7 +241,9 @@ export function openClaudeDelivery(options: { manualInbox: boolean; stateDirecto
           if (Buffer.byteLength(text) + 1 > (automatic ? NATIVE_HOOK_BYTES : MANUAL_HOOK_BYTES)) {
             throw new Error('Claude submission exceeded its budget; presentation was not truncated');
           }
-          const proof = automatic ? { textHash: journalHash(text), receipts:selected.receipts, before, ...(selected.more && {more:selected.more}) } : undefined;
+          const proof = automatic ? { textHash: journalHash(text), receipts:selected.receipts, before,
+            ...(selected.followingStarts && {followingStarts:selected.followingStarts}),
+            ...(selected.more && {more:selected.more}) } : undefined;
           if (!currentOwner()) return;
           if (!prepareClaudeDelivery(spool, heads, head, offer.unread > offer.frames.length,
             {last:lastDelivery, owns:currentOwner})) continue;

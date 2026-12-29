@@ -115,6 +115,12 @@ jobs:
       - name: Check the shared SDK receipt protocol and its refusal cases
         working-directory: scode/sdk/typescript
         run: npm run test:codex-mailbox-protocol
+      - name: Verify idle queue ownership through autojoin and the MCP entry
+        working-directory: scode/sdk/typescript
+        run: |
+          set -euo pipefail
+          node dist/testing/codexAutojoinIntegration.cjs
+          node dist/testing/codexMailboxMcpIntegration.cjs
       - uses: ./scode/.github/actions/rust-toolchain
         with:
           toolchain-file: scode/rust-toolchain.toml
@@ -312,6 +318,12 @@ jobs:
               if pair:
                   summary['presentation'] = r.get('presentation')
               print('NATIVE_EVIDENCE', json.dumps(summary, separators=(',', ':')))
+              if case == 'interrupted' and not {
+                  'idle-recovery-held-across-owner-reopen',
+                  'idle-recovery-available-after-native-delivery',
+              }.issubset(r.get('stages', [])):
+                  failed.append(case)
+                  print('Missing interrupted native queue recovery observations')
               if result.returncode or r['status'] != status or r['case'] != case or (
                   (pair and r['inputs'].get(str(scode)) != scode_digest) or
                   not r['explicitPrivateSocket'] or summary['modelPids'] != [r['nativePid']] or

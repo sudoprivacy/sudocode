@@ -137,6 +137,7 @@ jobs:
               "runtime/src/send_outbox.rs", "runtime/tests/mailbox_nexus_live.rs",
               "rusty-sudocode-cli/src/main.rs",
               "rusty-sudocode-cli/tests/pty_a2a_overlay.rs",
+              "rusty-sudocode-cli/tests/pty_a2a_health.rs",
               "rusty-sudocode-cli/tests/pty_cache_prefix.rs",
               "rusty-sudocode-cli/tests/acp_integration.rs",
               "rusty-sudocode-cli/tests/pty_agent_duet.rs",
@@ -245,6 +246,7 @@ jobs:
           set -euo pipefail
           cargo test --locked -p engine-acp --features mailbox --lib
           cargo test --locked -p rusty-sudocode-cli --test pty_a2a_overlay --test pty_node_record -- --test-threads=1
+          cargo test --locked -p rusty-sudocode-cli --test pty_a2a_health -- --exact queued_sends_are_shown_until_the_queue_empties
           cargo test --locked -p rusty-sudocode-cli --test acp_integration node_binding:: -- --test-threads=1
           cargo test --locked -p rusty-sudocode-cli --test acp_integration -- acp_peer_offer acp_peer_inventory acp_peer_window --test-threads=1
       - name: Exercise shared receipt ownership and private subagent sessions

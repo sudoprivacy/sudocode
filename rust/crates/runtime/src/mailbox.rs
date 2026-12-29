@@ -2023,18 +2023,18 @@ impl Mailbox {
             .outbox_pass
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut stalled: Vec<String> = Vec::new();
+        let mut deferred: Vec<String> = Vec::new();
         let queued: Vec<QueuedSend> = self
             .outbox
             .list()?
             .into_iter()
             .filter(|entry| {
-                if stalled.contains(&entry.envelope.to) {
+                if deferred.contains(&entry.envelope.to) {
                     return false;
                 }
                 let picked = pick(entry);
                 if !picked {
-                    stalled.push(entry.envelope.to.clone());
+                    deferred.push(entry.envelope.to.clone());
                 }
                 picked
             })
@@ -2043,6 +2043,8 @@ impl Mailbox {
             return Ok(());
         }
         let (backend, streams) = self.backend.for_send()?;
+        // A later entry's backoff cannot stall an earlier eligible head.
+        let mut stalled: Vec<String> = Vec::new();
         for mut entry in queued {
             if stalled.contains(&entry.envelope.to) {
                 continue;
@@ -2136,8 +2138,7 @@ impl Mailbox {
             if replay.is_none() {
                 match check_legacy(std::time::Duration::ZERO) {
                     SendSearch::Found => {
-                        self.outbox.settle(&entry, SendOutcome::Delivered)?;
-                        log_queued_send_delivered(&entry, now);
+                        self.settle_delivered(&entry, false, now)?;
                         continue;
                     }
                     SendSearch::Conflict => {
@@ -2155,9 +2156,11 @@ impl Mailbox {
                 match request.submit(writer, envelope) {
                     Ok(_) => true,
                     Err(ConditionalContentError::Failed(StreamReceiptExpired)) => {
-                        entry.attempts =
-                            entry.attempts.saturating_add(u32::from(!first_submission));
-                        self.outbox.settle(&entry, SendOutcome::Unknown)?;
+                        self.outbox.settle_attempt(
+                            &entry,
+                            SendOutcome::Unknown,
+                            !first_submission,
+                        )?;
                         continue;
                     }
                     Err(error) => {
@@ -2187,18 +2190,35 @@ impl Mailbox {
                 }
             };
             if delivered {
-                let attempted = QueuedSend {
-                    attempts: entry.attempts.saturating_add(u32::from(!first_submission)),
-                    ..entry
-                };
-                self.outbox.settle(&attempted, SendOutcome::Delivered)?;
-                log_queued_send_delivered(&attempted, now);
+                self.settle_delivered(&entry, !first_submission, now)?;
             } else {
                 if !first_submission {
                     self.outbox.bump(&entry, now)?;
                 }
                 stalled.push(entry.envelope.to);
             }
+        }
+        Ok(())
+    }
+
+    fn settle_delivered(
+        &self,
+        entry: &crate::send_outbox::QueuedSend,
+        retried: bool,
+        now_secs: u64,
+    ) -> Result<(), String> {
+        use crate::send_outbox::SendOutcome;
+        if let Some(attempts) = self
+            .outbox
+            .settle_attempt(entry, SendOutcome::Delivered, retried)?
+        {
+            tracing::info!(
+                to = %entry.envelope.to,
+                send_id = entry.send_id(),
+                attempts,
+                waited_secs = now_secs.saturating_sub(entry.first_attempt_secs),
+                "queued mailbox send delivered"
+            );
         }
         Ok(())
     }
@@ -3635,18 +3655,6 @@ pub fn spawn_outbox_retrier(
             }
         })
         .expect("spawn outbox retry thread")
-}
-
-/// Record that a queued send got through, and how long it waited: a retry that
-/// succeeds is otherwise only known to its sender's next `send`.
-fn log_queued_send_delivered(entry: &crate::send_outbox::QueuedSend, now_secs: u64) {
-    tracing::info!(
-        to = %entry.envelope.to,
-        send_id = entry.send_id(),
-        attempts = entry.attempts,
-        waited_secs = now_secs.saturating_sub(entry.first_attempt_secs),
-        "queued mailbox send delivered"
-    );
 }
 
 /// Discover and tail this agent's conversations for as long as `seat` holds.

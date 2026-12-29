@@ -282,6 +282,18 @@ fn queued_sends_are_shown_until_the_queue_empties() {
         first_attempt_secs: queued.first_attempt_secs - 600,
         ..queued
     };
+    // Seed the age in the fixture itself. A retry cannot change the original
+    // enqueue time by supplying a different snapshot to bump().
+    let record = std::fs::read_dir(env.config_home().join("a2a-outbox"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join(AGENT)
+        .join("planted-send.json");
+    assert!(record.is_file());
+    std::fs::write(record, serde_json::to_vec(&waited).unwrap()).unwrap();
     outbox.bump(&waited, waited.first_attempt_secs).unwrap();
     let degraded = status_until(&mut session, "the waiting send is shown", |status| {
         status.sending.starts_with("degraded: 1 queued for retry")

@@ -1015,10 +1015,16 @@ async function checkClaudeDelivery(): Promise<void> {
       'No unread mailbox frames');
     assert.deepEqual(claude.acp().filter(row => row.method === 'peer_offer_result' && row.response.commits.length)
       .map(row => row.response.commits), [[{ conversation: 'conversation', from: 0, to: 100, status: 'committed' }]]);
+    // The first wake was claimed but the three later notifications are
+    // still pending. Exercise the actual FileChanged hook after the ACK.
+    const late = await claude.hook('--claude-deliver', { session_id:sessionId, hook_event_name:'FileChanged',
+      file_path:claude.spool(sessionId), event:'change' });
+    assert.deepEqual(late, {code:0, stdout:'', stderr:''}, 'a late hook cannot print the retired manual input');
     claude.advance(10 * 60_000); claude.unread();
     await quiet(4, 'an acknowledged frame is not delivered again');
     assert.equal((await bridge.status()).delivery.state, 'idle');
     assert.equal(claude.acp().filter(row => row.method === 'session/prompt').length, 0, 'no turn of the scode session');
+    console.log('PASS Claude late hook: explicit ACK suppresses pending copies without rewriting the spool');
   } catch (error) { throw new Error(`${String(error)}\n${bridge.stderr()}`); }
   finally { await bridge.client.close(); }
 }
@@ -1210,6 +1216,7 @@ async function main(): Promise<void> {
     if (process.argv[3] === '--case=receipt-loss') {
       await checkClaudeProgress('receipt-loss');
       await checkClaudeProgress('receipt-suffix');
+      await checkClaudeDelivery();
       return;
     }
     if (process.argv[3] === '--case=host-profile') { await checkClaudeNativeProfile(); return; }

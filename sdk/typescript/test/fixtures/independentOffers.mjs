@@ -61,6 +61,9 @@ export function independentOffer(journal, params, redelivery) {
   }
   if (burst && frames.length && (Buffer.byteLength(JSON.stringify(text)) - 2 > params.maxBytes ||
       2 * frames[0].bytes <= params.maxBytes)) throw new Error('Unexpected private burst window');
+  // An older peerInput v3 producer can render the same unread records
+  // without body spans. Its manual tokens and envelope bytes still exist.
+  if (existsSync(journal + '.no-spans')) for (const frame of frames) delete frame.body;
   if (split && frames.length && (Buffer.byteLength(JSON.stringify(text)) - 2 > params.maxBytes ||
       2 * frames[0].bytes <= params.maxBytes)) throw new Error('Expected a one-head budget');
   return {text, frames, commits, unread, nextConversation};

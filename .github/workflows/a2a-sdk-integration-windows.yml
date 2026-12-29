@@ -53,3 +53,6 @@ jobs:
             originalAssertions:original.filter(item => item.startsWith('assert')).length}));
           '@ | node
       - run: npm test -- ${{ matrix.group }}
+      - name: Check Claude receipt loss independently of the Codex run
+        if: matrix.group == 'attachments'
+        run: node dist/testing/mcpIntegration.cjs (Join-Path $PWD 'dist/server.cjs') --case=receipt-loss

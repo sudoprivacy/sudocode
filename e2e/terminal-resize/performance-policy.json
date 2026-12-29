@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "baseline_commit": "709765f910cf7d47242dd5c12c5ab5dba16e5a66",
+  "baseline_commit": "7846eddf0c9d5042b803ad8d9637c01348869e25",
   "rounds": { "calibration": 3, "comparison": 3 },
   "case_rounds": {
     "short": { "calibration": 5, "comparison": 7 },

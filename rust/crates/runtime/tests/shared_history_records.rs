@@ -74,11 +74,23 @@ impl Drop for Fixture {
     }
 }
 
-struct Worker(GroupChild);
+/// A writer process in its own group. Everything it prints goes to `log`, and
+/// a failure quotes it: the writer's own panic names the step that failed.
+struct Worker {
+    child: GroupChild,
+    log: PathBuf,
+}
 impl Worker {
+    fn start(command: &mut Command, log: PathBuf) -> io::Result<Self> {
+        let output = File::create(&log).unwrap();
+        let child = command
+            .stdout(Stdio::from(output.try_clone().unwrap()))
+            .stderr(Stdio::from(output))
+            .group_spawn()?;
+        Ok(Self { child, log })
+    }
     fn spawn(root: &Path, mode: &str) -> Self {
-        let log = File::create(root.join(format!("{mode}.log"))).unwrap();
-        Self(
+        Self::start(
             Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -86,31 +98,51 @@ impl Worker {
                     "--nocapture",
                 ])
                 .env(ROOT, root)
-                .env(MODE, mode)
-                .stdout(Stdio::from(log.try_clone().unwrap()))
-                .stderr(Stdio::from(log))
-                .group_spawn()
-                .unwrap(),
+                .env(MODE, mode),
+            root.join(format!("{mode}.log")),
         )
+        .unwrap()
     }
     fn finish(&mut self) {
-        let deadline = Instant::now() + WAIT;
+        let asked = Instant::now();
         loop {
-            if let Some(status) = self.0.try_wait().unwrap() {
-                assert!(status.success(), "writer failed: {status}");
+            if let Some(status) = self.child.try_wait().unwrap() {
+                assert!(
+                    status.success(),
+                    "writer failed: {status}, {:?} into the wait for it\n{}",
+                    asked.elapsed(),
+                    self.printed()
+                );
                 return;
             }
-            assert!(Instant::now() < deadline, "writer did not finish");
+            assert!(
+                asked.elapsed() < WAIT,
+                "writer did not finish\n{}",
+                self.printed()
+            );
             thread::sleep(Duration::from_millis(10));
+        }
+    }
+    fn printed(&self) -> String {
+        match std::fs::read(&self.log) {
+            Ok(output) => format!(
+                "the writer printed ({}):\n{}",
+                self.log.display(),
+                String::from_utf8_lossy(&output)
+            ),
+            Err(error) => format!(
+                "what the writer printed could not be read ({}): {error}",
+                self.log.display()
+            ),
         }
     }
 }
 impl Drop for Worker {
     fn drop(&mut self) {
-        if self.0.try_wait().ok().flatten().is_none() {
-            let _ = self.0.kill();
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
         }
-        let _ = self.0.wait();
+        let _ = self.child.wait();
     }
 }
 
@@ -149,15 +181,20 @@ fn finish_turn(log: &mut HistoryLog, context: &str, trace: &str) -> String {
     record.id().to_owned()
 }
 fn wait_for(path: &Path) {
-    let deadline = Instant::now() + WAIT;
+    let asked = Instant::now();
     while !path.exists() {
         assert!(
-            Instant::now() < deadline,
+            asked.elapsed() < WAIT,
             "fixture stage missing: {}",
             path.display()
         );
         thread::sleep(Duration::from_millis(10));
     }
+    eprintln!(
+        "fixture stage {} after {:?}",
+        path.display(),
+        asked.elapsed()
+    );
 }
 
 fn start_native_tool(root: &Path) -> native_tool::NativeTool {

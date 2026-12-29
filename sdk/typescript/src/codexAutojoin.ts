@@ -155,13 +155,16 @@ export async function connectCodexAutojoin(config: CodexAutojoinConfig): Promise
       if (!await config.mailbox.qualified(native, thread.id)) {
         throw new Error('native_unqualified: actual owning server and queue/tool presentation settings require qualification');
       }
+      const started = performance.now();
       try {
         await provisionBinding(config.stateDirectory, binding, thread.cwd, claim => {
           if (closed) throw new CodexEnrollmentError('not_submitted', 'Owner closed before enrollment submission');
           return config.resolveAgent(claim);
         }, retryableEnrollment);
       } catch (error) {
-        if (binding.state === 'pending') owner.retryAt = performance.now() + 2000;
+        // Threads enroll one after another. Waiting as long as the attempt took
+        // leaves the others at least half of the time when only one keeps hanging.
+        if (binding.state === 'pending') owner.retryAt = performance.now() + Math.max(2000, performance.now() - started);
         throw error;
       }
       if (closed) return;

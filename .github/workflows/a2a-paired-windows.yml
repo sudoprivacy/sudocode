@@ -11,7 +11,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 120
     env:
-      VFS_HEAD: '3b2a908ac0249a7a5bf27799161c6ff975ebfb65'
+      VFS_HEAD: '8d5f258d18cdc6eceb43fb0701f8ada8fca4b5d4'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
@@ -71,6 +71,44 @@ jobs:
           node --check test/fixtures/nativeHostPair.cjs
           node --check test/nativeCodexMailbox.cjs
           python -m py_compile test/fixtures/nativeClaudePair.windows.py test/fixtures/nativeCodexTui.windows.py
+      - name: Verify the published stock Windows executable before running it
+        id: native_cli
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $env:RUNNER_TEMP 'codex.exe'
+          Invoke-WebRequest -Uri 'https://github.com/openai/codex/releases/download/rust-v0.174.0/codex-x86_64-pc-windows-msvc.exe' -OutFile $exe
+          $digest = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+          if ($digest -ne $env:CODEX_SHA256) { throw 'Release digest mismatch' }
+          Write-Output "Verified stock CLI $digest"
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $admin = [Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          Write-Output "Windows runner elevated=$admin"
+      - name: Prove a busy thread accepts only its own turn and stores the exact input
+        working-directory: scode/sdk/typescript
+        run: |
+          set -euo pipefail
+          python -u - <<'PY'
+          import json, os, subprocess, sys
+          from pathlib import Path
+          temp = Path(os.environ['RUNNER_TEMP'])
+          output = temp / 'receipt-active-steer'
+          def driver(file):
+              return json.dumps([sys.executable, str(Path('test/fixtures', file).resolve())])
+          result = subprocess.run(['node', 'test/nativeCodexMailbox.cjs', '--case', 'active-steer',
+              '--codex', str(temp/'codex.exe'), '--driver', driver('nativeCodexTui.windows.py'),
+              '--process-probe', driver('nativeWindowsProcess.py'), '--explicit-private-socket',
+              '--temp-root', str(temp), '--output', str(output)])
+          r = json.loads((output/'receipt.json').read_bytes())
+          print('NATIVE_STEER', json.dumps({k:r.get(k) for k in (
+              'nativeVersion','nativePid','stages','status','steer','cleanup','firstFailure')}))
+          if (result.returncode or r['status'] != 'PASS_NATIVE_STEER_BOUNDARY_ONLY'
+              or r['inputs'][str(temp/'codex.exe')] != os.environ['CODEX_SHA256']
+              or not r['explicitPrivateSocket'] or r['liveEndpointUsed'] or r['liveConfigChanged']
+              or {row['nativePid'] for row in r['modelRequests']} != {r['nativePid']}
+              or not r['cleanup'] or not all(c.get('joined') for c in r['cleanup'])):
+              raise SystemExit('Stock host did not qualify same-turn delivery')
+          PY
       - uses: ./scode/.github/actions/rust-toolchain
         with:
           toolchain-file: scode/rust-toolchain.toml
@@ -207,22 +245,8 @@ jobs:
           cargo test --locked -p engine-core --lib input_queue:: -- --test-threads=1
           cargo test --locked -p tools --test agent_list_discovery --test subagent_multi_turn_loop --test cohost_agent_store -- --test-threads=1
           cargo test --locked -p rusty-sudocode-cli --test pty_cache_prefix -- --exact acp_progress_is_private_to_the_session_and_each_child
-      - name: Verify the published stock Windows executable before running it
-        id: native_cli
-        if: ${{ !cancelled() && steps.client.outcome == 'success' }}
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $exe = Join-Path $env:RUNNER_TEMP 'codex.exe'
-          Invoke-WebRequest -Uri 'https://github.com/openai/codex/releases/download/rust-v0.174.0/codex-x86_64-pc-windows-msvc.exe' -OutFile $exe
-          $digest = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
-          if ($digest -ne $env:CODEX_SHA256) { throw 'Release digest mismatch' }
-          Write-Output "Verified stock CLI $digest"
-          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-          $admin = [Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-          Write-Output "Windows runner elevated=$admin"
       - name: Check native applications against loopback model requests and durable input
-        if: ${{ !cancelled() && steps.native_cli.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.native_cli.outcome == 'success' && steps.client.outcome == 'success' }}
         working-directory: scode/sdk/typescript
         run: |
           set -euo pipefail

@@ -25,7 +25,8 @@ const defaultLimitProbe = options.case === 'real-mailbox-default-limit';
 const realMailboxBurst = options.case === 'real-mailbox-burst';
 const realMailboxTruncation = options.case === 'real-mailbox-truncation';
 const realMailboxCase = longMailbox || defaultLimitProbe || realMailboxBurst || realMailboxTruncation;
-assert(hostPair || realMailboxCase || ['idle', 'active-reply-loss', 'interrupted', 'request-loss-budget', 'owner-crash-budget', 'whole-budget', 'host-receipt', 'host-render', 'host-profile', 'host-late-refresh', 'legacy-input', 'wide-input', 'native-settings-probe', 'native-settings-warm-resume', 'native-settings-cold-resume'].includes(options.case));
+const activeSteer = options.case === 'active-steer';
+assert(hostPair || realMailboxCase || activeSteer || ['idle', 'active-reply-loss', 'interrupted', 'request-loss-budget', 'owner-crash-budget', 'whole-budget', 'host-receipt', 'host-render', 'host-profile', 'host-late-refresh', 'legacy-input', 'wide-input', 'native-settings-probe', 'native-settings-warm-resume', 'native-settings-cold-resume'].includes(options.case));
 const coldSettingsResume = options.case === 'native-settings-cold-resume';
 const settingsResume = coldSettingsResume || options.case === 'native-settings-warm-resume';
 const settingsProbe = settingsResume || options.case === 'native-settings-probe';
@@ -798,7 +799,7 @@ const endpoint = http.createServer((req, res) => {
       receipt.status = 'PASS_NATIVE_REAL_SCODE_INTERIOR_TRUNCATION_RECOVERY_ONLY';
       return;
     }
-    if (activeReplyLoss || interrupted) {
+    if (activeReplyLoss || activeSteer || interrupted) {
       phase = 'active';
       const params = { threadId: thread.id, clientUserMessageId: 'fixture-human-active',
         input: [{ type: 'text', text: humanText }] };
@@ -811,6 +812,44 @@ const endpoint = http.createServer((req, res) => {
         return releaseHuman && !view.idle && view.running.has('fixture-human-active');
       }, 10000, 'Actual user turn held active');
       stage('actual-user-turn-held-active');
+      if (activeSteer) {
+        // Probe the stock host with a fixture action before relying on any
+        // new owner capability. The existing queue-only journey stays intact.
+        phase = 'steer';
+        const clientId = 'scode-wake:fixture-actor:'+crypto.randomBytes(32).toString('hex')+':1';
+        expectedDelivery = MAILBOX_HOST_RECEIPT+'\n独立消息 '+crypto.randomUUID();
+        const steer = { threadId: thread.id, expectedTurnId: humanTurn,
+          clientUserMessageId: clientId, input: [{ type:'text', text:expectedDelivery }] };
+        assert(Buffer.byteLength(JSON.stringify(steer)) <= encodedBound);
+        assert.notEqual(humanTurn, before.epoch);
+        await assert.rejects(client.request('turn/steer', { ...steer, expectedTurnId:before.epoch }),
+          error => error instanceof CodexRequestError && !!error.rpcError);
+        stage('actual-stale-target-rejected');
+        const result = await client.request('turn/steer', steer);
+        assert.equal(result.turnId, humanTurn);
+        const active = await readCodexMailboxSnapshot(traced, thread.id);
+        assert(!active.idle && active.queueEmpty && active.newestTurn === humanTurn);
+        assert(!active.storedInputs?.has(clientId), 'RPC acceptance is not a completed input');
+        assert(!receipt.modelRequests.some(row => row.exactDeliverySeen));
+        releaseHuman(); releaseHuman = undefined;
+        await wait(async () => {
+          if (endpointFailure) throw new Error(endpointFailure);
+          const view = await readCodexMailboxSnapshot(traced, thread.id);
+          return view.idle && view.queueEmpty && view.finished.has(clientId);
+        }, 20000, 'Same-turn input persisted with the original client ID');
+        const finished = await readCodexMailboxSnapshot(traced, thread.id);
+        assert.equal(finished.newestTurn, humanTurn);
+        assert.equal(finished.epoch, humanTurn);
+        assert.equal(finished.storedInputs?.get(clientId),
+          crypto.createHash('sha256').update(JSON.stringify(expectedDelivery)).digest('hex'));
+        const delivery = receipt.modelRequests.filter(row => row.exactDeliverySeen);
+        assert.equal(delivery.length, 1, 'The next model request must receive the exact peer input once');
+        assert(!receipt.requests.some(row => ['thread/queue/add', 'thread/queue/start', 'turn/start', 'turn/interrupt'].includes(row.method)));
+        receipt.steer = { turn:humanTurn, clientId, modelRequest:delivery[0].sha256 };
+        stage('actual-same-turn-input-and-model-delivery');
+        receipt.status = 'PASS_NATIVE_STEER_BOUNDARY_ONLY';
+        return;
+      }
       if (interrupted) {
         const params = { threadId: thread.id, turnId: humanTurn };
         const result = await client.request('turn/interrupt', params);

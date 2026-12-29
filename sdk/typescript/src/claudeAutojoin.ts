@@ -3,10 +3,11 @@ import { homedir } from 'node:os';
 import * as path from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { boundProfile, claimBinding, identifier, provisionBinding, readBindings, settleInterruptedBindings } from './codexBindings';
+import { assertBindingContinuation, assertWorkspace, boundProfile, claimBinding, completedBinding, identifier,
+  provisionBinding, readBinding, readBindings, settleInterruptedBindings, writeBinding } from './codexBindings';
 import { retryableEnrollment } from './codexAutojoin';
-import { enroll } from './codexMcp';
-import { serveScodeMcp } from './mcp';
+import { enroll, requireSdkEnrollment } from './codexMcp';
+import { ScodeRecoveryRequiredError, serveScodeMcp } from './mcp';
 import { registerCommandShutdown } from './lifecycle';
 import { usesManualInbox, type MailboxProfileVersion } from './mailboxPresentation';
 import { openClaudeDelivery } from './claudeDelivery';
@@ -85,13 +86,27 @@ export async function runClaudeMcp(file: string, environment: NodeJS.ProcessEnv 
   const workspace = environment.CLAUDE_PROJECT_DIR || process.cwd();
   const bindingDirectory = path.join(config.stateDirectory, 'bindings');
   const bindings = readBindings(bindingDirectory);
-  await settleInterruptedBindings(bindingDirectory, bindings);
-  const binding = await claimBinding(bindingDirectory, bindings, { id: sessionId, cwd: workspace, frontend: 'claude' });
+  // The directory is shared: another session's `provisioning` may belong to its running bridge.
+  const own = bindings.get(sessionId);
+  if (own) await settleInterruptedBindings(bindingDirectory, new Map([[sessionId, own]]));
+  let binding = await claimBinding(bindingDirectory, bindings, { id: sessionId, cwd: workspace, frontend: 'claude' });
   const delivery = openClaudeDelivery({ manualInbox: usesManualInbox(config.version), stateDirectory: config.stateDirectory, sessionId, actor: binding.actor,
     projects: path.join((environment.CLAUDE_CONFIG_DIR ?? path.join(homedir(), '.claude')).normalize('NFC'), 'projects'),
     spool: claudeWakeSpool(config, sessionId) });
   try {
     await serveScodeMcp({ auditLog: config.auditLog, claude: delivery }, async () => {
+      if (binding.state === 'recovery_required') {
+        // The file has the outcome once --recover-claude-binding has finished, or
+        // once this session's previous bridge has: a stopping bridge still waits
+        // for its adapter, and `pending` says that the operation may run again.
+        const saved = readBinding(bindingDirectory, `${sessionId}.json`);
+        if (saved.state !== 'ready' && saved.state !== 'pending') {
+          throw new ScodeRecoveryRequiredError('The outcome of this session\'s enrollment is unknown, so it is not repeated automatically',
+            [process.execPath, path.resolve(process.argv[1]), '--recover-claude-binding', sessionId, '--config', path.resolve(file)]);
+        }
+        assertBindingContinuation(binding, saved);
+        binding = saved;
+      }
       // A retryable failure keeps the binding pending, so the next attempt drives the same operation.
       await provisionBinding(bindingDirectory, binding, workspace, claim => enroll(config.enrollmentArgv, claim),
         retryableEnrollment);
@@ -148,4 +163,41 @@ export function claudeDeliver(file: string, input: string, environment: NodeJS.P
   const spool = claudeWakeSpool(config, String(event.session_id ?? ''));
   if (event.event === 'unlink' || typeof event.file_path !== 'string' || !samePath(event.file_path, spool)) return undefined;
   return takeClaudeDeliveries(spool, usesManualInbox(config.version));
+}
+
+/** Finish one session's original enrollment whose outcome its bridge does not
+ * know. The adapter runs the same operation again: the Node operator answers
+ * from its receipt and never resubmits an issuance it may have sent, so this
+ * issues no second credential. An operation the operator never received is
+ * issued now, for the first time. Without a completed result the binding stays
+ * as it is. A running bridge finds the result by itself. */
+export async function recoverClaudeBinding(file: string, sessionId: string) {
+  if (!identifier(sessionId)) throw new Error('An original Claude Code session ID is required');
+  const config = readClaudeAutojoinConfig(file);
+  requireSdkEnrollment(config.enrollmentArgv);
+  const directory = path.join(config.stateDirectory, 'bindings');
+  const binding = readBindings(directory).get(sessionId);
+  if (!binding || binding.origin !== 'enrollment' || !['recovery_required', 'ready'].includes(binding.state)) {
+    throw new Error(binding && binding.origin === 'enrollment'
+      ? `This enrollment is ${binding.state}, not recovery_required; the session's bridge continues it by itself`
+      : 'No original enrollment is recorded for this Claude Code session');
+  }
+  const { actor, operationId, workspace } = binding;
+  assertWorkspace(binding, workspace);
+  let ready = binding;
+  if (binding.state !== 'ready') {
+    const result = await enroll(config.enrollmentArgv, { version: 1, actor, operationId, threadId: sessionId, workspace })
+      .catch(error => {
+        if (!retryableEnrollment(error)) throw error;
+        throw new Error(`The enrollment did not finish; run the same command again. ${String(error)}`, { cause: error });
+      });
+    const restored = completedBinding(binding, result);
+    // Enrollment can outlive a predecessor. Recheck the current claim before
+    // publishing and preserve an identical result that it already saved.
+    const current = readBinding(directory, `${sessionId}.json`);
+    assertBindingContinuation(current, restored);
+    if (current.state !== 'ready') await writeBinding(directory, restored);
+    ready = restored;
+  }
+  return { state: 'ready', sessionId, actor, operationId, acpSessionId: boundProfile(ready).acpSessionId };
 }

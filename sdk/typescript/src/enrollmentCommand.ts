@@ -7,10 +7,13 @@ const ISSUANCE_LIMIT_MS = 30_000;
 /** After the credential is issued, the adapter's remaining stages share this
  * limit. The adapter reports its expiry itself, as `resumable`. */
 export const COMPLETION_LIMIT_MS = 60_000;
+/** The longest the adapter waits for its own scode to close, whatever the launch
+ * policy allows a running bridge. */
+export const ADAPTER_CLOSE_LIMIT_MS = 5_000;
 /** The bridge's limit for the whole adapter: both stages, plus its start and the
  * close of its scode. A kill here cannot tell whether a credential was issued,
  * so the adapter's own limits have to expire first. */
-export const ADAPTER_LIMIT_MS = ISSUANCE_LIMIT_MS + COMPLETION_LIMIT_MS + 10_000;
+export const ADAPTER_LIMIT_MS = ISSUANCE_LIMIT_MS + COMPLETION_LIMIT_MS + ADAPTER_CLOSE_LIMIT_MS + 5_000;
 
 /** The installed operator command receives one public claim, with no shell,
  * bounded output and no retries. Only a typed pre-submission refusal is safe

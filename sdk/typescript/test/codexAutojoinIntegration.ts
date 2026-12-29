@@ -81,7 +81,10 @@ async function main() {
     async resolveAgent(claim: CodexAgentClaim){
       enrollments.push(claim);
       if(claim.threadId===ids[4])throw new Error('Provider lost response after possible enrollment');
-      if(claim.threadId===ids[6]&&offline)throw new CodexEnrollmentError('not_submitted','Node unavailable before enrollment submission');
+      if(claim.threadId===ids[6]&&offline){
+        await new Promise(resolve=>setTimeout(resolve,4000));
+        throw new CodexEnrollmentError('not_submitted','Node unavailable before enrollment submission');
+      }
       const file=path.join(directory,claim.actor+'.profile');
       fs.writeFileSync(file,JSON.stringify({scodeArgv:[process.execPath,path.join(root,'test/fixtures/scode-direct-a2a-agent.mjs')],
         workspace:claim.workspace,acpSessionId:'fixture-'+claim.operationId,closeTimeoutMs:300,
@@ -185,6 +188,9 @@ async function main() {
   assert.equal(pending?.state,'waiting_for_identity');
   const pendingClaim=enrollments.at(-1);
   offline=false;
+  const attempts=enrollments.length;
+  await new Promise(resolve=>setTimeout(resolve,2100));await owner.refresh();
+  assert.equal(enrollments.length,attempts,'a slow attempt is not repeated sooner than it took');
   await new Promise(resolve=>setTimeout(resolve,2100));await owner.refresh();
   assert.equal(owner.status().find(row=>row.threadId===ids[6])?.state,'connected');
   assert.deepEqual(enrollments.at(-1),pendingClaim,'definite no-submission recovery keeps the original operation/actor');

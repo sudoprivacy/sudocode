@@ -6,7 +6,7 @@ import { connectScode, type ScodeAcpConfig } from './scodeAcp';
 import { listScodeAgents, requireScodeNodeIdentity } from './scodeA2a';
 import { CodexEnrollmentError, type CodexAgentProfile } from './codexAutojoin';
 import { canonicalWorkspace, ENROLLED_ACTOR, identifier, type CodexAgentClaim } from './codexBindings';
-import { COMPLETION_LIMIT_MS, runEnrollmentCommand } from './enrollmentCommand';
+import { ADAPTER_CLOSE_LIMIT_MS, COMPLETION_LIMIT_MS, runEnrollmentCommand } from './enrollmentCommand';
 
 interface OperatorGrant {
   version: 1;
@@ -269,7 +269,8 @@ export async function completeIssuedCodexEnrollment(file: string, originalFile: 
  * after the reservation replays its durable record, so running the same
  * operation again resumes it: the Node operator replays a completed issuance
  * from its receipt and never resubmits one it may have sent, and the one ACP
- * session the operation created is loaded again, never replaced.
+ * session the operation recorded is loaded again, never replaced. An attempt
+ * that ends before scode answers `session/new` records none, so the next one asks again.
  * `completionLimitMs` bounds the stages after issuance together; its expiry is
  * `resumable`, like any other failure among them.
  */
@@ -331,7 +332,8 @@ async function completeEnrollment(grant: OperatorGrant, claim: CodexAgentClaim, 
   if(saved && (saved.workspace!==workspace || typeof saved.sessionId!=='string' || !saved.sessionId)){
     throw new CodexEnrollmentError('unknown','Persisted ACP session belongs to another operation; operator recovery required');
   }
-  const connection=await connectScode({...profile,signal,...(saved ? {acpSessionId:saved.sessionId} : {})});
+  const connection=await connectScode({...profile,signal,
+    closeTimeoutMs:Math.min(profile.closeTimeoutMs ?? ADAPTER_CLOSE_LIMIT_MS,ADAPTER_CLOSE_LIMIT_MS),...(saved ? {acpSessionId:saved.sessionId} : {})});
   try {
     // Persist the actual native SID before any subsequent validation/close.
     if(!saved)createRecord(sessionFile,{sessionId:connection.sessionId,workspace});

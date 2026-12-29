@@ -231,9 +231,11 @@ bindings.
 
 The time limits keep that distinction. The Node operator command has 30 s to
 answer; without an answer the issuance is Unknown. The stages after issuance
-share 60 s, and the adapter reports their expiry as `resumable`. The bridge
-allows the whole adapter 100 s, so the adapter's own limits expire first. A kill
-at the bridge's limit says nothing about issuance and stays Unknown.
+share 60 s, and the adapter reports their expiry as `resumable`, after at most
+5 s for closing its scode. The bridge allows the whole adapter 100 s, so the
+adapter's own limits expire first. A kill at the bridge's limit says nothing
+about issuance and stays Unknown. Codex threads enroll one after another; a
+pending one is retried after as long as its last attempt took, at least 2 s.
 
 An operation is its claim and its workspace and, while it is in flight, the
 Node operator command (`nexusArgv`) that may issue for it. The scode launch

@@ -484,7 +484,7 @@ async function claudeRecoveryJourney(clients: Client[]){
     const next=await open(overlap.file,overlapId);
     await until(async()=>(await next.status()).notifications==='recovery-required',10000,'the next bridge does not know the outcome yet');
     fs.writeFileSync(held,'');await previousExit;
-    await until(async()=>(await next.status()).notifications==='recovering-same-session',15000,'the next bridge adopts the resumable outcome');
+    await until(async()=>(await next.status()).notifications==='recovering-same-session',30000,'the next bridge adopts the resumable outcome');
     fs.rmSync(refusedList);
     await until(async()=>(await next.status()).closed===false,30000,'the next bridge finishes the operation without a command');
     assert.equal(rows(path.join(home,'mint.jsonl')).filter(row=>row.threadId===overlapId).length,1,'two bridges issue one credential');

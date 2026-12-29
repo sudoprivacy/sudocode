@@ -495,6 +495,30 @@ async function claudeRecoveryJourney(clients: Client[]){
     assert.equal(rows(path.join(home,'mint.jsonl')).filter(row=>row.threadId===overlapId).length,1,'two bridges issue one credential');
     await next.client.close();
   } finally {fs.writeFileSync(held,'');previous.stdin.end();await previousExit;}
+  // The command settles the session while its previous bridge still waits. That bridge's
+  // older outcome arrives afterwards and does not undo the completed enrollment.
+  const lateHeld=path.join(home,'late-held'),lateRefused=path.join(home,'late-refused'),lateId=randomUUID();
+  const late=install('late',[],{SCODE_DIRECT_FIXTURE_LIST_GATE:lateHeld,SCODE_DIRECT_FIXTURE_LIST_REFUSED:lateRefused});
+  fs.writeFileSync(lateRefused,'');
+  const calls=()=>rows(recoveryJournal).filter(row=>row.method==='_sudocode/a2a/agent_list').length,called=calls();
+  const slow=spawn(process.execPath,[server,'--claude','--config',late.file],{stdio:['pipe','ignore','inherit'],
+    env:{...process.env,CLAUDE_CODE_ENTRYPOINT:'cli',CLAUDE_CODE_SESSION_ID:lateId,CLAUDE_PROJECT_DIR:workspace}});
+  const slowExit=once(slow,'close');
+  try {
+    await until(()=>calls()>called,20000,'the previous adapter lists agents');
+    slow.stdin.end();
+    const next=await open(late.file,lateId);
+    await until(async()=>(await next.status()).notifications==='recovery-required',10000,'the next bridge does not know the outcome yet');
+    // The launch policy is not part of the operation: the command's own scode answers at once.
+    const lateGrant=path.join(home,'late-grant.json'),policy=JSON.parse(fs.readFileSync(lateGrant,'utf8'));
+    delete policy.scode.env.SCODE_DIRECT_FIXTURE_LIST_GATE;delete policy.scode.env.SCODE_DIRECT_FIXTURE_LIST_REFUSED;
+    fs.writeFileSync(lateGrant,JSON.stringify(policy));
+    assert.equal(recover((await next.status()).recovery).state,'ready');
+    fs.writeFileSync(lateHeld,'');await slowExit;
+    assert.equal(late.state(lateId),'ready','a late outcome cannot replace a completed enrollment');
+    await until(async()=>(await next.status()).closed===false,30000,'the next bridge attaches');
+    await next.client.close();
+  } finally {fs.writeFileSync(lateHeld,'');slow.stdin.end();await slowExit;}
   // The Node may have issued a credential and its answer was lost: the command changes nothing and submits nothing.
   const lost=install('lost',['lost']),lostId=randomUUID(),unknown=await open(lost.file,lostId);
   try {
@@ -588,6 +612,19 @@ async function codexRecovery(){
     assert.equal(binding(third).state,'recovery_required');
     owner=start();
     for(const id of threads)await until(id,'connected');
+    // A ready thread whose operator records are gone is refused, not enrolled again.
+    const settledBytes=fs.readFileSync(path.join(state,first+'.json'));
+    const starts=()=>rows(path.join(home,'acp.jsonl')).filter(entry=>entry.method==='initialize').length,started=starts();
+    for(const [name,reason] of [['result.json',/missing its completed SDK result/],['operation.json',/no operation record/]] as const){
+      const record=path.join(home,'operator',binding(first).actor,name);
+      fs.renameSync(record,record+'.away');
+      try {
+        await assert.rejects(run(row.recovery),reason);
+        assert.ok(!fs.existsSync(record),'the refused command reserves and completes nothing');
+      } finally {fs.renameSync(record+'.away',record);}
+    }
+    assert.equal(starts(),started,'the refused command starts no scode');
+    assert.deepEqual(fs.readFileSync(path.join(state,first+'.json')),settledBytes);
     assert.equal(rows(path.join(home,'mint.jsonl')).length,threads.length,'every thread is issued one credential');
   } finally {
     await client.close();await owner.stop();

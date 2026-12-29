@@ -205,8 +205,10 @@ export async function recoverCompletedCodexBinding(file: string, threadId: strin
   }
   try { completed(); }
   catch (error) {
-    if (!(error instanceof EnrollmentIncompleteError)) throw error;
-    await enroll(argv, read().claim).catch(error => {
+    const {binding,claim} = read();
+    // A ready binding has had its enrollment: it is verified, never enrolled again.
+    if (!(error instanceof EnrollmentIncompleteError) || binding.state === 'ready') throw error;
+    await enroll(argv, claim).catch(error => {
       if (!retryableEnrollment(error)) throw error;
       throw new Error(`The enrollment did not finish; run the same command again. ${String(error)}`, {cause:error});
     });

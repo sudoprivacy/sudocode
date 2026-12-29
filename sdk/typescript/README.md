@@ -428,7 +428,10 @@ For a Codex enrollment marked `recovery_required`, run
 `--observe-codex-owner` prints the exact command. Codex may stay open. The command
 finishes the original enrollment and issues no second credential. `ready` means
 that the binding is settled. `completed` means that the running bridge settles
-it when that conversation is open. Repeating the command is safe.
+it when that conversation is open. Repeating the command is safe. If it says
+that the original issuance may have committed, the Node has no receipt for the
+operation. Another recovery may still be running, so repeat the command once.
+After that, repeating it does not help: the Node's operator has to resolve it.
 
 If Nexus has already issued the **original operation** after a Node operator
 change and the SDK has no completed result, pass `--original-grant FILE` to

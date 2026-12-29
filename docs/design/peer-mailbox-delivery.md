@@ -494,8 +494,12 @@ reconcile those heads with durable host input before sending any new ACK.
 The error itself proves no consumption. A timed-out ACK with no terminal
 reply, a malformed response or an unrecognized error keeps that owner
 blocked. A closed connection cannot resume.
-scode keeps the set of offered frames in memory, so the first offer after a
-scode restart shows `redelivery: false`; the token is the same either way.
+The redelivery flag describes an earlier offer on this route. Even an
+adapter inventory can set it before a model sees the message. scode forgets
+a frame ID when the observed position for that conversation covers its end.
+Omission from a scan, a window or a rotated batch cannot retire the hint.
+The first offer after a scode restart shows `redelivery: false`. The token
+is the same either way.
 
 A conversation is named by the peer it is with: `conversation` and the first
 part of a `frameId` are the mailbox peer name.

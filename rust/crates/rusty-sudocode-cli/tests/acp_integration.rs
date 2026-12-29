@@ -9758,6 +9758,7 @@ async fn acp_peer_inventory_rotates_only_at_visible_conversation_heads() {
     for (position, index) in [2, 3, 0, 1].into_iter().enumerate() {
         let frame = &view["frames"][position];
         assert_eq!(frame["conversation"], peers[index]);
+        assert_eq!(frame["redelivery"], index != 1);
         check_offer_body(view, frame, &originals[index]);
     }
     request.as_object_mut().unwrap().remove("firstConversation");
@@ -9779,6 +9780,16 @@ async fn acp_peer_inventory_rotates_only_at_visible_conversation_heads() {
         assert!(single.get("nextConversation").is_none());
         assert_eq!(single["frames"][0]["ackToken"], frame["ackToken"]);
         check_offer_body(single, &single["frames"][0], original);
+    }
+    let mut prefix = params;
+    prefix["maxBytes"] = json!(65536);
+    prefix["ack"] = json!([batch["frames"][0]["ackToken"]]);
+    let (_, response) = client.send_request(METHOD, prefix).await;
+    let remaining = &response["result"]["frames"];
+    assert_eq!(remaining.as_array().unwrap().len(), 3);
+    for (index, frame) in remaining.as_array().unwrap().iter().enumerate() {
+        assert_eq!(frame["redelivery"], true);
+        assert_eq!(frame["ackToken"], batch["frames"][index + 1]["ackToken"]);
     }
     client.shutdown().await;
     workspace.cleanup();

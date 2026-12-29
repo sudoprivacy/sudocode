@@ -1618,7 +1618,7 @@ impl OfferReceiver {
             &key,
             binding,
             request,
-            &self.offered,
+            &mut self.offered,
             input,
         )?;
         if !self.current(registry, &route, stop) {
@@ -1941,7 +1941,7 @@ fn offer_from_mailbox(
     key: &crate::peer_offer::AckKey,
     binding: &crate::peer_offer::AckBinding,
     request: &crate::peer_offer::PeerOfferRequest,
-    offered: &std::collections::HashSet<String>,
+    offered: &mut std::collections::HashSet<String>,
     input: &PeerInput,
 ) -> Result<crate::peer_offer::PeerOfferResponse, Error> {
     use crate::peer_offer::{CommitReport, CommitStatus, LegacyCommit, PeerOfferError};
@@ -2031,6 +2031,7 @@ fn offer_from_mailbox(
         unread,
         request.max_bytes,
     );
+    crate::peer_offer::retain_pending_offers(offered, &positions);
     commits.extend(committed_legacy.iter().map(|event_id| {
         CommitReport::Legacy(LegacyCommit {
             legacy_event_id: event_id.clone(),

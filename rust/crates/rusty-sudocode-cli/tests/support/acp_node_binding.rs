@@ -459,15 +459,36 @@ async fn live_streams_acp_pending_offer_and_handoff() {
     eprintln!("VFS_STREAM_ACP_HANDOFF_OK");
 }
 
+fn wall_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+}
+
 /// A transport error is not a busy lease. Retry only confirmed contention
 /// and never substitute a forced release for a dead owner's natural expiry.
 async fn receive_after_crash(
     mailbox: &std::sync::Arc<runtime::mailbox::Mailbox>,
 ) -> (runtime::mailbox::MailboxReceiver, usize, Duration) {
     let start = std::time::Instant::now();
+    let wall = wall_ms();
     let mut busy = 0;
+    let mut slowest = Duration::ZERO;
     loop {
-        if let Some(owner) = mailbox.try_receive().unwrap() {
+        let requested = start.elapsed();
+        let claim = mailbox.try_receive();
+        let answered = start.elapsed();
+        slowest = slowest.max(answered.saturating_sub(requested));
+        if busy == 0 || answered >= Duration::from_secs(58) || !matches!(claim, Ok(None)) {
+            let granted = matches!(claim, Ok(Some(_)));
+            eprintln!(
+                "VFS_CRASH_CLAIM start_ms={wall} now_ms={} requested={requested:?} \
+                 answered={answered:?} slowest={slowest:?} busy={busy} granted={granted}",
+                wall_ms()
+            );
+        }
+        if let Some(owner) = claim.unwrap() {
             return (owner, busy, start.elapsed());
         }
         busy += 1;
@@ -482,6 +503,7 @@ async fn crash_before_commit(
     actor: &node_home::StreamActor,
     peer: &node_home::StreamActor,
 ) {
+    let opening = wall_ms();
     let sid = super::open_direct_session(client, &workspace.root).await;
     set_session_mode(client, &sid, "workspace-write").await;
     let first = format!("OFFERED-{sid}");
@@ -520,6 +542,7 @@ async fn crash_before_commit(
     assert!(child.try_wait().unwrap().is_none());
     child.kill().await.unwrap();
     assert!(!child.wait().await.unwrap().success());
+    eprintln!("VFS_CRASH_EXIT opening_ms={opening} exited_ms={}", wall_ms());
     send(&second);
     let (owner, busy, elapsed) = receive_after_crash(&mailbox).await;
     assert!(busy > 0, "expected contention after the crash");

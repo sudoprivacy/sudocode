@@ -1198,15 +1198,16 @@ impl Mailbox {
                 owner: std::sync::Mutex::new(Some(owner.into_inbox())),
                 lost: std::sync::atomic::AtomicBool::new(false),
             });
-            return Ok(
-                HeldLease::maintain(streams.clone(), true, requested)?.map(|seat| {
-                    MailboxReceiver {
-                        mailbox: Arc::clone(self),
-                        seat: Arc::new(seat),
-                        streams: Some(streams),
-                    }
-                }),
-            );
+            // Only an explicit Busy response means standby. A grant can
+            // arrive after our local safety window. Drop it and report the
+            // failed acquisition instead of claiming a different owner exists.
+            let seat = HeldLease::maintain(streams.clone(), true, requested)?
+                .ok_or("stream receiver grant arrived outside the local safety window")?;
+            return Ok(Some(MailboxReceiver {
+                mailbox: Arc::clone(self),
+                seat: Arc::new(seat),
+                streams: Some(streams),
+            }));
         }
         Ok(self.claim_receiver()?.map(|seat| MailboxReceiver {
             mailbox: Arc::clone(self),

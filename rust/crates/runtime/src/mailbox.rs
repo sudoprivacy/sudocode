@@ -449,13 +449,13 @@ impl StreamSeat {
         &self,
         f: impl FnOnce(&mut a2a::RemoteInbox<'static>) -> Result<T, a2a::ReceiveError>,
     ) -> Result<T, String> {
-        self.dispatch(None, f)
+        self.dispatch(None, |inbox, _| f(inbox))
     }
 
     fn dispatch<T>(
         &self,
         tail: Option<(&str, &crate::HookAbortSignal)>,
-        f: impl FnOnce(&mut a2a::RemoteInbox<'static>) -> Result<T, a2a::ReceiveError>,
+        f: impl FnOnce(&mut a2a::RemoteInbox<'static>, bool) -> Result<T, a2a::ReceiveError>,
     ) -> Result<T, String> {
         let mut owner = self
             .owner
@@ -495,7 +495,7 @@ impl StreamSeat {
         }
         let StreamDispatch { inbox, waiting } = &mut *owner;
         let inbox = inbox.as_mut().ok_or("stream receiver released")?;
-        let result = f(inbox).map_err(|error| {
+        let result = f(inbox, !waiting.is_empty()).map_err(|error| {
             if matches!(error, a2a::ReceiveError::Lost) {
                 self.lost.store(true, std::sync::atomic::Ordering::Release);
                 self.ready.notify_all();
@@ -530,8 +530,10 @@ impl StreamSeat {
             StreamRead::Tail(stop) => Some((peer, *stop)),
             StreamRead::Scan(_) => None,
         };
-        self.dispatch(tail, |inbox| {
-            if !inbox.has_capacity_for(peer) {
+        self.dispatch(tail, |inbox, queued| {
+            // A discovery scan must not take a vacancy ahead of a parked
+            // worker. The tail path has already passed the FIFO check.
+            if (queued && tail.is_none()) || !inbox.has_capacity_for(peer) {
                 if let StreamRead::Scan(deferred) = mode {
                     deferred.get_or_insert_with(|| peer.to_owned());
                 }
@@ -3434,15 +3436,11 @@ impl Drop for ReceiverStateEntry {
     }
 }
 
-/// Spawn the background receiver: one parked tail per conversation, each
-/// handing new envelopes to `sink` and advancing its own read position.
+/// Spawn the background receiver. Each conversation hands new envelopes
+/// to `sink` in order and advances only its own read position.
 ///
-/// The ONE receive loop. It used to be two — this one over gRPC for A2A and a
-/// second for the local JSONL inbox — and because the loop was duplicated the
-/// two copies drifted: the local one kept its cursor in a local variable
-/// starting at 0, so every process start replayed the whole inbox. The loop
-/// does not vary by transport, only the `mailbox` handed to it does, so there
-/// is nothing for a second copy to do except diverge.
+/// Both transports share discovery, handoff and supervised shutdown. The
+/// seat determines how to wait and how to confirm a consumed input.
 ///
 /// A receiver used to tail ONE stream — its own inbox, which every sender
 /// appended to. Conversations put each pair on its own transcript, so a
@@ -3450,12 +3448,10 @@ impl Drop for ReceiverStateEntry {
 /// written by whichever side provisions the conversation, so a peer that has
 /// never written before shows up there before its first message is readable.
 ///
-/// Event-driven, not polling, wherever the backend can be: each tail parks
-/// inside [`Mailbox::poll_conversation`] until the backend reports new data or
-/// `block_ms` elapses. A `DT_STREAM` backend parks on a condvar the kernel
-/// signals (including from a peer's replicated append); `StdFsBackend` has no
-/// such primitive and falls back to a bounded size poll. Stream seats watch
-/// the contact directory independently of the per-conversation tails.
+/// Stream seats watch the contact directory and idle conversations together.
+/// Only a delivery or a wait for proof capacity needs a worker. On legacy
+/// backends each worker still parks in [`Mailbox::poll_conversation`] until
+/// data arrives or `block_ms` elapses.
 ///
 /// `sink` returns whether the consumer has TAKEN RESPONSIBILITY for the
 /// envelope — not merely that it was handed over. The read position does not
@@ -3475,8 +3471,8 @@ impl Drop for ReceiverStateEntry {
 /// nothing until it holds the agent's receiver seat ([`Mailbox::try_receive`]);
 /// until then it stands by and retries, so a second instance of the agent takes
 /// over when the first stops. The seat is the only lease: every tail reads and
-/// commits under it, and each conversation's register is fenced by its own
-/// conditional write, so a previous holder cannot move a read position back.
+/// commits under it. VFS checks each stream receipt against that seat. Legacy
+/// conversations still use conditional writes to their reader registers.
 /// [`receiver_state`] reports which of the two this process is doing.
 #[inline]
 pub fn spawn_inbox_poller(
@@ -3644,6 +3640,115 @@ pub fn spawn_outbox_retrier(
         .expect("spawn outbox retry thread")
 }
 
+enum NativeContact {
+    Idle,
+    Held,
+    // A legacy reader or a worker joining the proof FIFO reads for itself.
+    Tail(Option<UnreadFrames>),
+}
+
+impl MailboxReceiver {
+    fn native_contact(&self, peer: &str) -> Result<NativeContact, String> {
+        if self.streams.is_none() {
+            return Ok(NativeContact::Tail(None));
+        }
+        let mut deferred = None;
+        match self.inspect_contact(peer, &mut deferred)? {
+            Some(page) if page.frames.is_empty() => {
+                self.mailbox.handovers.retire_before(peer, page.start);
+                Ok(NativeContact::Idle)
+            }
+            Some(page) => Ok(NativeContact::Tail(Some(page))),
+            None if deferred.is_some() => Ok(NativeContact::Tail(None)),
+            // Missing or incompatible input must not spin a level-triggered
+            // watch. Recheck on the next bounded reconciliation instead.
+            None => Ok(NativeContact::Held),
+        }
+    }
+}
+
+/// Reap finished consumers before the scan. A contact is either owned by a
+/// worker, watched as idle, or held for a later reconciliation.
+fn discover_tails(
+    receiver: &Arc<MailboxReceiver>,
+    block_ms: u64,
+    diagnostics: &Arc<telemetry::RetryDiagnostics>,
+    abort: &crate::HookAbortSignal,
+    sink: &Arc<RecordSink>,
+    tails_stop: &crate::HookAbortSignal,
+    tailing: &mut std::collections::HashMap<String, std::thread::JoinHandle<()>>,
+) -> MailboxWait {
+    let mailbox = &receiver.mailbox;
+    // A consumer can unwind without ending the receiver. Only a finished
+    // worker may be replaced. A slow handoff still owns its conversation.
+    for (peer, tail) in tailing.extract_if(|_, tail| tail.is_finished()) {
+        // A drained stream returns to the shared watch. A worker that
+        // unwound still needs diagnostics and a retry on this seat.
+        if tail.join().is_err() || receiver.streams.is_none() {
+            report_receiver_error(
+                mailbox,
+                diagnostics.component(),
+                format!("conversation worker for {peer} exited before receiver shutdown"),
+            );
+        }
+    }
+    match receiver.list_conversations() {
+        Ok(peers) => {
+            diagnostics.succeeded("conversation discovery");
+            let mut idle = Vec::new();
+            for peer in &peers {
+                if tailing.contains_key(peer) {
+                    continue;
+                }
+                if abort.is_aborted() || !receiver.is_valid() {
+                    break;
+                }
+                let first = match receiver.native_contact(peer) {
+                    Ok(NativeContact::Idle) => {
+                        idle.push(peer.clone());
+                        continue;
+                    }
+                    Ok(NativeContact::Held) => continue,
+                    Ok(NativeContact::Tail(first)) => first,
+                    Err(error) => {
+                        observe_receiver_failure(
+                            mailbox,
+                            diagnostics,
+                            &format!("conversation with {peer}"),
+                            &error,
+                        );
+                        continue;
+                    }
+                };
+                match spawn_conversation_tail(
+                    Arc::clone(receiver),
+                    peer.clone(),
+                    first,
+                    block_ms,
+                    Arc::clone(diagnostics),
+                    tails_stop.clone(),
+                    Arc::clone(sink),
+                ) {
+                    Ok(tail) => {
+                        tailing.insert(peer.clone(), tail);
+                    }
+                    Err(error) => observe_receiver_failure(
+                        mailbox,
+                        diagnostics,
+                        &format!("conversation with {peer}"),
+                        &format!("could not start conversation worker: {error}"),
+                    ),
+                }
+            }
+            receiver.prepare_wait(peers, idle)
+        }
+        Err(e) => {
+            observe_receiver_failure(mailbox, diagnostics, "conversation discovery", &e);
+            MailboxWait::default()
+        }
+    }
+}
+
 /// Discover and tail this agent's conversations for as long as `seat` holds.
 ///
 /// Returns once the receiver is aborted, after every tail it started has
@@ -3665,53 +3770,15 @@ fn receive_while_seated(
     let mut tailing: std::collections::HashMap<String, std::thread::JoinHandle<()>> =
         std::collections::HashMap::new();
     while !abort.is_aborted() && receiver.is_valid() {
-        // A consumer can unwind without ending the receiver. Only a finished
-        // worker may be replaced. A slow handoff still owns its conversation.
-        tailing.retain(|peer, tail| {
-            if !tail.is_finished() {
-                return true;
-            }
-            report_receiver_error(
-                mailbox,
-                diagnostics.component(),
-                format!("conversation worker for {peer} exited before receiver shutdown"),
-            );
-            false
-        });
-        let mut wait = MailboxWait::default();
-        match receiver.list_conversations() {
-            Ok(peers) => {
-                diagnostics.succeeded("conversation discovery");
-                for peer in &peers {
-                    if tailing.contains_key(peer) {
-                        continue;
-                    }
-                    if abort.is_aborted() || !receiver.is_valid() {
-                        break;
-                    }
-                    match spawn_conversation_tail(
-                        Arc::clone(receiver),
-                        peer.clone(),
-                        block_ms,
-                        Arc::clone(diagnostics),
-                        tails_stop.clone(),
-                        Arc::clone(sink),
-                    ) {
-                        Ok(tail) => {
-                            tailing.insert(peer.clone(), tail);
-                        }
-                        Err(error) => observe_receiver_failure(
-                            mailbox,
-                            diagnostics,
-                            &format!("conversation with {peer}"),
-                            &format!("could not start conversation worker: {error}"),
-                        ),
-                    }
-                }
-                wait = receiver.prepare_wait(peers, Vec::new());
-            }
-            Err(e) => observe_receiver_failure(mailbox, diagnostics, "conversation discovery", &e),
-        }
+        let wait = discover_tails(
+            receiver,
+            block_ms,
+            diagnostics,
+            abort,
+            sink,
+            &tails_stop,
+            &mut tailing,
+        );
         wait.wait(abort);
     }
     if let Some(loss) = receiver.seat.loss() {
@@ -3986,6 +4053,7 @@ pub fn delivery_events() -> Vec<DeliveryEvent> {
 fn spawn_conversation_tail(
     receiver: Arc<MailboxReceiver>,
     peer: String,
+    first: Option<UnreadFrames>,
     block_ms: u64,
     diagnostics: Arc<telemetry::RetryDiagnostics>,
     abort: crate::HookAbortSignal,
@@ -4001,7 +4069,7 @@ fn spawn_conversation_tail(
     };
     std::thread::Builder::new()
         .name(format!("{}-tail", tail.diagnostics.component()))
-        .spawn(move || tail.run())
+        .spawn(move || tail.run(first))
 }
 
 struct ConversationTail {
@@ -4020,7 +4088,7 @@ enum TailProgress<'a> {
         reader: &'a mut OwnedReader,
         seen: SeenSends,
     },
-    Stream,
+    Stream(Option<UnreadFrames>),
 }
 
 struct TailPage {
@@ -4034,29 +4102,34 @@ impl TailProgress<'_> {
         match self {
             Self::Register { reader, .. } => (reader.cursor.holder(), Some(reader.offset)),
             // Never expose a server capability as the diagnostic holder.
-            Self::Stream => ("", None),
+            Self::Stream(_) => ("", None),
         }
     }
 
-    fn poll(&self, tail: &ConversationTail) -> Result<TailPage, String> {
+    fn poll(&mut self, tail: &ConversationTail) -> Result<TailPage, String> {
         let owner = tail.receiver.as_ref();
         let peer = tail.peer.as_str();
-        if let Self::Register { reader, .. } = self {
-            let (records, end) =
-                owner
-                    .mailbox
-                    .poll_conversation_records(peer, reader.offset, tail.block_ms)?;
-            return Ok(TailPage {
-                start: reader.offset,
-                end,
-                records,
-            });
-        }
+        let first = match self {
+            Self::Stream(first) => first.take(),
+            Self::Register { reader, .. } => {
+                let mailbox = &owner.mailbox;
+                let (records, end) =
+                    mailbox.poll_conversation_records(peer, reader.offset, tail.block_ms)?;
+                return Ok(TailPage {
+                    start: reader.offset,
+                    end,
+                    records,
+                });
+            }
+        };
 
         let streams = owner.streams.as_ref().ok_or("missing stream receiver")?;
-        let page = owner
-            .checked(|mailbox| streams.read(mailbox, peer, StreamRead::Tail(&tail.abort)))?
-            .ok_or_else(|| format!("receiver deferred {peer}"))?;
+        let page = match first {
+            Some(page) => page,
+            None => owner
+                .checked(|mailbox| streams.read(mailbox, peer, StreamRead::Tail(&tail.abort)))?
+                .ok_or_else(|| format!("receiver deferred {peer}"))?,
+        };
         let start = page.start;
         owner.mailbox.handovers.retire_before(peer, start);
         let mut frames = page.frames.into_iter();
@@ -4075,17 +4148,8 @@ impl TailProgress<'_> {
             });
         }
 
-        // Park outside the dispatcher. Holding its mutex for an idle wait
-        // would serialize every conversation and prevent lease renewals.
-        // This is just a hint. Discard the bytes, including any concurrent
-        // append, and read the head with a fresh receipt on the next pass.
-        let path = owner.mailbox.transcript_path(peer);
-        owner
-            .mailbox
-            .backend
-            .resolve()?
-            .tail_read(&path, start, tail.block_ms.max(1))
-            .map_err(|error| format!("stream wait failed at {start}: {error}"))?;
+        // Yield this conversation to discovery. It reads the head again
+        // before arming the VFS watch, including after an outgoing frame.
         Ok(TailPage {
             start,
             end: start,
@@ -4096,7 +4160,7 @@ impl TailProgress<'_> {
     fn commit(&mut self, tail: &ConversationTail, page: &TailPage) -> Result<(), CommitRefusal> {
         match self {
             Self::Register { reader, .. } => reader.commit(page.end),
-            Self::Stream => {
+            Self::Stream(_) => {
                 match tail
                     .receiver
                     .commit_through(&tail.peer, page.start, page.end)
@@ -4120,7 +4184,7 @@ impl TailProgress<'_> {
                 }
                 Some(delivery)
             }
-            Self::Stream => Some(Delivery::Stream {
+            Self::Stream(_) => Some(Delivery::Stream {
                 peer: record.envelope().from.clone(),
                 position: start,
                 record: record.delivery_id().to_owned(),
@@ -4136,13 +4200,13 @@ impl TailProgress<'_> {
                     mailbox.store_seen_sends(&tail.peer, seen);
                 }
             }
-            Self::Stream => mailbox.handovers.retire_before(&tail.peer, page.end),
+            Self::Stream(_) => mailbox.handovers.retire_before(&tail.peer, page.end),
         }
     }
 }
 
 impl ConversationTail {
-    fn run(&self) {
+    fn run(&self, first: Option<UnreadFrames>) {
         let mailbox = self.receiver.mailbox.as_ref();
         let peer = self.peer.as_str();
         let block_ms = self.block_ms;
@@ -4150,7 +4214,7 @@ impl ConversationTail {
         let abort = &self.abort;
         let scope = format!("conversation with {peer}");
         if self.receiver.streams.is_some() {
-            self.poll_reader(TailProgress::Stream, &scope);
+            self.poll_reader(TailProgress::Stream(first), &scope);
             return;
         }
         let mut reclaiming = false;
@@ -4277,7 +4341,7 @@ impl ConversationTail {
                             scope,
                             Some(&e.message),
                         );
-                        if matches!(&progress, TailProgress::Stream) {
+                        if matches!(&progress, TailProgress::Stream(_)) {
                             // Reconcile the exact proof on the next read. A
                             // different seat cannot use the original proof.
                             sleep_unless_aborted(abort, DELIVERY_RETRY_INITIAL_MS);
@@ -4324,6 +4388,9 @@ impl ConversationTail {
                 }
             }
             diagnostics.succeeded(scope);
+            if matches!(&progress, TailProgress::Stream(_)) && page.start == page.end {
+                return;
+            }
         }
     }
 }
@@ -4724,19 +4791,18 @@ mod tests {
         use crate::nexus_mailbox::{AgentCredential, Config};
         use std::time::Duration;
 
-        let bundle = std::env::var("NEXUS_A2A_SCAN_OWNER").unwrap();
-        let credential = AgentCredential::load(&bundle).unwrap();
-        let config = Config {
-            endpoint: std::env::var("NEXUS_A2A_TEST_ENDPOINT").unwrap(),
-            agent: credential.agent,
-            tls: credential.tls,
-        };
-        let client = config.connect().unwrap();
-        let backend = NexusVfsFsBackend::from_arc_mtls(client, String::new(), "root");
-        let mailbox = Arc::new(Mailbox::over_migrated_nexus(
-            Arc::new(backend),
-            config.agent,
-        ));
+        fn open(bundle: &str) -> Arc<Mailbox> {
+            let credential = AgentCredential::load(bundle).unwrap();
+            let config = Config {
+                endpoint: std::env::var("NEXUS_A2A_TEST_ENDPOINT").unwrap(),
+                agent: credential.agent,
+                tls: credential.tls,
+            };
+            let client = config.connect().unwrap();
+            let backend = NexusVfsFsBackend::from_arc_mtls(client, String::new(), "root");
+            Arc::new(Mailbox::over_migrated_nexus(Arc::new(backend), config.agent))
+        }
+        let mailbox = open(&std::env::var("NEXUS_A2A_SCAN_OWNER").unwrap());
         let owner = Arc::new(mailbox.try_receive().unwrap().unwrap());
         let streams = owner.streams.as_ref().unwrap();
         let contacts = owner.list_conversations().unwrap();
@@ -4764,6 +4830,7 @@ mod tests {
             spawn_conversation_tail(
                 Arc::clone(&owner),
                 contacts[index].clone(),
+                None,
                 500,
                 Arc::clone(&diagnostics),
                 stop.clone(),
@@ -4817,6 +4884,85 @@ mod tests {
             assert_eq!(page.frames().len(), usize::from(index != 1));
         }
         eprintln!("VFS_NATIVE_ADMISSION_OK held=128 fifo=2 replay=1 cancelled=1 poll_failed=0");
+
+        // Drain the exact outstanding heads before testing idle discovery.
+        let resumed = Arc::new(resumed);
+        for (i, peer) in contacts.iter().enumerate() {
+            let page = resumed.unread_frames(peer).unwrap();
+            if i == 1 {
+                assert!(page.frames().is_empty());
+                continue;
+            }
+            assert_eq!(page.frames().len(), 1);
+            let frame = &page.frames()[0];
+            let expected = if i == 0 { "fifth" } else { "initial" };
+            assert_eq!(frame.records()[0].envelope().body, expected);
+            assert_eq!(
+                resumed
+                    .commit_through(peer, page.start(), frame.end())
+                    .unwrap(),
+                CommitOutcome::Committed
+            );
+        }
+        let manifest = std::env::var("NEXUS_A2A_SCAN_BUNDLES").unwrap();
+        let bundles = std::fs::read_to_string(manifest).unwrap();
+        let mut lines = bundles.lines();
+        let slow = open(lines.next().unwrap());
+        let other = open(lines.next().unwrap());
+        let shutdown = crate::HookAbortSignal::new();
+        let gate = crate::HookAbortSignal::new();
+        let pause = gate.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sink: Arc<RecordSink> = Arc::new(move |record| {
+            let env = record.envelope();
+            tx.send((env.from.clone(), env.body.clone())).unwrap();
+            if env.body == "slow" {
+                assert!(pause.wait_timeout(Duration::from_secs(30)));
+            }
+            true
+        });
+        let mut tails = std::collections::HashMap::new();
+        let scan = |tails: &mut _| {
+            discover_tails(
+                &resumed,
+                500,
+                &diagnostics,
+                &shutdown,
+                &sink,
+                &shutdown,
+                tails,
+            )
+        };
+        let sends = [(&slow, "slow"), (&other, "independent")];
+        for (i, (sender, body)) in sends.into_iter().enumerate() {
+            // Write after scanning but before the wait RPC registers.
+            let wait = scan(&mut tails);
+            assert_eq!(tails.len(), i);
+            let peer = sender.self_id();
+            sender.send(note(peer, mailbox.self_id(), body)).unwrap();
+            assert!(wait.wait(&shutdown), "missed append from {peer}");
+            drop(scan(&mut tails));
+            assert_eq!(tails.len(), i + 1);
+            assert!(tails.contains_key(peer));
+            let (name, actual) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(name, peer);
+            assert_eq!(actual, body);
+        }
+        gate.abort();
+        wait_until("native tails drained", || {
+            tails.values().all(std::thread::JoinHandle::is_finished)
+        });
+        let wait = scan(&mut tails);
+        assert!(tails.is_empty());
+        assert!(wait.0.is_some());
+        assert!(rx.try_recv().is_err());
+        drop(resumed);
+        let reopened = mailbox.try_receive().unwrap().unwrap();
+        for sender in [slow, other] {
+            let page = reopened.unread_frames(sender.self_id()).unwrap();
+            assert!(page.frames().is_empty());
+        }
+        eprintln!("VFS_NATIVE_WATCH_OK idle=130 workers=0 gap=1 independent=1 replay=0");
     }
 
     /// A message the consumer did not take must be re-delivered, not skipped.

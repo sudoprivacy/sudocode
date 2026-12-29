@@ -144,12 +144,13 @@ must stay confined to the legacy branch during migration.
 
 The opt-in stream adapter is a separate follow-up pending a compatible VFS
 release. It takes the same authenticated head and commits the same proof
-for either delivery style. A native tail can park on the existing blocking
-read outside the shared dispatcher. It discards the wake bytes, then reads
-the authoritative head under the active receiver. No stream tail writes
-a reader register or a seen file. An incompatible head holds only that
-contact. A receiver-wide error fails the scan. A new owner must recover
-the durable position before accepting more input.
+for either delivery style. Native push and ACP use one VFS wait for
+contact discovery and the streams observed empty in the scan. The wait
+checks for changes across registration and carries no message bytes or
+commit authority. A hint, timeout or failed wait leads to another scan.
+No stream tail writes a reader register or a seen file. An incompatible
+head holds only that contact. A new owner must recover the durable
+position before accepting more input.
 
 The remote A2A service defines the receiver lifetime. A claim names that
 exact interval so that an older client cannot keep using a shorter grant.
@@ -301,12 +302,16 @@ no consumption. A new route releases the previous receiver so that
 proofs for now-excluded senders cannot fill the new route's inventory.
 If all slots remain occupied, a new contact still waits for capacity.
 
-In native push mode, one worker reads each conversation. When the proof
-table fills, workers wait in arrival order on the receiver's condition
-variable. Parking releases the dispatcher for renewals, commits and
-retries of retained heads. A worker rechecks capacity under the same
-mutex when woken. Shutdown wakes the waiters without committing input.
-These in-memory scheduling decisions never change the durable position.
+Native push hands each nonempty head directly to a worker for that
+conversation. A slow consumer keeps its worker while other conversations
+proceed. A drained worker exits. The next scan checks its stream again
+before adding it to the shared wait. A confirmed idle contact needs no
+worker. If proof capacity prevents inspection, a worker can still wait
+in arrival order on the receiver's condition variable. A new scan cannot
+take a vacancy ahead of that queue. Parking releases the dispatcher for
+renewals, commits and retries of retained heads. A worker rechecks capacity
+under the same mutex when woken. Shutdown wakes the waiters without
+committing input. These scheduling decisions never change durable progress.
 
 Two peers' heads may each fit alone, yet exceed the budget together. If
 the first peer has an unresolved receipt, repeating that same inventory

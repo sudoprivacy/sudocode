@@ -476,7 +476,7 @@ is required. In profile 1, the explicit inbox receives the original text.
 Its manual path handles mixed batches, unstructured windows and older servers.
 Profile 2 keeps those offers unread until it can verify receipt.
 
-On Codex it is a queued input with
+On Codex it is a queued or turn-targeted input with
 `clientUserMessageId = scode-wake:<actor>:<hash of k>:<n>`. On Claude Code it
 is one entry appended to the session's private spool, carrying
 `delivery = <hash of k>:<n>` and the selected head. A manual offer retains all its
@@ -583,7 +583,7 @@ unread position.
 On a stable, qualified connection to a loaded, non-ephemeral thread the owner
 checks stored input, including earlier epochs and the final budget slot.
 The original wake client ID must identify a unique user message with an
-item ID in a completed turn after the submission boundary. Its sole text
+item ID in a completed turn satisfying the submission boundary. Its sole text
 input must match the recorded hash and the ID must be absent from the
 queue and running turns. A submission response, a turn notification or
 an ambiguous or deferred input cannot establish consumption.
@@ -626,7 +626,9 @@ uses the response preview or its tokens for the next submission. A follow-up
 cannot schedule another follow-up by itself. Further progress requires new
 evidence, a host event or the periodic check.
 
-For a new automatic Codex submission, the existing journal entry includes
+For a turn-targeted Codex submission, the journal stores `inTurn`. Only
+that completed turn can supply the receipt. The owner also checks newer
+turns for a duplicate ID. A queue submission instead includes
 `afterTurn` when the thread already has turns. This is the newest turn
 observed before submission, including other wakes. The queued input must
 appear in a newer turn. Older journal entries use their existing non-wake
@@ -964,7 +966,7 @@ Version 1 (one notification per record) is unchanged.
 A Codex thread is admitted while the server connection that owns it answers
 the thread-scoped mailbox methods: `thread/queue/list`, `thread/turns/list`
 and `thread/read`. The owner also uses `thread/loaded/list`,
-`thread/queue/add` and the `turn/completed`, `thread/status/changed` and
+`thread/queue/add`, targeted `turn/steer` and the `turn/completed`, `thread/status/changed` and
 `thread/queue/changed` notifications. One answer covers that connection and
 thread; a reconnected or replaced server is checked again. A thread its
 server does not admit reports `native_unqualified` and keeps its frames
@@ -984,7 +986,7 @@ confirms host consumption only. A reply or task completion is a separate
 agent action. Structured windows can be confirmed after every part is
 verified. Profile 1 keeps the original manual window size and tokens.
 
-A Codex receipt covers the native queued input only. It cannot attest to
+A Codex receipt covers the native input only. It cannot attest to
 a later tool result. In the explicit path an interior cut can keep a token,
 so the model must withhold its ACK on incomplete data. A limit below one
 window cuts the read-alone window as well. The frame can remain unread
@@ -999,7 +1001,8 @@ loopback model endpoint:
 |---|---|
 | idle | One frame: one delivery turn carrying the offer, one acknowledgement, one commit, no further delivery |
 | whole presentation | An offer at `maxBytes`, and a single read-alone window, each appear byte-for-byte in the model-endpoint request |
-| active | A frame during a user turn: that turn is not steered; the delivery runs after it |
+| active, queue | A queued or legacy offer waits for the current turn to finish |
+| active, steer | A verified complete offer reaches the named user or delivery turn once. A stale target fails. After a lost response and owner recovery, exactly one receipt follows completion |
 | interrupted | An interrupted queue holds the delivery until the user starts it |
 | client ID correlation | A submitted `clientUserMessageId` appears as the queue item's `clientUserMessageId` and as the history turn input's `clientId`; the queue item's own `id` is distinct |
 | delivery reply lost | The submission is found by ID; nothing further is submitted while it is queued or running |

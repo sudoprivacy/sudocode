@@ -379,6 +379,7 @@ jobs:
           log="$RUNNER_TEMP/paired-cross-node.log"
           test -n "$SCODE_NATIVE_PAIR_CONFIG"
           bash e2e/nexus-a2a/run-cross-node.sh 2>&1 | tee "$log"
+          grep -F 'STREAM_DELIVERY_HINTS_OK default=steer explicit=queue reattached=both' "$log"
           grep -F 'CLAUDE_NATIVE_TOOL_OK' "$log"
           grep -F 'CLAUDE_NATIVE_COMMITTED' "$log"
           grep -F 'CLAUDE_NATIVE_ACP_EXIT' "$log"

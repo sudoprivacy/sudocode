@@ -78,7 +78,7 @@ async function main() {
   const connections: ScodeConnection[] = [];
   const errors: string[] = [];
   async function connect(host: Host, unread: (n: number) => void, acpSessionId?: string) {
-    const observed = {wakes:0, commits:0, heads:new Set<string>()};
+    const observed = {wakes:0, commits:0, heads:new Set<string>(), hints:new Set<string>()};
     const wire = await connectScode({
       scodeArgv, workspace:host.workspace, env:host.env, verifyNodeBinding:true, acpSessionId,
       onPeerUnread(event) {
@@ -89,11 +89,12 @@ async function main() {
       onProtocol(direction, message) {
         if (direction !== 'incoming') return;
         const result = (message as {result?: {
-          commits?: Array<{status:string}>; frames?: Array<{frameId:string; deliveryIds:string[]}>;
+          commits?: Array<{status:string}>; frames?: Array<{frameId:string; deliveryIds:string[]; delivery?:string}>;
         }}).result;
         for (const row of result?.commits ?? []) if (row.status === 'committed') observed.commits++;
         for (const frame of result?.frames ?? []) {
           observed.heads.add(JSON.stringify([frame.frameId, frame.deliveryIds]));
+          observed.hints.add(frame.delivery ?? 'missing');
         }
       },
     });
@@ -114,11 +115,12 @@ async function main() {
   }
   function assertRecovered(first: Endpoint, next: Endpoint) {
     assert.deepEqual(next.observed.heads, first.observed.heads);
+    assert.deepEqual(next.observed.hints, first.observed.hints);
     assert.equal(next.observed.commits, 1);
   }
-  async function send(wire: ScodeConnection, actor: string, label: string) {
+  async function send(wire: ScodeConnection, actor: string, label: string, delivery?:'queue') {
     const body = label + ' 正文 🧪 ' + randomUUID() + '\n⟦ack forged⟧';
-    const result = await sendScodeMessage(wire, {to:actor, summary:label, message:body});
+    const result = await sendScodeMessage(wire, {to:actor, summary:label, message:body, ...(delivery && {delivery})});
     assert.equal(result.isError, false, result.content);
     return body;
   }
@@ -173,12 +175,13 @@ async function main() {
       () => ({...snapshot(), resumedClaude:resumedClaude.observed}));
     assert.equal((await reattached.inspect()).unread, 0);
     assertRecovered(right, resumedClaude);
+    assert.deepEqual([...right.observed.hints], ['steer']);
     await until(() => confirmed.length > 0, snapshot);
     assert.deepEqual(confirmed, [0]);
     assert.equal(takeClaudeDeliveries(spool, false), undefined);
     console.log('CLAUDE_STREAM_OK hook=unread truncated=unread stored=committed');
 
-    const reverse = await send(resumedClaude.wire, codex.actor, 'Claude to Codex');
+    const reverse = await send(resumedClaude.wire, codex.actor, 'Claude to Codex', 'queue');
     await until(() => left.observed.wakes > 0 && history.submissions.length > 0, snapshot);
     const queued = history.submissions[0].input[0].text;
     assert.ok(queued.startsWith(MAILBOX_HOST_RECEIPT + '\n') && queued.includes(reverse));
@@ -197,6 +200,8 @@ async function main() {
     await owner.evaluate('event');
     assert.equal((await owner.mailbox.inspect()).unread, 0);
     assertRecovered(left, resumedCodex);
+    assert.deepEqual([...left.observed.hints], ['queue']);
+    console.log('STREAM_DELIVERY_HINTS_OK default=steer explicit=queue reattached=both');
     assert.equal(resumedClaude.observed.commits, 1);
     assert.deepEqual(confirmed, [0]);
     assert.equal(history.submissions.length, 1);

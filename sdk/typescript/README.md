@@ -418,8 +418,10 @@ When `scode_status` in a Claude Code session says `recovery-required`, run the
 command in its `recovery` field:
 `scode-acp-bridge --recover-claude-binding SESSION_ID --config FILE`. It finishes
 the session's original enrollment and issues no second credential. The running
-session then attaches within seconds, without a restart. If the Node operator has
-no receipt for the operation, the command fails and changes nothing.
+session then attaches within seconds, without a restart. If the operation may
+have been sent and the Node operator has no receipt for it, the command fails
+and the session stays detached. If the command says that the enrollment did not
+finish, run it again.
 
 For a Codex enrollment marked `recovery_required`, first complete the original
 operator operation. Once the shared owner exits, run

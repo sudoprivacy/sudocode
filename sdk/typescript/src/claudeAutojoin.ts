@@ -3,7 +3,7 @@ import * as path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { assertWorkspace, bindProfile, boundProfile, claimBinding, identifier, provisionBinding, readBindings, readProfile,
+import { assertWorkspace, bindProfile, boundProfile, claimBinding, identifier, provisionBinding, readBinding, readBindings, readProfile,
   settleInterruptedBindings, writeBinding, type CodexBinding } from './codexBindings';
 import { retryableEnrollment } from './codexAutojoin';
 import { enroll, requireSdkEnrollment } from './codexMcp';
@@ -93,9 +93,11 @@ export async function runClaudeMcp(file: string, environment: NodeJS.ProcessEnv 
   try {
     await serveScodeMcp({ auditLog: config.auditLog, claude: delivery }, async () => {
       if (binding.state === 'recovery_required') {
-        // --recover-claude-binding publishes its result in the binding's file.
-        const saved = readBindings(bindingDirectory).get(sessionId);
-        if (saved?.state !== 'ready') {
+        // The file has the outcome once --recover-claude-binding has finished, or
+        // once this session's previous bridge has: a stopping bridge still waits
+        // for its adapter, and `pending` says that the operation may run again.
+        const saved = readBinding(bindingDirectory, `${sessionId}.json`);
+        if (saved.state !== 'ready' && saved.state !== 'pending') {
           throw new ScodeRecoveryRequiredError('The outcome of this session\'s enrollment is unknown, so it is not repeated automatically',
             [process.execPath, path.resolve(process.argv[1]), '--recover-claude-binding', sessionId, '--config', path.resolve(file)]);
         }
@@ -162,8 +164,9 @@ export function claudeDeliver(file: string, input: string, environment: NodeJS.P
 /** Finish one session's original enrollment whose outcome its bridge does not
  * know. The adapter runs the same operation again: the Node operator answers
  * from its receipt and never resubmits an issuance it may have sent, so this
- * issues no second credential. Without a completed result nothing changes. A
- * running bridge finds the result by itself. */
+ * issues no second credential. An operation the operator never received is
+ * issued now, for the first time. Without a completed result the binding stays
+ * as it is. A running bridge finds the result by itself. */
 export async function recoverClaudeBinding(file: string, sessionId: string) {
   if (!identifier(sessionId)) throw new Error('An original Claude Code session ID is required');
   const config = readClaudeAutojoinConfig(file);
@@ -171,13 +174,19 @@ export async function recoverClaudeBinding(file: string, sessionId: string) {
   const directory = path.join(config.stateDirectory, 'bindings');
   const binding = readBindings(directory).get(sessionId);
   if (!binding || binding.origin !== 'enrollment' || !['recovery_required', 'ready'].includes(binding.state)) {
-    throw new Error('An original enrollment awaiting recovery or already ready is required');
+    throw new Error(binding && binding.origin === 'enrollment'
+      ? `This enrollment is ${binding.state}, not recovery_required; the session's bridge continues it by itself`
+      : 'No original enrollment is recorded for this Claude Code session');
   }
   const { actor, operationId, workspace } = binding;
   let ready = binding;
   if (binding.state !== 'ready') {
     assertWorkspace(binding, workspace);
-    const result = await enroll(config.enrollmentArgv, { version: 1, actor, operationId, threadId: sessionId, workspace });
+    const result = await enroll(config.enrollmentArgv, { version: 1, actor, operationId, threadId: sessionId, workspace })
+      .catch(error => {
+        if (!retryableEnrollment(error)) throw error;
+        throw new Error(`The enrollment did not finish; run the same command again. ${String(error)}`, { cause: error });
+      });
     if (result.actor !== actor || !path.isAbsolute(result.configFile)) throw new Error('Enrollment returned another actor or a nonabsolute profile');
     const restored: CodexBinding = { ...binding, state: 'ready', configFile: result.configFile };
     bindProfile(restored, readProfile(result.configFile), result.workspaceBinding);

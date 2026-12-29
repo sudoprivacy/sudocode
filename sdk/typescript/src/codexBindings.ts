@@ -179,33 +179,40 @@ export async function writeBinding(directory: string, binding: CodexBinding, cre
   }
 }
 
+/** One root's binding, checked. `file` is its name in the directory. */
+export function readBinding(directory: string, file: string): CodexBinding {
+  const binding = JSON.parse(readFileSync(path.join(directory, file), 'utf8')) as CodexBinding;
+  if (typeof binding.canonicalWorkspace !== 'string' || !path.isAbsolute(binding.canonicalWorkspace)) {
+    throw new Error(`Durable Codex binding lacks a canonical workspace; operator migration required: ${file}`);
+  }
+  if (binding.version !== 2) throw new Error(`Durable Codex binding requires explicit operator migration: ${file}`);
+  if (!identifier(binding.threadId) || file !== `${binding.threadId}.json`
+      || typeof binding.actor !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(binding.actor)
+      || !identifier(binding.operationId)
+      || typeof binding.workspace !== 'string' || !path.isAbsolute(binding.workspace)
+      || !['enrollment', 'existing'].includes(binding.origin)
+      || !['pending', 'provisioning', 'ready', 'recovery_required'].includes(binding.state)
+      || (binding.state === 'ready' && (!binding.configFile || !path.isAbsolute(binding.configFile)
+        || !binding.acp || !sessionId(binding.acp.sessionId) || !path.isAbsolute(binding.acp.workspace)
+        || !path.isAbsolute(binding.acp.canonicalWorkspace)))
+      || (binding.origin === 'existing' && binding.state !== 'ready')
+      || (binding.origin === 'enrollment' && !binding.workspaceBinding && binding.acp && binding.acp.canonicalWorkspace !== binding.canonicalWorkspace)) {
+    throw new Error(`Invalid durable Codex binding: ${file}`);
+  }
+  if (binding.workspaceBinding) {
+    if (!binding.acp) throw new Error(`Operator workspace binding lacks ACP context: ${file}`);
+    assertWorkspaceBinding(binding, binding.acp.canonicalWorkspace, binding.workspaceBinding);
+  }
+  return binding;
+}
+
 export function readBindings(directory: string): Map<string, CodexBinding> {
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const result = new Map<string, CodexBinding>();
   const actors = new Set<string>();
   for (const file of readdirSync(directory).filter(file => file.endsWith('.json'))) {
-    const binding = JSON.parse(readFileSync(path.join(directory, file), 'utf8')) as CodexBinding;
-    if (typeof binding.canonicalWorkspace !== 'string' || !path.isAbsolute(binding.canonicalWorkspace)) {
-      throw new Error(`Durable Codex binding lacks a canonical workspace; operator migration required: ${file}`);
-    }
-    if (binding.version !== 2) throw new Error(`Durable Codex binding requires explicit operator migration: ${file}`);
-    if (!identifier(binding.threadId) || file !== `${binding.threadId}.json`
-        || typeof binding.actor !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(binding.actor)
-        || !identifier(binding.operationId)
-        || typeof binding.workspace !== 'string' || !path.isAbsolute(binding.workspace) || actors.has(binding.actor)
-        || !['enrollment', 'existing'].includes(binding.origin)
-        || !['pending', 'provisioning', 'ready', 'recovery_required'].includes(binding.state)
-        || (binding.state === 'ready' && (!binding.configFile || !path.isAbsolute(binding.configFile)
-          || !binding.acp || !sessionId(binding.acp.sessionId) || !path.isAbsolute(binding.acp.workspace)
-          || !path.isAbsolute(binding.acp.canonicalWorkspace)))
-        || (binding.origin === 'existing' && binding.state !== 'ready')
-        || (binding.origin === 'enrollment' && !binding.workspaceBinding && binding.acp && binding.acp.canonicalWorkspace !== binding.canonicalWorkspace)) {
-      throw new Error(`Invalid or duplicate durable Codex binding: ${file}`);
-    }
-    if (binding.workspaceBinding) {
-      if (!binding.acp) throw new Error(`Operator workspace binding lacks ACP context: ${file}`);
-      assertWorkspaceBinding(binding, binding.acp.canonicalWorkspace, binding.workspaceBinding);
-    }
+    const binding = readBinding(directory, file);
+    if (actors.has(binding.actor)) throw new Error(`Duplicate durable Codex binding: ${file}`);
     actors.add(binding.actor); result.set(binding.threadId, binding);
   }
   return result;

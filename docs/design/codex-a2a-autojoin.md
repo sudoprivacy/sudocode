@@ -304,9 +304,13 @@ A restarted owner turns an interrupted provisioning record into
 `recovery_required`. A failed ready profile keeps its actor/profile and reports
 disconnected. `--recover-claude-binding SESSION_ID --config FILE` finishes the
 original operation of a Claude Code session: the Node operator answers from its
-receipt, and without one the binding stays `recovery_required`. `scode_status`
+receipt, and an operation it may have sent without one stays
+`recovery_required`. An operation it never received is issued then, for the
+first time. `scode_status`
 reports `recovery-required` with that exact command, and the running bridge
-attaches once it has succeeded. A starting Claude bridge settles its own
+attaches once it has succeeded. A previous bridge of the same session that was
+still waiting for its adapter can also settle the record: its `pending` or
+`ready` is adopted. A starting Claude bridge settles its own
 session's record only, since the directory is shared. Refresh, unload/reload and restart do not replay sends. Logs and
 status distinguish attachment from directory visibility; an unavailable native
 inventory prevents tool admission. A wake error is reported as

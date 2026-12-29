@@ -3,7 +3,8 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
 import { once } from 'node:events';
 import { createServer } from 'node:net';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -417,11 +418,11 @@ async function claudeRecoveryJourney(clients: Client[]){
   const release=path.join(home,'release'),recoveryJournal=path.join(home,'acp.jsonl'),server=path.join(sdk,'dist/server.cjs');
   const rows=(file: string)=>fs.existsSync(file)?fs.readFileSync(file,'utf8').trim().split('\n').map(line=>JSON.parse(line)):[];
   const minted=()=>rows(path.join(home,'mint.jsonl')).length;
-  const install=(name: string,...mode: string[])=>{
+  const install=(name: string,mode: string[]=[],env: Record<string,string>={})=>{
     const grantPath=path.join(home,name+'-grant.json'),file=path.join(home,name+'.json'),state=path.join(home,name);
     fs.writeFileSync(grantPath,JSON.stringify({...grant,stateDirectory:path.join(home,'operator'),
       nexusArgv:[...grant.nexusArgv.slice(0,2),home,...mode],
-      scode:{...grant.scode,env:{HYDRA_DIRECT_FIXTURE_JOURNAL:recoveryJournal,SCODE_DIRECT_FIXTURE_LIST_GATE:release}}}));
+      scode:{...grant.scode,env:{HYDRA_DIRECT_FIXTURE_JOURNAL:recoveryJournal,SCODE_DIRECT_FIXTURE_LIST_GATE:release,...env}}}));
     fs.writeFileSync(file,JSON.stringify({version:1,mode:'claude-autojoin',stateDirectory:state,auditLog:path.join(home,name+'-audit.jsonl'),
       peerPolicy:'node-namespace',enrollmentArgv:[process.execPath,server,'--enroll-codex','--config',grantPath]}));
     return {file,audit:path.join(home,name+'-audit.jsonl'),
@@ -453,8 +454,12 @@ async function claudeRecoveryJourney(clients: Client[]){
     assert.deepEqual(recovery.slice(1),[server,'--recover-claude-binding',sessionId,'--config',usual.file]);
     const refused=await bridge.text('scode_agent_list');
     assert.ok(refused.includes('--recover-claude-binding')&&!refused.includes('continues in the background'),refused);
-    fs.writeFileSync(release,'');
-    const recovered=recover(recovery);
+    // The killed bridge's adapter still hangs in agent_list when the command runs beside it.
+    const lists=()=>rows(recoveryJournal).filter(row=>row.method==='_sudocode/a2a/agent_list').length,before=lists();
+    const running=promisify(execFile)(recovery[0],recovery.slice(1));
+    try {await until(()=>lists()>before,20000,'the command resumes the operation beside the first adapter');}
+    finally {fs.writeFileSync(release,'');}
+    const recovered=JSON.parse((await running).stdout);
     assert.equal(recovered.state,'ready');assert.equal(recovered.sessionId,sessionId);
     await until(async()=>(await bridge.status()).closed===false,20000,'the running bridge attaches without a restart');
     const attached=await bridge.status();
@@ -464,8 +469,29 @@ async function claudeRecoveryJourney(clients: Client[]){
     assert.equal(rows(path.join(home,'mint.jsonl')).filter(row=>row.threadId===sessionId).length,1,'recovery issues no second credential');
     assert.equal(rows(usual.audit).filter(row=>row.phase==='attach_error'&&row.recovery).length,1,'a wait for recovery is logged once');
   } finally {fs.writeFileSync(release,'');await bridge.client.close();await other.client.close();}
+  // The previous bridge stops in the usual way and still waits for its adapter, whose
+  // outcome is resumable. The next bridge adopts that instead of asking for a recovery.
+  const held=path.join(home,'held'),refusedList=path.join(home,'refused'),overlapId=randomUUID();
+  const overlap=install('overlap',[],{SCODE_DIRECT_FIXTURE_LIST_GATE:held,SCODE_DIRECT_FIXTURE_LIST_REFUSED:refusedList});
+  fs.writeFileSync(refusedList,'');
+  const listed=rows(recoveryJournal).filter(row=>row.method==='_sudocode/a2a/agent_list').length;
+  const previous=spawn(process.execPath,[server,'--claude','--config',overlap.file],{stdio:['pipe','ignore','inherit'],
+    env:{...process.env,CLAUDE_CODE_ENTRYPOINT:'cli',CLAUDE_CODE_SESSION_ID:overlapId,CLAUDE_PROJECT_DIR:workspace}});
+  const previousExit=once(previous,'close');
+  try {
+    await until(()=>rows(recoveryJournal).filter(row=>row.method==='_sudocode/a2a/agent_list').length>listed,20000,'the first adapter lists agents');
+    previous.stdin.end();
+    const next=await open(overlap.file,overlapId);
+    await until(async()=>(await next.status()).notifications==='recovery-required',10000,'the next bridge does not know the outcome yet');
+    fs.writeFileSync(held,'');await previousExit;
+    await until(async()=>(await next.status()).notifications==='recovering-same-session',15000,'the next bridge adopts the resumable outcome');
+    fs.rmSync(refusedList);
+    await until(async()=>(await next.status()).closed===false,30000,'the next bridge finishes the operation without a command');
+    assert.equal(rows(path.join(home,'mint.jsonl')).filter(row=>row.threadId===overlapId).length,1,'two bridges issue one credential');
+    await next.client.close();
+  } finally {fs.writeFileSync(held,'');previous.stdin.end();await previousExit;}
   // The Node may have issued a credential and its answer was lost: the command changes nothing and submits nothing.
-  const lost=install('lost','lost'),lostId=randomUUID(),unknown=await open(lost.file,lostId);
+  const lost=install('lost',['lost']),lostId=randomUUID(),unknown=await open(lost.file,lostId);
   try {
     await until(async()=>(await unknown.status()).notifications==='recovery-required',20000,'a lost answer requires recovery');
     const before=minted();

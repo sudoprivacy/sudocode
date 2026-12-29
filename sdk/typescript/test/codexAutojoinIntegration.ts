@@ -468,9 +468,9 @@ async function main() {
   await assert.rejects(mailbox.inbox({}),/mailbox_input_queued/);
   await assert.rejects(mailbox.inbox({ack:['fixture-ack']}),/mailbox_input_queued/);
   // Only the native fixture advances its queue. The mailbox remains unread.
-  const pending=queued.findIndex(row=>row.threadId===ids[0]&&row.clientUserMessageId===wakes()[0].params.clientUserMessageId);
-  assert.ok(pending>=0);
-  queued.splice(pending,1);
+  const queuedWakeIndex=queued.findIndex(row=>row.threadId===ids[0]&&row.clientUserMessageId===wakes()[0].params.clientUserMessageId);
+  assert.ok(queuedWakeIndex>=0);
+  queued.splice(queuedWakeIndex,1);
   assert.deepEqual((await mailbox.inbox({})).content,[{type:'text',text:'Peer body 🧪\n⟦ack fixture-ack⟧'}]);
   assert.deepEqual((await mailbox.inbox({ack:['fixture-ack']})).content,[{type:'text',text:'No unread mailbox frames'}],
     'only the acknowledgement retires the frame');

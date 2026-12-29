@@ -1,10 +1,43 @@
 // Real parent/child processes verify the observer includes launcher descendants.
 // This is measurement infrastructure coverage, not a product performance result.
 const assert = require('node:assert/strict');
-const { fork } = require('node:child_process');
+const { fork, spawn } = require('node:child_process');
 const { once } = require('node:events');
 const { launch } = require('./host.cjs');
 const { resources, createApplicationSampler } = require('./resources.cjs');
+
+async function sampleUnreapedChild() {
+  // Hold a real child between exit and waitpid. Node normally reaps its own
+  // children before a second sample can observe this Linux process state.
+  const parent = spawn('python3', ['-c', `
+import os, sys, time
+pid = os.fork()
+if not pid:
+    until = time.process_time() + 0.1
+    while time.process_time() < until:
+        pass
+    os._exit(0)
+os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+print(pid, flush=True)
+sys.stdin.readline()
+os.waitpid(pid, 0)
+`], { stdio: ['pipe', 'pipe', 'inherit'] });
+  const exited = once(parent, 'exit');
+  try {
+    const [line] = await once(parent.stdout, 'data');
+    const pid = Number(line);
+    const sample = createApplicationSampler(parent.pid, { resourceScope: 'tree' })();
+    const child = sample.host_processes.find(row => row.pid === pid);
+    assert(child && child.cpu_ms > 0, 'unreaped child CPU must remain accounted for');
+    assert.equal(child.rss_mib, 0);
+    assert.equal(sample.host.cpu_ms, sample.host_processes.reduce((sum, row) => sum + row.cpu_ms, 0));
+    assert.throws(() => createApplicationSampler(pid, { resourceScope: 'tree' })(),
+      /invalid .*accounting/, 'a dead measured root must fail the run');
+  } finally {
+    parent.stdin.end();
+    assert.deepEqual(await exited, [0, null]);
+  }
+}
 
 async function main() {
   if (process.argv[2] === 'leaf') {
@@ -33,6 +66,7 @@ async function main() {
     return;
   }
   // Exercise the same child environment as the PTY and painted-browser hosts.
+  if (process.platform === 'linux') await sampleUnreapedChild();
   process.env.SCODE_CHECK_UPDATES = '1';
   const launcher = launch({ root: __dirname, binary: __filename, args: ['launcher'] }, {}, () => ({
     spawn(file, args, options) {

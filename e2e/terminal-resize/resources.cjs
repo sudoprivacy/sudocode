@@ -3,16 +3,26 @@ const fs = require('node:fs');
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
 
-function resources(pid) {
+let clockTicks;
+
+function resources(pid, { descendant = false } = {}) {
   if (process.platform === 'linux') {
     // comm can contain spaces and parentheses; fields after its final ')' are fixed.
     const raw = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
     const stat = raw.slice(raw.lastIndexOf(')') + 2).trim().split(/\s+/);
     const status = fs.readFileSync(`/proc/${pid}/status`, 'utf8');
-    const ticks = Number(execFileSync('getconf', ['CLK_TCK'], { encoding: 'utf8' }).trim());
-    return { cpu_ms: (Number(stat[11]) + Number(stat[12])) * 1000 / ticks,
-      rss_mib: Number(status.match(/^VmRSS:\s+(\d+)/m)?.[1]) / 1024,
-      peak_mib: Number(status.match(/^VmHWM:\s+(\d+)/m)?.[1]) / 1024 };
+    clockTicks ??= Number(execFileSync('getconf', ['CLK_TCK'], { encoding: 'utf8' }).trim());
+    const cpu_ms = (Number(stat[11]) + Number(stat[12])) * 1000 / clockTicks;
+    const state = status.match(/^State:\s+(\S)/m)?.[1];
+    // An exited, unreaped Linux child still has a PID and final CPU ticks.
+    // It has released its address space, so VmRSS and VmHWM are absent.
+    // The sampler below retains the peak it observed while the child lived.
+    if (descendant && state === 'Z') return { cpu_ms, rss_mib: 0, peak_mib: 0 };
+    const rss_mib = Number(status.match(/^VmRSS:\s+(\d+)/m)?.[1]) / 1024;
+    const peak_mib = Number(status.match(/^VmHWM:\s+(\d+)/m)?.[1]) / 1024;
+    assert([cpu_ms, rss_mib, peak_mib].every(Number.isFinite),
+      `invalid Linux process accounting for pid ${pid} (state ${state})`);
+    return { cpu_ms, rss_mib, peak_mib };
   }
   assert.equal(process.platform, 'darwin', 'resource gate currently supports Linux/macOS');
   const fields = execFileSync('ps', ['-p', String(pid), '-o', 'rss=,time='], { encoding: 'utf8' }).trim().split(/\s+/);
@@ -61,7 +71,7 @@ function createProcessTreeSampler(rootPid) {
     latest = [];
     for (const row of rows.filter(row => selected.has(row.pid))) {
       let value;
-      try { value = resources(row.pid); }
+      try { value = resources(row.pid, { descendant: row.pid !== rootPid }); }
       catch (error) { if (row.pid !== rootPid && processExited(row.pid)) continue; throw error; }
       assert(Object.values(value).every(Number.isFinite), 'invalid tree process accounting');
       const identity = `${row.pid}:${row.started}`;

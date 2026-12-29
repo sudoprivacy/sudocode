@@ -360,11 +360,14 @@ async function checkClaudeRanges(): Promise<void> {
   } finally { await bridge.client.close(); }
 }
 
-async function checkClaudeProgress(scenario: 'independent' | 'unstable' | 'early' | 'burst' | 'windowed' | 'fragments' | 'torn' | 'split-peers' | 'late-refresh'): Promise<void> {
-  const cc = claudeInstallation('claude-' + scenario, true, scenario === 'windowed' ? 1 : 2), sessionId = randomUUID();
+async function checkClaudeProgress(scenario: 'independent' | 'unstable' | 'early' | 'burst' | 'windowed' | 'fragments' | 'torn' | 'split-peers' | 'late-refresh' | 'receipt-loss' | 'receipt-suffix'): Promise<void> {
+  const suffix = scenario === 'receipt-suffix';
+  const recovery = scenario === 'windowed' || scenario === 'receipt-loss' || suffix;
+  const cc = claudeInstallation('claude-' + scenario, true, recovery ? 1 : 2), sessionId = randomUUID();
   const watched = path.join(cc.native, 'projects', 'owner', sessionId + '.jsonl');
   fs.mkdirSync(path.dirname(watched), {recursive:true, mode:0o700});
   fs.writeFileSync(path.join(cc.issuer, 'acp.jsonl.two'), '');
+  if (suffix) fs.writeFileSync(path.join(cc.issuer, 'acp.jsonl.range'), '225');
   if (scenario === 'fragments') fs.writeFileSync(path.join(cc.issuer, 'acp.jsonl.parts'), '');
   if (scenario === 'windowed') fs.writeFileSync(path.join(cc.issuer, 'acp.jsonl.windowed'), '');
   if (scenario === 'burst') fs.writeFileSync(path.join(cc.issuer, 'acp.jsonl.burst'), '');
@@ -389,6 +392,58 @@ async function checkClaudeProgress(scenario: 'independent' | 'unstable' | 'early
     cc.unread();
     await until(() => presented().length > 0, 5000, 'first independent delivery');
     assert.ok(!presented()[0].text.includes('second-only'), 'do not spend another head on the first delivery');
+    if (scenario === 'receipt-loss' || suffix) {
+      const a = await claim(0, 'first-only', 'second-only');
+      const remaining = suffix ? 'trusted-three' : 'trusted-one';
+      const log = () => journal(path.join(cc.state, sessionId + '.delivery.jsonl'));
+      assert.doesNotMatch(presented()[0].text, /scode_inbox/);
+      await bridge.client.close();
+      if (suffix) {
+        assert.match(presented()[0].text, /first-only[\s\S]*third-only/);
+        fs.writeFileSync(path.join(cc.issuer, 'acp.jsonl.retired-one'), '');
+      }
+      fs.writeFileSync(watched, JSON.stringify(a) + '\n');
+      const missing = path.join(cc.issuer, 'acp.jsonl.no-spans');
+      fs.writeFileSync(missing, '');
+      bridge = await cc.bridge(sessionId);
+      await ready(bridge.client);
+      cc.unread();
+      await until(async () => presented().length > 1 || (await bridge.status()).delivery.state === 'blocked',
+        5000, 'detect degraded presentation');
+      assert.equal(presented().length, 1, 'a degraded inventory cannot repeat an automatic input as manual');
+      assert.match((await bridge.status()).delivery.error, /mailbox_recovery_required/);
+      fs.writeFileSync(missing, 'other-first');
+      await bridge.client.close();
+      bridge = await cc.bridge(sessionId);
+      await ready(bridge.client);
+      cc.unread();
+      await until(async () => presented().length > 1 || (await bridge.status()).delivery.state === 'blocked',
+        5000, 'check all heads after the inventory order changes');
+      assert.equal(presented().length, 1, 'B must not carry an unverified copy of A');
+      assert.match((await bridge.status()).delivery.error, /mailbox_recovery_required/);
+      const snapshot = cc.acp().filter(row => row.method === 'peer_offer_result').at(-1)!.response;
+      assert.deepEqual(snapshot.frames.map((f: {conversation:string}) => f.conversation), ['independent', 'conversation']);
+      if (suffix) assert.equal(snapshot.frames[1].frameId, 'conversation:225-325');
+      assert.ok(snapshot.frames.every((f: {body?:unknown}) => !f.body));
+      assert.deepEqual(acks(), []);
+      assert.equal(log().length, 1);
+      fs.unlinkSync(missing);
+      cc.unread();
+      await until(() => presented().length >= 2, 5000, 'restore the original receipt before B');
+      assert.deepEqual(acks(), [[remaining]]);
+      const b = await claim(1, 'second-only', 'first-only');
+      assert.doesNotMatch(presented()[1].text, /third-only/);
+      fs.appendFileSync(watched, JSON.stringify(b) + '\n');
+      cc.unread();
+      await until(() => acks().length >= 2, 5000, 'confirm only B');
+      assert.deepEqual(acks(), [[remaining], ['trusted-two']]);
+      assert.equal(presented().length, 2);
+      assert.equal(log().length, 2);
+      assert.equal(cc.claims().length, 1);
+      console.log(suffix ? 'PASS Claude receipt suffix: original second frame confirmed without replay after prefix retirement'
+        : 'PASS Claude receipt downgrade: no manual replay after reopen, original A confirmed, B alone submitted');
+      return;
+    }
     if (scenario === 'late-refresh') {
       const barrier = path.join(cc.issuer, 'acp.jsonl.hold-refresh');
       fs.writeFileSync(barrier, '');
@@ -1152,6 +1207,11 @@ async function main(): Promise<void> {
     if (process.argv[3] === '--case=ranges') { await checkClaudeRanges(); return; }
     if (process.argv[3] === '--case=split-peers') { await checkClaudeProgress('split-peers'); return; }
     if (process.argv[3] === '--case=late-refresh') { await checkClaudeProgress('late-refresh'); return; }
+    if (process.argv[3] === '--case=receipt-loss') {
+      await checkClaudeProgress('receipt-loss');
+      await checkClaudeProgress('receipt-suffix');
+      return;
+    }
     if (process.argv[3] === '--case=host-profile') { await checkClaudeNativeProfile(); return; }
     if (process.argv[3] === '--case=torn') { await checkClaudeProgress('torn'); return; }
     if (process.argv[3] === '--case=fragments') { await checkClaudeProgress('fragments'); return; }
@@ -1178,6 +1238,8 @@ async function main(): Promise<void> {
   await checkClaudeProgress('independent');
   await checkClaudeProgress('split-peers');
   await checkClaudeProgress('late-refresh');
+  await checkClaudeProgress('receipt-loss');
+  await checkClaudeProgress('receipt-suffix');
   await checkClaudeProgress('unstable');
   await checkClaudeProgress('early');
   await checkClaudeProgress('burst');

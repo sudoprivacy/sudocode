@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { CodexRequestError, type CodexConnection, type CodexNotification } from './codexConnection';
 import { type bindMailboxConsumption, mailboxEvidence, mailboxHeadKey, mailboxSubmissionProof, MailboxSubmissions } from './mailboxConsumption';
 import { journalHash, openCodexJournal } from './codexJournal';
-import { CODEX_MAILBOX_SUBMISSION_BYTES, MAILBOX_DELIVERY_PROVENANCE, MAILBOX_HOST_RECEIPT, requireReceiptPath } from './mailboxPresentation';
+import { CODEX_MAILBOX_SUBMISSION_BYTES, MAILBOX_DELIVERY_PROVENANCE, MAILBOX_HOST_RECEIPT } from './mailboxPresentation';
 
 const nonempty = z.string().min(1);
 const cursor = nonempty.nullish();
@@ -18,6 +18,7 @@ export type CodexMailboxHead = z.infer<typeof headSchema>;
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
 const partNumber = z.number().int().nonnegative().safe();
 const offerSchema = z.object({ heads: z.array(headSchema), text: z.string(), receipts: z.array(digest).optional(),
+  followingStarts:mailboxSubmissionProof.shape.followingStarts,
   delivery:z.literal('steer').optional(), part:partNumber.optional(), more:z.literal(true).optional() });
 const keySchema = z.object({ conversation: nonempty, start: z.number().int().nonnegative().safe(), epoch: nonempty, part:partNumber.positive().optional() });
 const slotSchema = z.object({ key: keySchema, n: z.number().int().min(1).max(3), clientId: nonempty,
@@ -344,7 +345,7 @@ export function openCodexMailboxWake(options: {
   encodedSubmissionBytes: number;
   manualInbox?: boolean;
   qualified(): Promise<boolean>;
-  offer(phase: 'inventory' | 'submission', target?: {conversation:string; held:ReadonlySet<string>; confirmed:ReadonlySet<string>}): Promise<{ heads: readonly CodexMailboxHead[]; text: string; receipts?: readonly string[]; delivery?:'steer'; part?:number; more?:true }>;
+  offer(phase: 'inventory' | 'submission', target?: {conversation:string; held:ReadonlySet<string>; confirmed:ReadonlySet<string>}): Promise<{ heads: readonly CodexMailboxHead[]; text: string; receipts?: readonly string[]; followingStarts?:readonly number[]; delivery?:'steer'; part?:number; more?:true }>;
   commit?: ReturnType<typeof bindMailboxConsumption>['commit'];
 }): { evaluate(trigger?: 'event'): Promise<void>; recover<T>(read: () => Promise<T>): Promise<T>;
   notify(event: CodexNotification): void; status(): CodexMailboxWakeStatus; close(): Promise<void> } {
@@ -360,7 +361,7 @@ export function openCodexMailboxWake(options: {
     previous.push(row); slots.set(hash, previous);
     submitted.add([row.clientId], row);
     if (row.delivery) {
-      submitted.add([mailboxHeadKey(row.key), ...row.delivery.receipts], row);
+      submitted.addDelivery(row.key, row.delivery, row);
     }
   };
   const clientId = (key: z.infer<typeof keySchema>, n: number) => `scode-wake:${options.actor}:${journalHash(key)}:${n}`;
@@ -471,7 +472,7 @@ export function openCodexMailboxWake(options: {
           if (closed) return;
           const row: Slot = { key, n: previous.length + 1, clientId: clientId(key, previous.length + 1) };
           const automatic = options.commit && view.storedInputs && current.receipts?.length ? current.receipts : undefined;
-          requireReceiptPath(!!automatic, options.manualInbox ?? true);
+          submitted.requirePresentation(current.heads, !!automatic, options.manualInbox ?? true);
           const queued = submission(options.threadId, row.clientId, current.text,
             automatic ? MAILBOX_HOST_RECEIPT : MAILBOX_DELIVERY_PROVENANCE);
           // Only verified, complete peer bodies can opt in. Preserve
@@ -486,6 +487,7 @@ export function openCodexMailboxWake(options: {
           }
           if (automatic) row.delivery = { textHash: journalHash(params.input[0].text),
             receipts: automatic, ...(inTurn ? {inTurn} : {afterTurn:view.newestTurn}),
+            ...(current.followingStarts && {followingStarts:current.followingStarts}),
             ...(current.more && {more:true}) };
           if (!sameServer()) throw new Error('Native mailbox connection changed before submission');
           log.append(row); remember(row, previous, hash);

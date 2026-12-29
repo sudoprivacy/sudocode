@@ -30,7 +30,11 @@ export function independentOffer(journal, params, redelivery) {
   ];
   let unread = 0;
   let nextConversation;
+  const noSpans = existsSync(journal + '.no-spans');
   if (split && params.firstConversation === 'independent') records.reverse();
+  if (noSpans && readFileSync(journal + '.no-spans', 'utf8') === 'other-first') {
+    records.sort(([a], [b]) => Number(b === 'independent') - Number(a === 'independent'));
+  }
   for (const [conversation, suffix, label, start = 0] of records) {
     if (burst && start && !existsSync(journal + '.retired-part-0')) break;
     if (suffix === 'two' && (!existsSync(journal + '.two') || (windowed && !short))) continue;
@@ -61,6 +65,9 @@ export function independentOffer(journal, params, redelivery) {
   }
   if (burst && frames.length && (Buffer.byteLength(JSON.stringify(text)) - 2 > params.maxBytes ||
       2 * frames[0].bytes <= params.maxBytes)) throw new Error('Unexpected private burst window');
+  // An older peerInput v3 producer can render the same unread records
+  // without body spans. Its manual tokens and envelope bytes still exist.
+  if (noSpans) for (const frame of frames) delete frame.body;
   if (split && frames.length && (Buffer.byteLength(JSON.stringify(text)) - 2 > params.maxBytes ||
       2 * frames[0].bytes <= params.maxBytes)) throw new Error('Expected a one-head budget');
   return {text, frames, commits, unread, nextConversation};

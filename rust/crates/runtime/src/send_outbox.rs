@@ -440,7 +440,7 @@ impl SendOutbox {
                 Ok(QueueFile::Pending(entry)) if self.entry_path(entry.send_id()) == path => {
                     queued.push(*entry);
                 }
-                Ok(QueueFile::Settled(_)) => continue,
+                Ok(QueueFile::Settled(report)) if self.entry_path(&report.send_id) == path => {}
                 Ok(_) => {
                     tracing::warn!(path = %path.display(), "queued send filename and id differ; skipped")
                 }
@@ -552,17 +552,27 @@ impl SendOutbox {
                 Vec::new()
             });
             for path in paths {
-                match read_json::<QueueFile>(&path) {
-                    Ok(QueueFile::Pending(_)) => continue,
-                    Ok(QueueFile::Settled(report))
-                        if path == dir.join(format!("{}.json", report.send_id)) =>
-                    {
-                        match std::fs::remove_file(&path) {
-                            Ok(()) => settled.push(report),
-                            Err(error) => tracing::warn!(%error, "settled send not cleared"),
-                        }
+                // Pending records start with a payload key. Strict report
+                // decoding stops at that key, before buffering the payload.
+                let report = std::fs::File::open(&path)
+                    .map(std::io::BufReader::new)
+                    .and_then(|reader| {
+                        serde_json::from_reader::<_, SettledSend>(reader)
+                            .map_err(std::io::Error::other)
+                    });
+                let Ok(report) = report else {
+                    if dir != self.dir {
+                        tracing::warn!(path = %path.display(), "unreadable send report retained");
                     }
-                    _ => tracing::warn!(path = %path.display(), "invalid send record retained"),
+                    continue;
+                };
+                if path != dir.join(format!("{}.json", report.send_id)) {
+                    tracing::warn!(path = %path.display(), "misnamed send report retained");
+                    continue;
+                }
+                match std::fs::remove_file(&path) {
+                    Ok(()) => settled.push(report),
+                    Err(error) => tracing::warn!(%error, "settled send not cleared"),
                 }
             }
         }

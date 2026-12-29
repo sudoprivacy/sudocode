@@ -2208,9 +2208,9 @@ impl Mailbox {
         now_secs: u64,
     ) -> Result<(), String> {
         use crate::send_outbox::SendOutcome;
-        if let Some(attempts) = self
-            .outbox
-            .settle_attempt(entry, SendOutcome::Delivered, retried)?
+        if let Some(attempts) =
+            self.outbox
+                .settle_attempt(entry, SendOutcome::Delivered, retried)?
         {
             tracing::info!(
                 to = %entry.envelope.to,

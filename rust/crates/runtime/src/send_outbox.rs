@@ -171,6 +171,21 @@ impl QueuedSend {
             .unwrap_or_default()
     }
 
+    fn same_request(&self, other: &Self) -> bool {
+        self.first_attempt_secs == other.first_attempt_secs
+            && self.envelope == other.envelope
+            && self.stream_once == other.stream_once
+            && (self.attempts == 0) == (other.attempts == 0)
+    }
+
+    fn expired_outcome(&self) -> SendOutcome {
+        if self.attempts > 0 && self.stream_once.is_some() {
+            SendOutcome::Unknown
+        } else {
+            SendOutcome::Abandoned
+        }
+    }
+
     /// Whether this send has had all the attempts and time it gets.
     #[must_use]
     pub fn past_limits(&self, now_secs: u64) -> bool {
@@ -210,11 +225,22 @@ pub enum SendOutcome {
 
 /// A queued send that has ended, kept until it is reported.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SettledSend {
     pub to: String,
     pub send_id: String,
     pub outcome: SendOutcome,
     pub attempts: u32,
+}
+
+// A terminal report first replaces the pending record at its original path.
+// Moving it to settled/ is housekeeping. A crash between those renames must
+// leave a report, never another opportunity to send.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum QueueFile {
+    Pending(Box<QueuedSend>),
+    Settled(SettledSend),
 }
 
 impl std::fmt::Display for SettledSend {
@@ -332,6 +358,20 @@ impl SendOutbox {
         Ok(file)
     }
 
+    // Called under lock_queue after an RPC. Other owners of the same local
+    // profile may have retried, retired or replaced this request meanwhile.
+    fn current(&self, entry: &QueuedSend) -> Result<Option<QueuedSend>, String> {
+        validate_id(&entry.envelope)?;
+        let path = self.entry_path(entry.send_id());
+        if !path.try_exists().map_err(|e| e.to_string())? {
+            return Ok(None);
+        }
+        match read_json::<QueueFile>(&path)? {
+            QueueFile::Pending(saved) if saved.same_request(entry) => Ok(Some(*saved)),
+            _ => Ok(None),
+        }
+    }
+
     pub(crate) fn enqueue(
         &self,
         envelope: &MailboxEnvelope,
@@ -341,6 +381,13 @@ impl SendOutbox {
         let send_id = validate_id(envelope)?;
         let path = self.entry_path(send_id);
         let _guard = self.lock_queue()?;
+        if self
+            .settled_path(send_id)
+            .try_exists()
+            .map_err(|e| e.to_string())?
+        {
+            return Err(format!("a result for send {send_id} awaits collection"));
+        }
         if path.try_exists().map_err(|error| error.to_string())? {
             let old = read_json::<QueuedSend>(&path)?;
             if old.envelope != *envelope || old.stream_once != stream_once {
@@ -389,8 +436,11 @@ impl SendOutbox {
     pub fn list(&self) -> Result<Vec<QueuedSend>, String> {
         let mut queued = Vec::new();
         for path in json_files(&self.dir)? {
-            match read_json::<QueuedSend>(&path) {
-                Ok(entry) if self.entry_path(entry.send_id()) == path => queued.push(entry),
+            match read_json::<QueueFile>(&path) {
+                Ok(QueueFile::Pending(entry)) if self.entry_path(entry.send_id()) == path => {
+                    queued.push(*entry);
+                }
+                Ok(QueueFile::Settled(report)) if self.entry_path(&report.send_id) == path => {}
                 Ok(_) => {
                     tracing::warn!(path = %path.display(), "queued send filename and id differ; skipped")
                 }
@@ -415,12 +465,16 @@ impl SendOutbox {
     /// # Errors
     /// The record cannot be written.
     pub fn bump(&self, entry: &QueuedSend, now_secs: u64) -> Result<bool, String> {
+        let _guard = self.lock_queue()?;
+        if self.current(entry)?.as_ref() != Some(entry) {
+            return Ok(false);
+        }
         let bumped = QueuedSend {
             attempts: entry.attempts.saturating_add(1),
             ..entry.clone()
         };
         if bumped.past_limits(now_secs) {
-            self.expire(&bumped)?;
+            self.record(&bumped, bumped.expired_outcome())?;
             return Ok(true);
         }
         write_json(&self.entry_path(bumped.send_id()), &bumped)?;
@@ -428,14 +482,7 @@ impl SendOutbox {
     }
 
     pub(crate) fn expire(&self, entry: &QueuedSend) -> Result<(), String> {
-        self.settle(
-            entry,
-            if entry.attempts > 0 && entry.stream_once.is_some() {
-                SendOutcome::Unknown
-            } else {
-                SendOutcome::Abandoned
-            },
-        )
+        self.settle(entry, entry.expired_outcome())
     }
 
     /// End `entry` with `outcome` after its `attempts`: record the outcome for
@@ -444,36 +491,89 @@ impl SendOutbox {
     /// # Errors
     /// Either file operation fails.
     pub fn settle(&self, entry: &QueuedSend, outcome: SendOutcome) -> Result<(), String> {
+        self.settle_attempt(entry, outcome, false).map(|_| ())
+    }
+
+    pub(crate) fn settle_attempt(
+        &self,
+        entry: &QueuedSend,
+        outcome: SendOutcome,
+        retried: bool,
+    ) -> Result<Option<u32>, String> {
+        let _guard = self.lock_queue()?;
+        let Some(mut saved) = self.current(entry)? else {
+            return Ok(None);
+        };
+        // A matching receipt is conclusive even if another caller has since
+        // recorded a timeout. A stale failure cannot end a newer attempt.
+        if saved.attempts != entry.attempts && outcome != SendOutcome::Delivered {
+            return Ok(None);
+        }
+        saved.attempts = saved.attempts.saturating_add(u32::from(retried));
+        self.record(&saved, outcome)?;
+        Ok(Some(saved.attempts))
+    }
+
+    fn record(&self, entry: &QueuedSend, outcome: SendOutcome) -> Result<(), String> {
         let settled = SettledSend {
             to: entry.envelope.to.clone(),
             send_id: entry.send_id().to_string(),
             outcome,
             attempts: entry.attempts,
         };
-        write_json(
-            &self.settled_dir().join(format!("{}.json", settled.send_id)),
-            &settled,
-        )?;
-        remove_pending(&self.entry_path(entry.send_id()))
+        let path = self.entry_path(entry.send_id());
+        let archive = self.settled_path(entry.send_id());
+        write_json(&path, &settled)?;
+        if let Err(error) = std::fs::create_dir_all(self.settled_dir())
+            .and_then(|()| std::fs::rename(&path, archive))
+        {
+            tracing::warn!(%error, "settled send remains at its original path");
+        }
+        Ok(())
     }
 
     /// The settled sends not reported yet, each returned once.
     #[must_use]
     pub fn take_settled(&self) -> Vec<SettledSend> {
-        let paths = json_files(&self.settled_dir()).unwrap_or_else(|error| {
-            tracing::warn!(%error, "settled sends unreadable");
-            Vec::new()
-        });
-        let mut settled = Vec::new();
-        for path in paths {
-            match read_json::<SettledSend>(&path) {
-                Ok(outcome) => settled.push(outcome),
-                Err(error) => {
-                    tracing::warn!(path = %path.display(), %error, "settled send unreadable");
-                }
+        if !self.dir.exists() {
+            return Vec::new();
+        }
+        let _guard = match self.lock_queue() {
+            Ok(guard) => guard,
+            Err(error) => {
+                tracing::warn!(%error, "cannot lock settled sends");
+                return Vec::new();
             }
-            if let Err(error) = std::fs::remove_file(&path) {
-                tracing::warn!(path = %path.display(), %error, "settled send not cleared");
+        };
+        let mut settled = Vec::new();
+        for dir in [self.settled_dir(), self.dir.clone()] {
+            let paths = json_files(&dir).unwrap_or_else(|error| {
+                tracing::warn!(%error, "settled sends unreadable");
+                Vec::new()
+            });
+            for path in paths {
+                // Pending records start with a payload key. Strict report
+                // decoding stops at that key, before buffering the payload.
+                let report = std::fs::File::open(&path)
+                    .map(std::io::BufReader::new)
+                    .and_then(|reader| {
+                        serde_json::from_reader::<_, SettledSend>(reader)
+                            .map_err(std::io::Error::other)
+                    });
+                let Ok(report) = report else {
+                    if dir != self.dir {
+                        tracing::warn!(path = %path.display(), "unreadable send report retained");
+                    }
+                    continue;
+                };
+                if path != dir.join(format!("{}.json", report.send_id)) {
+                    tracing::warn!(path = %path.display(), "misnamed send report retained");
+                    continue;
+                }
+                match std::fs::remove_file(&path) {
+                    Ok(()) => settled.push(report),
+                    Err(error) => tracing::warn!(%error, "settled send not cleared"),
+                }
             }
         }
         settled.sort_by(|a, b| (&a.to, &a.send_id).cmp(&(&b.to, &b.send_id)));
@@ -486,6 +586,10 @@ impl SendOutbox {
 
     fn settled_dir(&self) -> PathBuf {
         self.dir.join("settled")
+    }
+
+    fn settled_path(&self, send_id: &str) -> PathBuf {
+        self.settled_dir().join(format!("{send_id}.json"))
     }
 }
 

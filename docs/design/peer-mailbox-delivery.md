@@ -96,7 +96,19 @@ Before the first keyed call, the outbox stores the exact frame and its
 VFS ticket. The local reservation stays the same for reporting even if
 the sender was offline at creation. A caller-supplied ID is always opaque
 to the mailbox. Reopening or retrying never replaces an existing wire ID.
-The lock protects local binding only and is released before the RPC.
+The lock covers local file transitions and is released before each RPC.
+Two sessions may have observed the same pending send before either received
+a reply. A retry can update only the request it observed. A successful
+receipt for the exact request can still settle it after another timeout.
+A late timeout or expiry cannot recreate an entry, replace a newer request
+or overwrite a result that another session already reported.
+
+The sender first replaces the pending file with the small final report,
+then moves that report to the existing `settled/` directory. After an
+interruption, a report in either place is ready for collection. It carries
+no payload to retransmit. Sessions sharing the outbox serialize collection.
+An exit after collection can still lose the on-screen notification. The
+authoritative append and consumption records remain in VFS.
 
 If VFS explicitly reports `StreamReceiptExpired`, retire the queued
 request and report delivery unknown. Never sample a new tail, mint a

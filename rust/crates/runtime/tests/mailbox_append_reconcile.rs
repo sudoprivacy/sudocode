@@ -57,8 +57,14 @@ struct Request {
     id: Vec<u8>,
 }
 
+struct DelayedReply {
+    entered: mpsc::Sender<()>,
+    release: mpsc::Receiver<ConditionalContentError>,
+}
+
 struct Faulty {
     keyed: AtomicBool,
+    delayed: Mutex<Option<DelayedReply>>,
     committed: AtomicBool,
     submitted: Mutex<Vec<Request>>,
     ordinary_appends: AtomicUsize,
@@ -155,6 +161,12 @@ impl StreamAppender for Faulty {
             ));
         }
         calls.push(request);
+        let delayed = self.delayed.lock().unwrap().take();
+        if let Some(reply) = delayed {
+            drop(calls);
+            reply.entered.send(()).unwrap();
+            return Err(reply.release.recv_timeout(Duration::from_secs(20)).unwrap());
+        }
         match *self.fault.lock().unwrap() {
             Fault::Refuse => Err(ConditionalContentError::Unsupported),
             Fault::Expired => Err(ConditionalContentError::Failed(
@@ -296,6 +308,7 @@ fn pair() -> (Mailbox, Mailbox, Arc<Faulty>) {
     ));
     let faulty = Arc::new(Faulty {
         keyed: AtomicBool::new(false),
+        delayed: Mutex::new(None),
         committed: AtomicBool::new(false),
         submitted: Mutex::new(Vec::new()),
         ordinary_appends: AtomicUsize::new(0),
@@ -439,6 +452,96 @@ fn lost_keyed_reply_reopens_with_exact_bytes_without_scanning_or_downgrading() {
         SendOutcome::Delivered
     );
     assert_eq!(bodies(&bob), ["hello \"bob\"\n\u{1f642}"]);
+}
+
+#[test]
+fn stale_retry_cannot_revive_or_supersede_a_settled_stream_request() {
+    for expired in [false, true] {
+        let (alice, bob, faulty) = pair();
+        faulty.keyed.store(true, Ordering::SeqCst);
+        faulty.set(Fault::CommitThenTimeOut);
+        alice.send(message("once", 110)).unwrap_err();
+        let queue = faulty.outbox("alice");
+        let original = queue.list().unwrap().remove(0);
+        let (entered, waiting) = mpsc::channel();
+        let (finish, release) = mpsc::channel();
+        *faulty.delayed.lock().unwrap() = Some(DelayedReply { entered, release });
+        let slow = std::thread::spawn(move || alice.retry_outbox(None));
+        waiting.recv_timeout(Duration::from_secs(20)).unwrap();
+
+        // A second session with the same local outbox gets the authoritative
+        // offset while the first one's retry is still waiting for a reply.
+        let next = Mailbox::new(
+            faulty.clone(),
+            "alice".into(),
+            InboxConvention::new("/workspace/mail"),
+        )
+        .with_outbox(faulty.outbox("alice"));
+        faulty.set(Fault::None);
+        next.retry_outbox(None).unwrap();
+        assert!(queue.list().unwrap().is_empty());
+        let late = if expired {
+            ConditionalContentError::Failed(kernel::kernel::KernelError::StreamReceiptExpired)
+        } else {
+            ConditionalContentError::Unknown("late timeout".into())
+        };
+        finish.send(late).unwrap();
+        slow.join().unwrap().unwrap();
+        assert!(queue.list().unwrap().is_empty());
+        let reports = next.take_settled_outcomes();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].send_id, original.send_id());
+        assert_eq!(reports[0].outcome, SendOutcome::Delivered);
+        next.retry_outbox(None).unwrap();
+        assert_eq!(faulty.submitted.lock().unwrap().len(), 3);
+        assert!(queue.take_settled().is_empty());
+        assert_eq!(bodies(&bob), ["once"]);
+
+        // Reusing the local name for different input cannot give the earlier
+        // process authority to remove or rewrite this new entry.
+        let mut replacement = original.envelope.clone();
+        replacement.body = "replacement".into();
+        queue.queue(&replacement).unwrap();
+        let saved = queue.list().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert!(!queue.bump(&original, original.first_attempt_secs).unwrap());
+        queue.settle(&original, SendOutcome::Unknown).unwrap();
+        assert_eq!(queue.list().unwrap(), saved);
+        assert!(queue.take_settled().is_empty());
+    }
+}
+
+#[test]
+fn a_terminal_report_left_in_place_is_recovered_once_without_another_append() {
+    let (alice, bob, faulty) = pair();
+    faulty.keyed.store(true, Ordering::SeqCst);
+    faulty.set(Fault::CommitThenTimeOut);
+    alice.send(message("interrupted", 120)).unwrap_err();
+    let queue = faulty.outbox("alice");
+    let pending = queue.list().unwrap().remove(0);
+    // Refuse the housekeeping rename after the durable transition.
+    let archive = faulty.outboxes.path().join("alice/settled");
+    std::fs::write(&archive, b"not a directory").unwrap();
+    faulty.set(Fault::None);
+    alice.retry_outbox(None).unwrap();
+    drop(alice);
+    std::fs::remove_file(&archive).unwrap();
+    let reopened = Mailbox::new(
+        faulty.clone(),
+        "alice".into(),
+        InboxConvention::new("/workspace/mail"),
+    )
+    .with_outbox(faulty.outbox("alice"));
+    assert!(queue.list().unwrap().is_empty());
+    assert!(!queue.bump(&pending, pending.first_attempt_secs).unwrap());
+    reopened.retry_outbox(None).unwrap();
+    let reports = reopened.take_settled_outcomes();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].outcome, SendOutcome::Delivered);
+    assert_eq!(reports[0].send_id, pending.send_id());
+    assert!(queue.take_settled().is_empty());
+    assert_eq!(faulty.submitted.lock().unwrap().len(), 2);
+    assert_eq!(bodies(&bob), ["interrupted"]);
 }
 
 #[test]
@@ -1164,6 +1267,32 @@ fn the_retrier_backs_off_a_send_that_keeps_failing() {
         (3..=4).contains(&attempts),
         "{attempts} attempts in 5.5 s of one-second passes"
     );
+}
+
+#[test]
+fn a_later_backoff_does_not_stall_an_eligible_head() {
+    let (alice, bob, faulty) = pair();
+    let outbox = faulty.outbox("alice");
+    for (id, time) in [("head", 1), ("later", 2)] {
+        let mut envelope = message(id, time);
+        envelope.send_id = Some(id.into());
+        outbox.queue(&envelope).unwrap();
+    }
+    let later = outbox.list().unwrap().remove(1);
+    assert_eq!(later.send_id(), "later");
+    assert!(!outbox.bump(&later, later.first_attempt_secs).unwrap());
+    let alice = Arc::new(alice.with_outbox_retry_interval(Duration::from_secs(60)));
+    let abort = runtime::HookAbortSignal::new();
+    let retrier = runtime::mailbox::spawn_outbox_retrier(alice, abort.clone());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while outbox.list().unwrap().len() == 2 {
+        assert!(Instant::now() < deadline, "the eligible head never ran");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    abort.abort();
+    retrier.join().unwrap();
+    assert_eq!(bodies(&bob), ["head"]);
+    assert_eq!(outbox.list().unwrap()[0].send_id(), "later");
 }
 
 /// A send whose next attempt is not due holds back its peer's later sends,

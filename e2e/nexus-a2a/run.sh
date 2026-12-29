@@ -272,6 +272,7 @@ SCODE_GLOBAL_CONFIG_DIR="$(native_path "$AUTHON_DATA_DIR/stream-scan-config")" \
 echo "== [deterministic] native tails park at capacity and yield the next two openings =="
 SCODE_GLOBAL_CONFIG_DIR="$(native_path "$AUTHON_DATA_DIR/stream-scan-config")" \
   NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_SCAN_OWNER="$SCAN_OWNER" \
+  NEXUS_A2A_SCAN_BUNDLES="$(native_path "$SCAN_BUNDLES")" \
   cargo_in_workspace test --manifest-path "$RUST_DIR/Cargo.toml" --locked -q -p runtime \
   --lib mailbox::tests::live_stream_tail_admission -- --ignored --exact --nocapture
 

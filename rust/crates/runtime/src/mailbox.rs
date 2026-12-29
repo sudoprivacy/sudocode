@@ -438,8 +438,20 @@ impl UnreadFrames {
 /// Serialize the host and its existing renewal worker on one A2A seat.
 /// The service client owns the retained heads, proofs and recovery policy.
 struct StreamSeat {
-    owner: std::sync::Mutex<Option<a2a::RemoteInbox<'static>>>,
+    owner: std::sync::Mutex<StreamDispatch>,
+    ready: std::sync::Condvar,
     lost: std::sync::atomic::AtomicBool,
+}
+
+enum StreamRead<'a> {
+    Scan(&'a mut Option<String>),
+    Tail(&'a crate::HookAbortSignal),
+}
+
+struct StreamDispatch {
+    inbox: Option<a2a::RemoteInbox<'static>>,
+    // One live tail per contact. Only parked reads enter this queue.
+    waiting: std::collections::VecDeque<String>,
 }
 
 impl StreamSeat {
@@ -447,19 +459,67 @@ impl StreamSeat {
         &self,
         f: impl FnOnce(&mut a2a::RemoteInbox<'static>) -> Result<T, a2a::ReceiveError>,
     ) -> Result<T, String> {
+        self.dispatch(None, f)
+    }
+
+    fn dispatch<T>(
+        &self,
+        tail: Option<(&str, &crate::HookAbortSignal)>,
+        f: impl FnOnce(&mut a2a::RemoteInbox<'static>) -> Result<T, a2a::ReceiveError>,
+    ) -> Result<T, String> {
         let mut owner = self
             .owner
             .lock()
             .map_err(|_| "stream receiver unavailable")?;
-        if self.lost.load(std::sync::atomic::Ordering::Acquire) {
-            return Err("stream receiver lost".into());
+        let mut parked = false;
+        loop {
+            if self.lost.load(std::sync::atomic::Ordering::Acquire) {
+                return Err("stream receiver lost".into());
+            }
+            let Some((peer, stop)) = tail else { break };
+            if stop.is_aborted() {
+                return Err("stream receiver stopped".into());
+            }
+            let inbox = owner.inbox.as_ref().ok_or("stream receiver released")?;
+            // Give a vacancy to the oldest waiter. When even that waiter
+            // cannot enter, the only eligible reads are retained heads.
+            // They must be able to retry so that a slot can become free.
+            let ahead = owner
+                .waiting
+                .front()
+                .is_some_and(|first| first != peer && inbox.has_capacity_for(first));
+            if !ahead && inbox.has_capacity_for(peer) {
+                if parked {
+                    owner.waiting.retain(|name| name != peer);
+                }
+                break;
+            }
+            if !parked {
+                owner.waiting.push_back(peer.to_owned());
+                parked = true;
+            }
+            owner = self
+                .ready
+                .wait(owner)
+                .map_err(|_| "stream receiver unavailable")?;
         }
-        f(owner.as_mut().ok_or("stream receiver released")?).map_err(|error| {
+        let StreamDispatch { inbox, waiting } = &mut *owner;
+        let inbox = inbox.as_mut().ok_or("stream receiver released")?;
+        let result = f(inbox).map_err(|error| {
             if matches!(error, a2a::ReceiveError::Lost) {
                 self.lost.store(true, std::sync::atomic::Ordering::Release);
+                self.ready.notify_all();
             }
             format!("stream receiver: {error:?}")
-        })
+        });
+        if let Some(first) = waiting.front() {
+            // Recheck after commit, a lost reply reconciled by head(), or
+            // rotation of the queue. A capacity check alone never reads VFS.
+            if parked || inbox.has_capacity_for(first) {
+                self.ready.notify_all();
+            }
+        }
+        result
     }
 
     fn commit(&self, peer: &str, start: u64, end: u64) -> Result<CommitOutcome, String> {
@@ -470,9 +530,21 @@ impl StreamSeat {
         }
     }
 
-    fn read(&self, mailbox: &Mailbox, peer: &str) -> Result<Option<UnreadFrames>, String> {
-        self.call(|inbox| {
+    fn read(
+        &self,
+        mailbox: &Mailbox,
+        peer: &str,
+        mode: StreamRead<'_>,
+    ) -> Result<Option<UnreadFrames>, String> {
+        let tail = match &mode {
+            StreamRead::Tail(stop) => Some((peer, *stop)),
+            StreamRead::Scan(_) => None,
+        };
+        self.dispatch(tail, |inbox| {
             if !inbox.has_capacity_for(peer) {
+                if let StreamRead::Scan(deferred) = mode {
+                    deferred.get_or_insert_with(|| peer.to_owned());
+                }
                 return Ok(None);
             }
             let (start, data) = match inbox.head(peer, 0) {
@@ -520,13 +592,26 @@ impl crate::fs_backend::FsLock for StreamSeat {
 }
 
 impl StreamSeat {
+    fn stop_tails(&self, stop: &crate::HookAbortSignal) {
+        stop.abort();
+        // Synchronize with the predicate check before parking.
+        let mut owner = self
+            .owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        owner.waiting.clear();
+        self.ready.notify_all();
+    }
+
     fn release(&self) {
         self.lost.store(true, std::sync::atomic::Ordering::Release);
         let stored = self
             .owner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .inbox
             .take();
+        self.ready.notify_all();
         if let Some(inbox) = stored {
             if let Err(error) = inbox.release() {
                 tracing::warn!(?error, "stream receiver release not confirmed");
@@ -548,6 +633,8 @@ pub struct MailboxReceiver {
     mailbox: Arc<Mailbox>,
     seat: Arc<HeldLease>,
     streams: Option<Arc<StreamSeat>>,
+    // One scheduling hint for serial inventories. Never a durable read position.
+    first_deferred: Option<String>,
 }
 
 /// A one-shot rescan hint, detached from the inbox and its commit authority.
@@ -635,10 +722,55 @@ impl MailboxReceiver {
     /// # Errors
     /// Authentication, ownership, transport and storage errors fail the scan.
     pub fn inspect_unread(&self, peer: &str) -> Result<Option<UnreadFrames>, String> {
+        self.inspect_contact(peer, &mut None)
+    }
+
+    fn inspect_contact(
+        &self,
+        peer: &str,
+        deferred: &mut Option<String>,
+    ) -> Result<Option<UnreadFrames>, String> {
         self.checked(|mailbox| match &self.streams {
-            Some(streams) => streams.read(mailbox, peer),
+            Some(streams) => streams.read(mailbox, peer, StreamRead::Scan(deferred)),
             None => mailbox.unread_frames(peer).map(Some),
         })
+    }
+
+    /// Inspect an authorized directory snapshot once, returning the mapped
+    /// results in directory order. When outstanding proofs fill the inbox,
+    /// the first contact denied a slot gets first chance on the next scan.
+    /// An incompatible or missing head does not reserve that chance.
+    ///
+    /// # Errors
+    /// A failed read or a lost seat invalidates the entire inventory.
+    pub fn scan_unread<T>(
+        &mut self,
+        contacts: &[String],
+        admits: impl Fn(&str) -> bool,
+        mut map: impl FnMut(&str, &UnreadFrames) -> T,
+    ) -> Result<Vec<T>, String> {
+        let start = self
+            .first_deferred
+            .as_ref()
+            .and_then(|name| contacts.iter().position(|peer| peer == name))
+            .unwrap_or(0);
+        let (before, after) = contacts.split_at(start);
+        let mut deferred = None;
+        let mut rows = Vec::new();
+        let mut inspect = |group: &[String]| -> Result<usize, String> {
+            for peer in group.iter().filter(|peer| admits(peer)) {
+                if let Some(page) = self.inspect_contact(peer, &mut deferred)? {
+                    rows.push(map(peer, &page));
+                }
+            }
+            Ok(rows.len())
+        };
+        let wrap = inspect(after)?;
+        inspect(before)?;
+        self.checked(|_| Ok(()))?;
+        self.first_deferred = deferred;
+        rows.rotate_left(wrap);
+        Ok(rows)
     }
 
     /// Read a delivery snapshot under the seat used for its later commit.
@@ -1192,7 +1324,11 @@ impl Mailbox {
                 return Ok(None);
             };
             let streams = Arc::new(StreamSeat {
-                owner: std::sync::Mutex::new(Some(owner.into_inbox())),
+                owner: std::sync::Mutex::new(StreamDispatch {
+                    inbox: Some(owner.into_inbox()),
+                    waiting: std::collections::VecDeque::new(),
+                }),
+                ready: std::sync::Condvar::new(),
                 lost: std::sync::atomic::AtomicBool::new(false),
             });
             // Only an explicit Busy response means standby. A grant can
@@ -1204,12 +1340,14 @@ impl Mailbox {
                 mailbox: Arc::clone(self),
                 seat: Arc::new(seat),
                 streams: Some(streams),
+                first_deferred: None,
             }));
         }
         Ok(self.claim_receiver()?.map(|seat| MailboxReceiver {
             mailbox: Arc::clone(self),
             seat,
             streams: None,
+            first_deferred: None,
         }))
     }
 
@@ -3588,7 +3726,11 @@ fn receive_while_seated(
             format!("receiver seat lost: {loss}"),
         );
     }
-    tails_stop.abort();
+    if let Some(streams) = &receiver.streams {
+        streams.stop_tails(&tails_stop);
+    } else {
+        tails_stop.abort();
+    }
     let mut tails: Vec<_> = tailing.into_values().collect();
     // A tail ends within one read of being told to. One that takes longer is
     // inside its consumer.
@@ -3916,7 +4058,10 @@ impl TailProgress<'_> {
             });
         }
 
-        let page = owner.unread_frames(peer)?;
+        let streams = owner.streams.as_ref().ok_or("missing stream receiver")?;
+        let page = owner
+            .checked(|mailbox| streams.read(mailbox, peer, StreamRead::Tail(&tail.abort)))?
+            .ok_or_else(|| format!("receiver deferred {peer}"))?;
         let start = page.start;
         owner.mailbox.handovers.retire_before(peer, start);
         let mut frames = page.frames.into_iter();
@@ -4098,6 +4243,7 @@ impl ConversationTail {
         while !abort.is_aborted() && self.receiver.is_valid() {
             let page = match progress.poll(self) {
                 Ok(batch) => batch,
+                Err(_) if self.abort.is_aborted() => break,
                 Err(e) => {
                     let (holder, offset) = progress.identity();
                     DeliveryEvent::new(
@@ -4573,6 +4719,109 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    }
+
+    /// Continue on the same isolated receiver after the ACP route handoff.
+    #[test]
+    #[ignore = "requires the populated 130-contact founder from the authenticated A2A suite"]
+    fn live_stream_tail_admission() {
+        use crate::fs_backend::NexusVfsFsBackend;
+        use crate::nexus_mailbox::{AgentCredential, Config};
+        use std::time::Duration;
+
+        let bundle = std::env::var("NEXUS_A2A_SCAN_OWNER").unwrap();
+        let credential = AgentCredential::load(&bundle).unwrap();
+        let config = Config {
+            endpoint: std::env::var("NEXUS_A2A_TEST_ENDPOINT").unwrap(),
+            agent: credential.agent,
+            tls: credential.tls,
+        };
+        let client = config.connect().unwrap();
+        let backend = NexusVfsFsBackend::from_arc_mtls(client, String::new(), "root");
+        let mailbox = Arc::new(Mailbox::over_migrated_nexus(
+            Arc::new(backend),
+            config.agent,
+        ));
+        let owner = Arc::new(mailbox.try_receive().unwrap().unwrap());
+        let streams = owner.streams.as_ref().unwrap();
+        let contacts = owner.list_conversations().unwrap();
+        assert_eq!(contacts.len(), 130);
+        for name in &contacts[..128] {
+            assert_eq!(owner.unread_frames(name).unwrap().frames().len(), 1);
+        }
+        let stop = crate::HookAbortSignal::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let held = stop.clone();
+        let sink: Arc<RecordSink> = Arc::new(move |record| {
+            let env = record.envelope();
+            tx.send((env.from.clone(), env.body.clone())).unwrap();
+            if env.body == "fourth" {
+                return true;
+            }
+            assert!(held.wait_timeout(Duration::from_secs(30)));
+            false
+        });
+        let diagnostics = Arc::new(
+            telemetry::RetryDiagnostics::new("scan", mailbox.self_id(), "pending", "ready")
+                .with_notices(telemetry::RetryNotices::LogOnly),
+        );
+        let start = |index: usize| {
+            spawn_conversation_tail(
+                Arc::clone(&owner),
+                contacts[index].clone(),
+                500,
+                Arc::clone(&diagnostics),
+                stop.clone(),
+                Arc::clone(&sink),
+            )
+            .unwrap()
+        };
+        let queued = |indices: &[usize]| {
+            wait_until("native wait order", || {
+                let state = streams.owner.lock().unwrap();
+                let expected = indices.iter().map(|i| &contacts[*i]);
+                state.waiting.iter().eq(expected)
+            });
+        };
+        let first = start(128);
+        queued(&[128]);
+        let second = start(129);
+        queued(&[128, 129]);
+
+        // A retry of an outstanding head is eligible even at full capacity.
+        let successor = start(0);
+        let received = |index: usize, expected: &str| {
+            let (name, body) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(name, contacts[index]);
+            assert_eq!(body, expected);
+        };
+        received(0, "fourth");
+        received(128, "initial");
+        queued(&[129, 0]);
+        assert_eq!(
+            owner.commit_through(&contacts[1], 1, 2).unwrap(),
+            CommitOutcome::Committed
+        );
+        received(129, "initial");
+        queued(&[0]);
+        streams.stop_tails(&stop);
+        for tail in [first, second, successor] {
+            tail.join().unwrap();
+        }
+        assert!(rx.try_recv().is_err());
+        assert!(streams.owner.lock().unwrap().waiting.is_empty());
+        assert!(!delivery_events()
+            .iter()
+            .any(|event| event.stall == DeliveryStall::PollFailed));
+        drop(owner);
+
+        let resumed = mailbox.try_receive().unwrap().unwrap();
+        for (index, expected) in [(0, 4), (1, 2), (2, 0), (128, 0), (129, 0)] {
+            let page = resumed.unread_frames(&contacts[index]).unwrap();
+            assert_eq!(page.start(), expected);
+            assert_eq!(page.frames().len(), usize::from(index != 1));
+        }
+        eprintln!("VFS_NATIVE_ADMISSION_OK held=128 fifo=2 replay=1 cancelled=1 poll_failed=0");
     }
 
     /// A message the consumer did not take must be re-delivered, not skipped.

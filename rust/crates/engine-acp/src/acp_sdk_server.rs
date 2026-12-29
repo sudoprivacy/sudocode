@@ -1511,9 +1511,9 @@ impl OfferReceiver {
             self.thread = None;
             self.offered.clear();
             self.reported = None;
-            if route.input().send_only() {
-                self.receiver = None;
-            }
+            // The outgoing route can hold proofs for senders the successor
+            // cannot read. Reclaim from durable positions on a new binding.
+            self.receiver = None;
         }
         Some(route)
     }
@@ -1548,16 +1548,18 @@ impl OfferReceiver {
             return Ok(Default::default());
         }
         let mut hint = UnreadHint::default();
-        let scan = route
-            .input()
-            .visit_unread(self.receiver.as_ref(), |peer, _, frames, _| {
-                if let Some(first) = frames.first() {
-                    hint.heads.push((peer, first.start()));
-                    hint.count = hint
-                        .count
-                        .saturating_add(u64::try_from(frames.len()).unwrap_or(u64::MAX));
-                }
-            })?;
+        let (scan, heads) =
+            route
+                .input()
+                .scan_unread(self.receiver.as_mut(), |peer, _, frames, _| {
+                    frames.first().map(|first| {
+                        hint.count = hint
+                            .count
+                            .saturating_add(u64::try_from(frames.len()).unwrap_or(u64::MAX));
+                        (peer, first.start())
+                    })
+                })?;
+        hint.heads = heads.into_iter().flatten().collect();
         if self.reported.as_ref() != Some(&hint) && self.current(registry, &route, stop) {
             route
                 .cx
@@ -1612,7 +1614,7 @@ impl OfferReceiver {
         let key = agent_ack_key(&binding.actor)
             .map_err(|e| prepare(PeerOfferError::MailboxUnavailable(e)))?;
         let response = offer_from_mailbox(
-            self.receiver.as_ref(),
+            self.receiver.as_mut(),
             &key,
             binding,
             request,
@@ -1833,14 +1835,13 @@ async fn serve_peer_offer(
 /// Every conversation's unread frames, rendered as the session model reads
 /// its records, with `redelivery` for frames this session was offered before.
 fn unread_offer_frames(
-    receiver: Option<&runtime::mailbox::MailboxReceiver>,
+    receiver: Option<&mut runtime::mailbox::MailboxReceiver>,
     offered: &std::collections::HashSet<String>,
     input: &PeerInput,
 ) -> Result<Vec<(String, u64, Vec<crate::peer_offer::OfferFrame>)>, String> {
     use runtime::turn_input::InputDelivery;
 
-    let mut conversations = Vec::new();
-    input.visit_unread(receiver, |peer, start, frames, verified| {
+    let (_, conversations) = input.scan_unread(receiver, |peer, start, frames, verified| {
         let frames = frames
             .iter()
             .map(|frame| {
@@ -1878,7 +1879,7 @@ fn unread_offer_frames(
                 offer
             })
             .collect();
-        conversations.push((peer, start, frames));
+        (peer, start, frames)
     })?;
     Ok(conversations)
 }
@@ -1936,7 +1937,7 @@ fn commit_acknowledged(
 }
 
 fn offer_from_mailbox(
-    receiver: Option<&runtime::mailbox::MailboxReceiver>,
+    mut receiver: Option<&mut runtime::mailbox::MailboxReceiver>,
     key: &crate::peer_offer::AckKey,
     binding: &crate::peer_offer::AckBinding,
     request: &crate::peer_offer::PeerOfferRequest,
@@ -1945,14 +1946,14 @@ fn offer_from_mailbox(
 ) -> Result<crate::peer_offer::PeerOfferResponse, Error> {
     use crate::peer_offer::{CommitReport, CommitStatus, LegacyCommit, PeerOfferError};
     let acks: std::collections::HashSet<String> = request.ack.iter().cloned().collect();
-    let before = unread_offer_frames(receiver, offered, input).map_err(|e| {
+    let before = unread_offer_frames(receiver.as_deref_mut(), offered, input).map_err(|e| {
         peer_offer_error(
             &PeerOfferError::MailboxUnavailable(e),
             Some(OfferPhase::Read),
             &[],
         )
     })?;
-    let mut commits = commit_acknowledged(receiver, key, binding, &before, &acks)?;
+    let mut commits = commit_acknowledged(receiver.as_deref(), key, binding, &before, &acks)?;
     let committed_legacy =
         crate::peer_offer::acknowledged_legacy(key, binding, &request.legacy, &acks);
     let all_before: Vec<&crate::peer_offer::OfferFrame> = before

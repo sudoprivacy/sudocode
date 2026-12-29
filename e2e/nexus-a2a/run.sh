@@ -82,6 +82,12 @@ STREAM_RECEIVER_BUNDLE="$(authon_mint "stream-receiver")" || { daemon_logs; exit
 STREAM_SENDER_BUNDLE="$(authon_mint "stream-sender")" || { daemon_logs; exit 1; }
 STREAM_LEGACY_BUNDLE="$(authon_mint "stream-legacy")" || { daemon_logs; exit 1; }
 mint_stream_hosts || { daemon_logs; exit 1; }
+SCAN_OWNER="$(authon_mint "scan-owner")" || { daemon_logs; exit 1; }
+SCAN_BUNDLES="$AUTHON_DATA_DIR/scan-bundles.txt"
+for i in {001..130}; do
+  bundle="$(authon_mint "scan-$i")" || { daemon_logs; exit 1; }
+  printf '%s\n' "$bundle" >> "$SCAN_BUNDLES"
+done
 
 echo "== 4. restart TLS-on =="
 authon_boot
@@ -255,6 +261,19 @@ if [ -n "$AUTHON_DAEMON_PID" ]; then
 else
   echo "== [skip] silent-server fault injection - needs the daemon's pid =="
 fi
+
+echo "== [deterministic] a saturated receiver admits waiting contacts before hot successors =="
+SCODE_GLOBAL_CONFIG_DIR="$(native_path "$AUTHON_DATA_DIR/stream-scan-config")" \
+  NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_SCAN_OWNER="$SCAN_OWNER" \
+  NEXUS_A2A_SCAN_BUNDLES="$(native_path "$SCAN_BUNDLES")" \
+  cargo_in_workspace test --manifest-path "$RUST_DIR/Cargo.toml" --locked -q -p rusty-sudocode-cli \
+  --test acp_integration node_binding::live_streams_fair_admission -- --ignored --exact --nocapture
+
+echo "== [deterministic] native tails park at capacity and yield the next two openings =="
+SCODE_GLOBAL_CONFIG_DIR="$(native_path "$AUTHON_DATA_DIR/stream-scan-config")" \
+  NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_SCAN_OWNER="$SCAN_OWNER" \
+  cargo_in_workspace test --manifest-path "$RUST_DIR/Cargo.toml" --locked -q -p runtime \
+  --lib mailbox::tests::live_stream_tail_admission -- --ignored --exact --nocapture
 
 # ---- Optional: real 2-LLM co-host duet (gated) --------------------------------
 if [ -n "${SUDOROUTER_API_KEY:-}" ] && [ -n "${SCODE_BIN:-}" ]; then

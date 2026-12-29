@@ -486,6 +486,13 @@ async fn spawn_ws_client(workspace: &TestWorkspace) -> AcpTestClient {
 }
 
 async fn spawn_ws_client_with_url(workspace: &TestWorkspace) -> (AcpTestClient, String) {
+    spawn_ws_client_with_env(workspace, &[]).await
+}
+
+async fn spawn_ws_client_with_env(
+    workspace: &TestWorkspace,
+    env: &[(&str, &str)],
+) -> (AcpTestClient, String) {
     // Find a free port.
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -495,6 +502,7 @@ async fn spawn_ws_client_with_url(workspace: &TestWorkspace) -> (AcpTestClient, 
 
     let mut cmd = base_command(workspace);
     cmd.args(["acp", "serve", "--port", &port.to_string()])
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

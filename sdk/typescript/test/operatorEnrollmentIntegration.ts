@@ -3,7 +3,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:net';
 import { WebSocketServer } from 'ws';
@@ -359,11 +359,57 @@ async function main(){
     assert.ok(!calls.some(method=>['thread/start','thread/resume'].includes(method)));
   } finally {await network.close();}
 }
-void main().finally(async()=>{
+/** A Claude Code session whose credential is issued at once, but whose first
+ * agent_list takes longer than the 30 s the Node operator command has. Its own
+ * stores, so the journey runs beside the others. */
+async function slowClaudeEnrollment(){
+  const home=path.join(root,'slow-claude');fs.mkdirSync(home);
+  const release=path.join(home,'release'),slowJournal=path.join(home,'acp.jsonl'),grantPath=path.join(home,'grant.json');
+  fs.writeFileSync(grantPath,JSON.stringify({...grant,stateDirectory:path.join(home,'operator'),
+    nexusArgv:[...grant.nexusArgv.slice(0,2),home],
+    scode:{...grant.scode,env:{HYDRA_DIRECT_FIXTURE_JOURNAL:slowJournal,SCODE_DIRECT_FIXTURE_LIST_GATE:release}}}));
+  const rows=(file: string)=>fs.existsSync(file)?fs.readFileSync(file,'utf8').trim().split('\n').map(line=>JSON.parse(line)):[];
+  // The limit after issuance is resumable, and resuming neither mints nor opens a second session.
+  const late=claim();
+  await assert.rejects(enrollCodexAgent(grantPath,late,3000),
+    error=>(error as {outcome:string}).outcome==='resumable' && /not ready within 3000 ms/.test(String(error)));
+  fs.writeFileSync(release,'');
+  assert.equal((await enrollCodexAgent(grantPath,late)).actor,late.actor);
+  assert.equal(rows(path.join(home,'mint.jsonl')).length,1,'resuming after the limit issues nothing');
+  assert.equal(rows(slowJournal).filter(row=>row.method==='session/new').length,1,'resuming loads the one ACP session');
+  fs.rmSync(release);
+  // The real bridge over the real adapter process.
+  const server=path.join(sdk,'dist/server.cjs'),sessionId=randomUUID(),stateDirectory=path.join(home,'claude');
+  const bridgeConfig=path.join(home,'claude.json'),auditLog=path.join(home,'audit.jsonl');
+  fs.writeFileSync(bridgeConfig,JSON.stringify({version:1,mode:'claude-autojoin',stateDirectory,auditLog,peerPolicy:'node-namespace',
+    enrollmentArgv:[process.execPath,server,'--enroll-codex','--config',grantPath]}));
+  const bindingFile=path.join(stateDirectory,'bindings',sessionId+'.json');
+  const state=()=>fs.existsSync(bindingFile)?JSON.parse(fs.readFileSync(bindingFile,'utf8')).state:undefined;
+  const until=async(done: ()=>boolean,ms: number,failure: string)=>{
+    for(const end=Date.now()+ms;!done();await new Promise(resolve=>setTimeout(resolve,50))){
+      if(Date.now()>end)assert.fail(`${failure}: ${state()} ${JSON.stringify(rows(auditLog))}`);
+    }
+  };
+  const bridge=spawn(process.execPath,[server,'--claude','--config',bridgeConfig],{stdio:['pipe','ignore','inherit'],
+    env:{...process.env,CLAUDE_CODE_ENTRYPOINT:'cli',CLAUDE_CODE_SESSION_ID:sessionId,CLAUDE_PROJECT_DIR:workspace}});
+  const exited=once(bridge,'close');
+  try {
+    await until(()=>rows(slowJournal).filter(row=>row.method==='_sudocode/a2a/agent_list').length===3,20000,'the adapter lists agents');
+    await new Promise(resolve=>setTimeout(resolve,31000));
+    assert.equal(state(),'provisioning','the bridge still waits for its adapter after 30 s');
+    fs.writeFileSync(release,'');
+    await until(()=>state()==='ready',10000,'the slow enrollment completes');
+    assert.equal(rows(path.join(home,'mint.jsonl')).length,2,'the session is issued one credential');
+  } finally {fs.writeFileSync(release,'');bridge.stdin.end();await exited;}
+}
+void Promise.allSettled([main(),slowClaudeEnrollment()]).then(results=>{
+  const failed=results.filter(result=>result.status==='rejected').map(result=>result.reason);
+  if(failed.length)throw failed.length===1?failed[0]:new AggregateError(failed,'Both enrollment journeys failed');
+}).finally(async()=>{
   for(const socket of server.clients)socket.close();await new Promise<void>(resolve=>server.close(()=>resolve()));
   // All owned children have closed. Allow finite filesystem cleanup retries for
   // transient Windows ENOTEMPTY/EPERM; exhausting them still fails the journey.
   await fs.promises.rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});
 }).then(()=>{
-  console.log('Operator enrollment process integration PASS: distinct same-project actors, private ACP bindings, original SID resume, Unknown/no retry, refusal retry, post-issuance resume, operation identity over operator policy, launch policy refresh, refreshed executable and ready binding reconnect; protocol fixture only');
+  console.log('Operator enrollment process integration PASS: distinct same-project actors, private ACP bindings, original SID resume, Unknown/no retry, refusal retry, post-issuance resume, slow Claude enrollment, operation identity over operator policy, launch policy refresh, refreshed executable and ready binding reconnect; protocol fixture only');
 }).catch(error=>{console.error(error);process.exitCode=1;});

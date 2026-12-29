@@ -6,7 +6,7 @@ import { connectScode, type ScodeAcpConfig } from './scodeAcp';
 import { verifyScodeNodeIdentity } from './scodeA2a';
 import { CodexEnrollmentError, type CodexAgentProfile } from './codexAutojoin';
 import { canonicalWorkspace, ENROLLED_ACTOR, identifier, type CodexAgentClaim } from './codexBindings';
-import { runEnrollmentCommand } from './enrollmentCommand';
+import { ADAPTER_CLOSE_LIMIT_MS, COMPLETION_LIMIT_MS, runEnrollmentCommand } from './enrollmentCommand';
 
 interface OperatorGrant {
   version: 1;
@@ -269,9 +269,13 @@ export async function completeIssuedCodexEnrollment(file: string, originalFile: 
  * after the reservation replays its durable record, so running the same
  * operation again resumes it: the Node operator replays a completed issuance
  * from its receipt and never resubmits one it may have sent, and the one ACP
- * session the operation created is loaded again, never replaced.
+ * session the operation recorded is loaded again, never replaced. An attempt
+ * that ends before scode answers `session/new` records none, so the next one asks again.
+ * `completionLimitMs` bounds the stages after issuance together; its expiry is
+ * `resumable`, like any other failure among them.
  */
-export async function enrollCodexAgent(file: string, claim: CodexAgentClaim): Promise<CodexAgentProfile> {
+export async function enrollCodexAgent(file: string, claim: CodexAgentClaim,
+  completionLimitMs = COMPLETION_LIMIT_MS): Promise<CodexAgentProfile> {
   let prepared: ReturnType<typeof grantFor>;
   try {prepared=grantFor(file,claim);}
   catch(error){throw new CodexEnrollmentError('not_submitted',String(error));}
@@ -307,14 +311,17 @@ export async function enrollCodexAgent(file: string, claim: CodexAgentClaim): Pr
   verifyIssuedCredential(minted,claim);
   // The credential is issued. The remaining stages are local and replay their
   // records, so any failure among them resumes the same operation.
-  try {return await completeEnrollment(grant,claim,intent.nativeCanonicalWorkspace,actorDirectory,resultFile);}
+  const limit=AbortSignal.timeout(completionLimitMs);
+  try {return await completeEnrollment(grant,claim,intent.nativeCanonicalWorkspace,actorDirectory,resultFile,limit);}
   catch(error){
-    throw error instanceof CodexEnrollmentError ? error : new CodexEnrollmentError('resumable',String(error));
+    if(error instanceof CodexEnrollmentError)throw error;
+    throw new CodexEnrollmentError('resumable',limit.aborted
+      ? `The credential is issued, but the ACP session was not ready within ${completionLimitMs} ms: ${String(error)}` : String(error));
   }
 }
 
 async function completeEnrollment(grant: OperatorGrant, claim: CodexAgentClaim, nativeCanonicalWorkspace: string,
-  actorDirectory: string, resultFile: string): Promise<CodexAgentProfile> {
+  actorDirectory: string, resultFile: string, signal?: AbortSignal): Promise<CodexAgentProfile> {
   const profile=actorProfile(grant,actorDirectory);
   const workspace=path.join(actorDirectory,'workspace');
   const settings=path.join(workspace,'.nexus','sudocode');
@@ -325,7 +332,9 @@ async function completeEnrollment(grant: OperatorGrant, claim: CodexAgentClaim, 
   if(saved && (saved.workspace!==workspace || typeof saved.sessionId!=='string' || !saved.sessionId)){
     throw new CodexEnrollmentError('unknown','Persisted ACP session belongs to another operation; operator recovery required');
   }
-  const connection=await connectScode({...profile, ...(saved ? {acpSessionId:saved.sessionId} : {}), verifyNodeBinding:true});
+  const connection=await connectScode({...profile,signal,
+    ...(profile.closeTimeoutMs===undefined ? {} : {closeTimeoutMs:Math.min(profile.closeTimeoutMs,ADAPTER_CLOSE_LIMIT_MS)}),
+    ...(saved ? {acpSessionId:saved.sessionId} : {}),verifyNodeBinding:true});
   try {
     // Persist the actual native SID before any subsequent validation/close.
     if(!saved)createRecord(sessionFile,{sessionId:connection.sessionId,workspace});

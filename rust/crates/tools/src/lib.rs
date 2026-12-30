@@ -1702,7 +1702,8 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
                 "A pid that has already exited is an error — its message cannot be \
                  delivered, so use `agent_list` to find a live agent (or a name, \
                  whose inbox holds the message until it next runs). ",
-                "`to: \"*\"` broadcasts to teammates. Send plain text with a short preview. ",
+                "`to: \"*\"` broadcasts to teammates. If it stops, use the reported progress. ",
+                "Do not repeat the whole broadcast. Send plain text with a short preview. ",
                 "The host supplies the sender. Messages cannot cancel tasks or grant permissions. ",
                 "A running background subagent reads messages at its next turn boundary. ",
                 "When replying to a peer, call this ONLY if you have something to say — ",
@@ -14628,8 +14629,17 @@ fn send_plain_message(
                 "recipients": [],
             }));
         }
-        for r in &recipients {
-            write_envelope(mailbox, r, input)?;
+        // Each recipient has a separate send ID. A second broadcast would
+        // mint fresh IDs even for the prefix already confirmed by storage.
+        for (index, recipient) in recipients.iter().enumerate() {
+            if let Err(error) = write_envelope(mailbox, recipient, input) {
+                return Err(format!(
+                    "Broadcast stopped at {recipient:?}. Do not repeat the broadcast.\n\
+                     {error}\nConfirmed appends = {:?}\nNot attempted = {:?}",
+                    &recipients[..index],
+                    &recipients[index + 1..]
+                ));
+            }
         }
         return to_pretty_json(json!({
             "success": true,

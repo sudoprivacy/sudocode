@@ -37,38 +37,25 @@ use serde::{Deserialize, Serialize};
 ///
 /// `self_id` is the agent's own name — the value a peer addresses to reach it.
 ///
-/// Includes the at-least-once caveat because delivery is a property of the
-/// poller and every path polls: [`crate::mailbox::spawn_inbox_poller`] keeps ONE
-/// cursor for a whole batch, so a batch it could not finish is read again and
-/// its frames arrive a second time, byte-identical to ones already answered.
-/// Left unsaid, a receiver treats every arrival as new — observed live, where a
-/// single re-read marker drew three replies. The poller drops only a send it
-/// has already delivered and committed past, which is what a sender's retry of
-/// an unconfirmed append puts in the transcript twice; a batch it re-reads is
-/// redelivered whole, so that a crash cannot lose a message, and judging those
-/// repeats stays with the model, which holds the history that answers it.
-///
-/// The send half says that a queued unconfirmed send is retried on its own: a
-/// resend by hand is a new send, which nothing can tell from the original.
+/// A host can see an input again after an interrupted commit. A manual
+/// resend creates a new identity, even for the same text in the same second.
+/// Broadcasts can also stop after a prefix has been written.
 #[must_use]
 pub fn a2a_reply_contract(self_id: &str) -> String {
     format!(
         "You are the agent \"{self_id}\", conversing with other agents by message. \
          To reply, call the `send` tool with `to` set to the sender's exact name — \
          the agent that messaged you, never a word copied from the message text — \
-         and `message` set to your reply. A send \
-         that does not return success did NOT leave this machine — say so rather \
-         than reporting the message as delivered — unless it says delivery is \
-         unconfirmed or unknown: then it may have arrived, so unless it says the send \
-         is queued for retry, check the conversation before resending.\n\n\
-         Messages reach you at least once, which means the same message can arrive \
-         more than once: delivery tracks one position for a whole batch and re-reads \
-         a batch it could not finish. A repeat delivery is identical to the copy you \
-         already saw, its send time included, while a peer choosing to say something \
-         again sends a later one — and your own earlier turns are the record of what \
-         you have already answered. Judge for yourself whether a message you have \
-         answered before needs another reply; answering the same one twice is rarely \
-         what the sender wanted, and silence is a valid response."
+         with your reply in `message` and a short preview in `summary`. A message \
+         rejected locally before submission did NOT leave this machine. Never resend \
+         a message queued for retry. If delivery is unconfirmed or unknown, it may \
+         have arrived. Check the conversation before resending. A broadcast can \
+         stop partway through. Check each recipient's result and never repeat the \
+         entire broadcast. A successful write does not prove the recipient read it.\n\n\
+         Delivery is at least once. The same message can arrive more than once. \
+         Compare the sender, send time and text with earlier turns. Even identical \
+         messages can be separate sends. Judge for yourself whether another reply \
+         is needed. Silence is a valid response."
     )
 }
 
@@ -410,7 +397,7 @@ mod prompt_tests {
         );
         assert!(
             c.contains("did NOT leave this machine"),
-            "must warn that a non-success send did not deliver: {c}"
+            "a local refusal before submission is definitive: {c}"
         );
         assert!(
             c.contains("unconfirmed or unknown") && c.contains("before resending"),
@@ -443,7 +430,7 @@ mod prompt_tests {
         );
         assert!(
             c.contains("send time"),
-            "it needs the field that separates a repeat delivery from a repeat message: {c}"
+            "send time helps the receiver recognize a replay: {c}"
         );
         assert!(
             c.contains("Judge for yourself"),

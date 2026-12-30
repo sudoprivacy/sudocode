@@ -108,6 +108,62 @@ fn collect_agent_list_surfaces_a_read_failure_instead_of_empty() {
 }
 
 #[test]
+fn broadcast_reports_partial_progress_without_resending() {
+    let _guard = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = temp_root("broadcast");
+    let store = root.join("agent-store");
+    std::fs::create_dir_all(&store).unwrap();
+    std::env::set_var("SUDOCODE_AGENT_STORE", &store);
+    let peers = root.join("peers");
+    let me = Arc::new(Mailbox::workspace_local(&peers, "me".into()));
+    let alice = Mailbox::workspace_local(&peers, "alice".into());
+    let bob = Mailbox::workspace_local(&peers, "bob".into());
+    let carol = Mailbox::workspace_local(&peers, "carol".into());
+    for mailbox in [me.as_ref(), &alice, &bob, &carol] {
+        mailbox.ensure_presence().unwrap();
+    }
+    let _scope = MailboxScope::enter(Arc::clone(&me));
+
+    // All three addresses resolve. Only the second transcript cannot open.
+    let path = std::path::PathBuf::from(me.transcript_path("bob"));
+    let blocked = path.parent().unwrap();
+    std::fs::create_dir_all(blocked.parent().unwrap()).unwrap();
+    std::fs::write(blocked, b"occupied").unwrap();
+    let error = tools::execute_tool(
+        "send",
+        &json!({"to":"*", "message":"notice", "summary":"team"}),
+    )
+    .unwrap_err();
+    assert!(error.contains("Broadcast stopped at \"bob\""), "{error}");
+    assert!(error.contains("Do not repeat the broadcast"), "{error}");
+    assert!(error.contains("Confirmed appends = [\"alice\"]"), "{error}");
+    assert!(error.contains("Not attempted = [\"carol\"]"), "{error}");
+    let cid = blocked.file_name().unwrap().to_str().unwrap();
+    assert!(error.contains(cid), "original storage error lost: {error}");
+    assert_eq!(std::fs::read(blocked).unwrap(), b"occupied");
+    assert!(!std::path::Path::new(&me.transcript_path("carol")).exists());
+    let (first, _) = alice.poll_conversation("me", 0, 0).unwrap();
+    assert_eq!(first.len(), 1);
+    assert!(first[0].send_id.is_some());
+
+    tools::execute_tool(
+        "send",
+        &json!({"to":"carol", "message":"notice", "summary":"team"}),
+    )
+    .unwrap();
+    let (again, _) = alice.poll_conversation("me", 0, 0).unwrap();
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].send_id, first[0].send_id);
+    let (last, _) = carol.poll_conversation("me", 0, 0).unwrap();
+    assert_eq!(last.len(), 1);
+    assert_eq!(last[0].body, "notice");
+    std::env::remove_var("SUDOCODE_AGENT_STORE");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn copied_addresses_preserve_same_name_peers_and_tasks_and_fail_closed() {
     let _guard = ENV_LOCK
         .lock()

@@ -124,6 +124,15 @@ envelope field and skip newer records they cannot interpret. Pending sends
 remain in the existing local outbox during a link outage. VFS alone retains
 the durable record of successful keyed writes.
 
+Each broadcast recipient gets an independent send ID. The sender resolves
+the directory before writing and stops at the first error. The error
+names the affected recipient, preserves the storage or retry diagnostic
+and separates confirmed appends from addresses still untried. A confirmed
+append proves storage only. Repeating the broadcast would issue fresh IDs
+to every recipient. Send individually to the untried addresses and let
+the host retry any queued request with its original ID. A lost bridge
+response leaves the outcome unknown even if the host wrote some messages.
+
 The [node record and client opt-in](nexus-peer-attach.md#vfs-peer-streams-on-an-isolated-node)
 select the storage contract for both sending and receiving. The attachment
 profile independently selects the host's recovery tools. Changing a profile

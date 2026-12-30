@@ -1582,8 +1582,8 @@ impl Mailbox {
         // crossed a DT_STREAM arrived with `timestamp: 0`. Delivery is
         // at-least-once (see `spawn_inbox_poller`), and a re-delivered frame is
         // byte-identical to one the receiving model has already answered — the
-        // send time is what distinguishes "these same bytes again" from "my peer
-        // said that a second time". Guarded on 0 so a caller that supplies its
+        // send time helps the reader recognize a replay. Two distinct sends
+        // can share a timestamp. Guarded on 0 so a caller that supplies its
         // own time (a relay preserving the original) keeps it, which is also why
         // `append_envelope_via`'s identical guard stays a no-op after this.
         let assigned_timestamp = envelope.timestamp == 0;

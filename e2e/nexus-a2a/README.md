@@ -97,10 +97,17 @@ daemon log tails; set `NEXUS_A2A_KEEP_WORK=1` to retain the temporary data and l
 
 ## Paired VFS peer stream qualification
 
-The Windows integration branch builds the service and client against one
-exact Nexus VFS revision in disposable checkouts. The release dependency
-declarations remain intact. These cases require the paired source and an
-isolated authenticated daemon. They use fresh identities for each journey.
+The Windows integration branch builds a Windows x64 release archive from
+one exact Nexus VFS revision. A second runner verifies the archive and
+both executables. In disposable checkouts it creates a local Git tag at
+that revision, resolves all 11 VFS dependencies against the tag and puts
+the preview checksum in the runtime manifest. The regular `fetch-daemon.sh`
+reads the archive from a local file URL with `NEXUSD_BIN` unset.
+
+Each journey uses fresh identities. The two-node tests run both authenticated
+daemons on one Windows runner. Cross-machine acceptance is separate. Updating
+the shipping pins requires a published VFS tag and matching checksums for
+all supported platforms.
 
 * `live_migrated_peer_receipt` exercises the receiver directly and checks
   ownership, replay and delivery across a change of receiving instance.

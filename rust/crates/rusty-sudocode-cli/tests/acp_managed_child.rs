@@ -471,9 +471,9 @@ fn open_stream_session(
     write_config(&journey.home.path().join("config"), "nexus:///model");
     // An ACP controller must not take over a managed agent's peer input.
     let initialize = json!({"jsonrpc":"2.0","id":"init","method":"initialize",
-        "params":{"protocolVersion":1,"clientCapabilities":{"_meta":{"sudocode":{
-            "peerInput":{"version":3,"ackEncoding":"scode-ack-v2"}
-        }}}}});
+    "params":{"protocolVersion":1,"clientCapabilities":{"_meta":{"sudocode":{
+        "peerInput":{"version":3,"ackEncoding":"scode-ack-v2"}
+    }}}}});
     let (mut served, home) = Served::start(journey, frame, &initialize);
     let init = served.response("init");
     assert!(init["result"]["_meta"]["sudocode"]["peerInput"].is_null());

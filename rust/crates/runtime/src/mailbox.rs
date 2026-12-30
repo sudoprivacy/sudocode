@@ -1486,62 +1486,41 @@ impl Mailbox {
 
     /// [`Self::ensure_conversation`], keeping what kind of failure stopped it.
     fn build_conversation(&self, backend: &dyn FsBackend, peer: &str) -> Result<(), Unsent> {
-        // A conversation is addressed by its pair, so a nameless side has no
-        // conversation to be in. Refused rather than tolerated: an empty name
-        // still produces a cid and still composes a path, just a degenerate one
-        // (`…/conversations/`, no leaf), so the failure would otherwise surface
-        // far from its cause as an unwritable directory.
-        if self.self_id.is_empty() || peer.is_empty() {
-            return Err(Unsent {
-                message: format!(
-                    "a conversation needs two names, got self={:?} peer={peer:?}",
-                    self.self_id
-                ),
-                refused: true,
-            });
-        }
-        let root = self.convention.conversation_root(&self.self_id, peer);
-        for (owner, other) in [(self.self_id.as_str(), peer), (peer, self.self_id.as_str())] {
-            let dir = self.convention.chat_list_dir(owner);
-            backend
-                .create_dir_all(&dir)
-                .map_err(|e| Unsent::io(format_args!("create chat list {dir}"), &e))?;
-            // A link, which is what this is: an index pointing into the flat
-            // conversation store rather than a copy of where it lives.
-            //
-            // It was a plain entry holding the root as bytes, because only one of the
-            // three backends could make a link — the gRPC `Setattr` carried no link
-            // target, so over that transport `link` fell to the trait's no-op and the
-            // entry never appeared at all. A receiver finds its conversations by
-            // listing this directory, so an entry that never appears is a receiver
-            // that never hears anything.
-            //
-            // The wire carries a link target now, so all three backends realise this
-            // one call: a DT_LINK on the VFS (the destination in metadata, which a
-            // mount with no content store keeps) and a pointer file on the host FS,
-            // where a privilege-free symlink does not exist. `read_link` is the follow
-            // half on both, so a caller resolving the index is backend-agnostic.
-            let alias = self.convention.chat_list_path(owner, other);
-            backend.link(&alias, &root).map_err(|e| {
-                Unsent::io(
-                    format_args!("index conversation for {owner} at {alias}"),
-                    &e,
-                )
-            })?;
-        }
-        let path = self.transcript_path(peer);
-        // Protect offline readers from byte-based trimming, including before
-        // the first frame has been consumed. Never upgrade a legacy log in place.
-        let capacity = match &self.backend {
-            MailboxBackend::Stream(_) => a2a::DURABLE_TRANSCRIPT_RETENTION as u64,
-            _ => crate::agent_mailbox::DEFAULT_STREAM_CAPACITY,
-        };
-        backend.create_append_log(&path, capacity).map_err(|e| {
-            Unsent::io(
-                format_args!("ensure conversation with {peer} at {path}"),
-                &e,
-            )
-        })
+        let layout = a2a::ConversationLayout::new(&self.self_id, peer).map_err(|message| Unsent {
+            message: message.into(),
+            refused: true,
+        })?;
+        layout.provision(
+            |owner, alias, root| {
+                let dir = self.convention.chat_list_dir(owner);
+                backend
+                    .create_dir_all(&dir)
+                    .map_err(|e| Unsent::io(format_args!("create chat list {dir}"), &e))?;
+                let alias = self.convention.rooted(alias);
+                let target = self.convention.rooted(root);
+                backend.link(&alias, &target).map_err(|e| {
+                    Unsent::io(
+                        format_args!("index conversation for {owner} at {alias}"),
+                        &e,
+                    )
+                })
+            },
+            |transcript| {
+                let path = self.convention.rooted(transcript);
+                // Keep offline frames indefinitely on migrated streams. A
+                // legacy log must retain its original storage policy.
+                let capacity = match &self.backend {
+                    MailboxBackend::Stream(_) => a2a::DURABLE_TRANSCRIPT_RETENTION as u64,
+                    _ => crate::agent_mailbox::DEFAULT_STREAM_CAPACITY,
+                };
+                backend.create_append_log(&path, capacity).map_err(|e| {
+                    Unsent::io(
+                        format_args!("ensure conversation with {peer} at {path}"),
+                        &e,
+                    )
+                })
+            },
+        )
     }
 
     /// Send a message to a recipient's inbox.
@@ -1573,9 +1552,7 @@ impl Mailbox {
         if envelope.from.is_empty() {
             envelope.from.clone_from(&self.self_id);
         }
-        if !self.admits_peer_send(&envelope) {
-            return Err("only ordinary peer messages are allowed on a migrated stream".into());
-        }
+        self.check_peer_send(&envelope)?;
         // Stamp here, above the convention split, because a receiver needs it on
         // BOTH paths and only the JSONL branch used to provide it: the framed
         // branch below serialises the envelope as-is, so every message that ever
@@ -1686,15 +1663,23 @@ impl Mailbox {
 
     // Storage policy is known even while the credential is missing. Check
     // before queueing and again on recovery of historical entries.
-    fn admits_peer_send(&self, envelope: &MailboxEnvelope) -> bool {
-        !matches!(&self.backend, MailboxBackend::Stream(_))
-            || (envelope.from == self.self_id
-                && a2a::is_peer_message(
+    fn check_peer_send(&self, envelope: &MailboxEnvelope) -> Result<(), &'static str> {
+        let sender = self.self_id.as_str();
+        if matches!(&self.backend, MailboxBackend::Stream(_)) {
+            if envelope.from != sender
+                || !a2a::is_peer_message(
                     &envelope.from,
                     &envelope.to,
                     &envelope.kind,
                     &envelope.body,
-                ))
+                )
+            {
+                return Err("only ordinary peer messages are allowed on a migrated stream");
+            }
+        } else if !a2a::valid_agent_segment(sender) || !a2a::valid_agent_segment(&envelope.to) {
+            return Err("invalid conversation participant");
+        }
+        Ok(())
     }
 
     fn peer_writer<'a>(
@@ -2043,7 +2028,7 @@ impl Mailbox {
             }
             let now = crate::agent_mailbox::now_secs();
             let path = self.transcript_path(&entry.envelope.to);
-            if !self.admits_peer_send(&entry.envelope) {
+            if self.check_peer_send(&entry.envelope).is_err() {
                 // A queued legacy control or different writer cannot downgrade
                 // to an ordinary append. Keep unknown outcomes explicit.
                 if entry.past_limits(now) {

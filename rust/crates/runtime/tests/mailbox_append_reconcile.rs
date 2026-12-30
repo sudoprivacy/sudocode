@@ -393,6 +393,86 @@ fn receive_through(bob: Mailbox, last: &str) -> Vec<String> {
 }
 
 #[test]
+fn local_second_index_failure_recovers_from_the_other_end_without_losing_frames() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let alice = Mailbox::workspace_local(root, "alice".into());
+    let bob = Mailbox::workspace_local(root, "bob".into());
+    let blocked = root.join("agents/bob");
+    std::fs::create_dir_all(root.join("agents")).unwrap();
+    std::fs::write(&blocked, b"busy").unwrap();
+    let transcript = alice.transcript_path("bob");
+    assert_eq!(transcript, bob.transcript_path("alice"));
+    let error = alice.send(message("interrupted", 100)).unwrap_err();
+    assert!(error.contains("create chat list"), "{error}");
+    assert!(std::fs::symlink_metadata(root.join("agents/alice/conversations/bob")).is_ok());
+    assert!(!std::path::Path::new(&transcript).try_exists().unwrap());
+
+    std::fs::rename(blocked, root.join("held")).unwrap();
+    let mut first = message("from bob", 101);
+    first.from = "bob".into();
+    first.to = "alice".into();
+    bob.send(first).unwrap();
+    assert_eq!(alice.list_conversations().unwrap(), ["bob"]);
+    assert_eq!(bob.list_conversations().unwrap(), ["alice"]);
+    alice.send(message("from alice", 102)).unwrap();
+    assert_eq!(bodies(&bob), ["from bob", "from alice"]);
+    assert_eq!(std::fs::read(root.join("held")).unwrap(), b"busy");
+}
+
+#[test]
+fn concurrent_local_log_creation_preserves_every_successful_append() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("conversation/transcript");
+    let path = path.to_str().unwrap();
+    let ready = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        for n in 0..8u8 {
+            let ready = &ready;
+            scope.spawn(move || {
+                let backend = runtime::fs_backend::StdFsBackend;
+                ready.wait();
+                backend.create_append_log(path, 0).unwrap();
+                backend.append(path, &[n]).unwrap();
+            });
+        }
+    });
+    let mut bytes = std::fs::read(path).unwrap();
+    bytes.sort_unstable();
+    assert_eq!(bytes, [0, 1, 2, 3, 4, 5, 6, 7]);
+}
+
+#[test]
+fn a_directory_cannot_stand_in_for_a_local_transcript() {
+    let temp = tempfile::tempdir().unwrap();
+    let alice = Mailbox::workspace_local(temp.path(), "alice".into());
+    let transcript = alice.transcript_path("bob");
+    std::fs::create_dir_all(&transcript).unwrap();
+    assert!(alice.ensure_conversation("bob").is_err());
+    assert!(std::path::Path::new(&transcript).is_dir());
+}
+
+#[test]
+fn invalid_participants_cannot_create_indexes_or_enter_the_offline_queue() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("mail");
+    let queue = temp.path().join("pending");
+    let alice = Mailbox::workspace_local(&root, "alice".into());
+    let offline = Mailbox::daemon_resolving("alice".into(), || Err("offline".into()))
+        .with_outbox(SendOutbox::new(&queue));
+    for bad in ["", ".", "..", "a/b", "a\\b", "a\nb"] {
+        let malformed = Mailbox::workspace_local(&root, bad.into());
+        assert!(malformed.ensure_conversation("bob").is_err());
+        assert!(alice.ensure_conversation(bad).is_err());
+        let mut envelope = message("bad address", 100);
+        envelope.to = bad.into();
+        assert!(offline.send(envelope).is_err());
+    }
+    assert!(!root.try_exists().unwrap());
+    assert!(SendOutbox::new(queue).list().unwrap().is_empty());
+}
+
+#[test]
 fn lost_keyed_reply_reopens_with_exact_bytes_without_scanning_or_downgrading() {
     let (alice, bob, faulty) = pair();
     faulty.keyed.store(true, Ordering::SeqCst);

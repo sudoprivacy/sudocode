@@ -638,8 +638,32 @@ jobs:
           test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}"
           test -z "${NEXUSD_BIN:-}"
           test "$(sha256sum "rust/target/nexusd/$PREVIEW_TAG/nexusd-cluster.exe" | cut -d' ' -f1)" = "$PREVIEW_DAEMON_SHA"
+          # Read the actual tool selected by the regular session-mint harness.
+          # Do not let its startup readiness loop hide a crashed client.
+          rpc_client="$(source e2e/nexus-a2a/lib.sh && grpcurl_bin)"
+          rpc_sha=28e4e948f182501dfd87be6edc76c5a50ef8166ec36c351292461315845b5de7
+          check_client() {
+            printf '%s  %s\n' "$rpc_sha" "$rpc_client" | sha256sum -c -
+          }
+          check_client
+          printf 'PAIRED_RPC_CLIENT %s %s\n' "$rpc_sha" "$rpc_client"
+          check_session_log() {
+            awk -v tool="$rpc_client" '
+              { sub(/\r$/, "") }
+              $0 == ("   grpcurl: " tool) { seen++ }
+              /unexpected fault address|fatal error:|^panic:|signal 0xc0000005/ { crash=1 }
+              END { exit !(seen == 1 && !crash) }
+            ' "$1"
+          }
+          # A good readiness attempt after a failed process cannot erase it.
+          sample="$RUNNER_TEMP/paired-crash-control.log"
+          printf 'fatal error: fault\n   grpcurl: %s\n' "$rpc_client" >"$sample"
+          if check_session_log "$sample"; then exit 1; fi
           log="$RUNNER_TEMP/paired-e2e.log"
           bash e2e/nexus-a2a/run.sh 2>&1 | tee "$log"
+          check_client
+          check_session_log "$log"
+          echo 'PAIRED_RPC_CLIENT_OK digest=matched crash_markers=0 negative=refused'
           awk '/== .*one durable receiver with authenticated native and ACP readers ==/ {found=1;next}
                found && /test result:/ {exit !($0 ~ /ok\. 1 passed; 0 failed/)}
                END {if (!found || $0 !~ /ok\. 1 passed; 0 failed/) exit 1}' "$log"

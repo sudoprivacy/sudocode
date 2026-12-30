@@ -17,7 +17,8 @@ const options = parseArgs({ options: { codex: { type: 'string' }, scode: { type:
   driver: { type: 'string' }, 'process-probe': { type: 'string' }, 'temp-root': { type: 'string' },
   'previous-scode': { type: 'string' }, 'explicit-private-socket': { type: 'boolean', default: false },
   'pair-file': { type: 'string' }, case: { type: 'string', default: 'idle' } } }).values;
-const hostTools = options.case === 'host-tools';
+const roundTrip = options.case === 'host-roundtrip';
+const hostTools = options.case === 'host-tools' || roundTrip;
 const hostPair = options.case === 'host-pair' || hostTools;
 assert.equal(hostPair, !!options['pair-file']);
 const longMailbox = ['real-mailbox', 'real-mailbox-restart'].includes(options.case);
@@ -745,7 +746,7 @@ const endpoint = http.createServer((req, res) => {
     assert(before.loaded && before.idle && before.queueEmpty && before.epoch !== 'none');
     receipt.before = { ...before, queued: [...before.queued], running: [...before.running], finished: [...before.finished] };
     stage('actual-native-inventory-compatible');
-    if (hostTools) {
+    if (hostTools && !roundTrip) {
       assert.equal(thread.id, settingsThread);
       await toolProof.verify(traced, thread, () => endpointFailure ?? sdkStartupError);
       assert(!endpointFailure, endpointFailure);
@@ -753,14 +754,17 @@ const endpoint = http.createServer((req, res) => {
       return;
     }
     if (hostPair) {
-      receipt.scope = 'Two native Windows hosts with loopback models and fresh Node actors. SDK direct send, Claude MCP reply.';
+      if (roundTrip) assert.equal(thread.id, settingsThread);
+      receipt.scope = 'Two native Windows hosts with loopback models and fresh Node actors. '
+        + (roundTrip ? 'Packaged MCP in both directions.' : 'SDK direct send, Claude MCP reply.');
       await require('./fixtures/nativeHostPair.cjs').verify({
         config: JSON.parse(fs.readFileSync(options['pair-file'])), root, thread, before,
         native: traced, receipt, library, internals, wait, bounded, stage,
+        roundTrip: roundTrip && { toolProof, sdkRuntime, lines, failure: () => endpointFailure ?? sdkStartupError },
         attach: owner => { nativePairOwner = owner; },
       });
       assert(!endpointFailure, endpointFailure);
-      receipt.status = 'PASS_NATIVE_PAIR';
+      receipt.status = roundTrip ? 'PASS_NATIVE_ROUNDTRIP' : 'PASS_NATIVE_PAIR';
       return;
     }
     if (hostProfile) {

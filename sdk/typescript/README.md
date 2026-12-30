@@ -1099,15 +1099,21 @@ ACK must commit nothing. No peer body is supplied in the user input and no wake
 controller runs under the deliberately unqualified limit. This measures
 truncation recovery separately from queue presentation and production admission.
 
-Other `--case` values are `idle`, `active-reply-loss`, `interrupted`,
+Other `--case` values are `idle`, `active-reply-loss`, `active-request-loss`,
+`active-recovery`, `active-steer`, `active-wake-steer`, `interrupted`,
 `owner-crash-budget`, `request-loss-budget`, `whole-budget`, `wide-input`,
 `host-receipt`, `host-render`, `host-profile` and `legacy-input`.
 The `host-profile` case creates a private version 2 profile, runs the packaged
 owner with stock Codex, and checks the live MCP inventory and tools sent to
 the loopback model. Four complete native inputs must match their journal
 records and produce one ACK to the simulated ACP peer.
-The request-loss case waits the real 60-second policy delay and observes
-the three-submission cap across owner reopens. The interrupted case verifies
+The `request-loss-budget` case waits the real 60-second policy delay and
+observes the three-submission cap across owner reopens.
+`active-request-loss` drops the first request during a user turn. After
+reopening the owner and completing the turn, it checks the actual idle
+delay, one accepted queue item and one committed input. `active-recovery`
+drops the reply to an accepted request and verifies that the queued input
+stays protected through recovery. The interrupted case verifies
 that manual recovery waits across an owner restart and becomes available
 after delivery. Only the fixture user starts the interrupted queue.
 The whole-budget case uses multibyte text and JSON

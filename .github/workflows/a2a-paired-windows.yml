@@ -247,7 +247,7 @@ jobs:
           temp = Path(os.environ['RUNNER_TEMP'])
           def driver(file):
               return json.dumps([sys.executable, str(Path('test/fixtures', file).resolve())])
-          for case in ['active-steer', 'active-wake-steer', 'active-recovery']:
+          for case in ['active-steer', 'active-wake-steer', 'active-recovery', 'active-request-loss']:
               output = temp / ('receipt-' + case)
               result = subprocess.run(['node', 'test/nativeCodexMailbox.cjs', '--case', case,
                   '--codex', str(temp/'codex.exe'), '--driver', driver('nativeCodexTui.windows.py'),
@@ -256,7 +256,7 @@ jobs:
               r = json.loads((output/'receipt.json').read_bytes())
               print('NATIVE_BUSY', json.dumps({k:r.get(k) for k in (
                   'case','nativeVersion','nativePid','stages','status','steer','recovery','cleanup','firstFailure')}))
-              expected, proof = ('PASS_NATIVE_ACTIVE_RECOVERY','recovery') if case == 'active-recovery' else ('PASS_NATIVE_STEER_OWNER_REOPEN','steer')
+              expected, proof = ('PASS_NATIVE_ACTIVE_RECOVERY','recovery') if case in ('active-recovery', 'active-request-loss') else ('PASS_NATIVE_STEER_OWNER_REOPEN','steer')
               if (result.returncode or r['status'] != expected
                   or r['case'] != case or r[proof]['commits'] != 1
                   or r['inputs'][str(temp/'codex.exe')] != os.environ['CODEX_SHA256']
@@ -264,6 +264,10 @@ jobs:
                   or {row['nativePid'] for row in r['modelRequests']} != {r['nativePid']}
                   or not r['cleanup'] or not all(c.get('joined') for c in r['cleanup'])):
                   raise SystemExit('Stock host did not qualify busy-thread delivery')
+              if case == 'active-request-loss':
+                  result = r[proof]
+                  if result['attempts'] != 2 or result['accepted'] != 1 or not 60000 <= result['afterIdleMs'] < 75000:
+                      raise SystemExit('Unexpected recovery interval or queue count')
           PY
       - name: Check the shared SDK receipt protocol and its refusal cases
         working-directory: scode/sdk/typescript
@@ -273,6 +277,7 @@ jobs:
           grep -F 'PASS Codex receipt downgrade:' codex-protocol.log
           grep -F 'PASS Codex receipt suffix:' codex-protocol.log
           grep -F 'PASS Codex prior batch:' codex-protocol.log
+          grep -F 'PASS Codex lost queue reply across user completion:' codex-protocol.log
           node dist/testing/mcpIntegration.cjs "$(cygpath -aw dist/server.cjs)" --case=receipt-loss | tee claude-reconnect.log
           grep -F 'PASS Claude receipt downgrade:' claude-reconnect.log
           grep -F 'PASS Claude receipt suffix:' claude-reconnect.log

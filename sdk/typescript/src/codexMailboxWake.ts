@@ -425,6 +425,8 @@ export function openCodexMailboxWake(options: {
         }
         if (view.recoveryIdle) idleSince ??= performance.now();
         else idleSince = undefined;
+        const retryable = (slot: Slot) => view.finished.has(slot.clientId)
+          || (trigger === 'recovery' && idleSince !== undefined && performance.now() - idleSince >= 60000);
         const runningWake = [...view.running].some(isWake);
         const steerTurn = view.queueEmpty && options.commit && view.storedInputs ? view.activeTurn : undefined;
         if ([...view.queued].some(isWake) || (runningWake && !steerTurn)) { status = { state: 'waiting' }; return; }
@@ -455,9 +457,7 @@ export function openCodexMailboxWake(options: {
           }
           // A wake produces its own native events. They may reconcile a
           // receipt or submit a new head, but must never retry this key.
-          if (last && trigger !== 'recovery') continue;
-          if (last && !view.finished.has(last.clientId)
-              && (idleSince === undefined || performance.now() - idleSince < 60000)) continue;
+          if (last && (trigger !== 'recovery' || !retryable(last))) continue;
           if (closed || !await options.qualified()) { status = { state: closed ? 'closed' : 'native_unqualified' }; return; }
           // Reconfirm unread after the native round trips, so a concurrent tool
           // ACK does not spend a slot on a head already observed as retired.
@@ -466,10 +466,18 @@ export function openCodexMailboxWake(options: {
             && row.start === head.start && row.deliveryId === head.deliveryId);
           if (!currentHead) continue;
           // Reconcile any newly exposed prior attempt on the next snapshot.
-          if ([...submitted.matching(current.receipts ?? [])].some(row => !candidates.has(row))) continue;
+          const attempts = submitted.matching(current.receipts ?? []);
+          if ([...attempts].some(row => !candidates.has(row))) continue;
           if (!current.text) throw new Error('Unread mailbox offer has no presentation');
           if (!await options.qualified()) { status = { state: 'native_unqualified' }; return; }
           if (closed) return;
+          // Completing a user turn changes the budget key, even while an
+          // earlier queue request is in flight. Check each selected receipt
+          // in journal order, including suffixes of a previously larger batch.
+          if (attempts.size && current.receipts?.some(receipt => {
+            const latest = [...submitted.matching([receipt])].at(-1);
+            return latest && !retryable(latest);
+          })) continue;
           const row: Slot = { key, n: previous.length + 1, clientId: clientId(key, previous.length + 1) };
           const automatic = options.commit && view.storedInputs && current.receipts?.length ? current.receipts : undefined;
           submitted.requirePresentation(current.heads, !!automatic, options.manualInbox ?? true);
@@ -478,7 +486,7 @@ export function openCodexMailboxWake(options: {
           // Only verified, complete peer bodies can opt in. Preserve
           // ordering and the original queue budget for all other offers.
           const steer = automatic && steerTurn && current.delivery === 'steer' && current.part === undefined
-            && !current.more && !last ? { ...queued, expectedTurnId:steerTurn } : undefined;
+            && !current.more && !last && !attempts.size ? { ...queued, expectedTurnId:steerTurn } : undefined;
           const params = steer && Buffer.byteLength(JSON.stringify(steer)) <= options.encodedSubmissionBytes ? steer : queued;
           const inTurn = 'expectedTurnId' in params ? steerTurn : undefined;
           if (runningWake && !inTurn) continue;

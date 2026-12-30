@@ -2218,6 +2218,52 @@ pub(crate) async fn resolve_host_call(
 /// text is passed through verbatim: no truncation, no escaping, no size
 /// cap (the model's context window is the real limit, and the API reports
 /// that explicitly).
+fn string_list_meta(
+    ns: Option<&serde_json::Value>,
+    key: &str,
+) -> Result<Option<Vec<String>>, AcpError> {
+    let Some(value) = ns.and_then(|ns| ns.get(key)) else {
+        return Ok(None);
+    };
+    let Some(array) = value.as_array() else {
+        return Err(AcpError::invalid_params(format!(
+            "_meta.sudocode.{key} must be an array of strings"
+        )));
+    };
+    let mut out = Vec::with_capacity(array.len());
+    for item in array {
+        let Some(text) = item.as_str() else {
+            return Err(AcpError::invalid_params(format!(
+                "_meta.sudocode.{key} must be an array of strings"
+            )));
+        };
+        let trimmed = text.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    Ok((!out.is_empty()).then_some(out))
+}
+
+fn session_profile_from_meta(
+    meta: Option<&agent_client_protocol_schema::Meta>,
+) -> Result<runtime::custom_agents::SessionProfileOverrides, AcpError> {
+    let ns = meta.and_then(|m| m.get("sudocode"));
+    let permission_mode = non_empty_string_meta(ns, "permissionMode")?;
+    if let Some(ref mode) = permission_mode {
+        engine_host::managed_agent::parse_profile_permission_mode(mode)
+            .map_err(AcpError::invalid_params)?;
+    }
+    Ok(runtime::custom_agents::SessionProfileOverrides {
+        persona_prompt: non_empty_string_meta(ns, "personaPrompt")?,
+        allowed_tools: string_list_meta(ns, "allowedTools")?,
+        disallowed_tools: string_list_meta(ns, "disallowedTools")?,
+        skills: string_list_meta(ns, "skills")?,
+        permission_mode,
+        reasoning_effort: non_empty_string_meta(ns, "reasoningEffort")?,
+    })
+}
+
 fn system_prompt_overrides_from_meta(
     meta: Option<&agent_client_protocol_schema::Meta>,
 ) -> Result<SystemPromptOverrides, AcpError> {
@@ -2641,6 +2687,16 @@ pub trait HostedSessionFactory: Send + Sync {
         prompt_overrides: runtime::SystemPromptOverrides,
         memory: runtime::memory::MemoryMode,
     ) -> Result<(Arc<SessionEngine>, PathBuf), AcpError>;
+    fn open_with_profile(
+        &self,
+        requested_id: Option<&str>,
+        mcp_servers: BTreeMap<String, runtime::ScopedMcpServerConfig>,
+        prompt_overrides: runtime::SystemPromptOverrides,
+        memory: runtime::memory::MemoryMode,
+        _profile: runtime::custom_agents::SessionProfileOverrides,
+    ) -> Result<(Arc<SessionEngine>, PathBuf), AcpError> {
+        self.open(requested_id, mcp_servers, prompt_overrides, memory)
+    }
 }
 
 struct SessionEntry {
@@ -3943,6 +3999,13 @@ pub(crate) async fn run_acp_on_transport(
                                 return Ok(());
                             }
                         };
+                    let profile = match session_profile_from_meta(req.meta.as_ref()) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            responder.respond_with_error(acp_error_to_sdk(&e))?;
+                            return Ok(());
+                        }
+                    };
                     let memory = match memory_mode_from_meta(req.meta.as_ref()) {
                         Ok(v) => v,
                         Err(e) => {
@@ -3978,8 +4041,13 @@ pub(crate) async fn run_acp_on_transport(
                                 }
                                 let mcp_servers =
                                     acp_mcp_servers_to_scoped(&req.mcp_servers, &req.cwd);
-                                let (engine, cwd) =
-                                    factory.open(None, mcp_servers, prompt_overrides, memory)?;
+                                let (engine, cwd) = factory.open_with_profile(
+                                    None,
+                                    mcp_servers,
+                                    prompt_overrides,
+                                    memory,
+                                    profile,
+                                )?;
                                 let session_id = engine.session_handle().id;
                                 return Ok((engine, session_id, cwd));
                             }
@@ -4009,6 +4077,7 @@ pub(crate) async fn run_acp_on_transport(
                                     &mcp_servers,
                                     prompt_overrides,
                                     memory,
+                                    profile,
                                 )?,
                             };
                             let session_id = engine.session_handle().id;
@@ -4328,6 +4397,13 @@ pub(crate) async fn run_acp_on_transport(
                                 return Ok(());
                             }
                         };
+                    let profile = match session_profile_from_meta(req.meta.as_ref()) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            responder.respond_with_error(acp_error_to_sdk(&e))?;
+                            return Ok(());
+                        }
+                    };
                     let memory = match memory_mode_from_meta(req.meta.as_ref()) {
                         Ok(v) => v,
                         Err(e) => {
@@ -4382,11 +4458,12 @@ pub(crate) async fn run_acp_on_transport(
                             }
                             if let Some(factory) = factory {
                                 let mcp_servers = acp_mcp_servers_to_scoped(&req.mcp_servers, &cwd);
-                                let (engine, cwd) = factory.open(
+                                let (engine, cwd) = factory.open_with_profile(
                                     Some(&sid),
                                     mcp_servers,
                                     prompt_overrides,
                                     memory,
+                                    profile,
                                 )?;
                                 let session_id = engine.session_handle().id;
                                 return Ok((engine, session_id, cwd));
@@ -4405,6 +4482,7 @@ pub(crate) async fn run_acp_on_transport(
                                 mcp_servers,
                                 prompt_overrides,
                                 memory,
+                                profile,
                             )?;
                             let session_id = engine.session_handle().id;
                             Ok::<_, AcpError>((engine, session_id, cwd))

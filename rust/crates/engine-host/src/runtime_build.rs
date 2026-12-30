@@ -377,6 +377,8 @@ pub struct RuntimeConfig {
     pub system_prompt: SystemPrompt,
     pub enable_tools: bool,
     pub allowed_tools: Option<AllowedToolSet>,
+    /// Explicit tool denylist removed after allow/MCP/peer resolution.
+    pub disallowed_tools: Option<AllowedToolSet>,
     pub permission_mode: PermissionMode,
     pub auth_mode: AuthMode,
     pub sudocode_config: engine_core::SudoCodeConfig,
@@ -901,12 +903,37 @@ pub(crate) fn build_runtime_with_plugin_state(
     } else {
         Some(crate::peer::attach(&host.resolved_agent_name()))
     };
+    // When a profile supplies disallowed_tools without an explicit allowlist,
+    // seed from all registered built-in, runtime (MCP), and plugin tools BEFORE
+    // extend_session_tools so deferred/plugin/MCP tools stay visible unless denied.
+    let canonical_denied: Option<AllowedToolSet> = config
+        .disallowed_tools
+        .as_ref()
+        .filter(|set| !set.is_empty())
+        .map(|denied| {
+            denied
+                .iter()
+                .map(|name| tools::canonicalize_tool_name(name))
+                .collect()
+        });
+    if canonical_denied.is_some() && config.allowed_tools.is_none() {
+        config.allowed_tools = Some(tool_registry.registered_tool_names());
+    }
     extend_session_tools(
         &mut config,
         mcp_state.as_deref(),
         session_mcp,
         peer.as_ref(),
     );
+    if let (Some(denied), Some(canonical)) =
+        (config.disallowed_tools.as_ref(), canonical_denied.as_ref())
+    {
+        if let Some(allowed) = config.allowed_tools.as_mut() {
+            allowed.retain(|name| {
+                !denied.contains(name) && !canonical.contains(&tools::canonicalize_tool_name(name))
+            });
+        }
+    }
     let policy = cleanup_mcp_on_error(
         permission_policy(
             config.permission_mode,
@@ -937,7 +964,8 @@ pub(crate) fn build_runtime_with_plugin_state(
         config.allowed_tools,
         tool_registry.clone(),
         mcp_state.clone(),
-    );
+    )
+    .with_disallowed_tools(config.disallowed_tools);
     #[cfg(unix)]
     tool_executor.bind_vault(session_id);
     tool_executor.managed_mcp = client.managed_mcp.clone();

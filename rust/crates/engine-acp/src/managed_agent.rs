@@ -129,6 +129,23 @@ impl HostedSessionFactory for Factory {
         prompt_overrides: runtime::SystemPromptOverrides,
         memory: runtime::memory::MemoryMode,
     ) -> Result<(Arc<SessionEngine>, PathBuf), AcpError> {
+        self.open_with_profile(
+            requested_id,
+            mcp_servers,
+            prompt_overrides,
+            memory,
+            runtime::custom_agents::SessionProfileOverrides::default(),
+        )
+    }
+
+    fn open_with_profile(
+        &self,
+        requested_id: Option<&str>,
+        mcp_servers: BTreeMap<String, runtime::ScopedMcpServerConfig>,
+        prompt_overrides: runtime::SystemPromptOverrides,
+        memory: runtime::memory::MemoryMode,
+        profile: runtime::custom_agents::SessionProfileOverrides,
+    ) -> Result<(Arc<SessionEngine>, PathBuf), AcpError> {
         if requested_id.is_some_and(|id| id != self.session_id) {
             return Err(AcpError::invalid_params(
                 "sessionId differs from this managed session; resume it through start_session",
@@ -142,7 +159,7 @@ impl HostedSessionFactory for Factory {
             .ok_or_else(|| AcpError::invalid_params("this managed session is already open"))?;
         let cwd = prepared.cwd();
         let engine = prepared
-            .open(mcp_servers, prompt_overrides, memory)
+            .open_with_profile(mcp_servers, prompt_overrides, memory, profile)
             .map_err(AcpError::internal)?;
         Ok((Arc::new(engine), cwd))
     }

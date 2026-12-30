@@ -381,13 +381,30 @@ pub(crate) fn build_new_session(
     config: &SdkAcpConfig,
     cwd: &Path,
     mcp_servers: &BTreeMap<String, runtime::ScopedMcpServerConfig>,
-    prompt_overrides: runtime::SystemPromptOverrides,
+    mut prompt_overrides: runtime::SystemPromptOverrides,
     memory: runtime::memory::MemoryMode,
+    profile: runtime::custom_agents::SessionProfileOverrides,
 ) -> Result<(Arc<SessionEngine>, PathBuf), crate::AcpError> {
     let cwd = canonical_session_cwd(cwd).map_err(crate::AcpError::invalid_params)?;
+    engine_host::managed_agent::merge_persona_prompt(
+        &mut prompt_overrides,
+        profile.persona_prompt.as_deref(),
+    );
+    let (allowed_tools, disallowed_tools) =
+        engine_host::managed_agent::resolve_profile_tool_sets(config.allowed_tools.clone(), &profile);
+    let permission_mode = match profile.permission_mode.as_deref() {
+        Some(raw) => Some(
+            engine_host::managed_agent::parse_profile_permission_mode(raw)
+                .map_err(crate::AcpError::invalid_params)?,
+        ),
+        None => config.permission_mode_override,
+    };
+    let reasoning_effort = profile
+        .reasoning_effort
+        .or_else(|| config.reasoning_effort.clone());
     let system_prompt = build_acp_system_prompt(&cwd, &prompt_overrides, memory)
         .map_err(crate::AcpError::internal)?;
-    let engine = SessionEngine::build(
+    let engine = SessionEngine::build_with_denylist(
         &cwd,
         mcp_servers,
         prompt_overrides,
@@ -395,9 +412,10 @@ pub(crate) fn build_new_session(
         system_prompt,
         &config.model,
         config.model_flag_raw.as_deref(),
-        config.allowed_tools.clone(),
-        config.permission_mode_override,
-        config.reasoning_effort.clone(),
+        allowed_tools,
+        disallowed_tools,
+        permission_mode,
+        reasoning_effort,
         config.auth_mode,
     )
     .map_err(crate::AcpError::internal)?;
@@ -444,10 +462,15 @@ pub(crate) fn open_loaded_session(
     session_id: &str,
     cwd: &Path,
     mcp_servers: BTreeMap<String, runtime::ScopedMcpServerConfig>,
-    prompt_overrides: runtime::SystemPromptOverrides,
+    mut prompt_overrides: runtime::SystemPromptOverrides,
     memory: runtime::memory::MemoryMode,
+    profile: runtime::custom_agents::SessionProfileOverrides,
 ) -> Result<(Arc<SessionEngine>, PathBuf), crate::AcpError> {
     let cwd = canonical_session_cwd(cwd).map_err(crate::AcpError::invalid_params)?;
+    engine_host::managed_agent::merge_persona_prompt(
+        &mut prompt_overrides,
+        profile.persona_prompt.as_deref(),
+    );
     if let Some(engine) = registry.engine(session_id) {
         if registry.cwd(session_id).as_ref() != Some(&cwd) {
             return Err(crate::AcpError::invalid_params("session cwd mismatch"));
@@ -470,9 +493,21 @@ pub(crate) fn open_loaded_session(
         error => crate::AcpError::internal(format!("failed to load session: {error}")),
     })?;
     registry.attach_completion_writer(&session, &cwd)?;
+    let (allowed_tools, disallowed_tools) =
+        engine_host::managed_agent::resolve_profile_tool_sets(config.allowed_tools.clone(), &profile);
+    let permission_mode = match profile.permission_mode.as_deref() {
+        Some(raw) => Some(
+            engine_host::managed_agent::parse_profile_permission_mode(raw)
+                .map_err(crate::AcpError::invalid_params)?,
+        ),
+        None => config.permission_mode_override,
+    };
+    let reasoning_effort = profile
+        .reasoning_effort
+        .or_else(|| config.reasoning_effort.clone());
     let system_prompt = build_acp_system_prompt(&cwd, &prompt_overrides, memory)
         .map_err(crate::AcpError::internal)?;
-    let engine = SessionEngine::open_persisted(
+    let engine = SessionEngine::open_persisted_with_denylist(
         &cwd,
         handle,
         session,
@@ -482,9 +517,10 @@ pub(crate) fn open_loaded_session(
         system_prompt,
         &config.model,
         config.model_flag_raw.as_deref(),
-        config.allowed_tools.clone(),
-        config.permission_mode_override,
-        config.reasoning_effort.clone(),
+        allowed_tools,
+        disallowed_tools,
+        permission_mode,
+        reasoning_effort,
         config.auth_mode,
     )
     .map_err(crate::AcpError::internal)?;

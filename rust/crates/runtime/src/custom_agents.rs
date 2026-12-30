@@ -68,8 +68,7 @@ use std::path::{Path, PathBuf};
 /// | `system_prompt`      | agent body              | Everything after the closing `---`.               |
 /// | `source_path`        | `filename` + `baseDir`  | Reconstructed on-demand from this path.           |
 ///
-/// Not (yet) ported: `disallowedTools`, `skills`, `mcpServers`,
-/// `hooks`, `color`, `effort`, `maxTurns`,
+/// Not (yet) ported: `mcpServers`, `hooks`,
 /// `criticalSystemReminder_EXPERIMENTAL`, `requiredMcpServers`,
 /// `background`, `initialPrompt`, `isolation`. Intentionally not
 /// ported: `omitClaudeMd` (no CLAUDE.md loading exists to suppress; the
@@ -87,10 +86,20 @@ pub struct CustomAgentDefinition {
     /// general-purpose default set." An empty vec is a legitimate
     /// (though useless) restriction — the agent gets NO tools.
     pub tools: Option<Vec<String>>,
+    /// Explicit tool denylist removed from the resolved tool set.
+    pub disallowed_tools: Option<Vec<String>>,
+    /// Optional skill names/ids associated with this agent profile.
+    pub skills: Option<Vec<String>>,
     /// Model override.  `Some("inherit")` (case-insensitive) is
     /// preserved so downstream logic can decide to fall back to the
     /// parent model.
     pub model: Option<String>,
+    /// Reasoning effort hint (e.g. `low`, `medium`, `high`).
+    pub effort: Option<String>,
+    /// Optional UI accent color label.
+    pub color: Option<String>,
+    /// Optional maximum model turns budget.
+    pub max_turns: Option<u32>,
     /// Permission mode override, one of `read-only`,
     /// `workspace-write`, `plan`, `bypass`, `danger-full-access`.
     /// Kept as a string here so runtime keeps its choice of enum.
@@ -102,6 +111,37 @@ pub struct CustomAgentDefinition {
     pub system_prompt: String,
     /// Absolute path to the .md file on disk. Handy for diagnostics.
     pub source_path: PathBuf,
+}
+
+/// Optional structured coworker profile overrides applied below the
+/// `engine-core` seam (from `AgentDescriptor.labels` in `nexusd-cohost` or
+/// ACP `_meta.sudocode` on `session/new` / `session/load`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionProfileOverrides {
+    /// Static persona instructions appended to the cacheable prompt prefix.
+    pub persona_prompt: Option<String>,
+    /// Optional explicit tool allowlist.
+    pub allowed_tools: Option<Vec<String>>,
+    /// Optional explicit tool denylist removed from the effective tool pool.
+    pub disallowed_tools: Option<Vec<String>>,
+    /// Optional skill ids associated with this coworker profile.
+    pub skills: Option<Vec<String>>,
+    /// Optional permission mode override label.
+    pub permission_mode: Option<String>,
+    /// Optional reasoning effort override.
+    pub reasoning_effort: Option<String>,
+}
+
+impl SessionProfileOverrides {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.persona_prompt.is_none()
+            && self.allowed_tools.is_none()
+            && self.disallowed_tools.is_none()
+            && self.skills.is_none()
+            && self.permission_mode.is_none()
+            && self.reasoning_effort.is_none()
+    }
 }
 
 /// Search paths for custom `.md` agent definitions, in precedence
@@ -168,7 +208,12 @@ pub fn load_md_agent_from_str(contents: &str, source_path: &Path) -> Option<Cust
     let mut name: Option<String> = None;
     let mut description: Option<String> = None;
     let mut tools: Option<Vec<String>> = None;
+    let mut disallowed_tools: Option<Vec<String>> = None;
+    let mut skills: Option<Vec<String>> = None;
     let mut model: Option<String> = None;
+    let mut effort: Option<String> = None;
+    let mut color: Option<String> = None;
+    let mut max_turns: Option<u32> = None;
     let mut permission_mode: Option<String> = None;
     let mut memory: Option<String> = None;
 
@@ -179,7 +224,38 @@ pub fn load_md_agent_from_str(contents: &str, source_path: &Path) -> Option<Cust
                 description = Some(strip_quotes(&raw_value).to_string());
             }
             "tools" => tools = Some(parse_tools_list(&raw_value)),
+            "disallowedTools" | "disallowed_tools" => {
+                let parsed = parse_string_list(&raw_value);
+                if !parsed.is_empty() {
+                    disallowed_tools = Some(parsed);
+                }
+            }
+            "skills" => {
+                let parsed = parse_string_list(&raw_value);
+                if !parsed.is_empty() {
+                    skills = Some(parsed);
+                }
+            }
             "model" => model = Some(strip_quotes(&raw_value).to_string()),
+            "effort" => {
+                let val = strip_quotes(&raw_value).trim();
+                if !val.is_empty() {
+                    effort = Some(val.to_string());
+                }
+            }
+            "color" => {
+                let val = strip_quotes(&raw_value).trim();
+                if !val.is_empty() {
+                    color = Some(val.to_string());
+                }
+            }
+            "maxTurns" | "max_turns" => {
+                if let Ok(parsed) = strip_quotes(&raw_value).trim().parse::<u32>() {
+                    if parsed > 0 {
+                        max_turns = Some(parsed);
+                    }
+                }
+            }
             "permissionMode" | "permission_mode" => {
                 permission_mode = Some(strip_quotes(&raw_value).to_string());
             }
@@ -187,7 +263,7 @@ pub fn load_md_agent_from_str(contents: &str, source_path: &Path) -> Option<Cust
             _ => {
                 // Unrecognised keys (including CC's `omitClaudeMd`, see
                 // module docs) are silently accepted; a future commit
-                // that adds e.g. `color` or `effort` support will pick
+                // that adds e.g. `hooks` or `isolation` support will pick
                 // them up here without breaking existing frontmatter
                 // authored ahead of time.
             }
@@ -201,7 +277,12 @@ pub fn load_md_agent_from_str(contents: &str, source_path: &Path) -> Option<Cust
         name,
         description,
         tools,
+        disallowed_tools,
+        skills,
         model,
+        effort,
+        color,
+        max_turns,
         permission_mode,
         memory,
         system_prompt: body.trim_start_matches('\n').to_string(),
@@ -288,13 +369,23 @@ fn strip_quotes(value: &str) -> &str {
 ///
 /// Individual tool names are trimmed and quote-stripped so
 /// `[  "read_file"  , 'glob_search' ]` parses cleanly.
-fn parse_tools_list(raw: &str) -> Vec<String> {
+/// Parse a YAML-style flow sequence (`[a, b, c]`), JSON array (`["a","b"]`),
+/// or bare comma-separated string (`a, b, c`) into deduplicated trimmed entries.
+#[must_use]
+pub fn parse_string_list(raw: &str) -> Vec<String> {
     let trimmed = raw.trim();
-    // Strip quotes BEFORE the star-check so `tools: '*'`, `tools: "*"`,
-    // and bare `tools: *` all resolve to the "inherit default" sentinel.
-    let star_stripped = strip_quotes(trimmed);
-    if star_stripped == "*" {
+    if trimmed.is_empty() {
         return Vec::new();
+    }
+    if let Ok(values) = serde_json::from_str::<Vec<String>>(trimmed) {
+        let mut names = BTreeSet::new();
+        for value in values {
+            let v = value.trim();
+            if !v.is_empty() {
+                names.insert(v.to_string());
+            }
+        }
+        return names.into_iter().collect();
     }
     let inner = trimmed
         .strip_prefix('[')
@@ -303,14 +394,25 @@ fn parse_tools_list(raw: &str) -> Vec<String> {
     let mut names = BTreeSet::new();
     for part in inner.split(',') {
         let stripped = strip_quotes(part.trim()).trim();
-        if stripped == "*" {
-            continue;
-        }
         if !stripped.is_empty() {
             names.insert(stripped.to_string());
         }
     }
     names.into_iter().collect()
+}
+
+fn parse_tools_list(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    // Strip quotes BEFORE the star-check so `tools: '*'`, `tools: "*"`,
+    // and bare `tools: *` all resolve to the "inherit default" sentinel.
+    let star_stripped = strip_quotes(trimmed);
+    if star_stripped == "*" {
+        return Vec::new();
+    }
+    parse_string_list(trimmed)
+        .into_iter()
+        .filter(|item| item != "*")
+        .collect()
 }
 
 #[cfg(test)]

@@ -887,6 +887,22 @@ impl GlobalToolRegistry {
         allowed_tools.is_none_or(|names| names.contains("ToolSearch"))
     }
 
+    /// Return every built-in, runtime (MCP), and plugin tool name currently registered.
+    #[must_use]
+    pub fn registered_tool_names(&self) -> BTreeSet<String> {
+        let mut names: BTreeSet<String> = mvp_tool_specs()
+            .into_iter()
+            .map(|spec| spec.name.to_string())
+            .collect();
+        names.extend(self.runtime_tools.iter().map(|tool| tool.name.clone()));
+        names.extend(
+            self.plugin_tools
+                .iter()
+                .map(|tool| tool.definition().name.clone()),
+        );
+        names
+    }
+
     /// Return `(name, description)` pairs for all deferred tools — the data
     /// that populates the `<available-deferred-tools>` system prompt section.
     /// MCP and plugin tools are included alongside builtins.
@@ -6546,12 +6562,18 @@ fn allowed_tools_for_subagent(subagent_type: &str) -> BTreeSet<String> {
     // maximal general-purpose set; `None` (no `tools:` field) → same
     // inherit fallback.
     if let Some(custom) = lookup_custom_agent(subagent_type) {
-        if let Some(ref tools) = custom.tools {
-            if !tools.is_empty() {
-                return tools.iter().cloned().collect();
-            }
+        let mut pool = match custom.tools {
+            Some(ref tools) if !tools.is_empty() => tools.iter().cloned().collect(),
+            _ => runtime::agent_types::general_purpose_tools(),
+        };
+        if let Some(ref disallowed) = custom.disallowed_tools {
+            let denied: BTreeSet<String> = disallowed
+                .iter()
+                .map(|name| canonicalize_tool_name(name))
+                .collect();
+            pool.retain(|name| !denied.contains(&canonicalize_tool_name(name)));
         }
-        return runtime::agent_types::general_purpose_tools();
+        return pool;
     }
     // Built-in presets and their tool pools are data in
     // `runtime::agent_types::BUILTIN_AGENT_TYPES` — the same registry the

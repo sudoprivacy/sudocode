@@ -246,6 +246,7 @@ pub struct SessionEngine {
     /// context"). `shutdown_background` tears down without blocking.
     tokio_runtime: Option<tokio::runtime::Runtime>,
     allowed_tools: Option<AllowedToolSet>,
+    disallowed_tools: Option<AllowedToolSet>,
     /// Effective permission mode — the engine's SSOT (the renderer no longer
     /// keeps a copy). Resolved once at build from the CLI override / default;
     /// `/permissions` mutates it in place and every runtime rebuild reads it.
@@ -353,6 +354,7 @@ impl SessionEngine {
     fn from_session(
         session: AcpCliSession,
         allowed_tools: Option<AllowedToolSet>,
+        disallowed_tools: Option<AllowedToolSet>,
         permission_mode: PermissionMode,
         reasoning_effort: Option<String>,
         auth_mode: Option<AuthMode>,
@@ -372,6 +374,7 @@ impl SessionEngine {
             session: std::sync::Mutex::new(session),
             tokio_runtime: Some(Self::build_async_runtime()?),
             allowed_tools,
+            disallowed_tools,
             permission_mode: std::sync::Mutex::new(permission_mode),
             reasoning_effort: std::sync::Mutex::new(reasoning_effort),
             auth_mode: std::sync::Mutex::new(auth_mode),
@@ -389,10 +392,32 @@ impl SessionEngine {
     pub fn for_host(
         host: crate::HostContext,
         session: runtime::Session,
+        config: RuntimeConfig,
+        mcp_servers: std::collections::BTreeMap<String, runtime::ScopedMcpServerConfig>,
+        prompt_overrides: runtime::SystemPromptOverrides,
+        abort_signal: runtime::HookAbortSignal,
+    ) -> Result<Self, String> {
+        Self::for_host_with_effort(
+            host,
+            session,
+            config,
+            mcp_servers,
+            prompt_overrides,
+            abort_signal,
+            None,
+        )
+    }
+
+    /// Host-prepared session adoption with an optional reasoning effort override.
+    #[allow(clippy::too_many_arguments)]
+    pub fn for_host_with_effort(
+        host: crate::HostContext,
+        session: runtime::Session,
         mut config: RuntimeConfig,
         mcp_servers: std::collections::BTreeMap<String, runtime::ScopedMcpServerConfig>,
         prompt_overrides: runtime::SystemPromptOverrides,
         abort_signal: runtime::HookAbortSignal,
+        reasoning_effort: Option<String>,
     ) -> Result<Self, String> {
         let handle = SessionHandle {
             id: session.session_id.clone(),
@@ -408,6 +433,7 @@ impl SessionEngine {
         config.system_prompt = prompt;
         let permission_mode = config.permission_mode;
         let allowed_tools = config.allowed_tools.clone();
+        let disallowed_tools = config.disallowed_tools.clone();
         let auth_mode = config.auth_mode;
         let session = AcpCliSession::assemble(
             host,
@@ -417,14 +443,15 @@ impl SessionEngine {
             mcp_servers,
             prompt_overrides,
             abort_signal,
-            None,
+            reasoning_effort.clone(),
         )
         .map_err(|e| format!("build hosted session engine: {e}"))?;
         Self::from_session(
             session,
             allowed_tools,
+            disallowed_tools,
             permission_mode,
-            None,
+            reasoning_effort,
             Some(auth_mode),
             host_prompt_sections,
             false,
@@ -446,6 +473,38 @@ impl SessionEngine {
         model: &str,
         model_flag_raw: Option<&str>,
         allowed_tools: Option<AllowedToolSet>,
+        permission_mode_override: Option<PermissionMode>,
+        reasoning_effort: Option<String>,
+        auth_mode: Option<AuthMode>,
+    ) -> Result<Self, String> {
+        Self::build_with_denylist(
+            cwd,
+            mcp_servers,
+            prompt_overrides,
+            memory,
+            system_prompt,
+            model,
+            model_flag_raw,
+            allowed_tools,
+            None,
+            permission_mode_override,
+            reasoning_effort,
+            auth_mode,
+        )
+    }
+
+    /// Build a single-session engine with an optional tool denylist.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_denylist(
+        cwd: &Path,
+        mcp_servers: &std::collections::BTreeMap<String, runtime::ScopedMcpServerConfig>,
+        prompt_overrides: runtime::SystemPromptOverrides,
+        memory: runtime::memory::MemoryMode,
+        system_prompt: SystemPrompt,
+        model: &str,
+        model_flag_raw: Option<&str>,
+        allowed_tools: Option<AllowedToolSet>,
+        disallowed_tools: Option<AllowedToolSet>,
         permission_mode_override: Option<PermissionMode>,
         reasoning_effort: Option<String>,
         auth_mode: Option<AuthMode>,
@@ -474,6 +533,7 @@ impl SessionEngine {
                 system_prompt,
                 enable_tools: true,
                 allowed_tools: allowed_tools.clone(),
+                disallowed_tools: disallowed_tools.clone(),
                 permission_mode,
                 auth_mode: resolved_auth,
                 sudocode_config,
@@ -493,6 +553,7 @@ impl SessionEngine {
         Self::from_session(
             session,
             allowed_tools,
+            disallowed_tools,
             permission_mode,
             reasoning_effort,
             auth_mode,
@@ -512,6 +573,41 @@ impl SessionEngine {
     pub fn open_persisted(
         cwd: &Path,
         handle: SessionHandle,
+        session: runtime::Session,
+        mcp_servers: &std::collections::BTreeMap<String, runtime::ScopedMcpServerConfig>,
+        prompt_overrides: runtime::SystemPromptOverrides,
+        memory: runtime::memory::MemoryMode,
+        system_prompt: SystemPrompt,
+        model: &str,
+        model_flag_raw: Option<&str>,
+        allowed_tools: Option<AllowedToolSet>,
+        permission_mode_override: Option<PermissionMode>,
+        reasoning_effort: Option<String>,
+        auth_mode: Option<AuthMode>,
+    ) -> Result<Self, String> {
+        Self::open_persisted_with_denylist(
+            cwd,
+            handle,
+            session,
+            mcp_servers,
+            prompt_overrides,
+            memory,
+            system_prompt,
+            model,
+            model_flag_raw,
+            allowed_tools,
+            None,
+            permission_mode_override,
+            reasoning_effort,
+            auth_mode,
+        )
+    }
+
+    /// Open a persisted session with an optional tool denylist.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_persisted_with_denylist(
+        cwd: &Path,
+        handle: SessionHandle,
         mut session: runtime::Session,
         mcp_servers: &std::collections::BTreeMap<String, runtime::ScopedMcpServerConfig>,
         prompt_overrides: runtime::SystemPromptOverrides,
@@ -520,6 +616,7 @@ impl SessionEngine {
         model: &str,
         model_flag_raw: Option<&str>,
         allowed_tools: Option<AllowedToolSet>,
+        disallowed_tools: Option<AllowedToolSet>,
         permission_mode_override: Option<PermissionMode>,
         reasoning_effort: Option<String>,
         auth_mode: Option<AuthMode>,
@@ -549,6 +646,7 @@ impl SessionEngine {
                 system_prompt,
                 enable_tools: true,
                 allowed_tools: allowed_tools.clone(),
+                disallowed_tools: disallowed_tools.clone(),
                 permission_mode,
                 auth_mode: resolved_auth,
                 sudocode_config,
@@ -564,6 +662,7 @@ impl SessionEngine {
         Self::from_session(
             session,
             allowed_tools,
+            disallowed_tools,
             permission_mode,
             reasoning_effort,
             auth_mode,
@@ -672,6 +771,7 @@ impl SessionEngine {
                 system_prompt,
                 enable_tools: true,
                 allowed_tools: self.allowed_tools.clone(),
+                disallowed_tools: self.disallowed_tools.clone(),
                 permission_mode,
                 auth_mode,
                 sudocode_config,

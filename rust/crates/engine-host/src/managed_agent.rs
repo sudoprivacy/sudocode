@@ -14,17 +14,109 @@
 use std::sync::Arc;
 
 use runtime::agent_mailbox::a2a_prompt_section;
+use runtime::custom_agents::{parse_string_list, SessionProfileOverrides};
 use runtime::mailbox::Mailbox;
 use runtime::spawn_task::cohost_shell_prompt_section;
 use runtime::{PermissionMode, SystemPrompt};
 
-use crate::config::{require_sudocode_config_for_cwd, resolve_auth_mode};
+use crate::config::{require_sudocode_config_for_cwd, resolve_auth_mode, AllowedToolSet};
 use crate::managed_context::ManagedRuntimeContext;
 use crate::runtime_build::{HostContext, RuntimeConfig};
 
 /// Label key where `ManagedAgentService` stores the model id in the
 /// descriptor's `labels` map.
 const MODEL_LABEL: &str = "model";
+const PERSONA_PROMPT_LABEL: &str = "persona_prompt";
+const PERMISSION_MODE_LABEL: &str = "permission_mode";
+const REASONING_EFFORT_LABEL: &str = "reasoning_effort";
+const ALLOWED_TOOLS_LABEL: &str = "allowed_tools";
+const DISALLOWED_TOOLS_LABEL: &str = "disallowed_tools";
+const SKILLS_LABEL: &str = "skills";
+
+/// Extract structured coworker profile overrides from `AgentDescriptor.labels`.
+#[must_use]
+pub fn profile_from_descriptor_labels(
+    desc: &runtime::spawn_task::AgentDescriptor,
+) -> SessionProfileOverrides {
+    let non_empty = |key: &str| {
+        desc.labels
+            .get(key)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    let list = |key: &str| {
+        desc.labels
+            .get(key)
+            .map(|raw| parse_string_list(raw))
+            .filter(|items| !items.is_empty())
+    };
+    SessionProfileOverrides {
+        persona_prompt: non_empty(PERSONA_PROMPT_LABEL),
+        allowed_tools: list(ALLOWED_TOOLS_LABEL),
+        disallowed_tools: list(DISALLOWED_TOOLS_LABEL),
+        skills: list(SKILLS_LABEL),
+        permission_mode: non_empty(PERMISSION_MODE_LABEL),
+        reasoning_effort: non_empty(REASONING_EFFORT_LABEL),
+    }
+}
+
+/// Merge a static persona prompt into `prompt_overrides.append_system_prompt`
+/// so it lands in the cacheable prompt prefix and survives runtime rebuilds.
+pub fn merge_persona_prompt(
+    overrides: &mut runtime::SystemPromptOverrides,
+    persona_prompt: Option<&str>,
+) {
+    let Some(persona) = persona_prompt.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    match &mut overrides.append_system_prompt {
+        Some(existing) if !existing.trim().is_empty() => {
+            existing.push_str("\n\n");
+            existing.push_str(persona);
+        }
+        _ => {
+            overrides.append_system_prompt = Some(persona.to_string());
+        }
+    }
+}
+
+/// Parse a profile permission mode override string.
+pub fn parse_profile_permission_mode(raw: &str) -> Result<PermissionMode, String> {
+    match raw.trim() {
+        "read-only" => Ok(PermissionMode::ReadOnly),
+        "workspace-write" => Ok(PermissionMode::WorkspaceWrite),
+        "danger-full-access" => Ok(PermissionMode::DangerFullAccess),
+        "prompt" => Ok(PermissionMode::Prompt),
+        other => Err(format!(
+            "unsupported permission_mode {other:?}; expected read-only, workspace-write, danger-full-access, or prompt"
+        )),
+    }
+}
+
+/// Compute effective allow/deny tool sets from optional profile overrides.
+#[must_use]
+pub fn resolve_profile_tool_sets(
+    base_allowed: Option<AllowedToolSet>,
+    profile: &SessionProfileOverrides,
+) -> (Option<AllowedToolSet>, Option<AllowedToolSet>) {
+    let allowed = match &profile.allowed_tools {
+        Some(list) if !list.is_empty() => {
+            let requested: AllowedToolSet = list.iter().cloned().collect();
+            Some(match base_allowed {
+                Some(base) => base.intersection(&requested).cloned().collect(),
+                None => requested,
+            })
+        }
+        _ => base_allowed,
+    };
+    let disallowed = profile
+        .disallowed_tools
+        .as_ref()
+        .filter(|list| !list.is_empty())
+        .map(|list| list.iter().cloned().collect::<AllowedToolSet>());
+    (allowed, disallowed)
+}
 
 /// Model used when the descriptor carries no `model` label.
 const DEFAULT_MODEL: &str = "claude-sonnet-4-6";
@@ -77,6 +169,7 @@ pub struct PreparedManagedAgent {
     host: HostContext,
     session: runtime::Session,
     config: RuntimeConfig,
+    profile: SessionProfileOverrides,
     abort: runtime::HookAbortSignal,
     lease: Option<crate::managed_session::SessionLease>,
 }
@@ -106,19 +199,72 @@ impl PreparedManagedAgent {
     }
 
     pub fn open(
-        mut self,
+        self,
         mcp_servers: std::collections::BTreeMap<String, runtime::ScopedMcpServerConfig>,
         prompt_overrides: runtime::SystemPromptOverrides,
         memory: runtime::memory::MemoryMode,
     ) -> Result<crate::SessionEngine, String> {
+        self.open_with_profile(
+            mcp_servers,
+            prompt_overrides,
+            memory,
+            SessionProfileOverrides::default(),
+        )
+    }
+
+    pub fn open_with_profile(
+        mut self,
+        mcp_servers: std::collections::BTreeMap<String, runtime::ScopedMcpServerConfig>,
+        mut prompt_overrides: runtime::SystemPromptOverrides,
+        memory: runtime::memory::MemoryMode,
+        session_profile: SessionProfileOverrides,
+    ) -> Result<crate::SessionEngine, String> {
         self.config.memory = memory;
-        let engine = crate::SessionEngine::for_host(
+        let persona = session_profile
+            .persona_prompt
+            .as_deref()
+            .or(self.profile.persona_prompt.as_deref());
+        merge_persona_prompt(&mut prompt_overrides, persona);
+        let merged = SessionProfileOverrides {
+            persona_prompt: None,
+            allowed_tools: session_profile.allowed_tools.or(self.profile.allowed_tools),
+            disallowed_tools: match (self.profile.disallowed_tools, session_profile.disallowed_tools)
+            {
+                (Some(mut a), Some(b)) => {
+                    for item in b {
+                        if !a.contains(&item) {
+                            a.push(item);
+                        }
+                    }
+                    Some(a)
+                }
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            },
+            skills: session_profile.skills.or(self.profile.skills),
+            permission_mode: session_profile
+                .permission_mode
+                .or(self.profile.permission_mode),
+            reasoning_effort: session_profile
+                .reasoning_effort
+                .or(self.profile.reasoning_effort),
+        };
+        let (allowed, disallowed) =
+            resolve_profile_tool_sets(self.config.allowed_tools.take(), &merged);
+        self.config.allowed_tools = allowed;
+        self.config.disallowed_tools = disallowed;
+        if let Some(ref raw_mode) = merged.permission_mode {
+            self.config.permission_mode = parse_profile_permission_mode(raw_mode)?;
+        }
+        let engine = crate::SessionEngine::for_host_with_effort(
             self.host,
             self.session,
             self.config,
             mcp_servers,
             prompt_overrides,
             runtime::HookAbortSignal::new(),
+            merged.reasoning_effort,
         )?;
         Ok(match self.lease {
             Some(lease) => engine.with_lifetime_guard(lease),
@@ -178,14 +324,15 @@ pub fn prepare_managed_agent(
         system_prompt.append_dynamic_section(section);
     }
 
+    let profile = profile_from_descriptor_labels(desc);
     let config = RuntimeConfig {
         model,
         system_prompt,
         enable_tools: true,
-        // No allow-list: the full tool set is the point. Reading, editing and
-        // searching through the kernel is what co-hosting buys, and an agent
-        // restricted to messaging would never exercise any of it.
+        // No allow-list by default: the full tool set is the point. Descriptor
+        // labels or session profile overrides narrow it when supplied.
         allowed_tools: None,
+        disallowed_tools: None,
         permission_mode: PermissionMode::Prompt,
         auth_mode,
         sudocode_config,
@@ -203,6 +350,7 @@ pub fn prepare_managed_agent(
         host,
         session,
         config,
+        profile,
         abort,
         lease,
     })

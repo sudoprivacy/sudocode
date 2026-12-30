@@ -51,6 +51,23 @@ impl HostedSessionFactory for ManagedSessions {
         prompt_overrides: runtime::SystemPromptOverrides,
         memory: runtime::memory::MemoryMode,
     ) -> Result<(Arc<SessionEngine>, PathBuf), AcpError> {
+        self.open_with_profile(
+            requested_id,
+            mcp_servers,
+            prompt_overrides,
+            memory,
+            runtime::custom_agents::SessionProfileOverrides::default(),
+        )
+    }
+
+    fn open_with_profile(
+        &self,
+        requested_id: Option<&str>,
+        mcp_servers: BTreeMap<String, runtime::ScopedMcpServerConfig>,
+        prompt_overrides: runtime::SystemPromptOverrides,
+        memory: runtime::memory::MemoryMode,
+        profile: runtime::custom_agents::SessionProfileOverrides,
+    ) -> Result<(Arc<SessionEngine>, PathBuf), AcpError> {
         let prepared =
             prepare_managed_agent(&self.context, requested_id).map_err(|error| match error {
                 PrepareError::SessionNotFound(_) => {
@@ -61,7 +78,7 @@ impl HostedSessionFactory for ManagedSessions {
             })?;
         let cwd = prepared.cwd();
         let engine = prepared
-            .open(mcp_servers, prompt_overrides, memory)
+            .open_with_profile(mcp_servers, prompt_overrides, memory, profile)
             .map_err(AcpError::internal)?;
         Ok((Arc::new(engine), cwd))
     }

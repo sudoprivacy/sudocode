@@ -1005,6 +1005,72 @@ async function checkClaudeMixedRetirement(): Promise<void> {
   } finally { await bridge.client.close(); }
 }
 
+/** Stop the actual bridge while its ACP request is in flight. The hook
+ * runs with no owner. It must never expose the old mixed text, even before
+ * a successor has the opportunity to inspect the read position. */
+async function checkClaudeInterruptedCommit(moved: boolean): Promise<void> {
+  const cc = claudeInstallation('claude-interrupted-ack-' + moved, true), sessionId = randomUUID();
+  const spool = cc.spool(sessionId), marker = path.join(cc.issuer, 'acp.jsonl');
+  const barrier = marker + (moved ? '.hold-refresh' : '.hold-prepare');
+  for (const file of [marker + '.two', marker + '.no-spans', barrier]) fs.writeFileSync(file, '');
+  const hook = () => cc.hook('--claude-deliver', {session_id:sessionId, hook_event_name:'FileChanged',
+    file_path:spool, event:'change'});
+  const deliveries = () => cc.deliveries(sessionId);
+  const acks = () => cc.acp().filter(row => row.method === 'peer_offer' && row.params.ack?.length);
+  const first = await cc.bridge(sessionId);
+  let next: Awaited<ReturnType<typeof cc.bridge>> | undefined;
+  try {
+    await ready(first.client);
+    cc.unread();
+    await until(() => deliveries().length === 1, 5000, 'pending mixed wake before interruption');
+    const original = fs.readFileSync(spool);
+    assert.match(deliveries()[0].text, /first-only[\s\S]*second-only/);
+    const lost = first.client.callTool({name:'scode_inbox',arguments:{ack:['trusted-one']}})
+      .then(() => false, () => true);
+    await until(() => cc.acp().some(row => row.method === (moved ? 'held-refresh' : 'held-prepare')),
+      5000, 'ACP reached the requested boundary');
+    assert.equal(fs.existsSync(marker + '.retired-one'), moved);
+    assert.equal(acks().length, 1);
+    process.kill(first.transport.pid!, 'SIGKILL');
+    assert.equal(await lost, true, 'no reply reached the original MCP client');
+    fs.unlinkSync(barrier);
+    assert.deepEqual(await hook(), {code:0, stdout:'', stderr:''}, 'an interrupted ACK must fence the offline hook');
+    assert.deepEqual(fs.readFileSync(spool), original);
+    if (moved) fs.writeFileSync(marker + '.unknown-frame', '');
+    next = await cc.bridge(sessionId);
+    await ready(next.client);
+    if (moved) {
+      await until(() => cc.acp().some(row => row.method === 'unknown_frame'), 5000, 'deferred contact');
+      assert.deepEqual(await hook(), {code:0, stdout:'', stderr:''}, 'unknown is not acknowledged');
+      assert.equal(deliveries().length, 1);
+      assert.ok(!fs.existsSync(spool + '.cursor'));
+      fs.unlinkSync(marker + '.unknown-frame');
+      cc.unread();
+      await until(() => deliveries().length === 2, 5000, 'fresh B after read position confirmation');
+      assert.ok(cc.acp().some(row => row.method === 'frame_acknowledged'));
+      assert.match(deliveries()[1].text, /second-only/);
+      assert.doesNotMatch(deliveries()[1].text, /first-only/);
+      assert.deepEqual(fs.readFileSync(spool).subarray(0, original.length), original);
+    } else {
+      await until(() => !fs.existsSync(path.join(spool + '.delivered','0')), 5000, 'original wake released');
+      assert.deepEqual(fs.readFileSync(spool), original, 'no extra submission on a pre-commit crash');
+    }
+    assert.deepEqual(await hook(), {code:2, stdout:'', stderr:deliveries().at(-1)!.text + '\n'});
+    assert.deepEqual(await hook(), {code:0, stdout:'', stderr:''});
+    assert.equal(deliveries().length, moved ? 2 : 1);
+    assert.equal(acks().length, 1, 'the successor never retries the ACK');
+    assert.equal(fs.existsSync(marker + '.retired-two'), false);
+    assert.equal(cc.claims().length, 1);
+    console.log('PASS Claude interrupted ACK: ' + (moved
+      ? 'retired before crash, offline hook silent, unknown held, only B reoffered'
+      : 'pre-commit crash, original wake recovered once without a new submission'));
+  } finally {
+    if (fs.existsSync(barrier)) fs.unlinkSync(barrier);
+    await first.client.close().catch(() => {});
+    await next?.client.close();
+  }
+}
+
 /** The bridge delivers an unread frame under its budget: one spool entry per
  * delivery, at most three per key, ten minutes apart, a new key when the
  * session calls a bridge tool, and nothing after the model's acknowledgement. */
@@ -1265,6 +1331,8 @@ async function main(): Promise<void> {
       await checkClaudeProgress('receipt-suffix');
       await checkClaudeDelivery();
       await checkClaudeMixedRetirement();
+      await checkClaudeInterruptedCommit(true);
+      await checkClaudeInterruptedCommit(false);
       await checkClaudeConsumption();
       return;
     }
@@ -1289,6 +1357,8 @@ async function main(): Promise<void> {
   await checkClaudeHooks();
   await checkClaudeDelivery();
   await checkClaudeMixedRetirement();
+  await checkClaudeInterruptedCommit(true);
+  await checkClaudeInterruptedCommit(false);
   await checkClaudePendingRecovery();
   await checkClaudeNativeProfile();
   await checkClaudeRanges();

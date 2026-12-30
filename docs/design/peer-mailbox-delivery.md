@@ -80,6 +80,15 @@ describes.
 
 ## Outbound writes during migration
 
+Nexus A2A's `ConversationLayout` validates both names, derives one address
+for the pair and publishes the transcript after both contact indexes.
+If the second index fails, either participant can finish setup on retry.
+The receiver can see a contact before any message exists. It derives the
+transcript from the pair and treats the contact as a discovery hint.
+The host backend supplies its namespace and storage operations. On disk,
+concurrent setup creates the log exclusively and reuses an existing
+regular file without truncating a first append.
+
 The model makes one `send` call. ACP and native tools both use the runtime
 mailbox. For an ordinary peer message the sender stamps one timestamp and one
 send ID before encoding the frame. The selected backend determines the write

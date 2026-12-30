@@ -860,9 +860,9 @@ export async function checkStoredDelivery(directory: string, config: CodexConnec
     active = loseReply = true;
     const gap = 'unknown-across-user-turn';
     owner = await open(gap, 'two-peers');
-    const beforeGap = submissions.length;
+    const beforeLostReply = submissions.length;
     assert.equal((await owner.run()).state, 'blocked');
-    const original = submissions[beforeGap];
+    const original = submissions[beforeLostReply];
     assert.match(original.input[0].text, /first-only/);
     const slot = rows(journal).at(-1).value;
     assert.equal(slot.key.epoch, human.id);
@@ -873,7 +873,7 @@ export async function checkStoredDelivery(directory: string, config: CodexConnec
     owner = await open(gap, 'two-peers');
     assert.equal((await owner.run('event')).state, 'waiting', 'an event cannot repeat an unresolved input in a new epoch');
     assert.equal((await owner.run()).state, 'waiting', 'reopening the owner cannot bypass the idle interval');
-    assert.equal(submissions.length, beforeGap + 1);
+    assert.equal(submissions.length, beforeLostReply + 1);
     assert.deepEqual(owner.acks(), []);
     fs.writeFileSync(path.join(directory, gap + '.offers.two'), '');
     assert.equal((await owner.run('event')).state, 'submitted');
@@ -887,7 +887,7 @@ export async function checkStoredDelivery(directory: string, config: CodexConnec
     await owner.run('event');
     assert.deepEqual(owner.acks(), [['trusted-two'], ['trusted-one']]);
     assert.equal((await owner.run()).state, 'idle');
-    assert.equal(submissions.length, beforeGap + 2, 'exactly one submission for each conversation');
+    assert.equal(submissions.length, beforeLostReply + 2, 'exactly one submission for each conversation');
     assert.equal(rows(journal).length, 2);
     await owner.close();
     console.log('PASS Codex lost queue reply across user completion: reopened, independent peer delivered, late original committed once');

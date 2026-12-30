@@ -126,6 +126,8 @@ jobs:
           grep -F 'PASS Claude late hook: explicit ACK' claude-reconnect.log
           grep -F 'PASS Claude late hook: native receipt' claude-reconnect.log
           grep -F 'PASS Claude mixed hook:' claude-reconnect.log
+          grep -F 'PASS Claude interrupted ACK: retired before crash' claude-reconnect.log
+          grep -F 'PASS Claude interrupted ACK: pre-commit crash' claude-reconnect.log
       - name: Verify idle queue ownership through autojoin and the MCP entry
         working-directory: scode/sdk/typescript
         run: |
@@ -429,6 +431,7 @@ jobs:
           grep -F 'VFS_STREAM_REPL_HANDOFF_OK' "$log"
           grep -F 'VFS_STREAM_ACP_HANDOFF_OK' "$log"
           grep -F 'VFS_STREAM_HOST_CONSUMPTION_OK' "$log"
+          grep -F 'VFS_CLAUDE_ACK_RECOVERY_OK pending=1 reprinted=0 new_commits=0' "$log"
           grep -F 'VFS_STREAM_RELOAD_OK owners=2 redispatched=0' "$log"
           grep -F 'CROSS-NODE E2E OK' "$log"
           git -C ../.ci-vfs diff --exit-code
@@ -450,6 +453,7 @@ jobs:
           grep -F 'VFS_STREAM_REPL_HANDOFF_OK' "$log"
           grep -F 'VFS_STREAM_ACP_HANDOFF_OK' "$log"
           grep -F 'VFS_STREAM_HOST_CONSUMPTION_OK' "$log"
+          grep -F 'VFS_CLAUDE_ACK_RECOVERY_OK pending=1 reprinted=0 new_commits=0' "$log"
           grep -F 'VFS_STREAM_RELOAD_OK owners=2 redispatched=0' "$log"
           grep -F 'E2E OK' "$log"
           grep -F 'VFS_DIRECTORY_FIRST_CONTROL refills=2 deferred=2' "$log"

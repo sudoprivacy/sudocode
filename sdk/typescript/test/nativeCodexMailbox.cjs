@@ -28,7 +28,8 @@ const realMailboxTruncation = options.case === 'real-mailbox-truncation';
 const realMailboxCase = longMailbox || defaultLimitProbe || realMailboxBurst || realMailboxTruncation;
 const duringWake = options.case === 'active-wake-steer';
 const activeSteer = options.case === 'active-steer' || duringWake;
-const activeRecovery = options.case === 'active-recovery';
+const activeRequestLoss = options.case === 'active-request-loss';
+const activeRecovery = options.case === 'active-recovery' || activeRequestLoss;
 assert(hostPair || realMailboxCase || activeSteer || activeRecovery || ['idle', 'active-reply-loss', 'interrupted', 'request-loss-budget', 'owner-crash-budget', 'whole-budget', 'host-receipt', 'host-render', 'host-profile', 'host-late-refresh', 'legacy-input', 'wide-input', 'native-settings-probe', 'native-settings-warm-resume', 'native-settings-cold-resume'].includes(options.case));
 const coldSettingsResume = options.case === 'native-settings-cold-resume';
 const settingsResume = coldSettingsResume || options.case === 'native-settings-warm-resume';
@@ -463,21 +464,25 @@ const endpoint = http.createServer((req, res) => {
       nativePairOwner?.notify(event);
     });
     receipt.initialize = client.initialized; stage('actual-native-connected');
+    let idleCheckStarted;
     const request = async (method, params) => {
       const row = { method, params }; receipt.requests.push(row);
       try {
         if (realMailboxCase && method === 'thread/queue/add') expectedDelivery = params.input[0].text;
-        if (requestLoss && method === 'thread/queue/add'
+        if ((requestLoss || activeRequestLoss) && method === 'thread/queue/add'
             && receipt.requests.filter(row => row.method === 'thread/queue/add').length === 1) {
           row.simulatedRequestLoss = true;
           throw new CodexRequestError('unknown', 'Fixture did not forward the first queue-add request');
+        }
+        if (activeRequestLoss && method === 'thread/queue/add') {
+          row.afterIdleMs = performance.now() - idleCheckStarted;
         }
         row.result = await client.request(method, params);
         if (activeSteer && method === 'turn/steer') {
           row.simulatedReplyLoss = true;
           throw new CodexRequestError('unknown', 'Fixture discarded accepted steer reply');
         }
-        if ((activeReplyLoss || activeRecovery) && method === 'thread/queue/add') {
+        if ((activeReplyLoss || options.case === 'active-recovery') && method === 'thread/queue/add') {
           // The real native accepts the request. Only its reply to the owner is
           // hidden; the unchanged owner must reconcile by native client ID.
           row.simulatedReplyLoss = true;
@@ -845,28 +850,61 @@ const endpoint = http.createServer((req, res) => {
           threadId:thread.id, connection:receiptWire, native:traced, wakeJournal, admission, manualInbox:true });
         wake = await open();
         await wake.evaluate();
-        assert.match(wake.status().error ?? '', /Fixture discarded accepted queue-add reply/);
+        assert.match(wake.status().error ?? '', activeRequestLoss ? /Fixture did not forward/
+          : /Fixture discarded accepted queue-add reply/);
         const adds = () => receipt.requests.filter(row => row.method === 'thread/queue/add');
         assert.equal(adds().length, 1);
-        const [{params, result}] = adds();
-        const clientId = params.clientUserMessageId;
-        assert.equal(result.queuedSubmission.clientUserMessageId, clientId);
-        assert.equal(params.input[0].text, expectedDelivery);
-        const originalLog = sha(wakeJournal);
+        const first = adds()[0];
+        assert.equal(first.params.input[0].text, expectedDelivery);
+        const firstLog = sha(wakeJournal);
         await wake.close();
         wake = await open();
         const pending = await readCodexMailboxSnapshot(traced, thread.id);
-        assert(pending.running.has(heldId) && pending.queued.has(clientId));
-        const originalOffers = sha(wireLog);
-        for (const input of [{}, {read:'conversation:0-100'}, {ack:['trusted-one']}]) {
-          await assert.rejects(wake.mailbox.inbox(input), /mailbox_input_queued/,
-            'An active recovery call must not expose or acknowledge already queued input');
+        assert(pending.running.has(heldId));
+        if (activeRequestLoss) {
+          assert(first.simulatedRequestLoss && pending.queueEmpty);
+          releaseHuman(); releaseHuman = undefined;
+          await wait(async () => {
+            const view = await readCodexMailboxSnapshot(traced, thread.id);
+            return view.recoveryIdle && view.epoch === humanTurn;
+          }, 20000, 'User completed with an unobserved queue submission');
+          idleCheckStarted = performance.now();
+          await wake.evaluate('event');
+          assert.equal(wake.status().state, 'waiting', wake.status().error);
+          await wake.evaluate();
+          assert.equal(wake.status().state, 'waiting', wake.status().error);
+          assert.equal(sha(wakeJournal), firstLog);
+          assert.equal(adds().length, 1);
+          assert.deepEqual(wireAcks(), []);
+          stage('active-request-lost-new-epoch-held');
+          // Exercise the actual recovery interval and native queue. A new
+          // budget key must eventually accept a retry of the lost input.
+          await wait(async () => {
+            if (endpointFailure) throw new Error(endpointFailure);
+            return adds().length > 1 && !!adds()[1].result;
+          }, 75000, 'Periodic recovery submitted the previously lost input without a second full interval');
+          assert(adds()[1].afterIdleMs >= 60000);
+          assert(adds()[1].afterIdleMs < 75000);
+          assert.notEqual(adds()[1].params.clientUserMessageId, first.params.clientUserMessageId);
+          assert.notEqual(sha(wakeJournal), firstLog);
+        } else {
+          assert(pending.queued.has(first.params.clientUserMessageId));
+          const originalOffers = sha(wireLog);
+          for (const input of [{}, {read:'conversation:0-100'}, {ack:['trusted-one']}]) {
+            await assert.rejects(wake.mailbox.inbox(input), /mailbox_input_queued/,
+              'An active recovery call must not expose or acknowledge already queued input');
+          }
+          assert.equal(sha(wireLog), originalOffers, 'refuse before reading or acknowledging the ACP frame');
+          assert.deepEqual(wireAcks(), []);
+          assert(!receipt.modelRequests.some(row => row.exactDeliverySeen));
+          stage('active-recovery-held-before-acp');
+          releaseHuman(); releaseHuman = undefined;
         }
-        assert.equal(sha(wireLog), originalOffers, 'refuse before reading or acknowledging the ACP frame');
-        assert.deepEqual(wireAcks(), []);
-        assert(!receipt.modelRequests.some(row => row.exactDeliverySeen));
-        stage('active-recovery-held-before-acp');
-        releaseHuman(); releaseHuman = undefined;
+        const accepted = adds()[activeRequestLoss ? 1 : 0];
+        const clientId = accepted.params.clientUserMessageId;
+        assert.equal(accepted.result.queuedSubmission.clientUserMessageId, clientId);
+        assert.equal(accepted.params.input[0].text, expectedDelivery);
+        const originalLog = activeRequestLoss ? sha(wakeJournal) : firstLog;
         await wait(async () => {
           if (endpointFailure) throw new Error(endpointFailure);
           const view = await readCodexMailboxSnapshot(traced, thread.id);
@@ -882,11 +920,13 @@ const endpoint = http.createServer((req, res) => {
         assert.equal(wake.status().state, 'idle', wake.status().error);
         assert.deepEqual(wireAcks(), [['trusted-one']]);
         assert.equal(sha(wakeJournal), originalLog);
-        assert.equal(adds().length, 1);
+        assert.equal(adds().length, activeRequestLoss ? 2 : 1);
+        assert.equal(adds().filter(row => row.result).length, 1);
         assert(!receipt.requests.some(row => ['thread/queue/delete','thread/queue/update','thread/queue/start',
           'turn/steer','turn/start','turn/interrupt'].includes(row.method)));
-        receipt.recovery = { humanTurn, deliveredTurn:finished.newestTurn, clientId, commits:wireAcks().length };
-        stage('active-recovery-one-submission-one-receipt');
+        receipt.recovery = { humanTurn, deliveredTurn:finished.newestTurn, clientId, commits:wireAcks().length,
+          attempts:adds().length, accepted:1, afterIdleMs:accepted.afterIdleMs };
+        stage(activeRequestLoss ? 'active-request-loss-one-retry-one-receipt' : 'active-recovery-one-submission-one-receipt');
         receipt.status = 'PASS_NATIVE_ACTIVE_RECOVERY';
         return;
       }

@@ -36,6 +36,7 @@ function createHost(config) {
     xterm: load('@xterm/headless/package.json').version, backend: config.backend };
   console.log(JSON.stringify(metadata));
   const child = launch(config, initial, load);
+  const launchedAt = child.launchedAt;
   const wire = [], presentations = new Set(), parsed = new Set();
   const state = { pending: 0, lastData: Date.now(), exited: false, exitCode: undefined,
     bytes: 0, frames: 0 };
@@ -115,7 +116,7 @@ function createHost(config) {
     terminal.dispose();
   }
   const output = () => wire.map(row => row.data || '').join('');
-  return { child, terminal, state, metadata, sleep, snapshot, viewport, wait, resize, resizeFrame, close, output,
+  return { child, terminal, state, metadata, launchedAt, sleep, snapshot, viewport, wait, resize, resizeFrame, close, output,
     settle: (predicate, notBefore = 0) => wait(predicate, { notBefore, quietMs: 300, timeoutMs: 20000 }),
     frame: (predicate, notBefore = 0) => wait(predicate, { notBefore }),
     onPresentation: observer => subscribe(presentations, observer),
@@ -129,15 +130,32 @@ function launch(config, initial, load = name => require(name)) {
   // rule from this where it cannot measure the terminal (Windows).
   const env = { ...process.env, SUDO_CODE_CONFIG_HOME: config.configHome,
     HOME: path.join(config.root, 'home'), TERM: 'xterm-256color', COLORTERM: 'truecolor',
+    // Each sample has a fresh home. Keep release discovery off the rendering benchmark's network and CPU path.
+    SCODE_CHECK_UPDATES: '0',
     COLORFGBG: '15;0', SUDOCODE_INTERRUPT_QUEUE_MODE: 'queue',
     SUDOCODE_TODO_STORE: config.todos, SUDOCODE_MAX_TOOL_USE_CONCURRENCY: '10',
     TERM_PROGRAM: config.unicode === 'graphemes' ? '' : 'vscode',
     ...config.env };
   for (const key of ['ELECTRON_RUN_AS_NODE', 'NO_COLOR', 'SCODE_GLOBAL_CONFIG_DIR', 'SCODE_PROJECT_CONFIG_DIR'])
     delete env[key];
+  const peersBeforeLaunch = require('./resources.cjs').peerSnapshot(config);
+  const launchedAt = performance.now();
   const child = load('node-pty').spawn(config.binary, config.args, { cwd: config.root, env,
     ...initial, useConpty: true, useConptyDll: config.backend === 'bundled' });
+  child.launchedAt = launchedAt;
+  child.peersBeforeLaunch = peersBeforeLaunch;
   return child;
+}
+
+// This barrier is outside measured input/paint phases. An observed-host sample
+// must not silently measure the cheaper path before ACP has initialized.
+async function waitForControl(config) {
+  if (!config.controlReadyFile) return;
+  const deadline = performance.now() + 30000;
+  while (!fs.existsSync(config.controlReadyFile)) {
+    assert(performance.now() < deadline, 'native ACP observer did not initialize');
+    await sleep(10);
+  }
 }
 
 /// How many rows of `text` read exactly `content`, past the "• " lead the
@@ -146,4 +164,4 @@ function countRows(text, content) {
   return text.split('\n').filter(row => row.trim().replace(/^• /, '') === content).length;
 }
 
-module.exports = { createHost, launch, countRows };
+module.exports = { createHost, launch, countRows, waitForControl };

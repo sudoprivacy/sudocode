@@ -66,6 +66,7 @@ pub(crate) fn question_field(
     let field = &request.fields[index];
     let multi_select = field.kind == QuestionKind::MultiSelect;
     repl_ui::QuestionPromptView {
+        question_id: None,
         presentation: request.presentation.clone(),
         title: request.title.clone(),
         description: request.description.clone(),
@@ -147,31 +148,38 @@ pub(crate) enum ReviewTarget {
     Shortcut(Option<InteractionFocus>),
 }
 
-#[derive(Default)]
 pub(crate) struct Questions {
     session_id: Option<String>,
     snapshot: Option<InteractionSnapshot>,
     focused: Option<FocusedQuestion>,
     pending_review: Option<ReviewTarget>,
-    command_id: u64,
+    requests: engine_core::CommandRequests,
     commands: HashSet<u64>,
 }
 
 impl Questions {
+    pub(crate) fn new(requests: engine_core::CommandRequests) -> Self {
+        Self {
+            session_id: None,
+            snapshot: None,
+            focused: None,
+            pending_review: None,
+            requests,
+            commands: HashSet::new(),
+        }
+    }
+
     fn send(&mut self, action: InteractionAction, commands: &Sender<EngineCommand>) {
-        self.command_id += 1;
-        self.commands.insert(self.command_id);
-        let _ = commands.send(EngineCommand::Interactions {
-            id: self.command_id,
-            action,
-        });
+        let id = self.requests.next_id();
+        self.commands.insert(id);
+        let _ = commands.send(EngineCommand::Interactions { id, action });
     }
 
     pub(crate) fn configure(&mut self, commands: &Sender<EngineCommand>) {
         self.send(
             InteractionAction::Configure {
                 enabled: true,
-                delivery: InteractionDeliveryOwner::Host,
+                delivery: InteractionDeliveryOwner::Engine,
             },
             commands,
         );

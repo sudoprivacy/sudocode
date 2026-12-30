@@ -620,7 +620,8 @@ fn check_agent_controller(
     let sender = migrated(control.clone(), &actor, "");
     let target = "cohost-control-peer";
     let path = sender.transcript_path(target);
-    let start = |req: &serde_json::Value| cohost_rpc(&control, "managed_agent.start_session_v1", req);
+    let start =
+        |req: &serde_json::Value| cohost_rpc(&control, "managed_agent.start_session_v1", req);
     let mut request = json!({"agent_id":target,"model":model});
     let refuse_mailbox = |req: &serde_json::Value| {
         let reason = start(req).unwrap_err();

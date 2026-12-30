@@ -1,0 +1,24 @@
+name: Windows A2A queue recovery
+on:
+  push:
+    branches: [ci/a2a-queue-recovery-20261230]
+permissions:
+  contents: read
+jobs:
+  recovery:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: sdk/typescript
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - run: npm ci
+      - run: npm run build
+      - run: npm run check
+      - run: node dist/testing/mailboxOwnerIntegration.cjs

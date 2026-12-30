@@ -18,7 +18,7 @@ const threadId = 'root-thread';
 export async function checkStoredDelivery(directory: string, config: CodexConnectionConfig,
   install: (handler: (method: string, params: any) => unknown) => void) {
   let journal = '', loseReply = false, ephemeral = false, paginated = true, wrongTurn = false;
-  let deferred = false, wrongThread = false, queued = false;
+  let deferred = false, wrongThread = false, queued = false, active = false;
   const submissions: Submission[] = [];
   let turns: Row[] = [];
   let onHistoryRead: (() => void) | undefined;
@@ -34,7 +34,7 @@ export async function checkStoredDelivery(directory: string, config: CodexConnec
     assert.equal(params.threadId, threadId);
     switch (method) {
       case 'thread/read': return {thread:{ id: wrongThread ? 'other' : threadId,
-        status:{type:'idle'}, ephemeral, historyMode: paginated ? 'paginated' : 'legacy',
+        status:{type:active ? 'active' : 'idle'}, ephemeral, historyMode: paginated ? 'paginated' : 'legacy',
         turns: params.includeTurns && replay ? replay : [] }};
       case 'thread/queue/list': return { data: queued ? [{id:'queued',
         clientUserMessageId:submissions.at(-1)!.clientUserMessageId}] : [], ...(omitQueueEnd ? {} : {nextCursor:null}) };
@@ -852,6 +852,46 @@ export async function checkStoredDelivery(directory: string, config: CodexConnec
     assert.deepEqual(owner.acks(), [['trusted-one']], 'the same receipt now follows its original turn');
     assert.equal(submissions.length, submitted, 'no extra wake while recovering input order');
     await owner.close();
+
+    // The user turn completes before a lost queue-add reply can be
+    // reconciled. Its new epoch must not make that input look unsent.
+    const live = {...human, id:'user-at-enqueue', status:'inProgress'};
+    turns = [live, human];
+    active = loseReply = true;
+    const gap = 'unknown-across-user-turn';
+    owner = await open(gap, 'two-peers');
+    const beforeGap = submissions.length;
+    assert.equal((await owner.run()).state, 'blocked');
+    const original = submissions[beforeGap];
+    assert.match(original.input[0].text, /first-only/);
+    const slot = rows(journal).at(-1).value;
+    assert.equal(slot.key.epoch, human.id);
+    assert.equal(slot.delivery.afterTurn, live.id);
+    await owner.close();
+    active = false;
+    live.status = 'completed';
+    owner = await open(gap, 'two-peers');
+    assert.equal((await owner.run('event')).state, 'waiting', 'an event cannot repeat an unresolved input in a new epoch');
+    assert.equal((await owner.run()).state, 'waiting', 'reopening the owner cannot bypass the idle interval');
+    assert.equal(submissions.length, beforeGap + 1);
+    assert.deepEqual(owner.acks(), []);
+    fs.writeFileSync(path.join(directory, gap + '.offers.two'), '');
+    assert.equal((await owner.run('event')).state, 'submitted');
+    const independent = submissions.at(-1)!;
+    assert.match(independent.input[0].text, /second-only/);
+    assert.doesNotMatch(independent.input[0].text, /first-only/);
+    turns.unshift({...terminal(independent), id:'independent-while-pending'});
+    await owner.run();
+    assert.deepEqual(owner.acks(), [['trusted-two']]);
+    turns.unshift({...terminal(original), id:'delayed-original'});
+    await owner.run('event');
+    assert.deepEqual(owner.acks(), [['trusted-two'], ['trusted-one']]);
+    assert.equal((await owner.run()).state, 'idle');
+    assert.equal(submissions.length, beforeGap + 2, 'exactly one submission for each conversation');
+    assert.equal(rows(journal).length, 2);
+    await owner.close();
+    console.log('PASS Codex lost queue reply across user completion: reopened, independent peer delivered, late original committed once');
+
     // Legacy turns/list merges the running projection into a replay. Only
     // matching complete user items in the independent thread/read can attest
     // stored input. The two APIs order their turns in opposite directions.

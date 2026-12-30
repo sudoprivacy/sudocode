@@ -17,6 +17,7 @@ use crate::managed_context::ManagedRuntimeContext;
 pub(crate) struct SessionLease {
     stop: mpsc::Sender<()>,
     renewal: Option<thread::JoinHandle<()>>,
+    cleanup_failure: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl SessionLease {
@@ -52,6 +53,7 @@ impl SessionLease {
         Ok(Self {
             stop,
             renewal: Some(renewal),
+            cleanup_failure: ctx.lease_release_failure(),
         })
     }
 }
@@ -60,7 +62,14 @@ impl Drop for SessionLease {
     fn drop(&mut self) {
         let _ = self.stop.send(());
         if let Some(renewal) = self.renewal.take() {
-            let _ = renewal.join();
+            if renewal.join().is_err() {
+                self.cleanup_failure
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get_or_insert_with(|| {
+                        "session lease renewal thread panicked during cleanup".into()
+                    });
+            }
         }
     }
 }

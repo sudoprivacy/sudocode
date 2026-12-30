@@ -23,6 +23,7 @@ import threading
 
 PAYLOAD = b'published-asset-fixture\x00\xff\n'
 TOKEN = 'GITHUB_ASSET_DUMMY_CREDENTIAL'
+ANONYMOUS = {'metadata-limit', 'asset-limit', 'wrong-bytes', 'no-pin', 'forbidden'}
 
 
 def candidate_isolation(root, output):
@@ -89,7 +90,8 @@ def driver(root, output, case, policy_ref=None):
         download = namespace['github_asset_download']
     else:
         download = checks.github_asset_download
-    download(f'fixture-{case}/artifact', 'v-fixture', 'asset.bin', output / f'{case}.bin')
+    digest = None if case == 'no-pin' else hashlib.sha256(PAYLOAD).hexdigest()
+    download(f'fixture-{case}/artifact', 'v-fixture', 'asset.bin', output / f'{case}.bin', sha256=digest)
 
 
 def accept(args):
@@ -107,7 +109,7 @@ prompt=no
 [dn]
 CN=api.github.com
 [extensions]
-subjectAltName=DNS:api.github.com,DNS:storage.fixture.invalid
+subjectAltName=DNS:api.github.com,DNS:github.com,DNS:storage.fixture.invalid
 basicConstraints=critical,CA:TRUE
 keyUsage=critical,keyCertSign,digitalSignature,keyEncipherment
 extendedKeyUsage=serverAuth
@@ -138,10 +140,24 @@ authorityKeyIdentifier=keyid:always
                 self.end_headers()
                 self.wfile.write(PAYLOAD)
                 return
-            if host != 'api.github.com' or not authenticated:
-                self.send_error(401, 'fixture credential required')
+            if host == 'github.com':
+                payload = b'wrong bytes' if self.path.startswith('/fixture-wrong-bytes/') else PAYLOAD
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
                 return
             case = self.path.split('/')[2].removeprefix('fixture-')
+            if host != 'api.github.com' or (case not in ANONYMOUS and not authenticated):
+                self.send_error(401, 'fixture credential required')
+                return
+            if case in {'metadata-limit', 'wrong-bytes', 'no-pin', 'authenticated-limit', 'forbidden'} or (
+                    case == 'asset-limit' and '/releases/assets/' in self.path):
+                self.send_response(429 if case == 'asset-limit' else 403)
+                if case != 'forbidden':
+                    self.send_header('X-RateLimit-Remaining', '0')
+                self.end_headers()
+                return
             if case == 'denied':
                 self.send_error(401, 'fixture refusal')
                 return
@@ -170,7 +186,7 @@ authorityKeyIdentifier=keyid:always
 
     class Proxy(BaseHTTPRequestHandler):
         def do_CONNECT(self):
-            if self.path not in {'api.github.com:443', 'storage.fixture.invalid:443'}:
+            if self.path not in {'api.github.com:443', 'github.com:443', 'storage.fixture.invalid:443'}:
                 self.send_error(403, 'fixture refuses external destinations')
                 return
             with socket.create_connection(('127.0.0.1', api.server_port)) as upstream:
@@ -199,13 +215,16 @@ authorityKeyIdentifier=keyid:always
                PYTHONUTF8='1', PYTHONIOENCODING='utf-8')
     env.pop('GITHUB_TOKEN', None)
     try:
-        for case in ('valid', 'badtag', 'ambiguous', 'denied'):
+        for case in ('valid', 'badtag', 'ambiguous', 'denied', 'authenticated-limit', *sorted(ANONYMOUS)):
             before = len(requests)
             command = [sys.executable, str(Path(__file__).resolve()), '--root', str(args.root),
                        '--output', str(output), '--download-case', case]
             if args.policy_ref:
                 command += ['--policy-ref', args.policy_ref]
-            result = subprocess.run(command, env=env, capture_output=True, timeout=40)
+            child_env = env.copy()
+            if case in ANONYMOUS:
+                child_env.pop('GH_TOKEN')
+            result = subprocess.run(command, env=child_env, capture_output=True, timeout=40)
             (output / f'{case}.log').write_bytes(result.stdout + result.stderr)
             captured = requests[before:]
             if case == 'valid':
@@ -213,10 +232,22 @@ authorityKeyIdentifier=keyid:always
                 assert (output / 'valid.bin').read_bytes() == PAYLOAD
                 assert [item['host'] for item in captured] == ['api.github.com', 'api.github.com', 'storage.fixture.invalid'], captured
                 assert [item['authorization_present'] for item in captured] == [True, True, False], captured
+            elif case in {'metadata-limit', 'asset-limit', 'wrong-bytes'}:
+                api_count = 2 if case == 'asset-limit' else 1
+                assert [item['host'] for item in captured] == ['api.github.com'] * api_count + ['github.com'], captured
+                assert not any(item['authorization_present'] for item in captured), captured
+                assert captured[-1]['path'] == f'/fixture-{case}/artifact/releases/download/v-fixture/asset.bin'
+                if case == 'wrong-bytes':
+                    assert result.returncode and b'checksum mismatch' in result.stderr
+                    assert not (output / f'{case}.bin').exists()
+                else:
+                    assert result.returncode == 0, result.stderr.decode(errors='replace')
+                    assert (output / f'{case}.bin').read_bytes() == PAYLOAD
             else:
                 assert result.returncode != 0 and not (output / f'{case}.bin').exists()
                 assert len(captured) == 1 and captured[0]['host'] == 'api.github.com', captured
-                expected = b'401' if case == 'denied' else b'Expected exactly one pinned'
+                expected = {'denied': b'401', 'badtag': b'Expected exactly one pinned',
+                            'ambiguous': b'Expected exactly one pinned'}.get(case, b'403')
                 assert expected in result.stderr, result.stderr.decode(errors='replace')
             checks.append({'case': case, 'passed': True, 'requests': captured})
 

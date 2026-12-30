@@ -115,7 +115,7 @@ impl HookAbortSignal {
 
     pub fn abort(&self) {
         self.aborted.store(true, Ordering::SeqCst);
-        self.wake_parked();
+        self.wake_waiters();
     }
 
     /// Clear the abort flag so a new turn can run.
@@ -123,10 +123,10 @@ impl HookAbortSignal {
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.aborted.store(false, Ordering::SeqCst);
         // A signal captured for the turn that just ended is aborted from here.
-        self.wake_parked();
+        self.wake_waiters();
     }
 
-    fn wake_parked(&self) {
+    fn wake_waiters(&self) {
         self.notify.notify_waiters();
         let (lock, wake) = &*self.parked;
         drop(lock.lock().unwrap_or_else(PoisonError::into_inner));

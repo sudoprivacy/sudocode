@@ -9,8 +9,11 @@ publish = false
 workspace = true
 
 [dependencies]
+a2a.workspace = true
 mock-anthropic-service = { path = "../mock-anthropic-service" }
+nexus-vfs-client = { path = "../nexus-vfs-client" }
 pty-expect.workspace = true
+rcgen = "0.14"
 runtime = { path = "../runtime" }
 serde_json.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread"] }

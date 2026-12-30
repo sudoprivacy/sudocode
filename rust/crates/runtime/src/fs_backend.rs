@@ -775,7 +775,7 @@ fn read_byte_tail<B: FsBackend + ?Sized>(
 }
 
 enum TailPayload {
-    /// A byte-addressed file's bytes from the cursor to its end.
+    /// Regular-file bytes beginning at the requested cursor.
     Bytes(Vec<u8>),
     Frame(Vec<u8>, u64),
 }
@@ -842,10 +842,16 @@ fn read_tail_with(
                 .unwrap_or(u64::MAX)
                 .max(1)
         };
-        let bytes = match read(wait_ms) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        match read(wait_ms) {
+            Ok(TailPayload::Bytes(bytes)) if !bytes.is_empty() => {
+                let next = cursor.checked_add(bytes.len() as u64).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "file cursor overflow")
+                })?;
+                return Ok((bytes, next, false));
+            }
+            Ok(TailPayload::Bytes(_)) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
-            Ok(TailPayload::Bytes(bytes)) => bytes,
             Ok(TailPayload::Frame(bytes, next)) => {
                 if next < cursor || (!bytes.is_empty() && next == cursor) {
                     return Err(io::Error::new(
@@ -856,10 +862,6 @@ fn read_tail_with(
                 let eof = bytes.is_empty() && next == cursor;
                 return Ok((bytes, next, eof));
             }
-        };
-        if !bytes.is_empty() {
-            let next = cursor.saturating_add(bytes.len() as u64);
-            return Ok((bytes, next, false));
         }
         if block_ms == 0 || std::time::Instant::now() >= deadline {
             return Ok((Vec::new(), cursor, true));

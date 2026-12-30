@@ -9,10 +9,71 @@ permissions:
 # Only this disposable runner creates a preview tag. Neither checkout
 # has push credentials. The production tag, install pins and services stay put.
 env:
-  VFS_HEAD: '0e7bae466c476a76737f8e103ffa7284af5e8518'
+  VFS_HEAD: 'acefa67a86c6da6eca6e788f3f0d2617963cd677'
 
 jobs:
+  formatting:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: scode
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: ./scode/.github/actions/rust-toolchain
+        with:
+          toolchain-file: scode/rust-toolchain.toml
+      - name: Check formatting of the host integration from an isolated copy
+        working-directory: scode
+        run: |
+          set -euo pipefail
+          python -X utf8 - <<'PY'
+          from pathlib import Path
+          import difflib, os, subprocess, tempfile
+          paths = [
+              "engine-acp/src/acp_sdk_server.rs", "engine-acp/src/peer_input.rs", "engine-acp/src/peer_offer.rs",
+              "engine-acp/src/session_driver.rs", "engine-core/src/session_inputs.rs",
+              "engine-core/tests/prompt_waits_for_binding.rs", "engine-events/src/lib.rs",
+              "engine-host/src/session_engine.rs", "runtime/src/session.rs", "rusty-sudocode-cli/src/input_queue.rs",
+              "engine-core/src/input_queue.rs", "tools/src/lib.rs", "tools/tests/agent_list_discovery.rs",
+              "engine-host/src/peer.rs", "runtime/src/config_schema.rs", "runtime/src/experiments.rs",
+              "runtime/src/agent_mailbox.rs", "runtime/src/fs_backend.rs", "runtime/src/hooks.rs", "runtime/src/mailbox.rs", "runtime/src/nexus_mailbox.rs",
+              "runtime/tests/receiver_single_lease.rs", "runtime/tests/mailbox_append_reconcile.rs",
+              "nexus-vfs-client/src/lib.rs",
+              "nexus-vfs-client/tests/metadata_visibility.rs",
+              "runtime/src/send_outbox.rs", "runtime/tests/mailbox_nexus_live.rs",
+              "rusty-sudocode-cli/src/main.rs",
+              "rusty-sudocode-cli/tests/pty_a2a_overlay.rs",
+              "rusty-sudocode-cli/tests/pty_a2a_health.rs",
+              "rusty-sudocode-cli/tests/pty_cache_prefix.rs",
+              "rusty-sudocode-cli/tests/acp_integration.rs",
+              "rusty-sudocode-cli/tests/pty_agent_duet.rs",
+              "rusty-sudocode-cli/tests/support/acp_node_binding.rs",
+              "rusty-sudocode-cli/tests/support/node_home.rs",
+          ]
+          changed = []
+          with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as tmp:
+              for name in paths:
+                  path = Path("rust/crates") / name
+                  copy = Path(tmp) / path.name
+                  copy.write_bytes(path.read_bytes())
+                  subprocess.run(["rustfmt", "--edition", "2021", "--config", "skip_children=true", str(copy)], check=True)
+                  left, right = (p.read_text(encoding="utf-8").splitlines(True) for p in (path, copy))
+                  if left != right:
+                      changed.append(name)
+                      print("".join(difflib.unified_diff(left, right, "a/"+path.as_posix(), "b/"+path.as_posix())), end="")
+          if changed:
+              raise SystemExit("rustfmt differs for " + ", ".join(changed))
+          PY
+
   distribution:
+    needs: formatting
     runs-on: windows-2022
     timeout-minutes: 45
     outputs:
@@ -230,45 +291,6 @@ jobs:
         with:
           toolchain-file: scode/rust-toolchain.toml
       - uses: ./scode/.github/actions/setup-protoc
-      - name: Check formatting of the host integration from an isolated copy
-        working-directory: scode
-        run: |
-          set -euo pipefail
-          python -X utf8 - <<'PY'
-          from pathlib import Path
-          import difflib, os, subprocess, tempfile
-          paths = [
-              "engine-acp/src/acp_sdk_server.rs", "engine-acp/src/peer_input.rs", "engine-acp/src/peer_offer.rs",
-              "engine-core/src/input_queue.rs", "tools/src/lib.rs", "tools/tests/agent_list_discovery.rs",
-              "engine-host/src/peer.rs", "runtime/src/config_schema.rs", "runtime/src/experiments.rs",
-              "runtime/src/agent_mailbox.rs", "runtime/src/fs_backend.rs", "runtime/src/hooks.rs", "runtime/src/mailbox.rs", "runtime/src/nexus_mailbox.rs",
-              "runtime/tests/receiver_single_lease.rs", "runtime/tests/mailbox_append_reconcile.rs",
-              "nexus-vfs-client/src/lib.rs",
-              "nexus-vfs-client/tests/metadata_visibility.rs",
-              "runtime/src/send_outbox.rs", "runtime/tests/mailbox_nexus_live.rs",
-              "rusty-sudocode-cli/src/main.rs",
-              "rusty-sudocode-cli/tests/pty_a2a_overlay.rs",
-              "rusty-sudocode-cli/tests/pty_a2a_health.rs",
-              "rusty-sudocode-cli/tests/pty_cache_prefix.rs",
-              "rusty-sudocode-cli/tests/acp_integration.rs",
-              "rusty-sudocode-cli/tests/pty_agent_duet.rs",
-              "rusty-sudocode-cli/tests/support/acp_node_binding.rs",
-              "rusty-sudocode-cli/tests/support/node_home.rs",
-          ]
-          changed = []
-          with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as tmp:
-              for name in paths:
-                  path = Path("rust/crates") / name
-                  copy = Path(tmp) / path.name
-                  copy.write_bytes(path.read_bytes())
-                  subprocess.run(["rustfmt", "--edition", "2021", "--config", "skip_children=true", str(copy)], check=True)
-                  left, right = (p.read_text(encoding="utf-8").splitlines(True) for p in (path, copy))
-                  if left != right:
-                      changed.append(name)
-                      print("".join(difflib.unified_diff(left, right, "a/"+path.as_posix(), "b/"+path.as_posix())), end="")
-          if changed:
-              raise SystemExit("rustfmt differs for " + ", ".join(changed))
-          PY
       - name: Prepare the standard Windows supervisor and terminal
         shell: pwsh
         working-directory: scode
@@ -335,7 +357,7 @@ jobs:
               assert package not in linked
               linked.add(package)
               dep.update(git=git, tag=tag)
-          assert len(linked) == 11, linked
+          assert len(linked) == 12 and "subprocess" in linked, linked
           updated = text.replace(f'git = "{repo}", tag = "v0.8.29-rc.26"', f'git = "{git}", tag = "{tag}"')
           assert tomllib.loads(updated) == original and not any(k in original for k in ("patch","replace"))
           manifest.write_text(updated, encoding="utf-8", newline="\n")
@@ -424,6 +446,10 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked -p engine-core --lib input_queue:: -- --test-threads=1
+          cargo test --locked -p engine-core --lib session_inputs:: -- --test-threads=1 | tee "$RUNNER_TEMP/session-inputs.log"
+          grep -F 'only_the_exact_peer_commit_releases_the_acp_admission ... ok' "$RUNNER_TEMP/session-inputs.log"
+          grep -F 'terminal_peer_waits_for_the_turn_and_never_confirms_a_failed_attempt ... ok' "$RUNNER_TEMP/session-inputs.log"
+          cargo test --locked -p engine-core --test prompt_waits_for_binding -- --test-threads=1
           cargo test --locked -p runtime --lib agent_mailbox::prompt_tests:: -- --test-threads=1
           cargo test --locked -p tools --test agent_list_discovery --test subagent_multi_turn_loop --test cohost_agent_store -- --test-threads=1 | tee "$RUNNER_TEMP/a2a-tools.log"
           grep -F 'test broadcast_reports_partial_progress_without_resending ... ok' "$RUNNER_TEMP/a2a-tools.log"

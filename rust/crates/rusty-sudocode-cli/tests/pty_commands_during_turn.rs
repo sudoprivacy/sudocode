@@ -2,6 +2,8 @@
 //! and apply when it ends; commands that need the session are queued and run
 //! as commands when it ends; none of them reaches the model.
 mod common;
+#[path = "support/queued_compaction.rs"]
+mod queued_compaction;
 
 use common::TestEnv;
 use pty_expect::PtySession;
@@ -538,18 +540,7 @@ fn a_queued_compact_finishes_before_the_message_queued_after_it() {
         env.timeout(),
         "the message queued after /compact is sent",
     );
-    let screen = common::expect_screen(
-        &session,
-        |view| view.contains("Estimated tokens") && !view.contains("queued: "),
-        env.timeout(),
-        "the compaction report is shown and nothing is left queued",
-    );
-    let report = screen.find("Estimated tokens").unwrap();
-    let message = screen.find("QUEUED_AFTER_COMPACT");
-    assert!(
-        message.is_some_and(|message| message > report),
-        "the message ran after the compaction finished:\n{screen}"
-    );
+    queued_compaction::expect_chat_after_report(&session, "QUEUED_AFTER_COMPACT", env.timeout());
     assert!(
         requests(&env)
             .iter()

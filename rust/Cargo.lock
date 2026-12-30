@@ -1526,6 +1526,7 @@ dependencies = [
  "axum",
  "backends",
  "commands",
+ "contracts",
  "data-encoding",
  "engine-core",
  "engine-host",
@@ -4644,6 +4645,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 name = "rusty-sudocode-cli"
 version = "0.2.50"
 dependencies = [
+ "a2a",
  "arboard",
  "async-trait",
  "base64 0.22.1",
@@ -4651,6 +4653,7 @@ dependencies = [
  "codex-mermaid",
  "commands",
  "compat-harness",
+ "contracts",
  "crossterm 0.28.1",
  "dialoguer",
  "engine-acp",
@@ -4688,6 +4691,7 @@ dependencies = [
  "smol",
  "socket2",
  "stdin-peek",
+ "subprocess",
  "syntect",
  "tar",
  "telemetry",
@@ -4790,9 +4794,12 @@ dependencies = [
 name = "scode-benchmark-drivers"
 version = "0.2.50"
 dependencies = [
+ "a2a",
  "flate2",
  "mock-anthropic-service",
+ "nexus-vfs-client",
  "pty-expect",
+ "rcgen",
  "runtime",
  "scode-test-support",
  "serde_json",
@@ -4804,8 +4811,11 @@ dependencies = [
 name = "scode-test-support"
 version = "0.2.50"
 dependencies = [
+ "a2a",
  "mock-anthropic-service",
+ "nexus-vfs-client",
  "pty-expect",
+ "rcgen",
  "runtime",
  "serde_json",
  "tokio",

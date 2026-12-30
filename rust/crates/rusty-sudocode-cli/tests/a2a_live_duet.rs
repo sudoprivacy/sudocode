@@ -41,8 +41,7 @@
 //! and this machine's config has no model by that bare name.
 
 mod common;
-#[path = "support/node_home.rs"]
-mod node_home;
+use common::node_home;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};

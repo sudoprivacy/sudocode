@@ -323,6 +323,9 @@ export async function checkStoredDelivery(directory: string, config: CodexConnec
       assert.match(status.error!, /mailbox_recovery_required/);
       assert.deepEqual(owner.acks(), []);
       fs.unlinkSync(file + '.no-spans');
+      assert.equal((await owner.run('event')).state, 'waiting', 'a new head cannot replay the unresolved suffix');
+      assert.equal(submissions.length, count);
+      assert.deepEqual(owner.acks(), []);
       turns = [terminal(a)];
       await owner.run('event');
       assert.deepEqual(owner.acks(), [['trusted-three']]);
@@ -353,6 +356,9 @@ export async function checkStoredDelivery(directory: string, config: CodexConnec
       assert.equal(submissions.length, count);
       assert.deepEqual(owner.acks(), []);
       fs.unlinkSync(oldFile + '.no-spans');
+      assert.equal((await owner.run()).state, 'waiting', 'receipt identity survives a missing suffix offset');
+      assert.equal(submissions.length, count);
+      assert.deepEqual(owner.acks(), []);
       turns = [terminal(a)];
       await owner.run('event');
       assert.deepEqual(owner.acks(), [['trusted-three']]);

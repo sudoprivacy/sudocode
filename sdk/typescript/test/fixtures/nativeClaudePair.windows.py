@@ -79,6 +79,11 @@ def respond(req, remote_port, local_port):
             events.append({'pid': pid, 'modelInputSha256': hashlib.sha256(text.encode()).hexdigest(),
                            'tools': names})
             sent.set()
+            if args.get('waitForIdle'):
+                # Only delay the loopback model's reply. The real FileChanged
+                # hook must already have delivered the full outbound message.
+                print('CLAUDE_NATIVE_INPUT_OBSERVED', flush=True)
+                assert sys.stdin.readline().strip() == 'reply'
             return {'type': 'tool_use', 'name': tool, 'id': call_id,
                     'input': {'to': args['target'], 'summary': 'Claude native reply', 'message': args['reverse']}}
     return {'type': 'text', 'text': 'fixture-complete'}

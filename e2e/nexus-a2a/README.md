@@ -140,26 +140,44 @@ isolated authenticated daemon. They use fresh identities for each journey.
   fixture records the complete input. A new adapter and child reload the
   same ACP session, verify the same frame and delivery IDs and commit once
   without submitting another wake. Independent receivers then check both
-  durable positions. No installed Codex or Claude Code application is used.
+  durable positions at 2. The default case ends here and needs no installed
+  Codex or Claude Code application.
 
-Native discovery watches the directory while each tail blocks independently.
-ACP watches that directory together with up to 128 admitted empty streams.
-An offered head never serves as an idle target. The worker drops its owner
-lock before waiting so the host can acknowledge input and renew its lease.
-Every hint is advisory. The one-second reconciliation interval also covers
-remaining peers, missed events, route changes and legacy backends.
+Native push and ACP both ask VFS to watch the contact directory and the
+streams that returned empty during the scan. The receiver releases its
+mutex while waiting so that commits and renewals can proceed. An offered
+head never serves as an idle target. A hint, timeout or failed wait leads
+to another scan. Only a verified receipt advances a position.
 
-All three host cases open a new authenticated receiver after the child releases
-ownership. They verify the exact durable position and absence of legacy
-reader files. Codex and Claude Code wakeups on separate machines require
-their own host evidence.
+### Native clients on the Windows runner
+
+With `SCODE_NATIVE_PAIR_CONFIG` set, the two-node job continues on the
+same two accounts and transcript. It verifies the downloaded executables
+and runs each case with private host profiles and local model endpoints.
+The endpoints prescribe tool calls and check the input the clients send
+to the model. They use no provider accounts.
+
+| Case | What the test observes | Positions after handoff |
+|---|---|---|
+| `host-pair` | The SDK sends to Claude Code. Claude Code replies through MCP and the Codex mailbox owner wakes its thread. | 4, 4 |
+| `host-tools` | The native Codex session calls `scode_agent_list` and `scode_send` with Claude Code offline. A new receiver reads and commits that message. | 5, 5 |
+| `host-roundtrip` | Both native clients use their packaged MCP bridges. Claude Code receives the full message before its model is allowed to reply. The original Codex thread must be idle with an empty queue at that point. | 7, 7 |
+
+In the last case the driver starts only the outbound turn. The return must
+produce one journal entry and a separate completed turn on the same thread,
+with the same receiver process and ACP session. The test checks the client
+ID and full stored input against the actual model request. Both clients
+must expose exactly the two peer tools. After each handoff independent
+authenticated receivers check the positions, empty tails and absence of
+legacy reader files.
 
 The two-node run repeats the host cases with one process on the joiner
 and the peer on the founder. While the joiner holds the receiver
 lease, the same identity must fail to acquire it through the founder.
 After release a fresh connection through the founder must observe exactly
 the same consumed position and an empty pending prefix. Both daemons run
-on the same Windows runner. Both admit the new WAL format only on their
+on the same Windows runner. Cross-machine wakeup and macOS behavior need
+separate evidence. Both admit the new WAL format only on their
 disposable stores. A keyed append requires every member to opt in. Once a
 zone adopts that format, the previous release cannot reopen its data.
 

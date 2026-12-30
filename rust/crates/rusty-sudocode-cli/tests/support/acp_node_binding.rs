@@ -778,39 +778,48 @@ async fn live_streams_host_consumption() {
     if let Some(config) = std::env::var_os("SCODE_NATIVE_PAIR_CONFIG") {
         let runner = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../sdk/typescript/test/fixtures/nativeHostPair.cjs");
-        let proof = left.root.join("claude-acp-exit.json");
-        let status = super::isolated_command(&left, Path::new("node"))
-            .arg(&runner)
-            .arg(&config)
-            .arg(&pair)
-            .arg(&proof)
-            .env(flag, value)
-            .status()
-            .await
-            .unwrap();
-        assert!(status.success(), "native host pair exited with {status}");
-        codex.assert_handoff(&claude, 4);
-        let exit: Value = serde_json::from_slice(&fs::read(proof).unwrap()).unwrap();
-        let code = exit["exitCode"].as_u64().unwrap();
-        if code != 0 {
-            // The frontend can terminate its ACP descendant without a close
-            // handshake. Only a witnessed abnormal process exit permits the
-            // crash path. Never steal the lease or treat an RPC error as busy.
-            let mailbox = std::sync::Arc::new(claude.mailbox());
-            let (owner, busy, elapsed) = receive_after_crash(&mailbox).await;
-            drop(owner);
-            eprintln!("VFS_NATIVE_CRASH_RECOVERY exit={code} busy={busy} elapsed={elapsed:?}");
-        }
-        claude.assert_handoff(&codex, 4);
+        let exchange = |scenario: &'static str, position: u64| {
+            let (left, runner, config, pair) = (&left, &runner, &config, &pair);
+            let (codex, claude) = (&codex, &claude);
+            async move {
+                let proof = left.root.join(format!("{scenario}-acp-exit.json"));
+                let status = super::isolated_command(left, Path::new("node"))
+                    .arg(runner)
+                    .arg(config)
+                    .arg(pair)
+                    .arg(&proof)
+                    .arg(scenario)
+                    .env(flag, value)
+                    .status()
+                    .await
+                    .unwrap();
+                assert!(status.success(), "{scenario} exited with {status}");
+                codex.assert_handoff(claude, position);
+                let exit: Value = serde_json::from_slice(&fs::read(proof).unwrap()).unwrap();
+                let code = exit["exitCode"].as_u64().unwrap();
+                if code != 0 {
+                    // Only a witnessed abnormal exit permits the crash path.
+                    // Never steal the lease or treat an RPC error as busy.
+                    let mailbox = std::sync::Arc::new(claude.mailbox());
+                    let (owner, busy, elapsed) = receive_after_crash(&mailbox).await;
+                    drop(owner);
+                    eprintln!(
+                        "VFS_NATIVE_CRASH_RECOVERY exit={code} busy={busy} elapsed={elapsed:?}"
+                    );
+                }
+                claude.assert_handoff(codex, position);
+            }
+        };
+        exchange("host-pair", 4).await;
         eprintln!("VFS_NATIVE_HOST_HANDOFF_OK positions=4,4");
 
         // No receiver for Claude is running. The native Codex model must
         // discover the offline peer and append once through its two MCP tools.
         let proof = left.root.join("codex-model-send.json");
         let status = super::isolated_command(&left, Path::new("node"))
-            .arg(runner)
-            .arg(config)
-            .arg(pair)
+            .arg(&runner)
+            .arg(&config)
+            .arg(&pair)
             .arg(&proof)
             .arg("host-tools")
             .env(flag, value)
@@ -839,6 +848,11 @@ async fn live_streams_host_consumption() {
         drop(owner);
         claude.assert_handoff(&codex, 5);
         eprintln!("VFS_NATIVE_CODEX_TOOLS_OK positions=5,5");
+
+        // This time both original sessions stay attached while their models
+        // call send. No observer reads the mailbox until both hosts exit.
+        exchange("host-roundtrip", 7).await;
+        eprintln!("VFS_NATIVE_ROUNDTRIP_OK positions=7,7 submissions=1");
     }
     assert!(model
         .captured_requests()

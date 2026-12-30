@@ -2358,6 +2358,7 @@ pub struct NexusVfsFsBackend {
 struct ManagedWorkspace {
     agent: String,
     root: String,
+    peer_storage: a2a::PeerStorage,
 }
 
 impl NexusVfsFsBackend {
@@ -2411,13 +2412,13 @@ impl NexusVfsFsBackend {
         }
     }
 
-    /// Reuse the verified, unscoped channel. A narrowed filesystem scope
-    /// cannot be widened into a service-wide receive capability.
-    pub(crate) fn receive_streams(
-        &self,
-        actor: &str,
-    ) -> Result<Option<a2a::RemoteReceiver<'static>>, String> {
-        if self.workspace.is_some()
+    /// Workspace path resolution grants no receive authority. Only an
+    /// explicitly provisioned child may receive for its own actor.
+    fn receiver_zone(&self, actor: &str) -> Result<&str, String> {
+        let disallowed = self.workspace.as_ref().is_some_and(|workspace| {
+            workspace.peer_storage.is_legacy() || workspace.agent != actor
+        });
+        if disallowed
             || self.zone_context.has_resource_restriction()
             || !matches!(self.zone_context.source(), ContextSource::TrustedLocal)
         {
@@ -2425,7 +2426,17 @@ impl NexusVfsFsBackend {
                 "stream receiving requires an unrestricted authenticated peer transport".into(),
             );
         }
-        let zone = self.zone_context.zone_id().ok_or("missing receiver zone")?;
+        self.zone_context
+            .zone_id()
+            .ok_or_else(|| "missing receiver zone".into())
+    }
+
+    /// Reuse the verified, unscoped channel. Never create a second client.
+    pub(crate) fn receive_streams(
+        &self,
+        actor: &str,
+    ) -> Result<Option<a2a::RemoteReceiver<'static>>, String> {
+        let zone = self.receiver_zone(actor)?;
         let client = Arc::clone(&self.client);
         let credential = self.auth_token.clone();
         let claim = a2a::RemoteReceiver::claim_with_cancellation(move |method, payload, cancel| {
@@ -2472,20 +2483,32 @@ impl NexusVfsFsBackend {
     /// `workspace_root`, and sessions, sub-agents, memory and todos live under
     /// the managed roots the in-process kernel uses for the same agent, so a
     /// managed session reads and writes the same VFS objects on either host.
-    #[must_use]
+    ///
+    /// # Errors
+    /// Refuses a stream binding before workspace IO when the child cannot
+    /// use the peer service under its existing resource scope.
     pub fn for_managed_workspace(
         client: Arc<nexus_vfs_client::NexusVfsClient>,
-        zone_id: &str,
-        agent: &str,
+        desc: &AgentDescriptor,
         workspace_root: &str,
-    ) -> Self {
-        Self {
+        peer_storage: a2a::PeerStorage,
+    ) -> Result<Self, String> {
+        crate::nexus_mailbox::check_peer_storage(peer_storage)?;
+        let backend = Self {
             workspace: Some(ManagedWorkspace {
-                agent: agent.to_owned(),
+                agent: desc.name.clone(),
                 root: workspace_root.to_owned(),
+                peer_storage,
             }),
-            ..Self::from_arc_mtls(client, String::new(), zone_id)
+            ..Self::from_arc_mtls(client, String::new(), &desc.zone_id)
+        };
+        if !peer_storage.is_legacy() {
+            if HostZoneContext::from_planted_descriptor(desc).has_resource_restriction() {
+                return Err("managed peer streams cannot widen a descriptor scope".into());
+            }
+            backend.receiver_zone(&desc.name)?;
         }
+        Ok(backend)
     }
 
     /// Admit `path` and return the VFS path to operate on: resolved in the

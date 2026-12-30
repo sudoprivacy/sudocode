@@ -184,6 +184,7 @@ fn a_remote_managed_agent_keeps_every_effect_on_its_daemon() {
             &workspace,
             Some(shell.path().to_path_buf()),
             true,
+            runtime::nexus_mailbox::PeerStorage::Legacy,
         )
     };
     // What the daemon holds, read over the same credential but outside the agent.

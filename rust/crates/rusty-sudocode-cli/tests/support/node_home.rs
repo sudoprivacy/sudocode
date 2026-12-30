@@ -97,6 +97,21 @@ pub fn provision_streams(home: &Path) {
     std::fs::write(path, record.to_string()).unwrap();
 }
 
+pub fn peer_envelope(from: &str, to: &str, body: &str) -> runtime::agent_mailbox::MailboxEnvelope {
+    runtime::agent_mailbox::MailboxEnvelope {
+        send_id: None,
+        delivery: runtime::turn_input::InputDelivery::Steer,
+        from: from.into(),
+        to: to.into(),
+        body: body.into(),
+        summary: None,
+        timestamp: 0,
+        color: None,
+        kind: runtime::agent_mailbox::kinds::MESSAGE.into(),
+        request_id: None,
+    }
+}
+
 /// An independent authenticated reader, never shared with the child under test.
 pub struct StreamActor {
     pub name: String,
@@ -125,7 +140,7 @@ impl StreamActor {
         peer
     }
 
-    fn dial(&self) -> std::sync::Arc<nexus_vfs_client::NexusVfsClient> {
+    pub fn dial(&self) -> std::sync::Arc<nexus_vfs_client::NexusVfsClient> {
         let credential =
             runtime::nexus_mailbox::AgentCredential::load(&self.bundle.to_string_lossy()).unwrap();
         runtime::nexus_mailbox::Config {

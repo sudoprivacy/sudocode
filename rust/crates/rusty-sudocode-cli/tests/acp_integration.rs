@@ -41,6 +41,7 @@ use mock_anthropic_service::{
     MockAnthropicService, SCENARIO_PREFIX, SUBAGENT_CHILD_ANSWER, SUBAGENT_CHILD_READ_PATH,
     SUBAGENT_CHILD_TOOL_ID,
 };
+use node_home::peer_envelope;
 use openai_compat_mock::OpenAiCompatMock;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -8711,21 +8712,6 @@ async fn acp_durable_peer_input_replays_until_matching_acceptance() {
     );
     client.shutdown().await;
     workspace.cleanup();
-}
-
-fn peer_envelope(from: &str, to: &str, body: &str) -> runtime::agent_mailbox::MailboxEnvelope {
-    runtime::agent_mailbox::MailboxEnvelope {
-        send_id: None,
-        delivery: runtime::turn_input::InputDelivery::Steer,
-        from: from.into(),
-        to: to.into(),
-        body: body.into(),
-        summary: None,
-        timestamp: 0,
-        color: None,
-        kind: runtime::agent_mailbox::kinds::MESSAGE.into(),
-        request_id: None,
-    }
 }
 
 /// `text`'s size inside a JSON string, quotes excluded: what `maxBytes` bounds.

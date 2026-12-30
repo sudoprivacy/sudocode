@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use runtime::fs_backend::FsLock;
 use runtime::mailbox::Mailbox;
+use runtime::nexus_mailbox::PeerStorage;
 use runtime::spawn_task::{AgentDescriptor, KernelConvenience};
 use runtime::{FsBackend, KernelFsAccess, KernelFsBackend, NexusVfsFsBackend};
 
@@ -142,13 +143,9 @@ impl ManagedRuntimeContext {
                 }) as Arc<dyn FsLock>
             }))
         });
-        let mut context = Self::assemble(
-            desc,
-            fs,
-            local_directory,
-            authenticated_senders,
-            session_locks,
-        );
+        let mailbox = Mailbox::daemon_absolute(Arc::clone(&fs), desc.name.clone())
+            .with_authenticated_senders(authenticated_senders);
+        let mut context = Self::assemble(desc, fs, local_directory, mailbox, session_locks);
         context.lease_release_failure = lease_release_failure;
         Ok(context)
     }
@@ -170,13 +167,18 @@ impl ManagedRuntimeContext {
         workspace_root: &str,
         shell_root: Option<PathBuf>,
         authenticated_senders: bool,
+        peer_storage: PeerStorage,
     ) -> Result<Self, String> {
-        let fs: Arc<dyn FsBackend> = Arc::new(NexusVfsFsBackend::for_managed_workspace(
+        if !peer_storage.is_legacy() && !authenticated_senders {
+            return Err("managed peer streams require authenticated senders".into());
+        }
+        let backend = Arc::new(NexusVfsFsBackend::for_managed_workspace(
             client,
-            &desc.zone_id,
-            &desc.name,
+            desc,
             workspace_root,
-        ));
+            peer_storage,
+        )?);
+        let fs: Arc<dyn FsBackend> = backend.clone();
         match fs.stat(workspace_root) {
             Ok(metadata) if metadata.is_dir => {}
             Ok(_) => {
@@ -196,31 +198,26 @@ impl ManagedRuntimeContext {
                 .try_lock(path, SESSION_LEASE_TTL_SECS * 1000)
                 .map_err(|e| e.to_string())
         });
-        Ok(Self::assemble(
-            desc,
-            fs,
-            shell_root,
-            authenticated_senders,
-            session_locks,
-        ))
+        let mailbox = match peer_storage {
+            PeerStorage::Legacy => Mailbox::daemon_absolute(Arc::clone(&fs), desc.name.clone())
+                .with_authenticated_senders(authenticated_senders),
+            PeerStorage::VfsStreamV1 => Mailbox::over_migrated_nexus(backend, desc.name.clone()),
+        };
+        Ok(Self::assemble(desc, fs, shell_root, mailbox, session_locks))
     }
 
     fn assemble(
         desc: &AgentDescriptor,
         fs: Arc<dyn FsBackend>,
         shell_root: Option<PathBuf>,
-        authenticated_senders: bool,
+        mailbox: Mailbox,
         session_locks: SessionLocks,
     ) -> Self {
-        let mailbox = Arc::new(
-            Mailbox::daemon_absolute(Arc::clone(&fs), desc.name.clone())
-                .with_authenticated_senders(authenticated_senders),
-        );
         Self {
             desc: desc.clone(),
             fs,
             shell_root,
-            mailbox,
+            mailbox: Arc::new(mailbox),
             session_locks,
             runtime_observation: None,
             lease_release_failure: Arc::default(),

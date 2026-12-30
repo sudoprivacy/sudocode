@@ -88,6 +88,7 @@ fn open_context(
         &frame.workspace_vfs_root,
         frame.shell_root.clone(),
         frame.authenticated_senders,
+        frame.connection.peer_storage,
     )
     .map_err(|error| (BootstrapFailure::ContextRefused, error))
 }

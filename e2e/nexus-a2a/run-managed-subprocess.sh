@@ -85,6 +85,7 @@ FRONTDOOR_BUNDLE="$(authon_mint "$FRONTDOOR_ID")"
 # separately minted identity on both sides of the performance comparison.
 export NEXUS_A2A_NATIVE_CERT_DIR
 NEXUS_A2A_NATIVE_CERT_DIR="$(authon_mint managed-measurement-worker)"
+STREAM_PEER="$(authon_mint managed-stream-peer)"
 authon_boot
 authon_wait_log "Zone '$AUTHON_ZONE' registered" 45
 authon_wait_log 'VFS data plane ready' 45
@@ -133,6 +134,20 @@ NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$SESSION_BUNDLE" \
   -- --ignored --exact --nocapture | tee "$AUTHON_DATA_DIR/managed-child.log"
 grep -F 'test result: ok. 1 passed; 0 failed;' "$AUTHON_DATA_DIR/managed-child.log" >/dev/null
 echo 'MANAGED SCODE CHILD E2E OK'
+
+# Keep the managed receive test on the isolated daemon and off live providers.
+if [ "${NEXUS_A2A_MODEL_LIVE:-0}" != 1 ]; then
+  echo '== managed child: native consumption on a fresh peer stream =='
+  STREAM_CHILD="$(mint_session_bundle "$ENDPOINT" "$(shell_path "$FRONTDOOR_BUNDLE")" \
+    stream-operator "$AUTHON_DATA_DIR/managed-stream-bundle")"
+  NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_MANAGED_STREAM_CHILD="$(native_path "$STREAM_CHILD")" \
+    NEXUS_A2A_MANAGED_STREAM_PEER="$STREAM_PEER" \
+    cargo_in_workspace test "${MANIFEST[@]}" --locked -q -p rusty-sudocode-cli --test acp_managed_child \
+    a_managed_child_commits_only_its_provisioned_peer_stream \
+    -- --ignored --exact --nocapture | tee "$AUTHON_DATA_DIR/managed-stream.log"
+  grep -F 'test result: ok. 1 passed; 0 failed;' "$AUTHON_DATA_DIR/managed-stream.log" >/dev/null
+  echo 'MANAGED PEER STREAM E2E OK'
+fi
 
 echo '== existing terminal: managed native CLI, real file read and retirement =='
 NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$SESSION_BUNDLE" \

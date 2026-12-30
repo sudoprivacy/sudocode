@@ -9,7 +9,7 @@ permissions:
 # Only this disposable runner creates a preview tag. Neither checkout
 # has push credentials. The production tag, install pins and services stay put.
 env:
-  VFS_HEAD: '2943560425b56b289d91d936259a320d20079719'
+  VFS_HEAD: 'ca31ccfb5a9590b1d40863b55656ac99ce3e11be'
 
 jobs:
   formatting:
@@ -54,6 +54,8 @@ jobs:
               "rusty-sudocode-cli/tests/pty_a2a_health.rs",
               "rusty-sudocode-cli/tests/pty_cache_prefix.rs",
               "rusty-sudocode-cli/tests/acp_integration.rs",
+              "engine-host/src/managed_context.rs", "engine-acp/src/managed_child.rs",
+              "engine-acp/tests/managed_remote_live.rs", "rusty-sudocode-cli/tests/acp_managed_child.rs",
               "rusty-sudocode-cli/tests/pty_agent_duet.rs",
               "rusty-sudocode-cli/tests/support/acp_node_binding.rs",
               "rusty-sudocode-cli/tests/support/node_home.rs",
@@ -644,6 +646,8 @@ jobs:
           grep -F 'VFS_DIRECTORY_FIRST_CONTROL refills=2 deferred=2' "$log"
           grep -F 'VFS_ADMISSION_OK contacts=130 held=128 deferred=2 scoped=1' "$log"
           grep -F 'VFS_NATIVE_ADMISSION_OK held=128 fifo=2 replay=1 cancelled=1 poll_failed=0' "$log"
+          grep -F 'MANAGED_PEER_STREAM_OK scoped_refusals=2 disabled=1 offline=1 position=1' "$log"
+          grep -F 'MANAGED PEER STREAM E2E OK' "$log"
           grep -F 'VFS_NATIVE_WATCH_OK idle=130 workers=0 gap=1 independent=1 replay=0' "$log"
           grep -F 'VFS_STREAM_PASSIVE_HINT_OK' "$log"
           sha256sum rust/Cargo.toml rust/Cargo.lock ../nexus-vfs/Cargo.lock

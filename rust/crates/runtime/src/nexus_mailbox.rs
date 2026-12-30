@@ -9,7 +9,18 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub use a2a::PeerStorage;
 use nexus_vfs_client::NexusVfsClient;
+
+/// A host declaration selects storage only when this client also opted in.
+pub(crate) fn check_peer_storage(storage: PeerStorage) -> Result<(), String> {
+    if !storage.is_legacy()
+        && !crate::experiments::is_enabled(crate::experiments::Experiment::VfsPeerStreams)
+    {
+        return Err("requires experimental.vfsPeerStreams for VFS peer storage".into());
+    }
+    Ok(())
+}
 
 /// A new version makes older readers refuse a converted namespace.
 const NODE_RECORD_VERSION: u32 = 1;
@@ -112,7 +123,8 @@ pub fn missing_credential(agent: &str, bundle: &Path) -> String {
 #[derive(Debug, serde::Deserialize)]
 pub struct NodeRecord {
     version: u32,
-    peer_storage: Option<String>,
+    #[serde(default)]
+    peer_storage: PeerStorage,
     /// `host:port`, dialled over mTLS.
     endpoint: String,
     /// Absolute directory holding one credential bundle per agent name.
@@ -138,15 +150,11 @@ impl NodeRecord {
         };
         let record: Self = serde_json::from_str(&raw)
             .map_err(|e| format!("parse node record {}: {e}", path.display()))?;
-        match (record.version, record.peer_storage.as_deref()) {
-            (NODE_RECORD_VERSION, None) => {}
-            (STREAM_RECORD_VERSION, Some("vfs-stream-v1")) => {
-                if !crate::experiments::is_enabled(crate::experiments::Experiment::VfsPeerStreams) {
-                    return Err(format!(
-                        "node record {} requires experimental.vfsPeerStreams for VFS peer storage",
-                        path.display()
-                    ));
-                }
+        match (record.version, record.peer_storage) {
+            (NODE_RECORD_VERSION, PeerStorage::Legacy)
+            | (STREAM_RECORD_VERSION, PeerStorage::VfsStreamV1) => {
+                check_peer_storage(record.peer_storage)
+                    .map_err(|error| format!("node record {} {error}", path.display()))?;
             }
             _ => {
                 return Err(format!(
@@ -176,7 +184,7 @@ impl NodeRecord {
     /// True only for an explicitly provisioned, supported stream namespace.
     #[must_use]
     pub fn uses_peer_streams(&self) -> bool {
-        self.version == STREAM_RECORD_VERSION
+        !self.peer_storage.is_legacy()
     }
 
     /// Configured mTLS target; this alone does not prove Agent authentication.

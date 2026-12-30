@@ -1,11 +1,12 @@
 //! `scode acp managed`, the process a host starts for one managed agent, run
-//! as the real binary over piped stdio. Every journey here is refused before
-//! the first Nexus request and nothing listens anywhere, so a refusal cannot
-//! have been reached by contacting a node.
+//! as the real binary over piped stdio. The unignored journeys refuse the
+//! bootstrap before the first Nexus request with nothing listening anywhere.
 //!
-//! The ignored journey is the same process serving its sessions against the
-//! authenticated `nexusd-cluster` that `e2e/nexus-a2a/run-managed-subprocess.sh`
-//! provides (`NEXUS_A2A_TEST_ENDPOINT`, `NEXUS_A2A_TEST_CERT_DIR`).
+//! The ignored journeys use the authenticated daemon and credentials from
+//! `e2e/nexus-a2a/run-managed-subprocess.sh`.
+
+#[path = "support/node_home.rs"]
+mod node_home;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -16,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use kernel::core::agents::registry::{AgentDescriptor, AgentKind};
 use managed_agent::bootstrap::{
     read_reply, write_bootstrap, BootstrapConnection, BootstrapFailure, BootstrapKind,
-    BootstrapReply, ManagedBootstrap,
+    BootstrapReply, ManagedBootstrap, PeerStorage,
 };
 use runtime::nexus_mailbox::{AgentCredential, Config};
 use runtime::{FsBackend, NexusVfsFsBackend};
@@ -34,6 +35,10 @@ struct Journey {
 
 impl Journey {
     fn start() -> Self {
+        Self::start_with_env(&[])
+    }
+
+    fn start_with_env(vars: &[(&str, &str)]) -> Self {
         let home = tempfile::Builder::new()
             .prefix("managed-child-home-")
             .tempdir()
@@ -45,6 +50,7 @@ impl Journey {
             .env("USERPROFILE", home.path())
             .env("SUDO_CODE_CONFIG_HOME", home.path().join("config"))
             .env_remove("SUDOCODE_PLAN_FILE")
+            .envs(vars.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -74,6 +80,7 @@ impl Journey {
             connection: BootstrapConnection {
                 endpoint: "127.0.0.1:9".into(),
                 credential_directory: self.credentials(),
+                peer_storage: PeerStorage::Legacy,
             },
             workspace_vfs_root: "/managed-child/workspace".into(),
             shell_root: None,
@@ -281,15 +288,19 @@ impl Served {
     }
 
     fn response(&mut self, id: &str) -> Value {
+        self.wait_for(id, |message| message["id"] == id)
+    }
+
+    fn wait_for(&mut self, label: &str, matches: impl Fn(&Value) -> bool) -> Value {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             let line = self
                 .lines
                 .recv_timeout(left)
-                .unwrap_or_else(|_| panic!("no response to {id}"));
+                .unwrap_or_else(|_| panic!("no response to {label}"));
             let message: Value = serde_json::from_str(&line).expect("the child writes JSON-RPC");
-            if message["id"] == id {
+            if matches(&message) {
                 return message;
             }
         }
@@ -361,6 +372,7 @@ fn a_managed_child_serves_its_sessions_on_its_daemon() {
         frame.connection = BootstrapConnection {
             endpoint: endpoint.clone(),
             credential_directory: PathBuf::from(&bundle),
+            peer_storage: PeerStorage::Legacy,
         };
         frame.workspace_vfs_root.clone_from(&workspace);
         let shell = journey.home.path().join("shell");
@@ -427,6 +439,120 @@ fn a_managed_child_serves_its_sessions_on_its_daemon() {
         status.success(),
         "a host-closed child with confirmed cleanup exits cleanly: {status}"
     );
+}
+
+fn stream_child(
+    actor: &node_home::StreamActor,
+    vars: &[(&str, &str)],
+) -> (Journey, ManagedBootstrap) {
+    let journey = Journey::start_with_env(vars);
+    let mut frame = journey.bootstrap();
+    frame.descriptor.name.clone_from(&actor.name);
+    frame
+        .descriptor
+        .labels
+        .insert("model".into(), "remote-test".into());
+    frame.connection = BootstrapConnection {
+        endpoint: actor.endpoint.clone(),
+        credential_directory: actor.bundle.clone(),
+        peer_storage: PeerStorage::VfsStreamV1,
+    };
+    frame.workspace_vfs_root = format!("/managed-stream-{}/workspace", actor.name);
+    let shell = journey.home.path().join("shell");
+    std::fs::create_dir_all(&shell).unwrap();
+    frame.shell_root = Some(shell);
+    (journey, frame)
+}
+
+fn open_stream_session(
+    journey: Journey,
+    frame: &ManagedBootstrap,
+) -> (Served, tempfile::TempDir, String) {
+    write_config(&journey.home.path().join("config"), "nexus:///model");
+    // An ACP controller must not take over a managed agent's peer input.
+    let initialize = json!({"jsonrpc":"2.0","id":"init","method":"initialize",
+        "params":{"protocolVersion":1,"clientCapabilities":{"_meta":{"sudocode":{
+            "peerInput":{"version":3,"ackEncoding":"scode-ack-v2"}
+        }}}}});
+    let (mut served, home) = Served::start(journey, frame, &initialize);
+    let init = served.response("init");
+    assert!(init["result"]["_meta"]["sudocode"]["peerInput"].is_null());
+    assert_eq!(init["result"]["_meta"]["sudocode"]["sessionFork"], false);
+    served.send(&json!({"jsonrpc":"2.0","id":"new","method":"session/new",
+        "params":{"cwd":frame.shell_root.as_ref().unwrap(),"mcpServers":[]}}));
+    let created = served.response("new");
+    let sid = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("session/new: {created}"))
+        .to_owned();
+    (served, home, sid)
+}
+
+#[test]
+#[ignore = "requires the authenticated daemon from run-managed-subprocess.sh"]
+fn a_managed_child_commits_only_its_provisioned_peer_stream() {
+    use node_home::{peer_envelope, StreamActor, STREAM_EXPERIMENT};
+    use runtime::zone_context::ENV_NEXUS_RESOURCE_SCOPE as SCOPE;
+
+    let actor = StreamActor::fixture("NEXUS_A2A_MANAGED_STREAM_CHILD");
+    let peer = StreamActor::fixture("NEXUS_A2A_MANAGED_STREAM_PEER");
+    assert_ne!(actor.name, peer.name);
+    let refuse = |journey: Journey, frame: ManagedBootstrap, reason: &str| {
+        let result = journey.refuse(Some(&frame));
+        assert!(result.2.contains(reason), "wrong refusal: {}", result.2);
+        assert_refusal(result, BootstrapFailure::ContextRefused);
+    };
+    let (journey, frame) = stream_child(&actor, &[(STREAM_EXPERIMENT.0, "0")]);
+    refuse(journey, frame, "requires experimental.vfsPeerStreams");
+    let (journey, frame) = stream_child(&actor, &[STREAM_EXPERIMENT, (SCOPE, "{}")]);
+    refuse(journey, frame, "unrestricted authenticated peer transport");
+    let (journey, mut frame) = stream_child(&actor, &[STREAM_EXPERIMENT]);
+    frame.descriptor.labels.insert(SCOPE.into(), "{}".into());
+    refuse(journey, frame, "cannot widen a descriptor scope");
+
+    // An independent receiver owns the pending frame across the first child.
+    let observer = Arc::new(actor.mailbox());
+    let owner = observer.try_receive().unwrap().unwrap();
+    let peer_mail = peer.mailbox();
+    let body = "PARITY_SCENARIO:single_turn_text managed offline input";
+    peer_mail
+        .send(peer_envelope(&peer.name, &actor.name, body))
+        .unwrap();
+    let pending = || {
+        let page = owner.unread_frames(&peer.name).unwrap();
+        assert_eq!(page.start(), 0);
+        assert_eq!(page.frames().len(), 1);
+    };
+    pending();
+    let (journey, frame) = stream_child(&actor, &[STREAM_EXPERIMENT]);
+    let daemon = NexusVfsFsBackend::from_arc_mtls(actor.dial(), String::new(), "root");
+    daemon.create_dir_all(&frame.workspace_vfs_root).unwrap();
+    let (first, _home, _) = open_stream_session(journey, &frame);
+    assert!(first.close().success());
+    pending();
+    drop(owner);
+
+    // No prompt, inbox read or controller acknowledgement. The hosted agent
+    // confirms the native input before advertising the verified user chunk.
+    let (journey, frame) = stream_child(&actor, &[STREAM_EXPERIMENT]);
+    let (mut child, _home, sid) = open_stream_session(journey, &frame);
+    let notification = child.wait_for("managed peer input", |msg| {
+        msg["method"] == "session/update" && msg["params"]["_meta"]["sudocode"]["a2a"].is_object()
+    });
+    let params = &notification["params"];
+    assert_eq!(params["sessionId"], sid);
+    let source = &params["_meta"]["sudocode"]["a2a"];
+    assert_eq!(source["verified"], true);
+    assert_eq!(source["from"], peer.name);
+    let text = params["update"]["content"]["text"].as_str().unwrap();
+    assert!(text.contains(body), "{notification}");
+    assert!(observer.try_receive().unwrap().is_none());
+    let history = format!("/sessions/{sid}/transcript.jsonl");
+    assert!(daemon.exists(&history).unwrap());
+    assert!(child.close().success());
+    actor.assert_handoff(&peer, 1);
+    assert_eq!(peer_mail.read_conversation(&actor.name).unwrap().len(), 1);
+    eprintln!("MANAGED_PEER_STREAM_OK scoped_refusals=2 disabled=1 offline=1 position=1");
 }
 
 /// One field of `/proc/<pid>/status`, in KiB (Linux only).
@@ -508,6 +634,7 @@ fn measure_managed_child_cost() {
         frame.connection = BootstrapConnection {
             endpoint: endpoint.clone(),
             credential_directory: PathBuf::from(&bundle),
+            peer_storage: PeerStorage::Legacy,
         };
         frame.workspace_vfs_root = workspace;
         let shell = journey.home.path().join("shell");

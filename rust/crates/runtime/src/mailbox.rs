@@ -1486,10 +1486,11 @@ impl Mailbox {
 
     /// [`Self::ensure_conversation`], keeping what kind of failure stopped it.
     fn build_conversation(&self, backend: &dyn FsBackend, peer: &str) -> Result<(), Unsent> {
-        let layout = a2a::ConversationLayout::new(&self.self_id, peer).map_err(|message| Unsent {
-            message: message.into(),
-            refused: true,
-        })?;
+        let layout =
+            a2a::ConversationLayout::new(&self.self_id, peer).map_err(|message| Unsent {
+                message: message.into(),
+                refused: true,
+            })?;
         layout.provision(
             |owner, alias, root| {
                 let dir = self.convention.chat_list_dir(owner);

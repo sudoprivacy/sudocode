@@ -229,6 +229,14 @@ fails) is therefore `resumable`: the binding stays pending and the same
 operation runs again. The bridge does not auto-retry `recovery_required`
 bindings.
 
+The time limits keep that distinction. The Node operator command has 30 s to
+answer; without an answer the issuance is Unknown. The stages after issuance
+share 60 s, and the adapter reports their expiry as `resumable`, after at most
+5 s for closing its scode. The bridge allows the whole adapter 100 s, so the
+adapter's own limits expire first. A kill at the bridge's limit says nothing
+about issuance and stays Unknown. Codex threads enroll one after another; a
+pending one is retried after as long as its last attempt took, at least 2 s.
+
 An operation is its claim and its workspace and, while it is in flight, the
 Node operator command (`nexusArgv`) that may issue for it. The scode launch
 policy in the operator record is not part of it. A completed operation replays
@@ -294,7 +302,16 @@ durability on Windows or power-loss acceptance.
 
 A restarted owner turns an interrupted provisioning record into
 `recovery_required`. A failed ready profile keeps its actor/profile and reports
-disconnected. Refresh, unload/reload and restart do not replay sends. Logs and
+disconnected. `--recover-claude-binding SESSION_ID --config FILE` finishes the
+original operation of a Claude Code session: the Node operator answers from its
+receipt, and an operation it may have sent without one stays
+`recovery_required`. An operation it never received is issued then, for the
+first time. `scode_status`
+reports `recovery-required` with that exact command, and the running bridge
+attaches once it has succeeded. A previous bridge of the same session that was
+still waiting for its adapter can also settle the record: its `pending` or
+`ready` is adopted. A starting Claude bridge settles its own
+session's record only, since the directory is shared. Refresh, unload/reload and restart do not replay sends. Logs and
 status distinguish attachment from directory visibility; an unavailable native
 inventory prevents tool admission. A wake error is reported as
 `delivery_blocked`; its frames stay unread in scode's mailbox and a submitted

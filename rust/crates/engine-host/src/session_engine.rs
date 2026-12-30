@@ -15,8 +15,8 @@ use std::time::Instant;
 use engine_core::AuthMode;
 use plugins::PluginLoadOutcome;
 use runtime::{
-    estimate_block_tokens, estimate_session_tokens, ApiClient, CompactionConfig, PermissionMode,
-    SystemPrompt,
+    estimate_block_tokens, estimate_session_tokens, ApiClient, CompactionConfig, CompactionError,
+    PermissionMode, RuntimeError, SystemPrompt,
 };
 use serde_json::{Map, Value};
 
@@ -33,6 +33,24 @@ use crate::session::{
     canonical_session_cwd, context_overflow_user_message, create_managed_session_handle_for,
     load_session_reference, new_cli_session_for, SessionHandle,
 };
+
+fn session_effort(session: &AcpCliSession) -> (Option<String>, Option<String>) {
+    let preference = session
+        .runtime
+        .api_client()
+        .reasoning_effort()
+        .map(str::to_string);
+    let effective = runtime::effort::claude_effort(
+        session
+            .runtime
+            .api_client()
+            .wire_model_id()
+            .unwrap_or_default(),
+        preference.as_deref(),
+    )
+    .map(str::to_string);
+    (preference, effective)
+}
 
 /// Resolve which model a session runs on, for a new session and a resumed one
 /// alike — the Claude Code rule, where the config is the single source of
@@ -91,6 +109,47 @@ pub struct AcpCliSession {
     pub memory: runtime::memory::MemoryMode,
 }
 
+impl AcpCliSession {
+    /// Assemble the runtime after a host has selected its resources and transcript.
+    /// New-session persistence and resume policy remain with the caller; every
+    /// host retains exactly the resources used to build its runtime.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn assemble(
+        host: crate::HostContext,
+        handle: SessionHandle,
+        session: runtime::Session,
+        config: RuntimeConfig,
+        mcp_servers: std::collections::BTreeMap<String, runtime::ScopedMcpServerConfig>,
+        prompt_overrides: runtime::SystemPromptOverrides,
+        abort_signal: runtime::HookAbortSignal,
+        reasoning_effort: Option<String>,
+    ) -> Result<Self, String> {
+        let memory = config.memory;
+        let runtime = build_engine_runtime(
+            &host,
+            session,
+            &handle.id,
+            config,
+            &mcp_servers,
+            abort_signal.clone(),
+            reasoning_effort,
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(Self {
+            cwd: host.shell_root.clone(),
+            host,
+            handle,
+            runtime,
+            abort_signal,
+            started_at: Instant::now(),
+            session_mcp_servers: mcp_servers,
+            prompt_overrides,
+            memory,
+        })
+    }
+}
+
 /// The CLI's implementation of the seam's [`engine_core::EngineDelegate`] — one
 /// live session's runtime, driven the same way for every renderer (the REPL via
 /// `EngineSession`, ACP over stdio/ws). It owns one session's build →
@@ -143,13 +202,34 @@ pub struct CompactionOutcome {
     pub report: Option<runtime::CompactionReport>,
 }
 
+struct SessionSource {
+    identity: runtime::runtime_status::RuntimeIdentity,
+    reader: Option<std::sync::Arc<runtime::SessionSnapshotReader>>,
+}
+
+impl SessionSource {
+    fn new(session: &AcpCliSession) -> Self {
+        Self {
+            identity: runtime::runtime_status::RuntimeIdentity {
+                session_id: Some(session.handle.id.clone()),
+                os_pid: Some(std::process::id()),
+            },
+            reader: session
+                .runtime
+                .session()
+                .snapshot_reader()
+                .map(std::sync::Arc::new),
+        }
+    }
+}
+
 pub struct SessionEngine {
     interaction_journal:
         std::sync::Mutex<Option<std::sync::Arc<runtime::session_interactions::InteractionJournal>>>,
     agent_directory: std::sync::RwLock<runtime::attention::AgentDirectoryReader>,
     /// Observation metadata stays readable while a turn owns the model mutex.
     /// The session handle remains its writer, through `rebuild_locked` below.
-    runtime_identity: std::sync::Arc<std::sync::RwLock<runtime::runtime_status::RuntimeIdentity>>,
+    runtime_identity: std::sync::Arc<std::sync::RwLock<SessionSource>>,
     runtime_observation:
         Option<std::sync::Arc<dyn runtime::runtime_status::RuntimeObservationHost>>,
     host_context_required: std::sync::atomic::AtomicBool,
@@ -182,6 +262,7 @@ pub struct SessionEngine {
     /// The final save made when the engine closed, reported by later saves
     /// instead of the closed writer's refusal.
     closing_save: std::sync::Mutex<Option<Result<(), String>>>,
+    lifecycle_events: std::sync::OnceLock<engine_core::LifecycleEvents>,
 }
 
 impl SessionEngine {
@@ -198,14 +279,56 @@ impl SessionEngine {
         self
     }
 
+    /// A native terminal can replace the transcript behind a stable ACP address.
+    pub fn task_snapshot(&self) -> Result<Option<Value>, String> {
+        self.read_snapshot(None, runtime::SessionSnapshotReader::task_snapshot)
+    }
+
+    /// Read outside both the turn and identity locks. A session switch during
+    /// storage I/O invalidates the result, even if the old ID was resumed.
+    fn read_snapshot(
+        &self,
+        expected_id: Option<&str>,
+        read: impl FnOnce(&runtime::SessionSnapshotReader) -> Result<Value, String>,
+    ) -> Result<Option<Value>, String> {
+        let reader = {
+            let source = self
+                .runtime_identity
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if expected_id.is_some() && source.identity.session_id.as_deref() != expected_id {
+                return Err("session changed before history recovery".into());
+            }
+            let Some(reader) = source.reader.as_ref() else {
+                return Ok(None);
+            };
+            Arc::clone(reader)
+        };
+        let value = read(&reader)?;
+        let source = self
+            .runtime_identity
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !source
+            .reader
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &reader))
+        {
+            return Err("session changed during snapshot read".into());
+        }
+        Ok(Some(value))
+    }
+
     pub fn cron_store(&self) -> Result<runtime::session_cron::SessionCron, String> {
         self.lock_session().runtime.session().cron_store()
     }
 
-    /// Capture once during host registration, before the turn lock is held.
-    #[must_use]
-    pub fn task_reader(&self) -> Option<runtime::session_tasks::TaskReader> {
-        self.lock_session().runtime.session().task_reader()
+    /// ACP multiplexes sessions in a shared process and workspace.
+    pub fn bind_session_todos(&self) {
+        self.lock_session()
+            .runtime
+            .session_mut()
+            .bind_session_todos();
     }
 
     pub(crate) fn session_cwd(&self) -> PathBuf {
@@ -236,10 +359,7 @@ impl SessionEngine {
         host_prompt_sections: Vec<String>,
         allows_session_replacement: bool,
     ) -> Result<Self, String> {
-        let runtime_identity = runtime::runtime_status::RuntimeIdentity {
-            session_id: Some(session.handle.id.clone()),
-            os_pid: Some(std::process::id()),
-        };
+        let runtime_identity = SessionSource::new(&session);
         Ok(Self {
             interaction_journal: std::sync::Mutex::default(),
             agent_directory: std::sync::RwLock::new(session.runtime.agent_directory.clone()),
@@ -259,6 +379,7 @@ impl SessionEngine {
             allows_session_replacement,
             lifetime_guard: std::sync::Mutex::default(),
             closing_save: std::sync::Mutex::default(),
+            lifecycle_events: std::sync::OnceLock::new(),
         })
     }
 
@@ -288,29 +409,17 @@ impl SessionEngine {
         let permission_mode = config.permission_mode;
         let allowed_tools = config.allowed_tools.clone();
         let auth_mode = config.auth_mode;
-        let memory = config.memory;
-        let runtime = build_engine_runtime(
-            &host,
+        let session = AcpCliSession::assemble(
+            host,
+            handle,
             session,
-            &handle.id,
             config,
-            &mcp_servers,
-            abort_signal.clone(),
+            mcp_servers,
+            prompt_overrides,
+            abort_signal,
             None,
         )
         .map_err(|e| format!("build hosted session engine: {e}"))?;
-        let cwd = host.shell_root.clone();
-        let session = AcpCliSession {
-            cwd,
-            host,
-            handle,
-            runtime,
-            abort_signal,
-            started_at: Instant::now(),
-            session_mcp_servers: mcp_servers,
-            prompt_overrides,
-            memory,
-        };
         Self::from_session(
             session,
             allowed_tools,
@@ -355,10 +464,11 @@ impl SessionEngine {
         let abort_signal = runtime::HookAbortSignal::new();
         let host = crate::HostContext::for_cli_session(cwd.clone())
             .map_err(|e| format!("failed to build the session filesystem: {e}"))?;
-        let runtime = build_engine_runtime(
-            &host,
-            session_state.with_persistence_path(handle.path.clone()),
-            &handle.id,
+        let session_state = session_state.with_persistence_path(handle.path.clone());
+        let session = AcpCliSession::assemble(
+            host,
+            handle,
+            session_state,
             RuntimeConfig {
                 model: resolved_model.clone(),
                 system_prompt,
@@ -369,27 +479,17 @@ impl SessionEngine {
                 sudocode_config,
                 memory,
             },
-            mcp_servers,
-            abort_signal.clone(),
+            mcp_servers.clone(),
+            prompt_overrides,
+            abort_signal,
             reasoning_effort.clone(),
         )
         .map_err(|e| format!("failed to build runtime: {e}"))?;
-        runtime
+        session
+            .runtime
             .session()
-            .save_to_path(&handle.path)
+            .save_to_path(&session.handle.path)
             .map_err(|e| format!("failed to persist session: {e}"))?;
-
-        let session = AcpCliSession {
-            cwd,
-            host,
-            handle,
-            runtime,
-            abort_signal,
-            started_at: Instant::now(),
-            session_mcp_servers: mcp_servers.clone(),
-            prompt_overrides,
-            memory,
-        };
         Self::from_session(
             session,
             allowed_tools,
@@ -440,10 +540,10 @@ impl SessionEngine {
         // would rewrite a transcript the turn loop has not touched yet).
         let host = crate::HostContext::for_cli_session(cwd.clone())
             .map_err(|e| format!("failed to build the session filesystem: {e}"))?;
-        let runtime = build_engine_runtime(
-            &host,
+        let session = AcpCliSession::assemble(
+            host,
+            handle,
             session,
-            &handle.id,
             RuntimeConfig {
                 model: resolved_model,
                 system_prompt,
@@ -454,23 +554,13 @@ impl SessionEngine {
                 sudocode_config,
                 memory,
             },
-            mcp_servers,
-            abort_signal.clone(),
+            mcp_servers.clone(),
+            prompt_overrides,
+            abort_signal,
             reasoning_effort.clone(),
         )
         .map_err(|e| format!("failed to build runtime: {e}"))?;
 
-        let session = AcpCliSession {
-            cwd,
-            host,
-            handle,
-            runtime,
-            abort_signal,
-            started_at: Instant::now(),
-            session_mcp_servers: mcp_servers.clone(),
-            prompt_overrides,
-            memory,
-        };
         Self::from_session(
             session,
             allowed_tools,
@@ -551,6 +641,9 @@ impl SessionEngine {
         // date-rollover reminder (#128, issue #135). The *model* is deliberately
         // not carried — a rebuild is where it legitimately changes.
         let inherited_known_date = session.runtime.prompt_known_date().map(str::to_string);
+        if session.runtime.session().session_todos_bound() {
+            new_session.bind_session_todos();
+        }
         if new_session.model.is_none() {
             new_session
                 .model
@@ -601,11 +694,17 @@ impl SessionEngine {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = runtime.agent_directory.clone();
         session.runtime = runtime;
+        let changed = session.handle.id != handle.id;
         session.handle = handle;
-        self.runtime_identity
+        *self
+            .runtime_identity
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .session_id = Some(session.handle.id.clone());
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = SessionSource::new(session);
+        if changed {
+            if let Some(events) = self.lifecycle_events.get() {
+                events.session_changed(session.handle.id.clone());
+            }
+        }
         Ok(())
     }
 
@@ -660,9 +759,14 @@ impl SessionEngine {
     /// thread with its own runtime and HTTP client.
     fn known_models(&self, current: &str) -> Vec<String> {
         let catalog = self.lock_session().runtime.api_client().model_catalog();
-        let _catalog_scope = catalog
-            .as_ref()
-            .map(runtime::model_discovery::ModelCatalog::enter);
+        Self::models_in_catalog(current, catalog.as_ref())
+    }
+
+    fn models_in_catalog(
+        current: &str,
+        catalog: Option<&runtime::model_discovery::ModelCatalog>,
+    ) -> Vec<String> {
+        let _catalog_scope = catalog.map(runtime::model_discovery::ModelCatalog::enter);
         let config = load_sudocode_config_for_current_dir();
         let config_keys: Vec<String> = config.models.keys().cloned().collect();
         let mut available = runtime::model_capabilities::merge_discovery_ids(&config_keys);
@@ -1127,6 +1231,30 @@ fn require_fit_without_compaction(
 }
 
 impl engine_core::EngineDelegate for SessionEngine {
+    fn history_page(
+        &self,
+        session_id: &str,
+        offset: usize,
+        revision: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        self.read_snapshot(Some(session_id), |reader| reader.page(offset, revision))?
+            .ok_or_else(|| "session has no persisted history".into())
+    }
+
+    fn model_name(&self) -> Option<String> {
+        Some(self.session_model())
+    }
+    fn display_snapshot(&self) -> Option<engine_core::engine_events::SessionDisplay> {
+        Some(SessionLifecycle::display_snapshot(self))
+    }
+
+    fn attach_lifecycle(&self, events: engine_core::LifecycleEvents) {
+        assert!(
+            self.lifecycle_events.set(events).is_ok(),
+            "session engine already has a pump"
+        );
+    }
+
     fn interaction_journal(
         &self,
     ) -> Result<Option<std::sync::Arc<runtime::session_interactions::InteractionJournal>>, String>
@@ -1165,11 +1293,11 @@ impl engine_core::EngineDelegate for SessionEngine {
         let identity = std::sync::Arc::downgrade(&self.runtime_identity);
         host.bind(std::sync::Arc::new(move || {
             let identity = identity.upgrade()?;
-            let before = identity.try_read().ok()?.clone();
+            let before = identity.try_read().ok()?.identity.clone();
             let status = read()?;
             // A reset can change SID while a turn owns the model mutex. Refuse
             // a torn snapshot without waiting for that turn or retaining it.
-            if before != *identity.try_read().ok()? {
+            if before != identity.try_read().ok()?.identity {
                 return None;
             }
             Some(runtime::runtime_status::RuntimeFacts {
@@ -1230,6 +1358,39 @@ impl engine_core::EngineDelegate for SessionEngine {
             .session_mut()
             .push_message(runtime::ConversationMessage::host_context_snapshot(&text))
             .map_err(|error| runtime::RuntimeError::new(error.to_string()))
+    }
+
+    fn record_prompt_history(&self, prompts: Vec<String>) -> Result<(), String> {
+        let mut session = self.lock_session();
+        for prompt in prompts {
+            session
+                .runtime
+                .session_mut()
+                .push_prompt_entry(prompt)
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn prepare_inputs(
+        &self,
+        inputs: Vec<engine_core::engine_events::TurnInput>,
+        image_policy: engine_core::engine_events::ImageInputPolicy,
+    ) -> Result<Vec<runtime::ContentBlock>, runtime::RuntimeError> {
+        let mut blocks = Vec::new();
+        {
+            let session = self.lock_session();
+            for input in inputs {
+                blocks.extend(
+                    runtime::image_input::turn_input_blocks(
+                        &input,
+                        session.runtime.session().fs_handle().as_ref(),
+                    )
+                    .map_err(|error| runtime::RuntimeError::new(error.to_string()))?,
+                );
+            }
+        }
+        self.prepare_prompt(blocks, image_policy)
     }
 
     fn prepare_prompt(
@@ -1331,13 +1492,16 @@ impl engine_core::EngineDelegate for SessionEngine {
                 runtime::CompactionTrigger::Preflight,
                 Some(observer),
             ));
-            if let Some(error) = Self::compaction_finalization_error(&session) {
-                return Err(runtime::RuntimeError::new(format!(
-                    "{}: {error}",
-                    runtime::COMPACTION_FAILED
-                )));
+            let cancelled = session.abort_signal.is_aborted();
+            // A failed report also describes provider failures. Preserve the
+            // runtime's error when an uncancelled attempt already returned one.
+            if let Some(error) = Self::compaction_finalization_error(&session)
+                .filter(|_| attempt.is_ok() || cancelled)
+            {
+                let error = CompactionError::Failed(error);
+                return Err(RuntimeError::new(error.to_string()));
             }
-            if session.abort_signal.is_aborted() {
+            if cancelled {
                 return Ok(engine_core::TurnComplete {
                     iterations: 0,
                     turn_usage: runtime::TokenUsage::default(),
@@ -1700,9 +1864,6 @@ pub type EffortResolver =
 /// clones cost nothing on the critical path.
 pub trait SessionLifecycle: Send + Sync + 'static {
     fn goal_command(&self, args: &str) -> Result<String, String>;
-    fn next_goal_input(&self) -> Result<Option<engine_core::engine_events::TurnInput>, String>;
-    fn return_goal_input(&self, input: &engine_core::engine_events::TurnInput);
-
     /// Manage this session's primary memory with an explicit client action.
     fn manage_memory(
         &self,
@@ -1723,6 +1884,7 @@ pub trait SessionLifecycle: Send + Sync + 'static {
     /// Snapshot of the runtime's cumulative/turn usage tracker (for
     /// `/status`, `/cost`, `/stats`, resume/model reports). Cloned, not
     /// borrowed, so it never pins the session lock.
+    fn display_snapshot(&self) -> engine_core::engine_events::SessionDisplay;
     fn usage_snapshot(&self) -> runtime::UsageTracker;
     /// Estimated token footprint of the current session (for `/status`).
     fn estimated_tokens(&self) -> usize;
@@ -1837,14 +1999,6 @@ impl SessionLifecycle for SessionEngine {
             .slash(args)
     }
 
-    fn next_goal_input(&self) -> Result<Option<engine_core::engine_events::TurnInput>, String> {
-        engine_core::EngineDelegate::goal_continuation(self)
-    }
-
-    fn return_goal_input(&self, input: &engine_core::engine_events::TurnInput) {
-        engine_core::EngineDelegate::retire_goal(self, input.source, false);
-    }
-
     fn manage_memory(
         &self,
         operation: runtime::memory::management::MemoryOperation,
@@ -1928,6 +2082,31 @@ impl SessionLifecycle for SessionEngine {
     fn with_session_mut(&self, f: &mut dyn FnMut(&mut runtime::Session)) {
         let mut session = self.lock_session();
         f(session.runtime.session_mut());
+    }
+
+    fn display_snapshot(&self) -> engine_core::engine_events::SessionDisplay {
+        let permission_mode = self.locked_permission_mode();
+        let session = self.lock_session();
+        let model = session.runtime.session().model.clone().unwrap_or_default();
+        let (effort_preference, effort_effective) = session_effort(&session);
+        engine_core::engine_events::SessionDisplay {
+            session_id: session.handle.id.clone(),
+            permission_mode,
+            effort_preference,
+            effort_effective,
+            account: billing_account_for_model(&model, self.auth_override())
+                .name()
+                .map(str::to_owned),
+            known_models: Self::models_in_catalog(
+                &model,
+                session.runtime.api_client().model_catalog().as_ref(),
+            ),
+            model,
+            usage: session.runtime.usage().clone(),
+            context: collect_context_occupancy(&session.runtime),
+            estimated_tokens: session.runtime.estimated_tokens(),
+            catalog: session.runtime.api_client().model_catalog(),
+        }
     }
 
     fn usage_snapshot(&self) -> runtime::UsageTracker {
@@ -2040,22 +2219,7 @@ impl SessionLifecycle for SessionEngine {
     }
 
     fn current_effort(&self) -> (Option<String>, Option<String>) {
-        let session = self.lock_session();
-        let preference = session
-            .runtime
-            .api_client()
-            .reasoning_effort()
-            .map(str::to_string);
-        let effective = runtime::effort::claude_effort(
-            session
-                .runtime
-                .api_client()
-                .wire_model_id()
-                .unwrap_or_default(),
-            preference.as_deref(),
-        )
-        .map(str::to_string);
-        (preference, effective)
+        session_effort(&self.lock_session())
     }
 
     fn effort_resolver(&self) -> EffortResolver {

@@ -144,6 +144,14 @@ socket reads and normalized provider events. SSE comments and heartbeats
 do not count as model progress. The event timer runs only while waiting
 for the next event; executing a tool does not consume that idle interval.
 
+For a streaming request with a session header, scode can wait through
+temporary network failures before the first POST reaches a server. It
+reports “Waiting for network” and backs off for up to 24 reconnects or
+15 minutes, whichever comes first. Press Esc to cancel the turn. This
+wait does not restart a response, extend an established stream's timeout,
+or grant extra retries after a redirect. Compaction, requests bound to a
+single send, and requests with retries disabled skip this wait.
+
 A stalled or disconnected stream can be replayed once before the first
 model event is delivered. The same applies to a capacity-related 429 in an
 Anthropic stream while it is waiting for model events. Heartbeats and

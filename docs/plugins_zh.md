@@ -78,6 +78,52 @@ scode skills         # 如果它带了 skill
 }
 ```
 
+### 1.4 内置 `vault` 插件
+
+`vault@builtin` 随 scode 提供，默认关闭。它让 agent 使用一个密钥而不持有它：密钥
+留在所有者的 nexus runtime（加载了 Vault 插件的 `nexusd-cluster serve-user`）里，
+由 runtime 发出带密钥的请求，只返回该操作指明的响应部分。
+
+用 `scode plugins enable vault@builtin` 启用，并在**用户**设置里加上 `vault` 段。
+项目设置、本地设置，或位于工作区内的用户设置文件里的 `vault` 段会被拒绝，因为
+工作区工具可以改写它们。
+
+```json
+{
+  "vault": {
+    "endpoint": "https://127.0.0.1:2143",
+    "owner": "alice",
+    "credentialDir": "/path/to/agent-credential"
+  }
+}
+```
+
+| 键 | 含义 |
+|---|---|
+| `endpoint` | 所有者的 runtime，`https` URL |
+| `owner` | runtime 所服务的所有者；agent 的证书必须属于同一所有者 |
+| `credentialDir` | 该 agent 凭证包的绝对路径 |
+
+操作不在这里配置。所有者在 runtime 的 grants 文件（`serve-user --vault-grants`）里
+定义操作，并把每个操作授予某个 agent，直到指定时间。runtime 每次调用都重新读取
+该文件，所以从文件里删掉的授权会让下一次调用被拒绝。
+
+| 工具 | 权限 | 结果 |
+|---|---|---|
+| `vault_list` | 只读 | 当前授予该 agent 的操作：`id`、`ref`（密钥的名字，绝不是它的值）、`method`、`target`、`body`（字段 → 模式）、`response`（一次使用返回的响应头和 JSON 字段）、`expiresAt` |
+| `vault_use` | 完全访问；其他模式下需要批准 | 输入 `{"operation", "body"}`。返回目标的 `status`、指明的 `headers` 和 `jsonFields`、`json`（`read`、`body_too_large` 或 `body_unreadable`）以及 `withheld`（因目标在其中返回了密钥而被略去的部分） |
+
+拒绝是形如 `{"error": {"code", "message"}}` 的结果：
+
+| 代码 | 含义 |
+|---|---|
+| `not_configured`、`project_config_refused`、`invalid_settings` | `vault` 段缺失、位于不允许携带它的文件里，或不合法 |
+| `credential_*`、`owner_mismatch`、`server_name_mismatch` | 凭证包不能使用；没有发起任何连接 |
+| `vault_unavailable` | 在该 endpoint 没有连到 Vault use 服务 |
+| `access_denied` | runtime 不接纳该 agent，或该 agent 当前没有这个操作的授权 |
+| `invalid_input` | 输入不符合工具或该操作的 body 字段 |
+| `operation_unavailable` | runtime 现在不能执行该操作：grants 文件或密钥读不出来，或目标连不上。没有发出任何请求 |
+| `outcome_unknown` | 请求可能已经执行。`vault_use` 不会重发请求；重发之前请先检查目标 |
 ---
 
 ## 2. 作者视角：怎么写一个插件

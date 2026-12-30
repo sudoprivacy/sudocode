@@ -4,6 +4,8 @@ mod acp_pty;
 mod common;
 #[path = "support/node_home.rs"]
 mod node_home;
+#[path = "support/queued_compaction.rs"]
+mod queued_compaction;
 #[path = "support/request_evidence.rs"]
 mod request_evidence;
 
@@ -1957,18 +1959,10 @@ fn question_reply_and_later_chat_survive_a_refused_queued_compaction() {
         common::LIVE_TURN_BUDGET,
         "explicit resume delivers the chat retained after compaction refusal",
     );
-    let screen = common::expect_screen(
+    queued_compaction::expect_chat_after_report(
         &terminal,
-        |view| view.contains("Estimated tokens") && !view.contains("queued: "),
+        "ChatAfterQuestionCompaction",
         env.timeout(),
-        "the preserved queue drains after explicit resume",
-    );
-    let report = screen.find("Estimated tokens").unwrap();
-    assert!(
-        screen
-            .find("ChatAfterQuestionCompaction")
-            .is_some_and(|message| message > report),
-        "later chat must run after the compaction report:\n{screen}"
     );
     let bodies = env.captured_message_bodies();
     assert!(bodies.iter().all(|body| !body.contains("/compact")));
@@ -2061,20 +2055,27 @@ fn chat_sent_while_a_reply_is_being_saved_waits_and_runs() {
         "the answer is on its way to storage",
     );
     let marker = common::turn_status_marker(&terminal);
+    let before = env.captured_message_count();
     submit(&mut terminal, "ChatWhileTheReplyIsSaved");
-    // The engine reports nothing for a prompt it holds. A terminal that has
-    // stopped changing has said all it had to say about this chat.
+    // Native and ACP clients see the same pending input. Only a durable
+    // commit can move it to the transcript, after the writer is released.
     let held = common::expect_screen_settled(
         &terminal,
         |view| {
-            view.contains("❯ ChatWhileTheReplyIsSaved") && common::input_line_of(view).is_empty()
+            view.contains("queued: ChatWhileTheReplyIsSaved")
+                && common::input_line_of(view).is_empty()
         },
         env.timeout(),
         "the chat was taken while the reply is still being saved",
     );
     assert!(
-        !held.contains("retry this operation") && !held.contains("queued: "),
-        "the chat must wait for the reply, not come back to the user:\n{held}"
+        !held.contains("retry this operation") && !held.contains("❯ ChatWhileTheReplyIsSaved"),
+        "the chat must wait for the reply before entering history:\n{held}"
+    );
+    assert_eq!(
+        env.captured_message_count(),
+        before,
+        "chat ran before the reply was saved"
     );
     drop(lock);
     common::expect_turn_complete_after(
@@ -2082,6 +2083,16 @@ fn chat_sent_while_a_reply_is_being_saved_waits_and_runs() {
         &marker,
         common::LIVE_TURN_BUDGET,
         "the chat runs once the reply is saved",
+    );
+    common::expect_screen(
+        &terminal,
+        |view| {
+            view.matches("❯ ChatWhileTheReplyIsSaved").count() == 1
+                && !view.contains("queued: ChatWhileTheReplyIsSaved")
+                && !view.contains("retry this operation")
+        },
+        env.timeout(),
+        "the held chat moved to history exactly once without resubmission",
     );
     common::expect_screen(
         &terminal,

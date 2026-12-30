@@ -47,6 +47,8 @@ time.sleep(30)
 POLICY_PROGRAM = """import json,os,pathlib,subprocess,sys,time,psutil
 p=pathlib.Path(sys.argv[1]);name=sys.argv[2];mode=sys.argv[3]
 if name=='native': assert (p/'native-first').is_file()
+if mode.endswith('-failure'):
+ print('first-error-'+name if mode==name+'-failure' else 'cancelled-peer-output'*1024,flush=True)
 if mode=='exited-history':
  for _ in range(12):
   subprocess.run([sys.executable,'-c','import time;time.sleep(.2)'],check=True)
@@ -134,6 +136,10 @@ def native_policy_cases(output, runner_path, runner):
                 assert record["first_failed_branch"] == branch
                 original = json.loads((directory / f"{branch}.command.json").read_text())
                 assert original["exit_code"] == (23 if branch == "protocol" else 17)
+                diagnostic = configuration.with_suffix(f".{branch}.stderr.log").read_bytes()
+                assert f"first-error-{branch}".encode() in diagnostic
+                tail = (directory / "controller.log").read_bytes()[-10000:]
+                assert f"first-error-{branch}".encode() in tail and b"cancelled-peer-output" * 2 not in tail
             assert (directory / "native-first").is_file()
             assert (directory / "native-last").exists() == clean
             assert all(gone(identity["pid"], identity["created"])

@@ -135,14 +135,35 @@ pub struct PromptContext {
     pub managed_mcp: Option<runtime::managed_tools::Binding>,
     pub knowledge: Option<runtime::managed_tools::KnowledgeContext>,
     /// Inputs acknowledged only after the initial prompt has been persisted.
-    pub input_views: Vec<InputView>,
+    pub inputs: Vec<TurnInput>,
+}
+
+/// When the transport may release an accepted input. A follow-up steered
+/// into a running turn always transfers ownership at durable insertion.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InputAck {
+    #[default]
+    Commit,
+    /// Hold the initial delivery across failures until success or cancellation.
+    TurnEnd,
 }
 
 /// Delivery control is independent of transport and never inferred from a key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputAction {
+    /// Native commands wait in the same FIFO as model inputs.
+    QueueCommand {
+        client_id: String,
+        command: QueuedCommand,
+        delivery: InputDelivery,
+    },
+    /// Atomically claim the next native command and its idle lifecycle fence.
+    TakeCommand {
+        token: u64,
+    },
     Submit {
         client_id: String,
+        ack: InputAck,
         draft: Option<serde_json::Value>,
         input: TurnInput,
         delivery: InputDelivery,
@@ -150,12 +171,19 @@ pub enum InputAction {
     },
     Flush,
     FlushOrCancel,
+    /// A second Esc can interrupt a tool for input already sent to it.
+    /// ACP `flush_or_cancel` only cancels when no follow-up is pending.
+    Escape,
     Recall,
+    /// Recall editable text without discarding an ACP image attachment.
+    RecallText,
     Snapshot,
     /// Fence automatic turns while a host performs an idle lifecycle operation.
     AcquireLifecycle {
         token: u64,
         allow_inputs: bool,
+        /// Reserve the next idle boundary without interrupting the current turn.
+        after_turn: bool,
     },
     ReleaseLifecycle {
         token: u64,
@@ -165,21 +193,73 @@ pub enum InputAction {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingInput {
+    /// Owned by the current turn, including deliveries awaiting its outcome.
+    pub active: bool,
+    pub command: bool,
     pub id: u64,
     pub client_id: String,
     pub display: String,
+    pub pasted: Vec<std::ops::Range<usize>>,
     pub source: InputSource,
     pub delivery: InputDelivery,
 }
 
+/// Track a delivery using its admission revision. An older projection can
+/// lack the ID because the input hadn't arrived yet.
+#[derive(Debug)]
+pub struct InputAdmission {
+    id: u64,
+    revision: u64,
+}
+
+impl InputAdmission {
+    #[must_use]
+    pub fn from_receipt(value: &serde_json::Value) -> Option<Self> {
+        Some(Self {
+            id: value["id"].as_u64()?,
+            revision: value["state"]["revision"].as_u64()?,
+        })
+    }
+
+    #[must_use]
+    pub fn released_by(&self, state: &InputState) -> bool {
+        state.revision >= self.revision && !state.pending.iter().any(|item| item.id == self.id)
+    }
+}
+
+/// Native command presentation handed back only after the engine grants ownership.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct QueuedCommand {
+    pub text: String,
+    pub display: String,
+    pub pasted: Vec<std::ops::Range<usize>>,
+}
+
+/// Terminal action for the current queue. The engine rechecks it on Esc.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EscapeAction {
+    /// No follow-up is pending.
+    #[default]
+    Cancel,
+    /// Offer queued messages to the running turn or resume an idle queue.
+    Flush,
+    /// Interrupt the running tool and resume with the held messages.
+    Interrupt,
+}
+
 /// Authoritative projection. Clients render this instead of scheduling inputs.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InputState {
     pub revision: u64,
     pub active_turn_id: Option<u64>,
     pub running: bool,
     pub paused: bool,
+    /// Local hint only. `TakeCommand` atomically rechecks ownership.
+    #[serde(skip)]
+    pub native_command_ready: bool,
+    #[serde(skip)]
+    pub escape: EscapeAction,
     pub pending: Vec<PendingInput>,
 }
 
@@ -241,6 +321,31 @@ pub use runtime::runtime_status::{
     ForegroundState as EngineState, InputReason, RuntimeAvailability, RuntimeObservation,
     RuntimePresence, RuntimeStatus,
 };
+
+/// Context meter derived from the runtime's actual request budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ContextOccupancy {
+    pub tokens: u32,
+    pub window: u32,
+    pub estimated: bool,
+}
+
+/// Immutable session projection captured before the next turn can take its
+/// execution lock. Renderers never query live execution to paint a footer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionDisplay {
+    pub session_id: String,
+    pub model: String,
+    pub effort_preference: Option<String>,
+    pub effort_effective: Option<String>,
+    pub permission_mode: PermissionMode,
+    pub usage: runtime::UsageTracker,
+    pub context: ContextOccupancy,
+    pub estimated_tokens: usize,
+    pub account: Option<String>,
+    pub catalog: Option<runtime::model_discovery::ModelCatalog>,
+    pub known_models: Vec<String>,
+}
 
 /// End-of-turn aggregate — absorbs `runtime::TurnSummary` minus the message
 /// vectors (which are streamed incrementally as [`EngineEvent::TextDelta`],
@@ -309,6 +414,11 @@ pub enum EngineEvent {
         summary: serde_json::Value,
     },
     InputState(InputState),
+    /// New human input accepted once, in session admission order. Editors
+    /// project recall history from this event; peer and task inputs omit it.
+    PromptAccepted {
+        text: String,
+    },
     /// One request-derived projection for every frontend; no transcript parsing.
     Attention(std::sync::Arc<AttentionState>),
     /// On-demand directory result. This is a snapshot, not a liveness lease.
@@ -317,6 +427,11 @@ pub enum EngineEvent {
     InputCommitted(InputView),
     /// Not consumed: return ownership to the submitting surface.
     InputDeferred(Vec<runtime::turn_input::TurnInput>),
+    /// The engine retired this question/permission request after one answer or
+    /// cancellation. All surfaces dismiss this ID; late answers have no effect.
+    InteractionResolved {
+        id: RequestId,
+    },
     /// Return a decision's transient input lease to its durable journal. This
     /// is neither transcript commitment nor acknowledgement of the decision.
     InteractionDeliveryReturned(InteractionReceipt),
@@ -334,9 +449,19 @@ pub enum EngineEvent {
     /// first line of the prompt) for progress display.
     TurnStarted {
         label: String,
+        model: Option<String>,
+        /// Initial input identities, including every item in a queued batch.
+        inputs: Vec<u64>,
     },
+    /// Snapshot for an input-driven frontend, captured at the turn boundary.
+    SessionDisplay(Box<SessionDisplay>),
     /// Lifecycle transition. See [`EngineState`].
     State(EngineState),
+    /// The host selected a different durable transcript. The engine/control
+    /// handle remains the same; consumers update their identity projection.
+    SessionChanged {
+        session_id: String,
+    },
     /// Wire model id resolved from the API response's `message_start`
     /// (was `AssistantEvent::Model`, previously only reaching `TurnSummary`).
     ModelResolved {
@@ -453,6 +578,7 @@ pub enum EngineEvent {
     /// The prompt was rejected before a turn began; existing state is intact.
     PromptRejected {
         message: String,
+        inputs: Vec<u64>,
     },
     /// A model turn failed with its runtime classification preserved.
     TurnFailed {
@@ -514,6 +640,19 @@ pub enum InteractionDeliveryOwner {
 /// each renderer's ad-hoc prompt path. They all collapse into these variants.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineCommand {
+    /// Read a page of persisted conversation content on demand. This does not
+    /// replay old prompts, approvals, or historical provider streaming chunks.
+    HistoryPage {
+        request_id: u64,
+        session_id: String,
+        offset: usize,
+        revision: Option<String>,
+    },
+    /// Reissue only unanswered interactions from the engine's current request
+    /// table. This is a view refresh, never a new tool or input admission.
+    ReplayInteractions {
+        request_id: Option<u64>,
+    },
     /// Internal continuation for an approved host operation; never model input.
     ResumeDirectInteraction {
         receipt: InteractionReceipt,
@@ -569,7 +708,7 @@ pub enum EngineCommand {
         blocks: Vec<ContentBlock>,
         context: Option<PromptContext>,
         /// How the host already drew this prompt. Saved with it so a restored
-        /// session draws it the same way; unlike `context.input_views`, it is
+        /// session draws it the same way; unlike `context.inputs`, it is
         /// not announced again.
         shown: Vec<InputEcho>,
     },

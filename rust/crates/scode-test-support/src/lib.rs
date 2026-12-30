@@ -135,8 +135,8 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
 #[cfg(not(any(windows, target_os = "macos")))]
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Live-mode timeout — real API calls can take a few seconds.
-pub const LIVE_TIMEOUT: Duration = Duration::from_secs(30);
+mod budgets;
+pub use budgets::{LIVE_TIMEOUT, LIVE_TURN_BUDGET};
 
 /// A wait, never shorter than this platform's floor.
 ///
@@ -664,13 +664,6 @@ fn compact_screen_text(value: &str) -> String {
     value.split_whitespace().collect()
 }
 
-/// How long a live turn may take before a gate calls it a failure.
-///
-/// Generous on purpose: a live turn that writes a file is a model call plus
-/// tool use. Slowness is answered with a bigger budget, never with a looser
-/// condition — a permissive gate turns a real miss into a green run.
-pub const LIVE_TURN_BUDGET: Duration = Duration::from_mins(3);
-
 /// The per-turn result line as `screen` currently reads it, or `""` when no
 /// turn has completed yet.
 ///
@@ -859,11 +852,12 @@ const HOST_TERMINAL_HINTS: &[&str] = &[
 ];
 
 /// `cd` into `dir` and exec through `/usr/bin/env` without host config,
-/// terminal hints or the host session's plan file; the caller appends the
-/// child's own variables and argv. A `scode` session exports
-/// `SUDOCODE_PLAN_FILE` to everything it starts, so a suite run from inside
-/// one would have every child read and write that session's plan: parallel
-/// tests overwrite each other's saved plan before reading it back.
+/// terminal hints or the host session's plan file, and with the startup
+/// update check off; the caller appends the child's own variables and argv.
+/// A `scode` session exports `SUDOCODE_PLAN_FILE` to everything it starts, so
+/// a suite run from inside one would have every child read and write that
+/// session's plan: parallel tests overwrite each other's saved plan before
+/// reading it back.
 fn exec_env_prefix(dir: &str) -> String {
     let mut cmd = format!(
         "cd {} && {MSYS_ARGV_PASSTHROUGH} exec /usr/bin/env -u SCODE_GLOBAL_CONFIG_DIR -u SCODE_PROJECT_CONFIG_DIR -u SUDOCODE_PLAN_FILE",
@@ -872,6 +866,11 @@ fn exec_env_prefix(dir: &str) -> String {
     for hint in HOST_TERMINAL_HINTS {
         write!(cmd, " -u {hint}").unwrap();
     }
+    // A release build asks the network for a newer release when a session
+    // starts and offers it at the next start, where a test that starts twice
+    // would wait. A journey about updates turns the check on in its own
+    // variables, which come later and win.
+    cmd.push_str(" SCODE_CHECK_UPDATES=0");
     cmd
 }
 
@@ -1695,8 +1694,12 @@ fn unique_temp_dir(label: &str) -> PathBuf {
     ))
 }
 
+#[path = "../../rusty-sudocode-cli/tests/support/node_home.rs"]
+pub mod node_home;
 #[allow(dead_code)]
 #[path = "../../rusty-sudocode-cli/tests/common/render_measurement.rs"]
 pub mod render_measurement;
+#[path = "../../runtime/tests/common/session_controller.rs"]
+pub mod session_controller;
 #[path = "../../rusty-sudocode-cli/tests/common/terminal_host.rs"]
 pub mod terminal_host;

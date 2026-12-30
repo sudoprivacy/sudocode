@@ -52,6 +52,19 @@ impl CredentialError {
             Self::ServerNameMismatch => "server_name_mismatch",
         }
     }
+
+    pub(super) fn message(self) -> &'static str {
+        match self {
+            Self::Missing => "the agent credential bundle or one of its files is missing",
+            Self::Invalid => "the agent credential bundle is not a valid credential",
+            Self::Inconsistent => "the agent credential bundle's files are not one credential",
+            Self::Expired => "the agent certificate has expired",
+            Self::NotYetValid => "the agent certificate is not valid yet",
+            Self::Replaced => "the agent credential bundle changed while it was read",
+            Self::OwnerMismatch => "the agent certificate belongs to another owner",
+            Self::ServerNameMismatch => "the agent credential bundle names another server",
+        }
+    }
 }
 
 /// Read the bundle in `dir` and check it is one current credential that

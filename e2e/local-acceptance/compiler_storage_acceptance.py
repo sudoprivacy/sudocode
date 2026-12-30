@@ -51,8 +51,10 @@ def digest(path):
 class Runner:
     """Bound only private controls, reusing the original executor and cleanup."""
 
-    def __init__(self, directory):
+    def __init__(self, directory, cache, *, cold_build=False):
         self.directory = directory
+        self.cache = cache
+        self.cold_build = cold_build
         self.commands = []
         self.guard = load("storage_control_cleanup", SOURCE / ".github/local-acceptance/parallel_guard.py")
 
@@ -67,6 +69,10 @@ class Runner:
             environment["SCCACHE_ERROR_LOG"] = str(self.directory / "server-stderr.log")
         environment = {key: value for key, value in environment.items()
                        if key.upper() not in {"GH_TOKEN", "GITHUB_TOKEN"}}
+        # Both layouts compile the wrapper from scratch. Only the restored
+        # layout skips the startup probe, so its build hashes a cold toolchain.
+        cold = command[0] == "rustc" or (self.cold_build and self.cache.compiler_frontend(command))
+        timeout = self.cache.PROBE_SECONDS if cold else 40
         started = time.monotonic()
         observed = {}
         timed_out = False
@@ -79,17 +85,17 @@ class Runner:
                         observed[child.pid, child.create_time()] = child
                 except psutil.NoSuchProcess:
                     pass
-                if time.monotonic() - started > 40:
+                if time.monotonic() - started > timeout:
                     timed_out = True
                     self.guard.terminate_workers({"private-control": process}, observed)
                     break
                 time.sleep(.05)
         diagnostic = {"command": list(map(str, command)), "elapsed_seconds": time.monotonic() - started,
-                      "timed_out": timed_out, "worker_exit": process.returncode, "log": str(log)}
+                      "timeout_seconds": timeout, "timed_out": timed_out, "worker_exit": process.returncode, "log": str(log)}
         self.commands.append(diagnostic)
         log.with_suffix(".diagnostic.json").write_text(json.dumps(diagnostic, indent=2) + "\n", encoding="utf-8")
         if timed_out or process.returncode:
-            raise RuntimeError(f"Private storage control failed; original logs: {log}")
+            raise RuntimeError(f"Private storage control failed: {diagnostic}")
         result = json.loads(log.with_suffix(".command.json").read_text(encoding="utf-8"))
         assert result["exit_code"] == 0 and result["log_sha256"] == digest(log)
         return result
@@ -162,7 +168,7 @@ def run(output, cache, tool):
     for name, module in [("restored-inside-layout", mutant), ("current-outside-layout", cache)]:
         case = output / name
         case.mkdir()
-        runner = Runner(case)
+        runner = Runner(case, module, cold_build=module is mutant)
         workspace = case / "source"
         (workspace / "src").mkdir(parents=True)
         (workspace / "Cargo.toml").write_text(
@@ -174,28 +180,32 @@ def run(output, cache, tool):
         seed = seed_sparse(active.cache, active.control)
         target = case / "target"
         row = {"variant": name, "seed": seed}
-        failed = False
+        build_error = None
         try:
             assert active.start()
-            inode = (active.control / ".server.lock").stat().st_ino
+            lock = active.control / ".server.lock"
+            inode = lock.stat().st_ino
             try:
                 active.execute(["cargo", "build", "--offline", "--locked"], workspace, case / "build.log",
                                {"CARGO_TARGET_DIR": str(target)})
-            except RuntimeError:
-                failed = True
-            stable = ((active.control / ".server.lock").exists()
-                      and (active.control / ".server.lock").stat().st_ino == inode)
-            row.update(build_failed=failed, control_lock_stable=stable)
-            if name == "restored-inside-layout":
+            except RuntimeError as error:
+                build_error = error
+            stable = lock.exists() and lock.stat().st_ino == inode
+            row.update(build_failed=build_error is not None, control_lock_stable=stable)
+            if module is mutant:
                 retire_owned_server(active, tool)
                 text = (case / "server-stderr.log").read_text(encoding="utf-8", errors="replace")
                 if os.name == "nt":
-                    assert failed and ".server.lock" in text and "Error removing file from cache" in text, text
+                    assert build_error and ".server.lock" in text and "Error removing file from cache" in text, (build_error, text)
                 else:
+                    if stable and build_error:
+                        raise build_error
                     assert not stable, "The restored control must expose cache eviction of its live coordination lock"
                 row["expected_old_layout_failure"] = True
             else:
-                assert not failed and stable
+                if build_error:
+                    raise build_error
+                assert stable
                 assert not (active.cache / ".server.lock").exists()
                 assert not (active.cache / ".server-owner.json").exists()
                 binary = target / "debug" / ("storage-boundary.exe" if os.name == "nt" else "storage-boundary")
@@ -214,7 +224,7 @@ def run(output, cache, tool):
                 assert row["actual_cache_hits"] > 0
                 row["retained_first_program_sha256"] = digest(first)
         finally:
-            if failed:
+            if build_error and module is cache:
                 retire_owned_server(active, tool)
             active.close()
         row["commands"] = runner.commands
@@ -224,7 +234,7 @@ def run(output, cache, tool):
     legacy.mkdir()
     fence = legacy / ".server.lock"
     fence.write_bytes(b"preserve legacy")
-    runner = Runner(output)
+    runner = Runner(output, cache)
     with cache.session(tool, output / "legacy-refusal", runner.execute, legacy) as refused:
         assert not refused.start() and refused.disabled and refused.server is None
     assert fence.read_bytes() == b"preserve legacy"

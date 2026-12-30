@@ -59,39 +59,159 @@ an ACP client/server round trip.
 
 ### Managed hosting
 
-Nexus `ManagedAgentService` supports two placements through the same managed
+Nexus `ManagedAgentService` supports three placements through the same managed
 session endpoint:
 
 | Placement | Start request | ACP connection |
 | --- | --- | --- |
-| Engine inside `nexusd-cohost` | `managed_agent.start_session_v1` without `spawn_spec` | The shared handler reads the managed session transport directly. |
+| Engine inside `nexusd-cohost` | `managed_agent.start_session_v1` without `spawn_spec` or `local_host` | The shared handler reads the managed session transport directly. |
 | Independent scode process | The same method with `spawn_spec.cmd` naming scode and `spawn_spec.args` including `acp` | The service bridges the child's private ACP stdio to the same managed session transport. |
+| Native CLI in an existing terminal | `scode managed` submits a one-use `local_host` offer to the same method | The same terminal-owned process completes admission and runs the CLI; a private connection carries ACP prompts, answers and management. |
 
-The controller uses the returned `session_endpoint` for ACP initialization,
+For the first two placements, the controller uses the returned `session_endpoint` for ACP initialization,
 session creation/loading, prompts, notifications and turn cancellation. The
 child's stdio belongs to that protocol; it is not a terminal stream. An ACP
 frontend connects through its Nexus transport adapter and provides its own UI,
 so this placement needs no PTY, terminal forwarding or scrollback replay service.
+
+The development `scode managed` path explicitly requests `session_protocol:
+"acp-live/1"`; it refuses a daemon that returns another protocol. The returned
+endpoint has no transcript path. The authenticated controller submits ACP
+objects through `managed_agent.session_submit_v1` and reads ordered batches
+through `managed_agent.session_read_v1`. Both calls name the original managed
+session and channel generation. Access requires the admitted controller identity,
+owner and zone. Thread and process hosts share the same transport implementation.
+These live calls go to the daemon that admitted the attachment. Its buffer is
+not replicated; reconnecting to another daemon or restarting the admitting
+daemon requires explicit session recovery, not transparent delivery replay.
+
+For a native terminal session, concatenate `agent_message_chunk` text in
+delivery order. The terminal receives each engine delta directly. The ACP
+observer gets the first delta of a burst immediately. The reader combines up
+to four consecutive plain text deltas, stopping at 4 KiB or 110 ms from the
+first buffered delta. A larger individual delta passes through intact.
+Later deltas cannot extend the deadline. An intervening event
+flushes the text first, including a tool call, a question, a cancellation or
+the end of a turn. Text with evidence metadata keeps its original boundaries.
+Replay sequence numbers identify delivered frames, not model tokens.
+
+Live delivery retains at most 1,024 frames and 8 MiB per attachment. Read after
+the last observed sequence to reconnect within that window. `accepted_sequence`
+means transport admission, not engine execution or success; never automatically
+resubmit a prompt after an uncertain result. `resync_required` means the cursor
+fell outside retention and no complete replay is available. Content/state
+restoration uses the separate snapshot described below. Retired delivery buffers
+remain readable for up to 60 seconds, with an eight-channel service
+limit, so the last response can outlive host registry removal. This does not
+attest process exit. Callers omitting protocol selection retain `acp-mailbox/1`.
+
+#### Recovering a surviving engine
+
+`initialize` advertises `_meta.sudocode.sessionRecovery.version = 1` when the
+shared handler supports `_sudocode/session/recover`. After a replay gap, explicitly
+start live delivery after the returned `latest_sequence`, retain the confirmed
+`accepted_sequence` for subsequent submissions, and request:
+
+```json
+{"method":"_sudocode/session/recover","params":{"sessionId":"<ACP control address>"}}
+```
+
+The response has `display: "separate_snapshot"`, `livePrefixAvailable: false`
+and `inputReplay: "never"`. Show the persisted conversation in a separate history
+section from live events received after the cut. Historical streaming fragments
+and the uncommitted prefix of an active response are not reconstructed. The
+first page also returns current engine input/runtime state and republishes its
+unanswered permissions/questions with fresh client RPC IDs. The original
+terminal interaction and engine request remain the same; the first valid answer
+still wins. A replaced RPC cannot answer a later question.
+
+`history` contains `sessionId`, `format: "sudocode-conversation-jsonl/1"`,
+`revision`, byte `offset`, `nextOffset`, `totalBytes` and UTF-8 `text`. Concatenate
+pages before parsing JSONL: a page can split a record but never a UTF-8 character.
+Request subsequent pages with the same control `sessionId`, `offset: nextOffset`
+and `revision`. Each text page is at most 128 KiB. A changed conversation or native
+clear/resume/fork invalidates the revision; discard partial history and restart
+at offset zero. Subsequent pages do not reissue approvals. History is read on
+demand from the existing store, with no additional per-token history cache.
+
+This operation requires the original engine to be alive. If the admitting daemon
+or process is gone, use explicit session load in a new host; pending in-memory
+approvals and uncertain input execution cannot be reconstructed as successful
+delivery. Never automatically replay those inputs.
 
 Keep process and conversation identities separate:
 
 - The managed response's `session_id` is the handle for
   `managed_agent.get_session_v1` and `managed_agent.cancel_v1`.
   `os_pid`, when supplied, identifies the actual child process.
-- ACP `sessionId` identifies the engine conversation. Cancel a turn with the
+- ACP `sessionId` addresses the engine session for control. In a native managed
+  host this address stays stable across clear/resume/fork; use the current
+  `durableSessionId` from status to identify the persisted conversation. Cancel a turn with the
   `session/cancel` notification; this leaves the process available for further
-  requests. Ending the managed session terminates its host and retires the
-  management handle. Retain the ACP conversation ID separately for recovery.
-- Independent scode recovery uses ACP `session/load` with the saved conversation
-  ID and its available session store. It restores model context without replaying
-  earlier chat updates to the client. The current Nexus subprocess contract
-  does not accept the cohost-only `start_session_v1.resume_session_id` field.
+  requests. Ending the managed session closes its control transport and retires
+  the management handle. A daemon-owned subprocess is killed and reaped; a
+  terminal-owned host performs cooperative cleanup. Retain the current durable
+  conversation ID separately for recovery in a later host.
+- Independent scode recovery supplies the saved conversation ID in
+  `start_session_v1.resume_session_id`, then sends ACP `session/load` with that
+  exact ID and its available session store. The service binds the transcript
+  only after the correlated load succeeds. A fresh start instead uses
+  `session/new`; a failed load never silently creates a new conversation.
+  Loading restores model context without replaying earlier chat updates.
 
 `spawn_spec.env` replaces the child's environment. The caller supplies its
 required executable search path, home, scode configuration root and provider
 configuration; it must not assume the daemon's environment is inherited.
 This placement retains standalone scode's host filesystem and provider setup;
 it does not implicitly adopt the cohost's kernel filesystem or model mount.
+
+#### Native terminal control
+
+`scode managed --controller-agent-name <agent-name> -- [native options]` keeps
+native terminal I/O local while ACP clients can interact with the same engine.
+Its `initialize` response advertises
+`_meta.sudocode.nativeTerminalControl = { "version": 1, "inputOwner": "shared", "answers": "firstValid" }`.
+Use `session/list` to discover the existing session. `session/prompt` queues a
+turn; `_sudocode/session/input` uses the same engine-owned queue for steering,
+explicit queueing, recall and flush. Terminal key editing and rendering stay
+local. Neither frontend owns another copy of the conversation or scheduler.
+
+Both frontends may answer a permission or question. The first valid answer for
+the engine's request ID wins. The terminal dismisses only the matching field;
+ACP sends the optional, currently unstable `$/cancel_request` notification
+with the original JSON-RPC request ID to dismiss
+the other client's prompt. Clients that ignore this optional notification may
+keep showing a stale dialog, but its late reply cannot answer another request.
+A failed or malformed ACP response leaves the terminal's prompt available.
+An ACP client that initializes while the terminal already awaits an answer
+receives that unresolved question or permission request. This synchronizes the
+current interaction only; it does not replay completed turns or terminal history.
+
+Status, cancellation and close use the existing handlers. Session creation,
+loading and configuration changes remain terminal operations in this placement;
+regular `scode acp` serves those operations for an external frontend.
+Native `/model` and `/effort` changes made during a turn apply after that turn,
+before queued terminal or ACP inputs start. An open picker retains that boundary
+until it closes. ACP configuration changes are refused in this placement, so the
+terminal and external client cannot race to apply different settings.
+
+The control `sessionId` remains valid across native clear/resume/fork commands.
+The current transcript is reported separately as `durableSessionId` in
+`_sudocode/session/status` and `durable_session_id` in the managed-service snapshot.
+Use that current durable ID with native `--resume` in a later host. The logical
+managed instance ID is neither this transcript ID nor a daemon-attested OS PID;
+the invoking shell owns the OS process and observes its actual exit. Managed
+admission and native execution share that one scode process; there is no resident
+launcher or terminal relay. Terminal bytes never travel through ACP. Management
+EOF requests normal CLI shutdown and terminal restoration; it is not proof of
+OS exit and cannot forcibly kill a suspended or deadlocked host. This placement
+provides no terminal attach or history replay service.
+
+ACP output retains its message order under backpressure. Management state and
+the current durable transcript ID are bounded projections of the engine: when
+the writer falls behind, their latest values replace unsent intermediate values.
+The initial ready receipt always precedes later state and ACP output. A full ACP
+output queue alone does not terminate the native CLI.
 
 ## Use cases
 
@@ -193,6 +313,11 @@ including turns started by background completion or peer input. Active native
 turns reject destructive lifecycle changes such as session reload or model
 switching while leaving queue controls and cancellation responsive. Legacy
 clients receive no input-delivery notifications until they use this extension.
+The subscription belongs to that connection and ends when it disconnects;
+ordinary `session/prompt` requests and native terminal input do not opt it in.
+Snapshots whose projected contents have not changed are omitted from the wire;
+revisions can therefore skip values. Request replies still return the current
+revision, and committed-input and turn-end notifications remain distinct events.
 
 Pending drafts and request deduplication live in session memory. A snapshot can
 restore a host's view while the engine survives; it is not recovery after engine
@@ -1392,6 +1517,11 @@ factories do not advertise this extension until they implement its storage contr
 
 ## Registered session scheduling v1
 
+Registered scheduling requires a controller that owns the loaded session.
+An ACP client attached to `scode managed` can share prompts and approvals,
+but the terminal controls which transcript is active. This attachment does
+not negotiate `sessionCron` and rejects scheduling requests.
+
 Offer `clientCapabilities._meta.sudocode.sessionCron.version = 1` and require
 `initialize.result._meta.sudocode.sessionCron.version = 1`. The controller
 authenticates the owner, validates placement, loads the authorized session,
@@ -1634,6 +1764,9 @@ Without negotiation the method returns `-32601`. Send
 `_sudocode/session/tasks` with only `{ "sessionId": "…" }`. The response
 contains the same `sessionId` and one `snapshot` of the native task store.
 The request does not load a session, start a turn, or change any approvals.
+In a managed terminal the ACP address stays stable across clear, resume and
+fork. Each query reads the current transcript's tasks. If the transcript
+changes during the read, discard the old view and query again.
 An unknown session or an unreadable store returns an error. Clients should
 distinguish these errors and an absent capability from an empty snapshot.
 
@@ -1645,6 +1778,17 @@ distinguish these errors and an absent capability from an empty snapshot.
 - `todos` may be null or an entire replacement list, including an empty
   list. Refresh after a turn or reconnect. Preserve the native session ID
   and use the original session for goal changes and plan review.
+
+When a host sets `--allowedTools` without `ToolSearch`, the selected tool
+schemas (including `TodoWrite` if allowed) are available on the first model
+request. This does not grant any additional tools or bypass permissions.
+
+Progress belongs to the registered session, even without tasks v1. This
+includes a native terminal registered through `scode managed`. An ACP
+session without progress starts empty. Neither a legacy workspace list nor
+the standalone CLI's `SUDOCODE_TODO_STORE` override is a source or destination
+for ACP progress. A temporary worker keeps its own list for the duration of
+its run. Sharing a working directory does not share a todo list.
 
 ### Outstanding request attention (v1)
 

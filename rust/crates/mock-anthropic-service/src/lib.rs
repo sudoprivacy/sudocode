@@ -786,6 +786,13 @@ async fn stream_prose_preview_response(
     request: &MessageRequest,
 ) -> io::Result<()> {
     let control = prose_preview_control(request);
+    prose_gate(
+        &control,
+        "request_ready",
+        "request_release",
+        "request received",
+    )
+    .await?;
     let document = control["document"].as_str().unwrap_or(PROSE_PREVIEW_DOC);
     let chunk_chars =
         usize::try_from(control["chunk_chars"].as_u64().unwrap_or(12).clamp(1, 1024)).unwrap_or(12);
@@ -797,12 +804,7 @@ async fn stream_prose_preview_response(
     let (prefix, rest) = template.split_once("event: content_block_delta").unwrap();
     let (_, suffix) = rest.split_once("event: content_block_stop").unwrap();
     socket.write_all(prefix.as_bytes()).await?;
-    if let Some(ready) = control["start_ready"].as_str() {
-        std::fs::write(ready, "stream connected")?;
-    }
-    if let Some(release) = control["start_release"].as_str() {
-        wait_for_fixture_release(release).await?;
-    }
+    prose_gate(&control, "start_ready", "start_release", "stream connected").await?;
     for (index, chunk) in chars.chunks(chunk_chars).enumerate() {
         if let Some(windows) = &windows {
             windows.before_chunk(index).await?;
@@ -822,15 +824,20 @@ async fn stream_prose_preview_response(
             windows.after_chunk(index)?;
         }
     }
-    if let Some(ready) = control["ready"].as_str() {
-        std::fs::write(ready, "all deltas sent")?;
-    }
-    if let Some(release) = control["release"].as_str() {
-        wait_for_fixture_release(release).await?;
-    }
+    prose_gate(&control, "ready", "release", "all deltas sent").await?;
     socket
         .write_all(format!("event: content_block_stop{suffix}").as_bytes())
         .await?;
+    Ok(())
+}
+
+async fn prose_gate(control: &Value, ready: &str, release: &str, notice: &str) -> io::Result<()> {
+    if let Some(path) = control[ready].as_str() {
+        std::fs::write(path, notice)?;
+    }
+    if let Some(path) = control[release].as_str() {
+        wait_for_fixture_release(path).await?;
+    }
     Ok(())
 }
 

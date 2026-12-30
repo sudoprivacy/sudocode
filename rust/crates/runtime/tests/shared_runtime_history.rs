@@ -1053,6 +1053,7 @@ fn managed_goal_only_one_concurrent_claim_wins_across_cold_replay() {
 #[test]
 fn managed_goal_unknown_commit_never_dispatches_or_repeats_work() {
     let (root, fs, session) = managed_goal_session();
+    let observer = session.snapshot_reader().unwrap();
     let tasks = session.task_store().unwrap();
     tasks.slash("Do not replay work").unwrap();
     for committed in [false, true] {
@@ -1068,6 +1069,11 @@ fn managed_goal_unknown_commit_never_dispatches_or_repeats_work() {
         .is_none());
     // A lost binding must never silently recreate a goal at the same path.
     std::fs::remove_file(root.0.join("session.tasks.json")).unwrap();
+    // Even a first observation must recognize the writer's lost binding.
+    assert!(observer
+        .task_snapshot()
+        .unwrap_err()
+        .contains("disappeared"));
     assert!(tasks.continuation().is_err());
 }
 

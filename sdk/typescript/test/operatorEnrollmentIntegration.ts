@@ -3,9 +3,12 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
 import { once } from 'node:events';
 import { createServer } from 'node:net';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { WebSocketServer } from 'ws';
 import type { CodexAgentClaim } from '../src/codexAutojoin';
 const sdk=path.resolve(__dirname,'../..');
@@ -359,11 +362,152 @@ async function main(){
     assert.ok(!calls.some(method=>['thread/start','thread/resume'].includes(method)));
   } finally {await network.close();}
 }
-void main().finally(async()=>{
+/** A Claude Code session whose credential is issued at once, but whose first
+ * agent_list takes longer than the 30 s the Node operator command has. Its own
+ * stores, so the journey runs beside the others. */
+async function slowClaudeEnrollment(){
+  const home=path.join(root,'slow-claude');fs.mkdirSync(home);
+  const release=path.join(home,'release'),slowJournal=path.join(home,'acp.jsonl'),grantPath=path.join(home,'grant.json');
+  fs.writeFileSync(grantPath,JSON.stringify({...grant,stateDirectory:path.join(home,'operator'),
+    nexusArgv:[...grant.nexusArgv.slice(0,2),home],
+    scode:{...grant.scode,env:{HYDRA_DIRECT_FIXTURE_JOURNAL:slowJournal,SCODE_DIRECT_FIXTURE_LIST_GATE:release}}}));
+  const rows=(file: string)=>fs.existsSync(file)?fs.readFileSync(file,'utf8').trim().split('\n').map(line=>JSON.parse(line)):[];
+  // The limit after issuance is resumable, and resuming neither mints nor opens a second session.
+  const late=claim();
+  await assert.rejects(enrollCodexAgent(grantPath,late,3000),
+    error=>(error as {outcome:string}).outcome==='resumable' && /not ready within 3000 ms/.test(String(error)));
+  fs.writeFileSync(release,'');
+  assert.equal((await enrollCodexAgent(grantPath,late)).actor,late.actor);
+  assert.equal(rows(path.join(home,'mint.jsonl')).length,1,'resuming after the limit issues nothing');
+  assert.equal(rows(slowJournal).filter(row=>row.method==='session/new').length,1,'resuming loads the one ACP session');
+  fs.rmSync(release);
+  // The real bridge over the real adapter process.
+  const server=path.join(sdk,'dist/server.cjs'),sessionId=randomUUID(),stateDirectory=path.join(home,'claude');
+  const bridgeConfig=path.join(home,'claude.json'),auditLog=path.join(home,'audit.jsonl');
+  fs.writeFileSync(bridgeConfig,JSON.stringify({version:1,mode:'claude-autojoin',stateDirectory,auditLog,peerPolicy:'node-namespace',
+    enrollmentArgv:[process.execPath,server,'--enroll-codex','--config',grantPath]}));
+  const bindingFile=path.join(stateDirectory,'bindings',sessionId+'.json');
+  const state=()=>fs.existsSync(bindingFile)?JSON.parse(fs.readFileSync(bindingFile,'utf8')).state:undefined;
+  const until=async(done: ()=>boolean,ms: number,failure: string)=>{
+    for(const end=Date.now()+ms;!done();await new Promise(resolve=>setTimeout(resolve,50))){
+      if(Date.now()>end)assert.fail(`${failure}: ${state()} ${JSON.stringify(rows(auditLog))}`);
+    }
+  };
+  const bridge=spawn(process.execPath,[server,'--claude','--config',bridgeConfig],{stdio:['pipe','ignore','inherit'],
+    env:{...process.env,CLAUDE_CODE_ENTRYPOINT:'cli',CLAUDE_CODE_SESSION_ID:sessionId,CLAUDE_PROJECT_DIR:workspace}});
+  const exited=once(bridge,'close');
+  try {
+    await until(()=>rows(slowJournal).filter(row=>row.method==='_sudocode/a2a/agent_list').length===3,20000,'the adapter lists agents');
+    await new Promise(resolve=>setTimeout(resolve,31000));
+    assert.equal(state(),'provisioning','the bridge still waits for its adapter after 30 s');
+    fs.writeFileSync(release,'');
+    await until(()=>state()==='ready',10000,'the slow enrollment completes');
+    assert.equal(rows(path.join(home,'mint.jsonl')).length,2,'the session is issued one credential');
+  } finally {fs.writeFileSync(release,'');bridge.stdin.end();await exited;}
+}
+/** Claude Code sessions whose enrollment outcome their bridge does not know:
+ * the status names the recovery command, and the running bridge attaches after it. */
+async function claudeRecovery(){
+  // A failed check closes every bridge too, so it is reported and not waited out.
+  const clients: Client[]=[];
+  try {await claudeRecoveryJourney(clients);}
+  finally {await Promise.allSettled(clients.map(client=>client.close()));}
+}
+async function claudeRecoveryJourney(clients: Client[]){
+  const home=path.join(root,'claude-recovery');fs.mkdirSync(home);
+  const release=path.join(home,'release'),recoveryJournal=path.join(home,'acp.jsonl'),server=path.join(sdk,'dist/server.cjs');
+  const rows=(file: string)=>fs.existsSync(file)?fs.readFileSync(file,'utf8').trim().split('\n').map(line=>JSON.parse(line)):[];
+  const minted=()=>rows(path.join(home,'mint.jsonl')).length;
+  const install=(name: string,mode: string[]=[],env: Record<string,string>={})=>{
+    const grantPath=path.join(home,name+'-grant.json'),file=path.join(home,name+'.json'),state=path.join(home,name);
+    fs.writeFileSync(grantPath,JSON.stringify({...grant,stateDirectory:path.join(home,'operator'),
+      nexusArgv:[...grant.nexusArgv.slice(0,2),home,...mode],
+      scode:{...grant.scode,env:{HYDRA_DIRECT_FIXTURE_JOURNAL:recoveryJournal,SCODE_DIRECT_FIXTURE_LIST_GATE:release,...env}}}));
+    fs.writeFileSync(file,JSON.stringify({version:1,mode:'claude-autojoin',stateDirectory:state,auditLog:path.join(home,name+'-audit.jsonl'),
+      peerPolicy:'node-namespace',enrollmentArgv:[process.execPath,server,'--enroll-codex','--config',grantPath]}));
+    return {file,audit:path.join(home,name+'-audit.jsonl'),
+      state:(id: string)=>{const at=path.join(state,'bindings',id+'.json');return fs.existsSync(at)?JSON.parse(fs.readFileSync(at,'utf8')).state:undefined;}};
+  };
+  const open=async(file: string,sessionId: string)=>{
+    const transport=new StdioClientTransport({command:process.execPath,args:[server,'--claude','--config',file],stderr:'inherit',
+      env:{...process.env,CLAUDE_CODE_ENTRYPOINT:'cli',CLAUDE_CODE_SESSION_ID:sessionId,CLAUDE_PROJECT_DIR:workspace} as Record<string,string>});
+    const client=new Client({name:'claude-recovery',version:'1'});clients.push(client);await client.connect(transport);
+    const text=async(name: string,args={})=>((await client.callTool({name,arguments:args})).content as Array<{text:string}>)[0].text;
+    return {client,pid:transport.pid!,text,status:async()=>JSON.parse(await text('scode_status'))};
+  };
+  const until=async(done: ()=>boolean|Promise<boolean>,ms: number,failure: string)=>{
+    for(const end=Date.now()+ms;!await done();await new Promise(resolve=>setTimeout(resolve,50)))if(Date.now()>end)assert.fail(failure);
+  };
+  const recover=(argv: string[])=>JSON.parse(execFileSync(argv[0],argv.slice(1),{encoding:'utf8',stdio:['ignore','pipe','pipe']}));
+  // A bridge is killed while its adapter runs. Another session starts meanwhile and leaves that enrollment alone.
+  const usual=install('usual'),sessionId=randomUUID();
+  const killed=await open(usual.file,sessionId);
+  await until(()=>rows(recoveryJournal).some(row=>row.method==='_sudocode/a2a/agent_list'),20000,'the adapter lists agents');
+  const other=await open(usual.file,randomUUID());
+  assert.equal(usual.state(sessionId),'provisioning','another session\'s start leaves a running enrollment alone');
+  process.kill(killed.pid,'SIGKILL');await killed.client.close();
+  const bridge=await open(usual.file,sessionId);
+  try {
+    await until(async()=>(await bridge.status()).notifications==='recovery-required',10000,'the status says that recovery is required');
+    const {recovery,outcome,error}=await bridge.status();
+    assert.equal(outcome,'not_submitted');assert.match(error,/outcome of this session's enrollment is unknown/);
+    assert.deepEqual(recovery.slice(1),[server,'--recover-claude-binding',sessionId,'--config',usual.file]);
+    const refused=await bridge.text('scode_agent_list');
+    assert.ok(refused.includes('--recover-claude-binding')&&!refused.includes('continues in the background'),refused);
+    // The killed bridge's adapter still hangs in agent_list when the command runs beside it.
+    const lists=()=>rows(recoveryJournal).filter(row=>row.method==='_sudocode/a2a/agent_list').length,before=lists();
+    const running=promisify(execFile)(recovery[0],recovery.slice(1));
+    try {await until(()=>lists()>before,20000,'the command resumes the operation beside the first adapter');}
+    finally {fs.writeFileSync(release,'');}
+    const recovered=JSON.parse((await running).stdout);
+    assert.equal(recovered.state,'ready');assert.equal(recovered.sessionId,sessionId);
+    await until(async()=>(await bridge.status()).closed===false,20000,'the running bridge attaches without a restart');
+    const attached=await bridge.status();
+    assert.equal(attached.acpSessionId,recovered.acpSessionId);
+    assert.equal(attached.recovery,undefined);assert.equal(attached.notifications,'recovering-same-session');
+    assert.deepEqual(recover(recovery),recovered,'recovering again changes nothing');
+    assert.equal(rows(path.join(home,'mint.jsonl')).filter(row=>row.threadId===sessionId).length,1,'recovery issues no second credential');
+    assert.equal(rows(usual.audit).filter(row=>row.phase==='attach_error'&&row.recovery).length,1,'a wait for recovery is logged once');
+  } finally {fs.writeFileSync(release,'');await bridge.client.close();await other.client.close();}
+  // The previous bridge stops in the usual way and still waits for its adapter, whose
+  // outcome is resumable. The next bridge adopts that instead of asking for a recovery.
+  const held=path.join(home,'held'),refusedList=path.join(home,'refused'),overlapId=randomUUID();
+  const overlap=install('overlap',[],{SCODE_DIRECT_FIXTURE_LIST_GATE:held,SCODE_DIRECT_FIXTURE_LIST_REFUSED:refusedList});
+  fs.writeFileSync(refusedList,'');
+  const listed=rows(recoveryJournal).filter(row=>row.method==='_sudocode/a2a/agent_list').length;
+  const previous=spawn(process.execPath,[server,'--claude','--config',overlap.file],{stdio:['pipe','ignore','inherit'],
+    env:{...process.env,CLAUDE_CODE_ENTRYPOINT:'cli',CLAUDE_CODE_SESSION_ID:overlapId,CLAUDE_PROJECT_DIR:workspace}});
+  const previousExit=once(previous,'close');
+  try {
+    await until(()=>rows(recoveryJournal).filter(row=>row.method==='_sudocode/a2a/agent_list').length>listed,20000,'the first adapter lists agents');
+    previous.stdin.end();
+    const next=await open(overlap.file,overlapId);
+    await until(async()=>(await next.status()).notifications==='recovery-required',10000,'the next bridge does not know the outcome yet');
+    fs.writeFileSync(held,'');await previousExit;
+    await until(async()=>(await next.status()).notifications==='recovering-same-session',30000,'the next bridge adopts the resumable outcome');
+    fs.rmSync(refusedList);
+    await until(async()=>(await next.status()).closed===false,30000,'the next bridge finishes the operation without a command');
+    assert.equal(rows(path.join(home,'mint.jsonl')).filter(row=>row.threadId===overlapId).length,1,'two bridges issue one credential');
+    await next.client.close();
+  } finally {fs.writeFileSync(held,'');previous.stdin.end();await previousExit;}
+  // The Node may have issued a credential and its answer was lost: the command changes nothing and submits nothing.
+  const lost=install('lost',['lost']),lostId=randomUUID(),unknown=await open(lost.file,lostId);
+  try {
+    await until(async()=>(await unknown.status()).notifications==='recovery-required',20000,'a lost answer requires recovery');
+    const before=minted();
+    assert.throws(()=>recover([process.execPath,server,'--recover-claude-binding',lostId,'--config',lost.file]),
+      error=>/original issuance may have committed/.test(String((error as {stderr:string}).stderr)));
+    assert.equal(lost.state(lostId),'recovery_required');assert.equal(minted(),before,'an uncertain issuance is never resubmitted');
+  } finally {await unknown.client.close();}
+}
+void Promise.allSettled([main(),slowClaudeEnrollment(),claudeRecovery()]).then(results=>{
+  const failed=results.filter(result=>result.status==='rejected').map(result=>result.reason);
+  if(failed.length)throw failed.length===1?failed[0]:new AggregateError(failed,'Several enrollment journeys failed');
+}).finally(async()=>{
   for(const socket of server.clients)socket.close();await new Promise<void>(resolve=>server.close(()=>resolve()));
   // All owned children have closed. Allow finite filesystem cleanup retries for
   // transient Windows ENOTEMPTY/EPERM; exhausting them still fails the journey.
   await fs.promises.rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});
 }).then(()=>{
-  console.log('Operator enrollment process integration PASS: distinct same-project actors, private ACP bindings, original SID resume, Unknown/no retry, refusal retry, post-issuance resume, operation identity over operator policy, launch policy refresh, refreshed executable and ready binding reconnect; protocol fixture only');
+  console.log('Operator enrollment process integration PASS: distinct same-project actors, private ACP bindings, original SID resume, Unknown/no retry, refusal retry, post-issuance resume, slow Claude enrollment, Claude recovery command, operation identity over operator policy, launch policy refresh, refreshed executable and ready binding reconnect; protocol fixture only');
 }).catch(error=>{console.error(error);process.exitCode=1;});

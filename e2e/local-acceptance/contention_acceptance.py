@@ -43,12 +43,24 @@ def watched(directory, program):
 def contender(directory, seconds, program="yes"):
     """Start a watched process that is not a child of this one. Its own alarm
     ends it after `seconds`, which survives the exec."""
+    import psutil
+
     binary = watched(directory, program)
     arguments = f" {seconds}" if program == "sleep" else ""
     started = subprocess.run(["/bin/sh", "-c", f"perl -e 'alarm shift; exec {{$ARGV[0]}} @ARGV' {seconds} "
                               f'"{binary}"{arguments} >/dev/null 2>&1 & echo $!'],
                              capture_output=True, text=True, check=True)
-    return int(started.stdout.strip())
+    pid = int(started.stdout.strip())
+    # The shell reports a PID before Perl execs the watched program. CPU
+    # counters survive exec, so sampling across it can charge startup to sleep.
+    process = psutil.Process(pid)
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if process.cmdline()[:1] == [str(binary)]:
+            return pid
+        time.sleep(.02)
+    stop(pid)
+    raise RuntimeError(f"Contender {pid} did not enter {program} before sampling")
 
 
 def stop(pid):
@@ -155,7 +167,8 @@ def matrix(directory, name):
     plan = {"unjudged_warmups": 0, "policy_sha256": hashlib.sha256(policy_path.read_bytes()).hexdigest(),
             "cases": ["short"], "total_samples": 2, "samples": {"short": 2}, "pairs": {"short": pairs}}
     outcomes = {"matrix-noisy-then-pass": ["noisy", "passed"], "matrix-failed": ["failed"],
-                "matrix-always-noisy": ["noisy", "noisy", "noisy"], "matrix-invalid": [None]}[name]
+                "matrix-always-noisy": ["noisy", "noisy", "noisy"], "matrix-after-candidate": ["noisy"],
+                "matrix-invalid": [None]}[name]
     calls = []
 
     def command(*args):
@@ -165,11 +178,12 @@ def matrix(directory, name):
         if status is None:
             raise RuntimeError("Local acceptance failed (23); no scenario report")
         output.mkdir(parents=True)
+        sampled = [dict(pair, stage="ab") for pair in pairs] if name == "matrix-after-candidate" else pairs
         (output / "report.json").write_text(json.dumps({
             "policy": json.loads(selected.read_text()), "policy_sha256": hashlib.sha256(selected.read_bytes()).hexdigest(),
             "status": status, "metrics": [], "calibration": [],
             "samples": [{**pair, "path": f"{pair['side']}.json", "data": {"metadata": {"observer": "fixture"}}}
-                        for pair in pairs] if status == "passed" else [],
+                        for pair in sampled] if status in {"passed", "noisy"} else [],
             "base_sha256": "base", "candidate_sha256": "candidate", "driver_sha256": "driver", "harness_sha256": "harness",
             "failures": [] if status == "passed" else [f"short/resize_ms: {status} fixture"]}))
         if status != "passed":
@@ -191,6 +205,8 @@ def matrix(directory, name):
         assert len(report["samples"]) == 2 and all(row["path"].startswith("short/") for row in report["samples"])
     elif name == "matrix-failed":
         assert failed and calls == ["failed"] and report["status"] == "failed" and not noisy, (calls, report)
+    elif name == "matrix-after-candidate":
+        assert failed and calls == ["noisy"] and not noisy, (calls, report)
     elif name == "matrix-always-noisy":
         assert failed and calls == ["noisy"] * 3 and report["status"] == "noisy", (calls, report)
         assert [row["path"] for row in noisy] == ["short.noisy-1", "short.noisy-2"]
@@ -211,7 +227,7 @@ def main():
         (gate if args.scenario.startswith("gate-") else matrix)(output, args.scenario)
         return
     output.mkdir(parents=True, exist_ok=False)
-    names = ["matrix-noisy-then-pass", "matrix-failed", "matrix-always-noisy", "matrix-invalid",
+    names = ["matrix-noisy-then-pass", "matrix-failed", "matrix-always-noisy", "matrix-after-candidate", "matrix-invalid",
              "gate-other-platform", "gate-unanswered"]
     # The host gate serves macOS only; its native process and load probes need POSIX.
     if os.name == "posix":
@@ -224,7 +240,9 @@ def main():
         command = [sys.executable, str(Path(__file__).resolve()), "--output", str(directory), "--scenario", name]
         with (directory / "driver.log").open("w") as stream:
             completed = subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, timeout=120)
-        assert completed.returncode == 0, f"Contention fixture failed without retry: {directory / 'driver.log'}"
+        if completed.returncode:
+            log = directory / "driver.log"
+            raise AssertionError(f"Contention fixture failed without retry: {log}\n{log.read_text(errors='replace')[-3000:]}")
         results.append({"scenario": name, "exit_code": completed.returncode})
     (output / "result.json").write_text(json.dumps({
         "kind": "native-infrastructure-fixtures", "scenarios": results,

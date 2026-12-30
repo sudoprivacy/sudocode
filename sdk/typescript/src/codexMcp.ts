@@ -14,7 +14,7 @@ import { codexMailboxAdmission } from './codexMailboxAdmission';
 import { connectCodexAutojoin, type CodexAgentClaim, type CodexAgentProfile, type CodexAutojoin } from './codexAutojoin';
 import type { CodexMailboxAdmission } from './codexMailboxOwner';
 import type { CodexMailboxPresentation } from './codexMailboxPresentation';
-import { runEnrollmentCommand } from './enrollmentCommand';
+import { ADAPTER_LIMIT_MS, runEnrollmentCommand } from './enrollmentCommand';
 import { completeIssuedCodexEnrollment, readCompletedCodexEnrollment } from './codexEnrollment';
 import { validateCodexConnectionConfig, CodexCleanupUnknownError, type CodexConnectionConfig } from './codexConnection';
 import { PEER_INPUT_VERSION, ScodeCleanupUnknownError } from './scodeAcp';
@@ -146,15 +146,20 @@ export async function prepareExistingCodexBinding(file: string, existing: Existi
   });
 }
 
+/** Recovery relies on what this package's own adapter promises about a repeated operation. */
+export function requireSdkEnrollment(argv: string[]): void {
+  if (argv.length !== 5 || !path.isAbsolute(argv[1]) || argv[2] !== '--enroll-codex'
+      || argv[3] !== '--config' || !path.isAbsolute(argv[4])) {
+    throw new Error('Binding recovery requires the configured SDK enrollment operator');
+  }
+}
+
 /** Settle one original binding from the configured operator's completed records. */
 export async function recoverCompletedCodexBinding(file: string, threadId: string, originalGrant?: string) {
   if (!identifier(threadId)) throw new Error('An original Codex thread ID is required');
   const {config} = readMailboxProfile(file);
   const argv = config.enrollmentArgv;
-  if (argv.length !== 5 || !path.isAbsolute(argv[1]) || argv[2] !== '--enroll-codex'
-      || argv[3] !== '--config' || !path.isAbsolute(argv[4])) {
-    throw new Error('Binding recovery requires the configured SDK enrollment operator');
-  }
+  requireSdkEnrollment(argv);
   return withStoppedOwner(config, async () => {
     const binding = readBindings(config.stateDirectory).get(threadId);
     if (!binding || binding.origin !== 'enrollment' || !['recovery_required','ready'].includes(binding.state)) {
@@ -303,7 +308,7 @@ function readHeader(socket: Socket): Promise<unknown> {
 
 /** Run the operator's enrollment adapter for one claim and check its answer's shape. */
 export async function enroll(argv: string[], claim: CodexAgentClaim): Promise<CodexAgentProfile> {
-  const profile = await runEnrollmentCommand(argv, claim) as CodexAgentProfile;
+  const profile = await runEnrollmentCommand(argv, claim, ADAPTER_LIMIT_MS) as CodexAgentProfile;
   if(!profile || Object.keys(profile).some(key=>!['actor','configFile','workspaceBinding'].includes(key))) throw new Error('Invalid enrollment response');
   return profile;
 }

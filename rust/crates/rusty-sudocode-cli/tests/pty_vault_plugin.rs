@@ -3,9 +3,9 @@
 //! the model is offered, `vault_use` in a workspace-write session stops at the
 //! native permission prompt, and a `vault` section the agent writes into its
 //! own workspace, including a user settings file that lies inside it, is
-//! refused rather than obeyed. None of this needs a runtime: `vault_use`
-//! refuses before any credential or network access, and a refused settings
-//! layer stops the tool before it dials.
+//! refused rather than obeyed. None of this needs a runtime: the section's
+//! credential directory does not exist, so an approved `vault_use` is refused
+//! before it dials, and a refused settings layer stops the tool earlier still.
 //!
 //! ```bash
 //! cargo test --test pty_vault_plugin
@@ -58,20 +58,13 @@ fn merge_user_settings(config_home: &Path, entries: &Value) {
     fs::write(config_home.join("settings.json"), root.to_string()).expect("write user settings");
 }
 
-/// A user-layer `vault` section with one operation. Nothing listens on its
-/// endpoint or target, and its credential directory does not exist: no case
-/// here may reach either.
+/// A user-layer `vault` section. Nothing listens on its endpoint, and its
+/// credential directory does not exist: no case here may reach the endpoint.
 fn vault_section(env: &TestEnv) -> Value {
     json!({
         "endpoint": "https://127.0.0.1:9",
         "owner": "pty-owner",
         "credentialDir": env.workspace_root().join("no-credentials"),
-        "operations": [{
-            "id": "deploy", "kind": "http", "ref": "deploy/token",
-            "method": "POST", "origin": "http://127.0.0.1:9", "path": "/v1/deploy",
-            "header": "Authorization", "scheme": "Bearer", "redirect": "deny",
-            "response": {"headers": [], "jsonFields": ["/ok"]}
-        }]
     })
 }
 
@@ -216,7 +209,7 @@ fn vault_use_stops_at_the_permission_prompt_in_a_workspace_write_session() {
     common::expect_turn_complete_after(&session, &marker, env.timeout(), "vault_use answered");
     let bodies = env.captured_message_bodies();
     let answer = bodies.last().expect("the tool result reached the model");
-    assert!(answer.contains("use_unavailable"), "{answer}");
+    assert!(answer.contains("credential_missing"), "{answer}");
     exit(&mut session);
 }
 

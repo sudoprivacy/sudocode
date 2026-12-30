@@ -559,9 +559,8 @@ fn ctrl_c_cancels_with_queued_input_and_busy_management_cannot_block_it() {
     assert_eq!(session.expect_eof().unwrap(), 0);
 }
 
-#[test]
-fn enter_after_ctrl_c_resumes_retained_input_after_the_cancelled_worker_settles() {
-    let (env, mut session, _release) = start("resume-after-cancel", false);
+fn with_retained_input(label: &str) -> (TestEnv, PtySession, Release) {
+    let (env, mut session, release) = start(label, false);
     submit(&mut session, "RETAINED_BEFORE_CANCEL", "\t");
     common::expect_screen(
         &session,
@@ -569,6 +568,30 @@ fn enter_after_ctrl_c_resumes_retained_input_after_the_cancelled_worker_settles(
         common::DEFAULT_TIMEOUT,
         "explicit queue before cancellation",
     );
+    (env, session, release)
+}
+
+#[test]
+fn command_after_ctrl_c_runs_without_resuming_retained_input() {
+    let (env, mut session, _release) = with_retained_input("command-after-cancel");
+    // One terminal write exercises the ordering of cancel and submit within a frame.
+    session.send("\x03/goal\r").unwrap();
+    common::expect_screen(
+        &session,
+        |view| view.contains("No goal.") && view.contains("queued: RETAINED_BEFORE_CANCEL"),
+        common::DEFAULT_TIMEOUT,
+        "post-cancel command runs with the original queue still paused",
+    );
+    if env.is_mock() {
+        assert_eq!(env.captured_message_count(), 1);
+    }
+    submit(&mut session, "/exit", "\r");
+    assert_eq!(session.expect_eof().unwrap(), 0);
+}
+
+#[test]
+fn enter_after_ctrl_c_resumes_retained_input_after_the_cancelled_worker_settles() {
+    let (env, mut session, _release) = with_retained_input("resume-after-cancel");
     // Do not wait for cancellation to finish: this is the actual input race.
     session.send("\x03").unwrap();
     // Bare state markers are valid FYIs: a live model may resume the held task.

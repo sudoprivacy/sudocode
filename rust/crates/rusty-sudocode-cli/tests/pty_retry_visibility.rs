@@ -99,3 +99,69 @@ fn a_turn_without_retries_reports_none() {
         "nothing was retried, so nothing should mention a retry; PTY screen:\n{screen}"
     );
 }
+
+/// A dropped TLS handshake must be distinguishable from a model retry.
+#[test]
+fn waiting_for_network_is_visible_and_cancellable() {
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    let env = TestEnv::new("retry-offline");
+    if !env.is_mock() {
+        return;
+    }
+    let workspace = common::HarnessWorkspace::new("tls-peer");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    workspace.write_mock_config(&format!("https://{}", listener.local_addr().unwrap()));
+    let mut session = env.spawn_with_env(
+        &["--permission-mode", "read-only"],
+        &[(
+            "SUDO_CODE_CONFIG_HOME",
+            workspace.config_home.to_str().unwrap(),
+        )],
+    );
+    // Drop the complete TLS ClientHello. No request content crosses the wire.
+    listener.set_nonblocking(true).unwrap();
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let peer = std::thread::spawn(move || loop {
+        match listener.accept() {
+            Ok((mut sock, _)) => {
+                sock.set_nonblocking(false).unwrap();
+                sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut header = [0; 5];
+                sock.read_exact(&mut header).unwrap();
+                assert_eq!(header[0], 22);
+                let size = u16::from_be_bytes([header[3], header[4]]);
+                sock.read_exact(&mut vec![0; usize::from(size)]).unwrap();
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                if !matches!(
+                    stopped.recv_timeout(Duration::from_millis(20)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    break;
+                }
+            }
+            Err(err) => panic!("accept: {err}"),
+        }
+    });
+    common::expect_input_line_cleared(&session, common::DEFAULT_TIMEOUT, "initial prompt");
+    session.send("say hello").unwrap();
+    common::expect_input_line(
+        &session,
+        "say hello",
+        common::DEFAULT_TIMEOUT,
+        "prompt arrived",
+    );
+    session.send("\r").unwrap();
+    session.expect("Waiting for network").unwrap();
+    session.send("\x1b").unwrap();
+    session.expect("(?i)cancelled").unwrap();
+    common::expect_input_line_cleared(&session, common::DEFAULT_TIMEOUT, "back at prompt");
+    session.send("/exit").unwrap();
+    common::expect_input_line(&session, "/exit", common::DEFAULT_TIMEOUT, "exit command");
+    session.send("\r").unwrap();
+    assert_eq!(session.expect_eof().unwrap(), 0);
+    drop(stop);
+    peer.join().unwrap();
+}

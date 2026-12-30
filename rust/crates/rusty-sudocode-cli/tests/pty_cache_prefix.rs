@@ -31,6 +31,7 @@ const DIAGNOSTIC_SSE: usize = 1;
 const DIAGNOSTIC_JSON: usize = 2;
 const RESTARTED_MESSAGE: usize = 3;
 const INTERRUPTED_MESSAGE: usize = 4;
+const CANCELLED_MESSAGE: usize = 5;
 const DIAGNOSTIC_BETA: &str = "cache-diagnosis-2026-04-07";
 
 #[inline]
@@ -368,11 +369,14 @@ impl CaptureState {
         if block_index > 0 {
             events.splice(1..1, thinking_stream_events(number));
         }
+        if shape == CANCELLED_MESSAGE {
+            events.truncate(3);
+        }
         let body = encode_capture_events(events, shape);
-        if shape == DIAGNOSTIC_SSE {
-            respond_fragmented(socket, "text/event-stream", &body);
-        } else {
-            respond(socket, "200 OK", "text/event-stream", &body);
+        match shape {
+            DIAGNOSTIC_SSE => respond_fragmented(socket, "text/event-stream", &body),
+            CANCELLED_MESSAGE => respond_until_cancelled(socket, &body),
+            _ => respond(socket, "200 OK", "text/event-stream", &body),
         }
     }
 }
@@ -417,6 +421,26 @@ fn thinking_stream_events(number: usize) -> Vec<(&'static str, Value)> {
         ));
     }
     prefix
+}
+
+fn respond_until_cancelled(socket: &mut TcpStream, body: &str) {
+    socket.set_nodelay(true).unwrap();
+    socket.set_read_timeout(Some(WAIT)).unwrap();
+    write!(
+        socket,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
+    )
+    .unwrap();
+    socket.flush().unwrap();
+    match socket.read(&mut [0; 1]) {
+        Ok(0) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+            ) => {}
+        other => panic!("cancel must close the response: {other:?}"),
+    }
 }
 
 fn respond_fragmented(socket: &mut TcpStream, mime: &str, body: &str) {
@@ -1294,9 +1318,35 @@ fn model_picker_selects_effort_and_cancel_keeps_the_original_choice() {
     }
 }
 
+fn todo_response(last: &str, number: usize) -> Option<Value> {
+    if last.contains("DELEGATE_TODO_PROBE") {
+        return Some(
+            json!({"type":"tool_use", "id":"todo-child", "name":"agent_spawn",
+            "input":{"agent":"general-purpose", "description":"Check private progress",
+                     "run_in_background":false, "prompt":"SAVE_CHILD_LIST"}}),
+        );
+    }
+    let marker = if last.contains("SAVE_CHILD_LIST") {
+        "CHILD_ONLY"
+    } else if last.contains("SAVE_PARENT_LIST") {
+        "PARENT_ONLY"
+    } else {
+        return None;
+    };
+    Some(
+        json!({"type":"tool_use", "id":format!("todo-{number}"), "name":"TodoWrite",
+        "input":{"todos":[{"content":marker,"status":"pending","activeForm":"Working"}]}}),
+    )
+}
+
 fn response_content(request: &Value, number: usize) -> Value {
     let compact = request.to_string().contains(COMPACT);
     let last = request["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+    if !compact && !last.contains("tool_result") {
+        if let Some(content) = todo_response(&last, number) {
+            return content;
+        }
+    }
     if last.contains("EXPLICIT_GOAL_REQUEST") && number == 1 {
         return json!({"type":"tool_use", "id":"goal-create", "name":"create_goal",
             "input":{"objective":"GOAL_WIRE_CHECK", "constraints":"Keep it local",
@@ -1964,6 +2014,119 @@ fn goal_created_by_tool_and_queried_by_human_has_one_task_definition() {
 }
 
 #[test]
+fn standalone_todo_override_leaves_the_session_list_intact() {
+    let env = TestEnv::new_mock("standalone-todo-override");
+    let capture = Capture::new();
+    let path = fixture(&env, &capture);
+    let mut cli = spawn(&env, &path);
+    turn(&mut cli, "SAVE_PARENT_LIST");
+    exit(&mut cli);
+
+    let redirected = env.workspace_root().join("redirected.json");
+    let mut cli = spawn_with_env(
+        &env,
+        &path,
+        &[("SUDOCODE_TODO_STORE", redirected.to_str().unwrap())],
+    );
+    turn(&mut cli, "SAVE_CHILD_LIST");
+    exit(&mut cli);
+    assert!(std::fs::read_to_string(redirected)
+        .unwrap()
+        .contains("CHILD_ONLY"));
+
+    let mut cli = spawn(&env, &path);
+    cli.send("/compact\r").unwrap();
+    cli.expect("Messages removed").unwrap();
+    common::expect_input_line_cleared(&cli, WAIT, "compacted after resuming the session");
+    turn(&mut cli, "Continue after compact.");
+    exit(&mut cli);
+    let request = capture.bodies().pop().unwrap();
+    let continuity = request["messages"][0]["content"].to_string();
+    assert!(
+        continuity.contains("Your todo list survived") && continuity.contains("PARENT_ONLY"),
+        "{continuity}"
+    );
+}
+
+#[test]
+fn acp_progress_is_private_to_the_session_and_each_child() {
+    let env = TestEnv::new_mock("acp-private-todos");
+    let capture = Capture::new();
+    let _ = fixture(&env, &capture);
+    let legacy = env.workspace_root().join(".sudocode-todos.json");
+    let original =
+        json!([{"content":"UNRELATED_LIST","status":"pending","activeForm":"Working"}]).to_string();
+    std::fs::write(&legacy, &original).unwrap();
+    let capabilities = json!({"_meta":{"sudocode":{"tasks":{"version":1}}}});
+    let mut host = acp_pty::Host::with_client_capabilities(
+        &env,
+        true,
+        &[("SUDOCODE_TODO_STORE", legacy.to_str().unwrap())],
+        &capabilities,
+    );
+    let first = host.session.clone();
+    let prompt = |host: &mut acp_pty::Host, id: &str, input: &str| {
+        let response = host.request(
+            "session/prompt",
+            &json!({
+                "sessionId":id, "prompt":[{"type":"text","text":input}]
+            }),
+        );
+        assert_eq!(response["stopReason"], "end_turn", "{response}");
+    };
+    prompt(&mut host, &first, "SAVE_PARENT_LIST");
+    prompt(&mut host, &first, "DELEGATE_TODO_PROBE");
+    assert!(
+        capture.bodies().iter().any(|body| {
+            let last = body["messages"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()
+                .to_string();
+            last.contains("tool_result") && last.contains("CHILD_ONLY")
+        }),
+        "child must actually write its own list"
+    );
+    assert_eq!(std::fs::read_to_string(&legacy).unwrap(), original);
+    let method = "_sudocode/session/tasks";
+    let snapshot = host.request(method, &json!({"sessionId":first}));
+    assert_eq!(snapshot["snapshot"]["todos"][0]["content"], "PARENT_ONLY");
+    let second = host.request(
+        "session/new",
+        &json!({"cwd":env.workspace_root(),"mcpServers":[]}),
+    );
+    let sid = second["sessionId"].as_str().unwrap();
+    let start = capture.bodies().len();
+    // The first reminder opportunity follows ten quiet turns.
+    for _ in 0..11 {
+        prompt(&mut host, sid, "A short answer please");
+    }
+    let bodies = capture.bodies();
+    assert_eq!(bodies.len(), start + 11);
+    for request in &bodies[start..] {
+        let input = request["messages"].to_string();
+        for marker in ["PARENT_ONLY", "CHILD_ONLY", "UNRELATED_LIST"] {
+            assert!(!input.contains(marker), "second session received {marker}");
+        }
+    }
+    assert!(host.request(method, &json!({"sessionId":sid}))["snapshot"]["todos"].is_null());
+    host.close();
+    drop(host);
+
+    let mut resumed = acp_pty::Host::with_client_capabilities(&env, true, &[], &capabilities);
+    resumed.request(
+        "session/load",
+        &json!({"sessionId":first, "cwd":env.workspace_root(), "mcpServers":[]}),
+    );
+    assert_eq!(
+        resumed.request(method, &json!({"sessionId":first}))["snapshot"]["todos"],
+        snapshot["snapshot"]["todos"]
+    );
+    resumed.close();
+}
+
+#[test]
 fn goal_native_acp_drains_automatic_turns_without_visible_queue_entries() {
     let env = TestEnv::new_mock("goal-acp-native");
     let capture = Capture::new();
@@ -2330,6 +2493,103 @@ fn ttl_advisor_records_wire_timing_and_decides_once_after_compact() {
         resumed, after,
         "resume must preserve the decision and its training cutoff"
     );
+}
+
+/// Interrupted usage is observable without rewriting the completed prefix.
+#[test]
+fn cancelled_usage_does_not_rewrite_the_completed_prefix() {
+    cancelled_prefix_persistence(false);
+}
+
+/// A prior write failure must stay pending even when the next stream cancels.
+#[test]
+fn cancelled_usage_retries_a_failed_completed_prefix_write() {
+    cancelled_prefix_persistence(true);
+}
+
+fn cancelled_prefix_persistence(retry_failed_write: bool) {
+    let env = TestEnv::new_mock("cancel-prefix-persistence");
+    let capture = Capture::new();
+    let path = fixture(&env, &capture);
+    let id = Session::load_from_path(&path).unwrap().session_id;
+    let directory = env.config_home().join("cache/prompt-cache").join(id);
+    let state_path = directory.join("session-state.json");
+    let mut cli = spawn_with_env(&env, &path, &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")]);
+    turn(&mut cli, "Warm the completed prefix.");
+    let first_prefix = std::fs::read(&state_path).unwrap();
+    if retry_failed_write {
+        let backup = directory.join("completed-prefix.backup");
+        std::fs::rename(&state_path, &backup).unwrap();
+        std::fs::create_dir(&state_path).unwrap();
+        turn(
+            &mut cli,
+            "Complete a request while prefix persistence is unavailable.",
+        );
+        assert!(state_path.is_dir(), "the real write must have failed");
+        std::fs::remove_dir(&state_path).unwrap();
+        std::fs::rename(backup, &state_path).unwrap();
+    }
+    let completed_index = capture.bodies().len() - 1;
+    let stamp = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    std::fs::File::options()
+        .write(true)
+        .open(&state_path)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(stamp))
+        .unwrap();
+    let saved_stamp = std::fs::metadata(&state_path).unwrap().modified().unwrap();
+    capture
+        .diagnostic_shape
+        .store(CANCELLED_MESSAGE, Ordering::Relaxed);
+    cli.send("Observe usage before cancelling this response.\r")
+        .unwrap();
+    // Rendered text proves the parser consumed message_start and its usage.
+    cli.expect(&format!("PREFIX_REPLY_{}", completed_index + 2))
+        .unwrap();
+    cli.send("\x1b").unwrap();
+    common::expect_screen(
+        &cli,
+        |screen| screen.contains("Cancelled"),
+        WAIT,
+        "cancelled response",
+    );
+    common::expect_input_line_cleared(&cli, WAIT, "ready after cancellation");
+    let rows = cache_rows(&directory);
+    assert_eq!(rows.len(), completed_index + 2);
+    let partial = rows.last().unwrap();
+    assert_eq!(partial["observation"]["completed"], false);
+    assert_eq!(partial["input_tokens"], 2_000);
+    let after = std::fs::read(&state_path).unwrap();
+    if retry_failed_write {
+        assert_ne!(after, first_prefix, "retry persists the completed request");
+    } else {
+        assert_eq!(after, first_prefix);
+        assert_eq!(
+            std::fs::metadata(&state_path).unwrap().modified().unwrap(),
+            saved_stamp,
+            "an unchanged completed prefix must not be rewritten on cancellation"
+        );
+    }
+    let persisted: Value = serde_json::from_slice(&after).unwrap();
+    assert_eq!(
+        persisted["message_hashes"].as_array().unwrap().len(),
+        capture.bodies()[completed_index]["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        "only the last completed request advances persisted prefix history"
+    );
+    capture.diagnostic_shape.store(0, Ordering::Relaxed);
+    turn(
+        &mut cli,
+        "Complete another response after the cancellation.",
+    );
+    assert_ne!(
+        std::fs::read(&state_path).unwrap(),
+        after,
+        "the next completed response still persists its new prefix"
+    );
+    exit(&mut cli);
 }
 
 #[test]

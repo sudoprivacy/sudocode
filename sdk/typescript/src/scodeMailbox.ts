@@ -40,6 +40,11 @@ const unavailable = z.object({
   phase: z.enum(['prepare', 'read', 'commit', 'refresh', 'present']),
   commits: z.array(commit).optional(),
 });
+// A read-only target query is answered at presentation, after the receiver
+// has observed the consumer position. Missing or deferred is unknown.
+const passedFrame = z.object({
+  reason: z.literal('frame_acknowledged'), phase: z.literal('present'),
+}).strict();
 const offer = z.object({
   text: z.string(),
   nextConversation: nonempty.optional(),
@@ -82,16 +87,23 @@ function sameFrame(frame: ScodeMailboxOffer['frames'][number], offer: ScodeMailb
  * its first record's `deliveryId`. Budget keys are made of heads. */
 export interface ScodeMailboxHead { conversation: string; start: number; deliveryId: string }
 
+function frameRange(conversation: string, frameId: string) {
+  if (!frameId.startsWith(conversation + ':')) throw new Error('Mailbox frame conversation differs');
+  const offsets = /^:(0|[1-9][0-9]*)-(0|[1-9][0-9]*)$/.exec(frameId.slice(conversation.length));
+  const start = Number(offsets?.[1]), end = Number(offsets?.[2]);
+  if (!offsets || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end <= start) {
+    throw new Error('Mailbox frame lacks its original range or delivery identity');
+  }
+  return {start, end};
+}
+
 /** Check stream order before scheduling a wake and on the fresh commit read.
  * Offsets are local to a conversation. Filtered records can leave gaps. */
 export function scodeMailboxRanges(offer: ScodeMailboxOffer) {
   const ends = new Map<string, number>();
   return offer.frames.map(frame => {
-    if (!frame.frameId.startsWith(frame.conversation + ':')) throw new Error('Mailbox frame conversation differs');
-    const offsets = /^:(0|[1-9][0-9]*)-(0|[1-9][0-9]*)$/.exec(frame.frameId.slice(frame.conversation.length));
-    const start = Number(offsets?.[1]), end = Number(offsets?.[2]);
-    if (!offsets || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end <= start
-        || !frame.deliveryIds.length) throw new Error('Mailbox frame lacks its original range or delivery identity');
+    const {start, end} = frameRange(frame.conversation, frame.frameId);
+    if (!frame.deliveryIds.length) throw new Error('Mailbox frame lacks its original range or delivery identity');
     if (start < (ends.get(frame.conversation) ?? 0)) throw new Error('Overlapping ACP frame ranges');
     ends.set(frame.conversation, end);
     return { ...frame, start, end };
@@ -145,7 +157,8 @@ export interface ScodeMailbox {
 export function openScodeMailbox(connection: ScodeConnection, threadId: string, encodedResultBytes: number,
   maxTextBytes = mailboxTextBudget(encodedResultBytes), wholeTextBytes?: number,
   nativeEncoding: 'json' | 'utf8' = 'json',
-  onManualCommit?: (progress: Pick<ScodeMailboxOffer, 'commits' | 'unread'>) => void): ScodeMailbox & {
+  hooks?: { beforeAck(): void; manualResult(progress: Pick<ScodeMailboxOffer, 'commits' | 'unread'>): void }): ScodeMailbox & {
+    acknowledged(head: ScodeMailboxHead, frameId: string): Promise<boolean>;
     inspectDelivery(phase?: 'inventory' | 'submission', begin?: boolean): Promise<ScodeMailboxOffer>;
     commit(tokens: string[], sameServer: () => boolean): Promise<Pick<ScodeMailboxOffer, 'commits' | 'unread'>>;
   } {
@@ -183,6 +196,7 @@ export function openScodeMailbox(connection: ScodeConnection, threadId: string, 
         throw new ScodeMailboxError('ACK outcome unknown. Read the current mailbox before continuing.');
       }
       if (sameServer && !sameServer()) throw new Error('Native connection changed before mailbox confirmation');
+      if (hasAck) hooks?.beforeAck();
       const request = connection.request('_sudocode/session/peer_offer', {
         sessionId: connection.sessionId, threadId, maxBytes,
         ...(firstConversation && { firstConversation }),
@@ -267,10 +281,25 @@ export function openScodeMailbox(connection: ScodeConnection, threadId: string, 
     async inbox(input) {
       const acknowledging = !!input.ack?.length;
       const {text, commits, unread} = await read(input);
-      if (acknowledging && commits.length) onManualCommit?.({commits, unread});
+      if (acknowledging) hooks?.manualResult({commits, unread});
       return { content: [{ type: 'text', text }] };
     },
     inspect: () => read({}),
+    async acknowledged(head, frameId) {
+      if (frameRange(head.conversation, frameId).start !== head.start) throw new Error('Wrong pending frame');
+      let target: ScodeMailboxOffer;
+      try { target = await read({read:frameId}); }
+      catch (error) {
+        if (error instanceof ScodeMailboxError && error.cause instanceof RequestError
+            && error.cause.code === -32602 && passedFrame.safeParse(error.cause.data).success) return true;
+        throw error;
+      }
+      const [frame] = scodeMailboxRanges(target);
+      if (target.commits.length || !target.unread || target.frames.length !== 1 || frame.frameId !== frameId
+          || frame.conversation !== head.conversation || frame.deliveryIds[0] !== head.deliveryId
+          || (frame.window && frame.window.index !== 0)) throw new Error('Pending mailbox frame is unverified');
+      return false;
+    },
     async inspectDelivery(phase = 'submission', begin = false) {
       if (begin) {
         firstConversation = nextConversation;

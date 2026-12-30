@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import type { ScodeMailboxHead, ScodeMailboxOffer } from './scodeMailbox';
+import type { ScodeMailboxHead } from './scodeMailbox';
 import { MAILBOX_HOST_RECEIPT, requireReceiptPath } from './mailboxPresentation';
 
 /**
@@ -19,6 +19,8 @@ export interface ClaudeDeliveryEntry {
   /** `<hash of the budget key>:<n>`, the delivery's number in the bridge's log. */
   delivery: string;
   heads: ScodeMailboxHead[];
+  /** Original ACP identifiers in head order. Older entries lack them. */
+  frameIds?: string[];
   /** The delivery provenance line, then scode's offer text. */
   text: string;
 }
@@ -62,21 +64,24 @@ function readOptional(file: string): string | undefined {
 
 /**
  * Each delivered range of the spool is claimed once: `<spool>.delivered/<start>`
- * is created exclusively and holds the range's end. Two hook runs for the same
- * change therefore never deliver the same entry.
+ * is created exclusively. A decimal end finishes delivery. An ACK in flight
+ * holds that same range without advancing the cursor or handing it to a hook.
  * `<spool>.cursor` only shortens the walk to the first unclaimed offset.
  */
-const claim = (spool: string, start: number, end: number) => createExclusive(spool + '.delivered', String(start), String(end));
+const claimPath = (spool: string, start: number) => path.join(spool + '.delivered', String(start));
+const hold = 'pending:';
 
 /** The first offset no claim covers. */
-function undelivered(spool: string): number {
+function undelivered(spool: string): {start:number; held?:number} {
   let offset = Number(readOptional(spool + '.cursor') ?? 0);
   if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('The delivery cursor is not an offset');
   for (;;) {
-    const claimed = readOptional(path.join(spool + '.delivered', String(offset)));
-    if (claimed === undefined) return offset;
-    const end = Number(claimed);
+    const claimed = readOptional(claimPath(spool, offset));
+    if (claimed === undefined) return {start:offset};
+    const reserved = claimed.startsWith(hold);
+    const end = Number(reserved ? claimed.slice(hold.length) : claimed);
     if (!Number.isSafeInteger(end) || end <= offset) throw new Error('A delivery claim does not end after its start');
+    if (reserved) return {start:offset, held:end};
     offset = end;
   }
 }
@@ -141,7 +146,9 @@ function pending(spool: string, offset: number, writer?: SpoolWriter): { entries
  * different, still unread conversation before the hook claims it. */
 export function prepareClaudeDelivery(spool: string, current: readonly ScodeMailboxHead[], next: ScodeMailboxHead,
   partial: boolean, writer: SpoolWriter) {
-  const latest = pending(spool, undelivered(spool), writer).entries.at(-1);
+  const {start, held} = undelivered(spool);
+  if (held) throw new Error('Claude delivery is waiting for an earlier ACK');
+  const latest = pending(spool, start, writer).entries.at(-1);
   return !latest?.heads.some(previous => {
     if (previous.conversation === next.conversation) return false;
     const head = current.find(row => row.conversation === previous.conversation);
@@ -151,47 +158,70 @@ export function prepareClaudeDelivery(spool: string, current: readonly ScodeMail
   });
 }
 
-// The hook and a confirmed mailbox retirement compete for the same byte
-// range. A loser must re-read the latest entry before making a new claim.
-function claimLatest(spool: string, accept: (entry: ClaudeDeliveryEntry) => boolean) {
+function publishOffset(file: string, next: number) {
+  const temporary = `${file}.${process.pid}-${randomUUID()}.tmp`;
+  fs.writeFileSync(temporary, String(next), { flag: 'wx', mode: 0o600 });
+  replace(temporary, file);
+}
+
+// The hook and the owner compete at the same linearization point. Only
+// the elected writer can resolve a hold. Its successor must first recover it.
+function claimLatest(spool: string, mode: 'reserve' | 'recover' | 'deliver', manualInbox = false) {
   if (!path.isAbsolute(spool)) throw new Error('The delivery spool must be an absolute path');
   for (;;) {
-    const start = undelivered(spool);
+    const {start, held} = undelivered(spool);
+    if (mode === 'recover' && !held) return;
+    if (held && mode === 'deliver') return;
+    if (held && mode === 'reserve') throw new Error('Earlier Claude ACK requires recovery');
     const { entries, next } = pending(spool, start);
+    if (held && held !== next) throw new Error('Claude spool changed across an interrupted ACK');
     if (!entries.length) return undefined;
     const latest = entries[entries.length - 1];
-    if (!accept(latest)) return;
-    fs.mkdirSync(spool + '.delivered', { recursive: true, mode: 0o700 });
-    if (claim(spool, start, next)) {
-      // Only a shortcut: a failed update costs a longer walk, never a delivery.
-      try {
-        const temporary = `${spool}.cursor.${process.pid}-${randomUUID()}.tmp`;
-        fs.writeFileSync(temporary, String(next), { flag: 'wx', mode: 0o600 });
-        replace(temporary, spool + '.cursor');
-      } catch { /* the claims stay authoritative */ }
-      return latest;
+    if (mode === 'deliver') {
+      // Inspect the writer's first line only, never a marker in peer text.
+      requireReceiptPath(latest.text.startsWith(MAILBOX_HOST_RECEIPT + '\n'), manualInbox);
     }
-    // A concurrent run claimed that range; continue after it.
+    if (!held) {
+      fs.mkdirSync(spool + '.delivered', { recursive: true, mode: 0o700 });
+      const value = mode === 'deliver' ? String(next) : hold + next;
+      if (!createExclusive(spool + '.delivered', String(start), value)) continue;
+    }
+    return {start, next, latest};
   }
+}
+
+// Only a shortcut. A failed update costs a longer walk, never a delivery.
+function rememberEnd(spool: string, next: number) {
+  try { publishOffset(spool + '.cursor', next); } catch { /* claims stay authoritative */ }
 }
 
 /** The hook prints only the latest complete entry. Only delivery can use
  * the hook's claim to return text. A claim never commits the mailbox. */
 export function takeClaudeDeliveries(spool: string, manualInbox: boolean): string | undefined {
-  const entry = claimLatest(spool, latest => {
-    // An old manual wake still needs the recovery profile. Inspect the
-    // writer's first line, never a marker from inside the peer body.
-    requireReceiptPath(latest.text.startsWith(MAILBOX_HOST_RECEIPT + '\n'), manualInbox);
-    return true;
-  });
-  return entry && entry.text + '\n';
+  const range = claimLatest(spool, 'deliver', manualInbox);
+  if (!range) return;
+  rememberEnd(spool, range.next);
+  return range.latest.text + '\n';
 }
 
-/** Invalidate a pending hook only when the authenticated result covers
- * one of its heads. A mixed presentation must be rebuilt from unread
- * frames, never sliced or acknowledged by parsing its text. */
-export function retireClaudeDelivery(spool: string, commits: ScodeMailboxOffer['commits']) {
-  return claimLatest(spool, entry => entry.heads.some(head => commits.some(report =>
-    report.status !== 'refused' && report.conversation === head.conversation
-    && report.from <= head.start && head.start < report.to)))?.heads;
+/** Reserve before the RPC. A process exit leaves the same bytes held for
+ * the next owner. Never turn an uncertain outcome into a second ACK. */
+export function holdClaudeDelivery(spool: string, mode: 'reserve' | 'recover') {
+  const range = claimLatest(spool, mode);
+  if (!range) return;
+  const {start, next, latest} = range;
+  return {entry:latest, finish(retired: boolean) {
+    const file = claimPath(spool, start);
+    if (readOptional(file) !== hold + next) throw new Error('Claude hook reservation changed');
+    if (retired) {
+      publishOffset(file, next);
+      rememberEnd(spool, next);
+    } else {
+      // A hook may have already observed the hold. Re-arm the original
+      // entry without appending another copy or consuming another slot.
+      fs.unlinkSync(file);
+      const now = new Date();
+      fs.utimesSync(spool, now, now);
+    }
+  }};
 }

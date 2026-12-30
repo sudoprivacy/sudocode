@@ -386,17 +386,28 @@ cannot advance the unread position.
 
 Claude Code can delay a `FileChanged` notification until after an explicit
 ACK or an automatic confirmation. The owner serializes manual ACKs with
-delivery and checks the returned conversation ranges against the latest
-unclaimed entry. If a range covers a head, the owner claims the same spool
-bytes the hook would have claimed, without printing them. An unmatched
-token, refusal or unread-count hint cannot do this. An earlier hook that
-already claimed its bytes can still finish.
+delivery. Before it sends an ACK it reserves any unclaimed bytes in the
+existing hook claim at that start offset. `pending:<end>` keeps the hook
+silent, including while no owner is running. A decimal end is final. The
+cursor never advances over a reservation. A hook that won the claim
+before the ACK can still finish.
 
 If only A has been acknowledged in a mixed A+B entry, discard that pending
 presentation as a whole and request a fresh offer for B. Keep the original
-spool bytes and submission budget. The hook never parses message text to
-decide what was read. A crash between the mailbox commit and the local
-claim can still leave an old notification pending.
+spool bytes and submission budget. On a verified response that retired
+none of those heads, release the reservation and signal the original
+entry again. The hook never parses message text to decide what was read.
+
+An interrupted ACK leaves the reservation intact. The next owner reads
+its current offer and compares the original heads and delivery identities.
+For an omitted head it asks ACP to read the original frame ID at window
+zero. Only the typed `frame_acknowledged` result at presentation proves
+that the consumer position passed the frame. A deferred contact, missing
+target, unread count or error text cannot supply this proof. If every
+original head is still present, release the original bytes without another
+submission. Never replay an ACK from the reservation. Older spool entries
+lack exact frame IDs. If one of their heads cannot be verified after an
+interruption, keep the entry held and surface a recovery error.
 
 In Codex profile 1, a manual ACK advances the mailbox cursor but leaves
 any pending native input in place. An interruption can leave a thread

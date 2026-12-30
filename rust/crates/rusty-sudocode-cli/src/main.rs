@@ -3585,6 +3585,19 @@ fn run_repl_iocraft_dispatch(
                 }
                 for item in state.pending.iter().filter(|input| !input.active) {
                     if !input_state.pending.iter().any(|old| old == item) {
+                        // The engine owns retries. Announce only the transition
+                        // of this active peer back into the paused queue.
+                        if state.paused
+                            && !state.running
+                            && item.source == engine_events::InputSource::Peer
+                            && input_state
+                                .pending
+                                .iter()
+                                .any(|old| old.active && old.id == item.id)
+                        {
+                            repl_output
+                                .println("Peer input paused after failure. Esc retries the queue.");
+                        }
                         repl_ui_cmd.pending_input(
                             engine_events::InputView {
                                 id: item.id,

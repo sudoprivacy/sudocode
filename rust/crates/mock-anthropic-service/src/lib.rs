@@ -814,7 +814,11 @@ async fn stream_prose_preview_response(
             }),
         );
         socket.write_all(delta.as_bytes()).await?;
-        tokio::time::sleep(delay).await;
+        // A zero-duration sleep still waits for a timer tick on Windows.
+        // Preserve every SSE event and gate in an unpaced stream.
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         if let Some(windows) = &windows {
             windows.after_chunk(index)?;
         }

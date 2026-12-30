@@ -9,7 +9,7 @@ permissions:
 # Only this disposable runner creates a preview tag. Neither checkout
 # has push credentials. The production tag, install pins and services stay put.
 env:
-  VFS_HEAD: 'cf784bd696772915d9028116272005fd7fe4a3a7'
+  VFS_HEAD: '43f2d55d52cac2865e5434a66ac959d73f34c6e5'
 
 jobs:
   formatting:

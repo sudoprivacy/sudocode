@@ -20,6 +20,7 @@ type Presentation = Omit<Proof, 'textHash'> & {text:string; part?:number; delive
 type Head = Pick<ScodeMailboxHead, 'conversation' | 'start'>;
 export const mailboxHeadKey = ({conversation, start}: Head) =>
   'head:' + JSON.stringify([conversation, start]);
+const unindexedBatch = (head: Head) => 'unindexed:' + head.conversation;
 
 /** Rebuild from the existing submission journal. Any attempt can prove
  * consumption. A later retry cannot replace evidence for an earlier one.
@@ -45,6 +46,11 @@ export class MailboxSubmissions<T> {
         keys.push(mailboxHeadKey({conversation:head.conversation, start}));
         previous = start;
       }
+    } else if (receipts.length > 1) {
+      // Earlier automatic journals know the first offset only. The
+      // remaining opaque receipts can match structured input, but no
+      // manual inventory of this conversation can exclude a replay.
+      keys.push(unindexedBatch(head));
     }
     this.add(keys, submission);
   }
@@ -54,8 +60,9 @@ export class MailboxSubmissions<T> {
   // needed to recognize an earlier automatic submission. The journal can
   // prevent that downgrade, but can never prove receipt by itself.
   requirePresentation(heads: readonly Head[], automatic: boolean, manualInbox: boolean) {
-    if (!automatic && heads.some(head => this.byKey.has(mailboxHeadKey(head)))) {
-      throw new Error('mailbox_recovery_required: a previous host delivery overlaps this manual offer. Restore structured mailbox input and native history to reconcile the original delivery.');
+    if (!automatic && heads.some(head =>
+      this.byKey.has(mailboxHeadKey(head)) || this.byKey.has(unindexedBatch(head)))) {
+      throw new Error('mailbox_recovery_required: a previous host delivery may overlap this manual offer. Restore structured mailbox input and native history to reconcile the original delivery.');
     }
     requireReceiptPath(automatic, manualInbox);
   }
@@ -215,7 +222,7 @@ export function bindMailboxConsumption(
     // Only a verified commit can trigger a follow-up. The refreshed
     // count covers frames hidden by the offer budget or arriving during
     // the ACK. Do not carry preview bodies or tokens into the next read.
-    return { unread };
+    return { commits, unread };
   }
   return { receipts, presentation, hasConfirmedHead, commit };
 }

@@ -384,6 +384,20 @@ Only a claim, a different current head for that peer, or absence from a
 complete inventory allows another peer to replace it. A hook claim alone
 cannot advance the unread position.
 
+Claude Code can delay a `FileChanged` notification until after an explicit
+ACK or an automatic confirmation. The owner serializes manual ACKs with
+delivery and checks the returned conversation ranges against the latest
+unclaimed entry. If a range covers a head, the owner claims the same spool
+bytes the hook would have claimed, without printing them. An unmatched
+token, refusal or unread-count hint cannot do this. An earlier hook that
+already claimed its bytes can still finish.
+
+If only A has been acknowledged in a mixed A+B entry, discard that pending
+presentation as a whole and request a fresh offer for B. Keep the original
+spool bytes and submission budget. The hook never parses message text to
+decide what was read. A crash between the mailbox commit and the local
+claim can still leave an old notification pending.
+
 In Codex profile 1, a manual ACK advances the mailbox cursor but leaves
 any pending native input in place. An interruption can leave a thread
 idle with that input still queued. The owner serializes manual recovery
@@ -705,8 +719,12 @@ supports explicit recovery through `scode_inbox`.
 For a multi-frame input the journal slot records the later start offsets
 alongside the existing receipt hashes. A shorter commit can make any of
 them the next unread head. These offsets only prevent a manual replay.
-VFS still owns the read position. Older slots identify only the first
-start, so keep structured input available while draining earlier batches.
+VFS still owns the read position. Earlier automatic batches can have
+several receipt hashes but only one recorded start. If such a slot exists,
+the adapter withholds unstructured presentations containing that conversation.
+Structured input can still match the exact remaining hash. Unrelated peers
+and explicit profile 1 recovery remain available. Older manual slots have
+no receipt hashes and can never prove consumption.
 
 Other conversations with independently verified bodies can proceed. When
 an earlier frame changes, a previously confirmed suffix waits behind it.

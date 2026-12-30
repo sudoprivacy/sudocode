@@ -889,6 +889,14 @@ async function checkClaudeConsumption(wide = false, escaped = false, long?: 'dup
     assert.deepEqual(acks().map(r => r.params.ack), [['fixture-ack']]);
     assert.ok(cc.acp().some(r => r.method === 'peer_offer_result' && r.response.commits[0]?.status === 'committed'));
     assert.equal(cc.acp().some(r => r.method === 'session/prompt'), false);
+    if (!wide && !long) {
+      await until(async () => (await bridge.status()).delivery.state === 'idle', 5000, 'finish automatic retirement');
+      assert.equal(presented().length, 2);
+      const late = await cc.hook('--claude-deliver', {session_id:sessionId, hook_event_name:'FileChanged',
+        file_path:cc.spool(sessionId), event:'change'});
+      assert.deepEqual(late, {code:0, stdout:'', stderr:''}, 'the earlier durable input retires its unclaimed retry');
+      console.log('PASS Claude late hook: native receipt suppresses pending retry after owner reopen');
+    }
     const log = fs.readFileSync(path.join(cc.state, sessionId + '.delivery.jsonl'), 'utf8');
     assert.ok(log.includes(key) && !log.includes('fixture-ack') && !log.includes('end-of-fixture'));
     if (long) {
@@ -960,6 +968,43 @@ async function checkClaudeHooks(): Promise<void> {
   assert.match(refused.stderr, /peerPolicy node-namespace/);
 }
 
+/** An ACK for one contact invalidates the mixed hook text. Only the
+ * remaining contact may appear on the next FileChanged notification. */
+async function checkClaudeMixedRetirement(): Promise<void> {
+  const cc = claudeInstallation('claude-mixed-retirement', true, 1), sessionId = randomUUID();
+  const spool = cc.spool(sessionId), marker = path.join(cc.issuer, 'acp.jsonl');
+  fs.writeFileSync(marker + '.two', '');
+  fs.writeFileSync(marker + '.no-spans', '');
+  const deliveries = () => cc.deliveries(sessionId);
+  const hook = () => cc.hook('--claude-deliver', {session_id:sessionId, hook_event_name:'FileChanged',
+    file_path:spool, event:'change'});
+  const bridge = await cc.bridge(sessionId);
+  try {
+    await ready(bridge.client);
+    cc.unread();
+    await until(() => deliveries().length === 1, 5000, 'mixed recovery wake');
+    const [batch] = deliveries();
+    assert.match(batch.text, /first-only[\s\S]*second-only/);
+    assert.equal(batch.heads.length, 2);
+    const cut = fs.statSync(spool).size;
+    const ack = (token:string) => bridge.client.callTool({name:'scode_inbox',arguments:{ack:[token]}});
+    assert.match(toolText(await ack('forged')), /first-only/);
+    assert.ok(!fs.existsSync(path.join(spool + '.delivered', '0')), 'an unmatched ACK cannot claim anything');
+    assert.match(toolText(await ack('trusted-one')), /second-only/);
+    assert.equal(fs.readFileSync(path.join(spool + '.delivered', '0'), 'utf8'), String(cut));
+    await until(() => deliveries().length === 2, 5000, 'rebuild pending B from the fresh unread set');
+    const next = deliveries()[1];
+    assert.match(next.text, /second-only/);
+    assert.doesNotMatch(next.text, /first-only/);
+    assert.deepEqual(await hook(), {code:2, stdout:'', stderr:next.text + '\n'});
+    assert.deepEqual(await hook(), {code:0, stdout:'', stderr:''});
+    assert.deepEqual(cc.acp().filter(row => row.method === 'peer_offer_result')
+      .flatMap(row => row.response.commits), [{conversation:'conversation',from:0,to:100,status:'committed'}]);
+    assert.equal(deliveries().length, 2);
+    console.log('PASS Claude mixed hook: unmatched ACK kept both, A retired, only B delivered, no implicit ACK');
+  } finally { await bridge.client.close(); }
+}
+
 /** The bridge delivers an unread frame under its budget: one spool entry per
  * delivery, at most three per key, ten minutes apart, a new key when the
  * session calls a bridge tool, and nothing after the model's acknowledgement. */
@@ -1011,14 +1056,22 @@ async function checkClaudeDelivery(): Promise<void> {
     assert.notEqual(renewed.delivery.split(':')[0], first.delivery.split(':')[0], 'a new epoch makes a new key');
     assert.equal(journal(path.join(claude.state, `${sessionId}.delivery.jsonl`)).length, 4, 'each delivery was logged');
     // Only the model's acknowledgement retires the frame.
+    const beforeAck = fs.readFileSync(claude.spool(sessionId));
     assert.equal(toolText(await bridge.client.callTool({ name: 'scode_inbox', arguments: { ack: ['fixture-ack'] } })),
       'No unread mailbox frames');
     assert.deepEqual(claude.acp().filter(row => row.method === 'peer_offer_result' && row.response.commits.length)
       .map(row => row.response.commits), [[{ conversation: 'conversation', from: 0, to: 100, status: 'committed' }]]);
+    // The first wake was claimed but the three later notifications are
+    // still pending. Exercise the actual FileChanged hook after the ACK.
+    const late = await claude.hook('--claude-deliver', { session_id:sessionId, hook_event_name:'FileChanged',
+      file_path:claude.spool(sessionId), event:'change' });
+    assert.deepEqual(late, {code:0, stdout:'', stderr:''}, 'a late hook cannot print the retired manual input');
+    assert.deepEqual(fs.readFileSync(claude.spool(sessionId)), beforeAck);
     claude.advance(10 * 60_000); claude.unread();
     await quiet(4, 'an acknowledged frame is not delivered again');
     assert.equal((await bridge.status()).delivery.state, 'idle');
     assert.equal(claude.acp().filter(row => row.method === 'session/prompt').length, 0, 'no turn of the scode session');
+    console.log('PASS Claude late hook: explicit ACK suppresses pending copies without rewriting the spool');
   } catch (error) { throw new Error(`${String(error)}\n${bridge.stderr()}`); }
   finally { await bridge.client.close(); }
 }
@@ -1210,6 +1263,9 @@ async function main(): Promise<void> {
     if (process.argv[3] === '--case=receipt-loss') {
       await checkClaudeProgress('receipt-loss');
       await checkClaudeProgress('receipt-suffix');
+      await checkClaudeDelivery();
+      await checkClaudeMixedRetirement();
+      await checkClaudeConsumption();
       return;
     }
     if (process.argv[3] === '--case=host-profile') { await checkClaudeNativeProfile(); return; }
@@ -1232,6 +1288,7 @@ async function main(): Promise<void> {
   await checkUnsupportedConfigKey();
   await checkClaudeHooks();
   await checkClaudeDelivery();
+  await checkClaudeMixedRetirement();
   await checkClaudePendingRecovery();
   await checkClaudeNativeProfile();
   await checkClaudeRanges();

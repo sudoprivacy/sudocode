@@ -144,7 +144,8 @@ export interface ScodeMailbox {
  * should opt into whole-frame reads. MCP and ACP always count JSON bytes. */
 export function openScodeMailbox(connection: ScodeConnection, threadId: string, encodedResultBytes: number,
   maxTextBytes = mailboxTextBudget(encodedResultBytes), wholeTextBytes?: number,
-  nativeEncoding: 'json' | 'utf8' = 'json'): ScodeMailbox & {
+  nativeEncoding: 'json' | 'utf8' = 'json',
+  onManualCommit?: (progress: Pick<ScodeMailboxOffer, 'commits' | 'unread'>) => void): ScodeMailbox & {
     inspectDelivery(phase?: 'inventory' | 'submission', begin?: boolean): Promise<ScodeMailboxOffer>;
     commit(tokens: string[], sameServer: () => boolean): Promise<Pick<ScodeMailboxOffer, 'commits' | 'unread'>>;
   } {
@@ -263,7 +264,12 @@ export function openScodeMailbox(connection: ScodeConnection, threadId: string, 
   // Only a server returning a hint will ever receive the optional field.
   let firstConversation: string | undefined, nextConversation: string | undefined;
   return {
-    async inbox(input) { return { content: [{ type: 'text', text: (await read(input)).text }] }; },
+    async inbox(input) {
+      const acknowledging = !!input.ack?.length;
+      const {text, commits, unread} = await read(input);
+      if (acknowledging && commits.length) onManualCommit?.({commits, unread});
+      return { content: [{ type: 'text', text }] };
+    },
     inspect: () => read({}),
     async inspectDelivery(phase = 'submission', begin = false) {
       if (begin) {

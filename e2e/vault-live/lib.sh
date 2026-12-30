@@ -66,11 +66,32 @@ fetch_verified() {
     die "could not download $name"
 }
 
+# The archive format nexus releases use for the platform `arch` names.
+archive_suffix() {
+    case "$1" in
+        windows-*) echo zip ;;
+        *) echo tar.gz ;;
+    esac
+}
+
+# The live test and its certgen dev-dependency are selected by the target on
+# Linux and by this cfg elsewhere. `platform` is a Rust target triple or a
+# release's `<os>-<cpu>`.
+select_live_test() {
+    case "$1" in
+        *linux*) ;;
+        *) export RUSTFLAGS="${RUSTFLAGS:-} --cfg vault_live" ;;
+    esac
+}
+
 # Extract exactly one file called `name` from `archive` into `dir`.
 extract_one() {
     local archive="$1" name="$2" dir="$3" scratch
     scratch="$(mktemp -d)"
-    tar -xzf "$archive" -C "$scratch"
+    case "$archive" in
+        *.zip) unzip -q "$archive" -d "$scratch" ;;
+        *) tar -xzf "$archive" -C "$scratch" ;;
+    esac
     local found
     found="$(find "$scratch" -type f -name "$name")"
     [ "$(printf '%s\n' "$found" | grep -c .)" = 1 ] || die "$archive must hold one $name"
@@ -85,42 +106,46 @@ extract_one() {
 fetch_archives() {
     local nexus_arch="$1" vault_arch="$2"
     local tag vault_version nexus_sha vault_sha
+    local nexus_archive vault_archive
+    nexus_archive="nexusd-cluster-$nexus_arch.$(archive_suffix "$nexus_arch")"
+    vault_archive="nexus-vault-$vault_arch.$(archive_suffix "$vault_arch")"
     tag="$(nexus_tag)"
-    nexus_sha="$(artifact_field "$tag/nexusd-cluster-$nexus_arch.tar.gz")"
+    nexus_sha="$(artifact_field "$tag/$nexus_archive")"
     if [ -n "${VAULT_LIVE_NEXUS_SHA256:-}" ]; then
         [ -z "$nexus_sha" ] || [ "$nexus_sha" = "$VAULT_LIVE_NEXUS_SHA256" ] \
             || die "VAULT_LIVE_NEXUS_SHA256 disagrees with runtime-artifacts.json for $tag"
         nexus_sha="$VAULT_LIVE_NEXUS_SHA256"
     fi
     vault_version="$(artifact_field nexus-vault)"
-    vault_sha="$(artifact_field "vault-v$vault_version/nexus-vault-$vault_arch.tar.gz")"
-    local nexus_file="nexusd-cluster-$nexus_arch-$tag.tar.gz"
-    local vault_file="nexus-vault-$vault_arch-$vault_version.tar.gz"
+    vault_sha="$(artifact_field "vault-v$vault_version/$vault_archive")"
+    local nexus_file="nexusd-cluster-$nexus_arch-$tag.$(archive_suffix "$nexus_arch")"
+    local vault_file="nexus-vault-$vault_arch-$vault_version.$(archive_suffix "$vault_arch")"
     local cos=https://sudowork-runtime-1309794936.cos.accelerate.myqcloud.com
     fetch_verified "$nexus_file" "$nexus_sha" \
-        "$cos/nexus-vfs/release/$tag/nexusd-cluster-$nexus_arch.tar.gz" \
-        "https://github.com/nexi-lab/nexus-vfs/releases/download/$tag/nexusd-cluster-$nexus_arch.tar.gz"
+        "$cos/nexus-vfs/release/$tag/$nexus_archive" \
+        "https://github.com/nexi-lab/nexus-vfs/releases/download/$tag/$nexus_archive"
     fetch_verified "$vault_file" "$vault_sha" \
-        "$cos/nexus-vault/release/v$vault_version/nexus-vault-$vault_arch.tar.gz" \
-        "https://github.com/nexi-lab/nexus/releases/download/vault-v$vault_version/nexus-vault-$vault_arch.tar.gz"
+        "$cos/nexus-vault/release/v$vault_version/$vault_archive" \
+        "https://github.com/nexi-lab/nexus/releases/download/vault-v$vault_version/$vault_archive"
     cat >"$CACHE/archives/archives.env" <<EOF
 NEXUS_TAG=$tag
-NEXUS_ARCHIVE=nexusd-cluster-$nexus_arch.tar.gz
+NEXUS_ARCHIVE=$nexus_archive
 NEXUS_FILE=$nexus_file
 NEXUS_ARCHIVE_SHA256=$nexus_sha
 VAULT_VERSION=$vault_version
-VAULT_ARCHIVE=nexus-vault-$vault_arch.tar.gz
+VAULT_ARCHIVE=$vault_archive
 VAULT_FILE=$vault_file
 VAULT_ARCHIVE_SHA256=$vault_sha
 EOF
 }
 
 # Lay out the two archives `dir`/archives.env describes in `live` as the test
-# expects (`nexusd-cluster`, `plugins/<plugin>` and its `.sig`), re-checking
-# each archive against its sha256 first, and record what was used in
-# `live`/artifacts.env.
+# expects (`nexusd-cluster`, which a Windows release names `nexusd-cluster.exe`,
+# `plugins/<plugin>` and its `.sig`), re-checking each archive against its
+# sha256 first, and record what was used in `live`/artifacts.env.
 lay_out() {
-    local dir="$1" plugin="$2" live="$3" kind file sha
+    local dir="$1" plugin="$2" live="$3" kind file sha daemon=nexusd-cluster
+    case "$plugin" in *.dll) daemon=nexusd-cluster.exe ;; esac
     for kind in NEXUS VAULT; do
         file="$dir/$(env_value "${kind}_FILE" "$dir/archives.env")"
         sha="$(env_value "${kind}_ARCHIVE_SHA256" "$dir/archives.env")"
@@ -129,13 +154,13 @@ lay_out() {
     done
     rm -rf "$live"
     mkdir -p "$live/plugins"
-    extract_one "$dir/$(env_value NEXUS_FILE "$dir/archives.env")" nexusd-cluster "$live"
+    extract_one "$dir/$(env_value NEXUS_FILE "$dir/archives.env")" "$daemon" "$live"
     file="$dir/$(env_value VAULT_FILE "$dir/archives.env")"
     extract_one "$file" "$plugin" "$live/plugins"
     extract_one "$file" "$plugin.sig" "$live/plugins"
     {
         grep -v '_FILE=' "$dir/archives.env"
-        echo "NEXUS_BINARY_SHA256=$(sha256_of "$live/nexusd-cluster")"
+        echo "NEXUS_BINARY_SHA256=$(sha256_of "$live/$daemon")"
         echo "VAULT_LIBRARY_SHA256=$(sha256_of "$live/plugins/$plugin")"
     } >"$live/artifacts.env"
 }

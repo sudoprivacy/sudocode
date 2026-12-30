@@ -25,7 +25,10 @@ fn cohost_refuses_unqualified_storage_without_creating_a_fallback_log() {
 
     std::env::set_var(OPT_IN, "1");
     let kernel = Arc::new(Kernel::new());
-    kernel.vfs_router_arc().add_mount("/", "root", None, false);
+    let objects = Arc::new(runtime::test_support::MemObjectStore::default());
+    kernel
+        .vfs_router_arc()
+        .add_mount("/", "root", Some(objects), false);
     let open =
         |agent, auth| ManagedRuntimeContext::cohost_with_storage(&kernel, agent, auth, storage);
     assert!(open(&desc, false).is_err());

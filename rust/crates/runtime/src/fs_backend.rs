@@ -249,7 +249,9 @@ fn peer_zone(context: &HostZoneContext) -> Result<&str, String> {
     if context.has_resource_restriction()
         || !matches!(context.source(), ContextSource::TrustedLocal)
     {
-        return Err("stream receiving requires an unrestricted authenticated peer transport".into());
+        return Err(
+            "stream receiving requires an unrestricted authenticated peer transport".into(),
+        );
     }
     context
         .zone_id()
@@ -2808,9 +2810,11 @@ fn verify_link(
 
 impl PeerStreamBackend for NexusVfsFsBackend {
     fn receiver_zone(&self, actor: &str) -> Result<&str, String> {
-        if self.workspace.as_ref().is_some_and(|workspace| {
-            workspace.peer_storage.is_legacy() || workspace.agent != actor
-        }) {
+        if self
+            .workspace
+            .as_ref()
+            .is_some_and(|workspace| workspace.peer_storage.is_legacy() || workspace.agent != actor)
+        {
             return Err("stream receiver requires its provisioned workspace identity".into());
         }
         peer_zone(&self.zone_context)

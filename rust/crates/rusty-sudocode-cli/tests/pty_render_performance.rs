@@ -73,6 +73,7 @@ fn render_performance_workload() {
         "performance",
         json!({
             "prompt": prompt, "case": case, "spec": spec, "sampling": policy["sampling"], "cols": 120, "rows": 50,
+            "cancelPhases": policy["cancel_phases"],
             "report": std::env::var("SCODE_RENDER_REPORT").expect("benchmark report path"),
             "env": {"SUDOCODE_EXPERIMENT_PROSE_PREVIEW": flag},
         }),

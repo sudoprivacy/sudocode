@@ -115,8 +115,7 @@ impl HookAbortSignal {
 
     pub fn abort(&self) {
         self.aborted.store(true, Ordering::SeqCst);
-        self.notify.notify_waiters();
-        self.wake_parked();
+        self.wake_waiters();
     }
 
     /// Clear the abort flag so a new turn can run.
@@ -124,10 +123,11 @@ impl HookAbortSignal {
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.aborted.store(false, Ordering::SeqCst);
         // A signal captured for the turn that just ended is aborted from here.
-        self.wake_parked();
+        self.wake_waiters();
     }
 
-    fn wake_parked(&self) {
+    fn wake_waiters(&self) {
+        self.notify.notify_waiters();
         let (lock, wake) = &*self.parked;
         drop(lock.lock().unwrap_or_else(PoisonError::into_inner));
         wake.notify_all();
@@ -186,17 +186,14 @@ impl HookAbortSignal {
     /// If already aborted, resolves immediately.
     pub async fn cancelled(&self) {
         loop {
+            // Notify records broadcasts from creation of this future, even
+            // before its first poll. Subscribe before checking both the abort
+            // flag and the turn generation so neither transition can be lost.
+            let changed = self.notify.notified();
             if self.is_aborted() {
                 return;
             }
-
-            // `Notify::notify_waiters` intentionally does not retain a permit.
-            // Poll as well as waiting so an abort between the check above and
-            // subscription cannot strand a turn forever.
-            tokio::select! {
-                () = self.notify.notified() => {}
-                () = tokio::time::sleep(Duration::from_millis(50)) => {}
-            }
+            changed.await;
         }
     }
 }

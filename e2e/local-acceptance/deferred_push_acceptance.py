@@ -288,9 +288,19 @@ def exercise(output, spawned):
     cache.PROBE_SECONDS = 2
     with tempfile.TemporaryDirectory(prefix="scode-cache-probe-") as scratch:
         session = cache.Session({"executable": sys.executable}, Path(scratch), None, cache=Path(scratch) / "objects")
-        session.environment = {}
+        rustup = shutil.which("rustup")
+        if rustup:
+            shim = Path(rustup).with_name("rustc" + Path(rustup).suffix)
+            if shim.is_file() and shim.samefile(rustup):
+                environment = {**os.environ, "RUSTC": str(shim)}
+                compiler = Path(cache.probe_compiler(scratch, environment, 30))
+                assert compiler.is_file() and not compiler.samefile(shim)
+                for_version = dict(cwd=scratch, env=environment)
+                assert (subprocess.check_output([str(compiler), "-vV"], **for_version)
+                        == subprocess.check_output([str(shim), "-vV"], **for_version))
+        session.environment = {"RUSTC": str(Path(scratch) / "probe/rustc")}
         (Path(scratch) / "probe").mkdir()
-        # The stand-in tool runs `rustc` from the probe directory as a script.
+        # The stand-in tool executes the explicitly selected compiler as a Python script.
         (Path(scratch) / "probe/rustc").write_text("import time\ntime.sleep(30)\n")
         began = time.monotonic()
         assert session.answers_probe() is False

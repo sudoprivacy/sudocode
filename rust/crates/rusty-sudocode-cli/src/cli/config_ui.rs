@@ -27,6 +27,7 @@ pub(crate) fn build_config_tree_handler(
     sudocode_path: PathBuf,
 ) -> SlashSelectionHandler {
     let question = QuestionPromptView {
+        question_id: None,
         presentation: runtime::QuestionPresentation::Question,
         title: Some("Config".to_string()),
         description: Some("Select config file to browse".into()),
@@ -136,6 +137,7 @@ fn show_schema_level(
     };
 
     let question = QuestionPromptView {
+        question_id: None,
         presentation: runtime::QuestionPresentation::Question,
         title: Some("Config".to_string()),
         description: Some(title_path.into()),
@@ -263,6 +265,7 @@ fn handle_leaf_edit(
                 })
                 .collect();
             let question = QuestionPromptView {
+                question_id: None,
                 presentation: runtime::QuestionPresentation::Question,
                 title: Some("Config".to_string()),
                 description: Some(
@@ -329,6 +332,7 @@ fn handle_leaf_edit(
                 })
                 .collect();
             let question = QuestionPromptView {
+                question_id: None,
                 presentation: runtime::QuestionPresentation::Question,
                 title: Some("Config".to_string()),
                 description: Some(

@@ -69,10 +69,15 @@ impl WireAction {
                     };
                 let context = Some(PromptContext {
                     trace_id: client_id.clone(),
-                    image_policy: engine_core::engine_events::ImageInputPolicy::DescribeUnsupported,
+                    image_policy: if input.attachments.is_empty() {
+                        engine_core::engine_events::ImageInputPolicy::Native
+                    } else {
+                        engine_core::engine_events::ImageInputPolicy::DescribeUnsupported
+                    },
                     ..PromptContext::default()
                 });
                 InputAction::Submit {
+                    ack: engine_core::engine_events::InputAck::Commit,
                     client_id,
                     draft,
                     input,

@@ -58,16 +58,16 @@ def scope_acceptance(directory):
                        "GITHUB_EVENT_NAME": event_name}
         result = subprocess.run([sys.executable, str(source)], cwd=repository, env=environment, capture_output=True)
         assert result.returncode == 0, result.stderr.decode(errors="replace")
-        assert f"live_required={str(live).lower()}" in output.read_text()
-        assert f"daemon_required={str(daemon).lower()}" in output.read_text()
-        assert f"a2a_required={str(daemon if a2a is None else a2a).lower()}" in output.read_text()
-        assert f"cohost_required={str(daemon if cohost is None else cohost).lower()}" in output.read_text()
-        assert f"clippy_required={str(clippy).lower()}" in output.read_text()
-        assert f"benchmark_required={str(benchmark).lower()}" in output.read_text()
-        assert f"container_required={str(container).lower()}" in output.read_text()
-        assert f"clippy_executor_required={str(clippy_executor).lower()}" in output.read_text()
-        assert f"gzip_codec_required={str(gzip_codec).lower()}" in output.read_text()
-        assert f"vfs_cache_required={str(vfs_cache).lower()}" in output.read_text()
+        expected = {
+            "live": live, "daemon": daemon, "a2a": daemon if a2a is None else a2a,
+            "cohost": daemon if cohost is None else cohost, "clippy": clippy,
+            "benchmark": benchmark, "container": container, "clippy_executor": clippy_executor,
+            "gzip_codec": gzip_codec, "vfs_cache": vfs_cache,
+        }
+        lines = output.read_text().splitlines()
+        for name, required in expected.items():
+            flag = f"{name}_required={str(required).lower()}"
+            assert flag in lines, (event_name, flag, lines, result.stdout.decode(errors="replace"))
         return json.loads(result.stdout)
 
     def expect_native_targets(base, targets):
@@ -89,6 +89,16 @@ def scope_acceptance(directory):
         return json.loads(command(sys.executable, "-c", code,
             SOURCE / ".github/scripts/local_acceptance.py", policy, diff_base, cwd=repository))
 
+    # These modules and measurement drivers run against an authenticated
+    # daemon. Their edits select A2A without rebuilding the cohost fixture.
+    cli_tests = "rust/crates/rusty-sudocode-cli/tests"
+    managed_tests = [f"{cli_tests}/{name}" for name in (
+        "common/mod.rs", "acp_managed_child.rs", "pty_managed_native.rs",
+        "pty_managed_native_live.rs", "pty_hyperlinks.rs", "pty_render_performance.rs")]
+    managed_drivers = [f"e2e/terminal-resize/{name}" for name in (
+        "benchmark.py", "performance-policy.json", "gui-smoke.py", "gui-policy.json",
+        "managed-benchmark.py", "resource-scope-acceptance.cjs", "host.cjs")]
+    a2a_only = {".github/local-acceptance/checks.py", *managed_tests, *managed_drivers}
     cases = [("docs/note.md", False, False, False), (".github/workflows/rust-ci.yml", False, True, True),
              (".github/scripts/ci_input_scope.py", False, False, False),
              ("rust/crates/api/src/lib.rs", True, True, True), ("e2e/nexus-a2a/run.sh", False, True, False),
@@ -100,7 +110,7 @@ def scope_acceptance(directory):
              ("spec/cache_usage_fixtures.json", True, True, True),
              ("rust/crates/engine-acp/src/ui.html", True, True, True), ("rust/crates/runtime/README.md", False, False, False),
              ("rust/crates/rusty-sudocode-cli/tests/pty_file_operations.rs", True, False, True),
-             ("rust/crates/rusty-sudocode-cli/tests/common/mod.rs", True, False, True),
+             *((path, True, True, True) for path in managed_tests),
              ("rust/crates/rusty-sudocode-cli/Cargo.toml", True, True, True),
              ("rust/crates/rusty-sudocode-cli/src/repl_ui/tasks.rs", True, True, True),
              ("rust/crates/rusty-sudocode-cli/build.rs", True, True, True),
@@ -110,10 +120,8 @@ def scope_acceptance(directory):
              (".github/scripts/local_acceptance.py", False, True, False),
              (".github/local-acceptance/parallel_guard.py", False, True, False),
              ("e2e/local-acceptance/benchmark_targets_acceptance.py", False, False, False),
-             ("e2e/terminal-resize/benchmark.py", False, False, False),
-             ("e2e/terminal-resize/performance-policy.json", False, False, False),
+             *((path, False, True, False) for path in managed_drivers),
              ("e2e/terminal-resize/gui-benchmark.py", False, False, False),
-             ("e2e/terminal-resize/gui-policy.json", False, False, False),
              ("e2e/local-acceptance/container_inputs_acceptance.py", False, False, False),
              ("e2e/local-acceptance/clippy_fail_fast.py", False, False, False),
              ("rust/crates/runtime/src/response_archive.rs", True, True, True),
@@ -140,7 +148,7 @@ def scope_acceptance(directory):
         command("git", "add", ".", cwd=repository)
         command("git", "commit", "-m", f"input {index}", cwd=repository)
         head = command("git", "rev-parse", "HEAD", cwd=repository)
-        expect_native_targets(base, ["pty_file_operations"] if path.endswith("/tests/pty_file_operations.rs") else None)
+        expect_native_targets(base, [Path(path).stem] if Path(path).parent == Path(cli_tests) else None)
         if path.startswith("spec/"):
             product_spec = not Path(path).name.startswith("local_acceptance")
             assert ("native-workspace" in selected_checks(base)) == product_spec, (
@@ -172,7 +180,7 @@ def scope_acceptance(directory):
                 ".github/actions/vfs-search-cache/action.yml", ".github/actions/vfs-search-cache/functional.toml",
                 ".github/ci/cohost-plugin-crypto.toml", ".github/workflows/ci-vfs-search-cache.yml",
                 "e2e/local-acceptance/vfs_search_cache_acceptance.py", "e2e/local-acceptance/vfs_search_publication_acceptance.py"},
-                cohost=False if path == ".github/local-acceptance/checks.py" else None,
+                cohost=False if path in a2a_only else None,
                 a2a=daemon and path not in {
                 ".github/scripts/vfs_search_cache.py", ".github/scripts/vfs_search_publication.py",
                 ".github/actions/vfs-search-cache/action.yml",

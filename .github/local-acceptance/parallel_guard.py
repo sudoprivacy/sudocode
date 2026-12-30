@@ -161,7 +161,7 @@ def wait_owned_processes(processes, timeout):
 
 def run(path, data):
     """Report the first failure immediately and clean up both owned branches."""
-    processes, observed = {}, {}
+    processes, observed, diagnostics = {}, {}, {}
     outcome = {"version": 1, "status": "running", "started_at": time.time(), "branches": {}}
     try:
         # Container mode records its exact identity before native work starts.
@@ -169,11 +169,16 @@ def run(path, data):
         # original serial compiler/test lane under the existing host lease.
         ordered = sorted(data["branches"], key=lambda row: row["name"] not in {"docker", "protocol"})
         for branch in ordered:
-            processes[branch["name"]] = subprocess.Popen(
-                [sys.executable, str(Path(__file__).resolve()), "--configuration", str(path), "--worker", branch["name"]],
-                cwd=data["root"],
-            )
-            if branch["name"] == "docker":
+            name = branch["name"]
+            # A cancelled sibling can print its entire log tail during cleanup.
+            # Keep that output out of the parent executor's bounded error tail.
+            diagnostics[name] = path.with_suffix(f".{name}.stderr.log")
+            with diagnostics[name].open("xb") as errors:
+                processes[name] = subprocess.Popen(
+                    [sys.executable, str(Path(__file__).resolve()), "--configuration", str(path), "--worker", name],
+                    cwd=data["root"], stderr=errors,
+                )
+            if name == "docker":
                 cidfile = Path(data["container"]["cidfile"])
                 while True:
                     identity = cidfile.read_text().strip() if cidfile.exists() else ""
@@ -181,6 +186,7 @@ def run(path, data):
                         break
                     code = processes["docker"].poll()
                     if code is not None:
+                        outcome["first_failed_branch"] = name
                         raise RuntimeError(f"Original Docker guard exited before recording its identity ({code})")
                     time.sleep(0.05)
         pending = set(processes)
@@ -218,6 +224,9 @@ def run(path, data):
         finally:
             outcome["finished_at"] = time.time()
             path.with_suffix(".result.json").write_text(json.dumps(outcome, indent=2) + "\n", encoding="utf-8")
+            failed = outcome.get("first_failed_branch")
+            if failed:
+                print(diagnostics[failed].read_text(errors="replace"), file=sys.stderr, flush=True)
 
 
 def interrupted(_signal, _frame):

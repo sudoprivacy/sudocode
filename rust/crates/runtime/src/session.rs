@@ -14,6 +14,8 @@ use crate::prompt::SessionPromptSnapshot;
 use crate::usage::{parse_usage_cost_currency, TokenUsage};
 
 pub mod history;
+mod recovery;
+pub use recovery::SessionSnapshotReader;
 pub(crate) mod transcript;
 use transcript::{Format, Transcript};
 
@@ -171,6 +173,13 @@ struct SessionPersistence {
     committed_messages: Arc<std::sync::Mutex<BTreeSet<String>>>,
     checkpoint: Arc<std::sync::Mutex<Option<CheckpointReceipt>>>,
     sidecars: Arc<std::sync::OnceLock<crate::session_snapshot::Sidecars>>,
+}
+
+impl SessionPersistence {
+    fn sidecars(&self) -> &crate::session_snapshot::Sidecars {
+        self.sidecars
+            .get_or_init(|| crate::session_snapshot::Sidecars::new(&self.fs, &self.path))
+    }
 }
 
 #[derive(Default)]
@@ -642,12 +651,7 @@ impl Session {
     }
 
     pub(crate) fn sidecars(&self) -> Option<&crate::session_snapshot::Sidecars> {
-        let binding = self.persistence.as_ref()?;
-        Some(
-            binding
-                .sidecars
-                .get_or_init(|| crate::session_snapshot::Sidecars::new(&binding.fs, &binding.path)),
-        )
+        self.persistence.as_ref().map(SessionPersistence::sidecars)
     }
 
     /// Attach a custom filesystem backend to the session's persistence
@@ -1649,40 +1653,10 @@ impl Session {
             .persistence
             .as_ref()
             .ok_or_else(|| SessionError::Format("session has no transcript".into()))?;
-        let writer = match &*persistence
-            .writer
-            .lock()
-            .map_err(|_| SessionError::Format("session writer poisoned".into()))?
-        {
-            SessionWriterState::Closed => {
-                return Err(SessionError::Format("session_closed".into()));
-            }
-            SessionWriterState::Active(writer) => Some(Arc::clone(writer)),
-            SessionWriterState::Unopened => None,
-        };
-        let _write = writer
-            .as_ref()
-            .map(|writer| writer.write().map_err(SessionError::Format))
-            .transpose()?;
-        let history = writer
-            .as_ref()
-            .map(|writer| {
-                writer
-                    .refresh_history_session()
-                    .map_err(SessionError::Format)
-            })
-            .transpose()?
-            .flatten();
-        let mut restored = match history {
-            Some(session) => session,
-            None => Self::load_from_path_with(persistence.fs.as_ref(), &persistence.path)?,
-        };
-        if restored.session_id != self.session_id
-            || restored.workspace_root != self.workspace_root
-            || restored.identity != self.identity
-        {
-            return Err(SessionError::SourceChanged);
-        }
+        let mut restored = self
+            .snapshot_reader()
+            .ok_or_else(|| SessionError::Format("session has no transcript".into()))?
+            .read()?;
         // Keep the entire storage binding and admitted writer together. Only
         // the replayed view's commit/checkpoint caches start fresh.
         restored.todo_scope = self.todo_scope.clone();
@@ -3057,7 +3031,7 @@ impl ConversationMessage {
             other => {
                 return Err(SessionError::Format(format!(
                     "unsupported message role: {other}"
-                )))
+                )));
             }
         };
         let blocks = object
@@ -3654,7 +3628,9 @@ impl ToolHistoryRepairs {
             // Keep output, provenance and failure state as historical context.
             // Re-running a tool or inventing its arguments could repeat writes.
             messages[message].blocks[block] = ContentBlock::Text {
-                text: format!("[Unpaired historical tool result: {tool_name}, id={tool_use_id}, is_error={is_error}]\n{output}"),
+                text: format!(
+                    "[Unpaired historical tool result: {tool_name}, id={tool_use_id}, is_error={is_error}]\n{output}"
+                ),
             };
         }
         Self {

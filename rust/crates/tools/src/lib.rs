@@ -1718,6 +1718,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
                     },
                     "to": {
                         "type": "string",
+                        "minLength": 1,
                         "description": "Recipient: agent name, pid, or \"*\" for broadcast."
                     },
                     "message": {
@@ -1726,10 +1727,11 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
                     },
                     "summary": {
                         "type": "string",
-                        "description": "A short preview for the UI. Required for direct messages."
+                        "minLength": 1,
+                        "description": "A short, nonblank preview for the UI."
                     }
                 },
-                "required": ["to", "message"],
+                "required": SEND_REQUIRED,
                 "additionalProperties": false
             })),
             required_permission: PermissionMode::WorkspaceWrite,
@@ -1977,7 +1979,7 @@ fn execute_tool_with_enforcer(
         "CronDelete" => from_value::<CronDeleteInput>(input).and_then(run_cron_delete),
         "CronList" => run_cron_list(input.clone()),
         "send" if !input.is_object() => Err("send expects an object".to_string()),
-        "send" => from_value::<SendMessageInput>(&normalize_send_input(input))
+        "send" => parse_send(&normalize_send_input(input))
             .and_then(|input| run_send_message(input, fs)),
         _ => Err(format!("unsupported tool: {name}")),
     }
@@ -2369,14 +2371,23 @@ struct AgentAddress<'a> {
     active: bool,
 }
 
+/// Validate discovery before ACP admission and on native execution.
+///
+/// # Errors
+/// Any arguments beyond the empty object are refused.
+pub fn validate_agent_list(input: &Value) -> Result<(), String> {
+    if !input.as_object().is_some_and(serde_json::Map::is_empty) {
+        return Err("agent_list takes an empty object".into());
+    }
+    Ok(())
+}
+
 fn run_agent_list(
     input: &Value,
     fs: &dyn FsBackend,
     host: Option<&dyn runtime::runtime_status::RuntimeObservationHost>,
 ) -> Result<String, String> {
-    if !input.as_object().is_some_and(serde_json::Map::is_empty) {
-        return Err("agent_list takes an empty object".into());
-    }
+    validate_agent_list(input)?;
     let rows = directory_rows(fs, host)?;
     let agents: Vec<_> = rows
         .iter()
@@ -3026,24 +3037,51 @@ fn resolve_task_destination(to: &str, fs: &dyn FsBackend) -> Result<Option<Strin
     ))
 }
 
-/// Validate peer text before ACP admission and again after any tool hooks.
+const SEND_REQUIRED: [&str; 3] = ["to", "message", "summary"];
+
+/// Check the advertised message before ACP admission. Only the native tool
+/// handles historical spellings, task templates and unlabelled broadcasts.
+/// Keep the submitted fields intact for the policy hooks and input audit.
 ///
 /// # Errors
-/// Invalid recipients, empty bodies and unlabelled direct messages are refused.
-pub fn validate_send(to: &str, message: &str, summary: Option<&str>) -> Result<(), String> {
-    if to.trim().is_empty() {
-        return Err("to must not be empty".to_string());
-    }
-    if message.is_empty() {
-        return Err("message must not be empty".to_string());
-    }
-    if to != "*" {
-        runtime::mailbox::validate_recipient(to)?;
-        if summary.unwrap_or_default().trim().is_empty() {
-            return Err("summary is required for a direct message".to_string());
+/// Reject missing fields, controller overrides and invalid peer text.
+pub fn validate_direct_send(input: &Value) -> Result<(), String> {
+    let fields = input.as_object().ok_or("send expects an object")?;
+    for key in SEND_REQUIRED {
+        if !fields.get(key).is_some_and(Value::is_string) {
+            return Err(format!("send requires a string {key}"));
         }
     }
-    Ok(())
+    if fields
+        .keys()
+        .any(|key| key != "delivery" && !SEND_REQUIRED.contains(&key.as_str()))
+    {
+        return Err("unknown direct send field".into());
+    }
+    parse_send(input).map(drop)
+}
+
+// Recheck the effective input on execution because a hook can change it.
+fn parse_send(input: &Value) -> Result<SendMessageInput, String> {
+    if input.get("delivery").is_some_and(|value| !value.is_string()) {
+        return Err("delivery must be steer or queue".into());
+    }
+    let send: SendMessageInput = from_value(input)?;
+    if send.to.trim().is_empty() {
+        return Err("to must not be empty".to_string());
+    }
+    if send.message.is_empty() {
+        return Err("message must not be empty".to_string());
+    }
+    if send.to != "*" {
+        runtime::mailbox::validate_recipient(&send.to)?;
+    }
+    match send.summary.as_deref() {
+        None if send.to == "*" && input.get("summary").is_none() => {}
+        Some(summary) if !summary.trim().is_empty() => {}
+        _ => return Err("summary must be a nonblank preview".into()),
+    }
+    Ok(send)
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -3051,7 +3089,6 @@ fn run_send_message(
     mut input: SendMessageInput,
     fs: &Arc<dyn FsBackend>,
 ) -> Result<String, String> {
-    validate_send(&input.to, &input.message, input.summary.as_deref())?;
     // Resolve once: a task exiting after this decision must not change its
     // destination into the peer namespace during this send.
     let task_root = if input.to == "*" {

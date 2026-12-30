@@ -111,8 +111,12 @@ There is no read-only result lookup in these two tools. Do not send a
 probe or repeat the original message just to check delivery. A delivery
 receipt cannot establish that the peer woke or replied.
 
-Use `send` for a nonempty text message. Supply a short `summary` for a
-direct message. The runtime uses the sender bound to the current session.
+Use `send` with the exact `to` address, nonempty `message` text and a
+short, nonblank `summary` for the preview. All three model interfaces
+request those fields, including for broadcasts to `*`. Old native broadcast
+calls that omit the preview still work. Omit `delivery` for the default or
+supply `steer` or `queue`. Explicit null is invalid.
+The runtime uses the sender bound to the current session.
 A message can ask a worker to change direction, but cannot cancel a task,
 approve a plan or grant a permission. A JSON object as the message is rejected.
 A string containing JSON is delivered as text. To cancel a worker, use the

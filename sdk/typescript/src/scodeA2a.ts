@@ -1,4 +1,5 @@
 import type { ScodeConnection } from './scodeAcp';
+import { scodeAgentListInput, scodeSendInput, type ScodeMessage } from './a2aInputs';
 import { createHash, type Hash } from 'node:crypto';
 
 export const SCODE_A2A_METHODS = {
@@ -6,12 +7,7 @@ export const SCODE_A2A_METHODS = {
   agentList: '_sudocode/a2a/agent_list',
 } as const;
 
-export interface ScodeMessage {
-  to: string;
-  message: string;
-  summary: string;
-  delivery?: 'steer' | 'queue';
-}
+export type { ScodeMessage } from './a2aInputs';
 
 /** The real tool output, not a queued-command acknowledgement or delivery claim. */
 export interface ScodeA2aResult {
@@ -131,14 +127,6 @@ function checkNativeAudit(connection: ScodeConnection, method: string, params: R
   }
 }
 
-function validateKeys(value: unknown, keys: string[]): Record<string, unknown> {
-  const input = record(value);
-  if (!input || Object.keys(input).some(key => !keys.includes(key))) {
-    throw new ScodeA2aError('Unknown direct A2A input field', 'not_submitted');
-  }
-  return input;
-}
-
 async function directRequest(
   connection: ScodeConnection, method: string, params: Record<string, unknown>, timeoutMs: number,
 ): Promise<ScodeA2aResult> {
@@ -184,14 +172,18 @@ async function directRequest(
 export async function sendScodeMessage(
   connection: ScodeConnection, message: ScodeMessage, timeoutMs = 60000,
 ): Promise<ScodeA2aResult> {
-  const input = validateKeys(message, ['to', 'message', 'summary', 'delivery']);
-  if (typeof input.to !== 'string' || !input.to.trim() || typeof input.message !== 'string' || !input.message.length
-      || typeof input.summary !== 'string' || !input.summary.trim()) {
+  const parsed = scodeSendInput.safeParse(message);
+  if (!parsed.success) {
+    const issues = parsed.error.issues;
+    if (issues.some(issue => issue.code === 'unrecognized_keys')) {
+      throw new ScodeA2aError('Unknown direct A2A input field', 'not_submitted');
+    }
+    if (issues.some(issue => issue.path[0] === 'delivery')) {
+      throw new ScodeA2aError('delivery must be steer or queue', 'not_submitted');
+    }
     throw new ScodeA2aError('send requires a target, nonempty plain text message and nonempty summary', 'not_submitted');
   }
-  if (input.delivery !== undefined && input.delivery !== 'steer' && input.delivery !== 'queue') {
-    throw new ScodeA2aError('delivery must be steer or queue', 'not_submitted');
-  }
+  const input = parsed.data;
   if (input.delivery !== undefined && directCapability(connection)?.delivery !== 1) {
     throw new ScodeA2aError('The owned scode does not advertise delivery selection', 'not_submitted');
   }
@@ -205,6 +197,8 @@ export async function sendScodeMessage(
 export async function listScodeAgents(
   connection: ScodeConnection, options: Record<string, never> = {}, timeoutMs = 60000,
 ): Promise<ScodeA2aResult> {
-  validateKeys(options, []);
+  if (!scodeAgentListInput.safeParse(options).success) {
+    throw new ScodeA2aError('Unknown direct A2A input field', 'not_submitted');
+  }
   return directRequest(connection, SCODE_A2A_METHODS.agentList, {}, timeoutMs);
 }

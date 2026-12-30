@@ -228,6 +228,8 @@ jobs:
           npm run check
           npm run build
           test -f dist/testing/streamHostIntegration.cjs
+          node dist/testing/mcpIntegration.cjs "$(cygpath -aw dist/server.cjs)" --case=direct | tee "$RUNNER_TEMP/a2a-inputs.log"
+          grep -Fx 'DIRECT_A2A_INPUT_OK schema=2 strict=1 audit=matched' "$RUNNER_TEMP/a2a-inputs.log"
           node --check test/fixtures/nativeHostPair.cjs
           node --check test/nativeCodexMailbox.cjs
           python -m py_compile test/fixtures/nativeClaudePair.windows.py test/fixtures/nativeCodexTui.windows.py
@@ -457,6 +459,10 @@ jobs:
           cargo test --locked -p rusty-sudocode-cli --test pty_a2a_overlay --test pty_node_record -- --test-threads=1
           cargo test --locked -p rusty-sudocode-cli --test pty_a2a_health -- --exact queued_sends_are_shown_until_the_queue_empties
           cargo test --locked -p rusty-sudocode-cli --test acp_integration node_binding:: -- --test-threads=1
+          cargo test --locked -p rusty-sudocode-cli --test acp_integration -- direct_a2a_refusals_send_nothing direct_a2a_send_reaches_the_peer_without_a_model_turn direct_a2a_preserves_explicit_delivery_without_model_inference --test-threads=1 | tee "$RUNNER_TEMP/a2a-direct.log"
+          grep -F 'test direct_a2a_refusals_send_nothing ... ok' "$RUNNER_TEMP/a2a-direct.log"
+          grep -F 'test direct_a2a_send_reaches_the_peer_without_a_model_turn ... ok' "$RUNNER_TEMP/a2a-direct.log"
+          grep -F 'test direct_a2a_preserves_explicit_delivery_without_model_inference ... ok' "$RUNNER_TEMP/a2a-direct.log"
           cargo test --locked -p rusty-sudocode-cli --test acp_integration -- acp_peer_offer acp_peer_inventory acp_peer_window --test-threads=1
       - name: Exercise shared receipt ownership and private subagent sessions
         if: ${{ !cancelled() && steps.client.outcome == 'success' }}
@@ -471,6 +477,10 @@ jobs:
           cargo test --locked -p runtime --lib agent_mailbox::prompt_tests:: -- --test-threads=1
           cargo test --locked -p tools --test agent_list_discovery --test subagent_multi_turn_loop --test cohost_agent_store -- --test-threads=1 | tee "$RUNNER_TEMP/a2a-tools.log"
           grep -F 'test broadcast_reports_partial_progress_without_resending ... ok' "$RUNNER_TEMP/a2a-tools.log"
+          grep -F 'test send_schema_and_admission_agree_before_any_append ... ok' "$RUNNER_TEMP/a2a-tools.log"
+          cargo test --locked -p engine-host --test send_message_routing -- --test-threads=1 | tee "$RUNNER_TEMP/a2a-routing.log"
+          grep -F 'test a_plain_text_send_without_a_summary_is_refused_and_writes_nothing ... ok' "$RUNNER_TEMP/a2a-routing.log"
+          grep -F 'test control_fields_and_sender_overrides_never_provision_a_peer ... ok' "$RUNNER_TEMP/a2a-routing.log"
           cargo test --locked -p rusty-sudocode-cli --test pty_cache_prefix -- --exact acp_progress_is_private_to_the_session_and_each_child
       - name: Check native applications against loopback model requests and durable input
         if: ${{ !cancelled() && steps.native_cli.outcome == 'success' && steps.client.outcome == 'success' }}

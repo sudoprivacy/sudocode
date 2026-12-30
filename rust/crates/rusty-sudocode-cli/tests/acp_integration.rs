@@ -10437,6 +10437,26 @@ async fn direct_a2a_refusals_send_nothing() {
             "invalid_params",
         ),
         (
+            "explicit null delivery cannot select the default",
+            send(&sid, json!({ "delivery": null })),
+            "invalid_params",
+        ),
+        (
+            "delivery cannot use a tagged enum object",
+            send(&sid, json!({ "delivery": { "queue": null } })),
+            "invalid_params",
+        ),
+        (
+            "a blank summary cannot label a broadcast",
+            send(&sid, json!({ "to": "*", "summary": "  " })),
+            "invalid_params",
+        ),
+        (
+            "native task framing is outside direct messaging",
+            send(&sid, json!({ "context": "task" })),
+            "invalid_params",
+        ),
+        (
             "a message without a summary",
             json!({ "sessionId": sid, "to": PEER, "message": MARKER }),
             "invalid_params",

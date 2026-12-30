@@ -2,7 +2,7 @@ import { appendFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
-import { z } from 'zod';
+import { scodeAgentListInput, scodeSendInput } from './a2aInputs';
 import type { ScodeConnection } from './scodeAcp';
 import { listScodeAgents, sendScodeMessage, scodeNativeA2aAudit, ScodeA2aError, type ScodeA2aResult } from './scodeA2a';
 import { scodeInboxInput, ScodeMailboxError, type ScodeInboxInput, type ScodeMailbox } from './scodeMailbox';
@@ -86,10 +86,10 @@ export function registerScodeMcpTools(server: McpServer,
   });
   server.registerTool(MCP_TOOL.send,{
     description:'Send exact plain text through the owned scode without model inference. Uses native send policy/hooks. Delivery steer (default) offers guidance at a supported model boundary. Queue waits for the next turn. Neither cancels work or forces a change of direction. The bridge never retries. The host retries sends marked for retry. Do not repeat a partial broadcast. A transport error after submission leaves the outcome unknown. Do not automatically resend.',
-    inputSchema:z.object({to:z.string().min(1),message:z.string().min(1),summary:z.string().min(1),delivery:z.enum(['steer','queue']).optional()}).strict(),
+    inputSchema: scodeSendInput,
   },async (input,extra) => external('send',input,extra,connection=>sendScodeMessage(connection,input)));
   server.registerTool(MCP_TOOL.agent_list,{
     description:'List addressable agents. Copy name into send.to. Active means observed online or running. Listing never consumes messages or send results.',
-    inputSchema:z.object({}).strict(),
+    inputSchema: scodeAgentListInput,
   },async (input,extra) => external('agent_list',input,extra,connection=>listScodeAgents(connection,input)));
 }

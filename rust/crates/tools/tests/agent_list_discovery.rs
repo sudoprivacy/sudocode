@@ -108,6 +108,64 @@ fn collect_agent_list_surfaces_a_read_failure_instead_of_empty() {
 }
 
 #[test]
+fn send_schema_and_admission_agree_before_any_append() {
+    let _guard = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let schema = tools::mvp_tool_specs()
+        .into_iter()
+        .find(|spec| spec.name == "send")
+        .unwrap()
+        .input_schema;
+    assert_eq!(schema["required"], json!(["to", "message", "summary"]));
+    assert_eq!(schema["additionalProperties"], false);
+    for field in ["to", "message", "summary"] {
+        assert_eq!(schema["properties"][field]["minLength"], 1);
+    }
+    let delivery = &schema["properties"]["delivery"];
+    assert_eq!(delivery["enum"], json!(["steer", "queue"]));
+
+    let root = temp_root("send-schema");
+    let store = root.join("agent-store");
+    std::fs::create_dir_all(&store).unwrap();
+    std::env::set_var("SUDOCODE_AGENT_STORE", &store);
+    let me = Arc::new(Mailbox::workspace_local(&root, "me".into()));
+    let peer = Mailbox::workspace_local(&root, "peer".into());
+    me.ensure_presence().unwrap();
+    peer.ensure_presence().unwrap();
+    let _scope = MailboxScope::enter(Arc::clone(&me));
+    let valid = json!({"to":"peer","message":"  exact 🧪\n","summary":" preview "});
+    for field in ["to", "message", "summary"] {
+        let mut missing = valid.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        assert!(tools::execute_tool("send", &missing).is_err());
+    }
+    for delivery in [Value::Null, json!({"queue":null}), json!("interrupt")] {
+        let mut invalid = valid.clone();
+        invalid["delivery"] = delivery;
+        assert!(tools::execute_tool("send", &invalid).is_err());
+    }
+    let mut blank = valid.clone();
+    blank["summary"] = json!(" \t");
+    assert!(tools::execute_tool("send", &blank).is_err());
+    let null_preview = json!({"to":"*", "message":"legacy", "summary":null});
+    assert!(tools::execute_tool("send", &null_preview).is_err());
+    assert!(!std::path::Path::new(&me.transcript_path("peer")).exists());
+
+    tools::execute_tool("send", &valid).unwrap();
+    // An existing native caller may still omit the preview on a broadcast.
+    tools::execute_tool("send", &json!({"to":"*", "message":"legacy"})).unwrap();
+    let (frames, _) = peer.poll_conversation("me", 0, 0).unwrap();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0].body, "  exact 🧪\n");
+    assert_eq!(frames[0].summary.as_deref(), Some(" preview "));
+    assert_eq!(frames[1].body, "legacy");
+    assert_eq!(frames[1].summary, None);
+    std::env::remove_var("SUDOCODE_AGENT_STORE");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn broadcast_reports_partial_progress_without_resending() {
     let _guard = ENV_LOCK
         .lock()

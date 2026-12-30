@@ -648,6 +648,12 @@ try {
 }
 ```
 
+The SDK and both MCP hosts accept the same send arguments. Supply `to`,
+nonempty plain text in `message`, and a nonblank `summary` for the preview,
+including when broadcasting to `*`. Omit `delivery` for the host default,
+or pass `steer` or `queue`. Explicit null and extra fields fail before
+submission. The bridge preserves the original strings for delivery and audit.
+
 Use `listScodeAgents(connection)` with an empty options object. The host
 returns `agents` rows with an exact `name`, optional `description` and an
 `active` boolean. Copy `name` directly to `sendScodeMessage` as `to`. Filter

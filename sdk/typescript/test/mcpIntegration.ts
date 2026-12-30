@@ -25,6 +25,13 @@ async function ready(client: Client): Promise<void> {
   throw new Error('Original ACP session did not become ready');
 }
 
+const ordinary = {to:'peer', message:'exact text', summary:'preview'};
+const invalidSendFields = [
+  {delivery:null}, {delivery:{queue:null}}, {delivery:'interrupt'},
+  {to:'*', summary:'  '}, {summary:'\t'}, {summary:null}, {message:''},
+  {sender:'someone-else'}, {context:'task'}, {kind:'shutdown_request'},
+];
+
 async function checkMcp(scenario: string): Promise<void> {
   const config = path.join(directory, `${scenario}.json`);
   const log = path.join(directory, `${scenario}-fixture.jsonl`);
@@ -46,8 +53,13 @@ async function checkMcp(scenario: string): Promise<void> {
   const client = new Client({ name: 'direct-smoke', version: '1' });
   try {
     await client.connect(transport, { timeout: 5000 });
-    const tools = (await client.listTools()).tools.map(tool => tool.name).sort();
+    const published = (await client.listTools()).tools;
+    const tools = published.map(tool => tool.name).sort();
     assert.deepEqual(tools, ['scode_agent_list', 'scode_send']);
+    const sendSchema = published.find(tool => tool.name === 'scode_send')!.inputSchema;
+    assert.deepEqual([...(sendSchema.required ?? [])].sort(), ['message', 'summary', 'to']);
+    assert.deepEqual(Object.keys(sendSchema.properties ?? {}).sort(), ['delivery', 'message', 'summary', 'to']);
+    assert.equal(sendSchema.additionalProperties, false);
     assert.deepEqual((await client.listResources()).resources.map(item => item.uri), [BRIDGE_STATUS_URI]);
     const removed = await client.callTool({ name: 'scode_status', arguments: {} });
     assert.equal(removed.isError, true);
@@ -152,6 +164,10 @@ async function checkMcp(scenario: string): Promise<void> {
       assert.equal(empty.isError, true, 'empty messages cannot reach a peer');
       const missingSummary = await client.callTool({ name: 'scode_send', arguments: { to: 'peer', message: 'missing summary' } });
       assert.equal(missingSummary.isError, true);
+      for (const fields of invalidSendFields) {
+        const response = await client.callTool({name:'scode_send', arguments:{...ordinary, ...fields}});
+        assert.equal(response.isError, true, JSON.stringify(fields));
+      }
       const status = await readBridgeStatus(client);
       assert.match(JSON.stringify(status), /same-native-session/);
       assert.equal(new Set(journal(log).map(row => row.pid)).size, 1, 'all tools share one CLI');
@@ -1313,6 +1329,31 @@ async function checkNodeBinding(): Promise<void> {
   }
 }
 
+async function checkDirectHelper(): Promise<void> {
+  // The same public helper rejects injected fields even outside the MCP schema.
+  const log = path.join(directory, 'helper-fixture.jsonl');
+  const connection = await connectScode({ scodeArgv: [process.execPath, fixture], workspace: directory,
+    acpSessionId: 'helper-native', env: { HYDRA_DIRECT_FIXTURE_JOURNAL: log }, closeTimeoutMs: 200,
+  });
+  try {
+    await assert.rejects(sendScodeMessage(connection, { to: 'peer', message: 'text', sender: 'other' } as never), /Unknown/);
+    await assert.rejects(sendScodeMessage(connection, { to: 'peer', message: 'text' } as never), /summary/);
+    await assert.rejects(sendScodeMessage(connection, { to: 'peer', message: '', summary: 'empty' }), /nonempty/);
+    for (const fields of invalidSendFields) {
+      await assert.rejects(sendScodeMessage(connection, { ...ordinary, ...fields } as never),
+        (error: Error & {outcome?: string}) => error.outcome === 'not_submitted');
+    }
+    await assert.rejects(listScodeAgents(connection, {activeOnly:true} as never), /Unknown/);
+    assert.equal(journal(log).filter(row => row.method === '_sudocode/a2a/agent_list').length, 0);
+    assert.equal(journal(log).filter(row => row.method === '_sudocode/a2a/send').length, 0);
+    const first = await sendScodeMessage(connection, { to: 'framed-peer', message: '零模型 🧪\0\n', summary: 'unicode' });
+    const second = await sendScodeMessage(connection, { summary: 'unicode', message: '零模型 🧪\0\n', to: 'framed-peer' });
+    assert.equal(scodeNativeA2aAudit(first)?.requestedInputSha256,
+      '0334c65da7a90862a0effaa48677950e6f4c17a5b36f05b8939b9a4bc5c3f3aa');
+    assert.equal(scodeNativeA2aAudit(first)?.requestedInputSha256, scodeNativeA2aAudit(second)?.requestedInputSha256);
+  } finally { await connection.close(); }
+}
+
 async function main(): Promise<void> {
   const sample = {uri: BRIDGE_STATUS_URI, mimeType: 'application/json', text: '{"closed":false}'};
   for (const contents of [[], [sample, sample], [{...sample, uri: 'scode://other/status'}],
@@ -1323,6 +1364,12 @@ async function main(): Promise<void> {
   // A focused regression control can supply the previous bridge executable.
   // Normal source and portable-package acceptance still run every case below.
   if (process.argv[3] !== undefined) {
+    if (process.argv[3] === '--case=direct') {
+      for (const scenario of ['normal', 'delivery', 'legacy-delivery', 'task']) await checkMcp(scenario);
+      await checkDirectHelper();
+      console.log('DIRECT_A2A_INPUT_OK schema=2 strict=1 audit=matched');
+      return;
+    }
     if (process.argv[3] === '--case=ranges') { await checkClaudeRanges(); return; }
     if (process.argv[3] === '--case=split-peers') { await checkClaudeProgress('split-peers'); return; }
     if (process.argv[3] === '--case=late-refresh') { await checkClaudeProgress('late-refresh'); return; }
@@ -1384,22 +1431,7 @@ async function main(): Promise<void> {
   await checkClaudeAutojoin();
   for (const scenario of ['normal', 'packaged', 'delivery', 'legacy-delivery', 'task', 'legacy', 'missing-method', 'remote-invalid-params',
     'typed-refusal', 'typed-unknown', 'unadvertised-refusal', 'bad-refusal', 'old-refusal-code', 'bad-audit', 'flipped-is-error', 'loss', 'cold-recovery', 'delayed-initialize', 'closing-initialize', 'malformed']) await checkMcp(scenario);
-  // The same public helper rejects injected fields even outside the MCP schema.
-  const log = path.join(directory, 'helper-fixture.jsonl');
-  const connection = await connectScode({ scodeArgv: [process.execPath, fixture], workspace: directory,
-    acpSessionId: 'helper-native', env: { HYDRA_DIRECT_FIXTURE_JOURNAL: log }, closeTimeoutMs: 200,
-  });
-  try {
-    await assert.rejects(sendScodeMessage(connection, { to: 'peer', message: 'text', sender: 'other' } as never), /Unknown/);
-    await assert.rejects(sendScodeMessage(connection, { to: 'peer', message: 'text' } as never), /summary/);
-    await assert.rejects(sendScodeMessage(connection, { to: 'peer', message: '', summary: 'empty' }), /nonempty/);
-    assert.equal(journal(log).filter(row => row.method === '_sudocode/a2a/send').length, 0);
-    const first = await sendScodeMessage(connection, { to: 'framed-peer', message: '零模型 🧪\0\n', summary: 'unicode' });
-    const second = await sendScodeMessage(connection, { summary: 'unicode', message: '零模型 🧪\0\n', to: 'framed-peer' });
-    assert.equal(scodeNativeA2aAudit(first)?.requestedInputSha256,
-      '0334c65da7a90862a0effaa48677950e6f4c17a5b36f05b8939b9a4bc5c3f3aa');
-    assert.equal(scodeNativeA2aAudit(first)?.requestedInputSha256, scodeNativeA2aAudit(second)?.requestedInputSha256);
-  } finally { await connection.close(); }
+  await checkDirectHelper();
 
   console.log('PASS scode MCP: exact direct calls, one owner, no prompt fallback, strict inputs, response loss, audit, same-session recovery and Claude Code mailbox delivery');
 }

@@ -323,33 +323,6 @@ const RUNTIME_STATUS_METHOD: &str = "_sudocode/session/status";
 const DIRECT_SEND_METHOD: &str = "_sudocode/a2a/send";
 const DIRECT_AGENT_LIST_METHOD: &str = "_sudocode/a2a/agent_list";
 
-/// Run the session's own `send` tool for the client, without a model turn.
-/// Plain text only, and no `sender`: the session's agent is the sender. The
-/// `send` tool requires a summary with a text message, so a request without
-/// one is refused here rather than admitted to fail.
-#[derive(Debug, serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct DirectSendRequest {
-    session_id: String,
-    to: String,
-    message: String,
-    summary: String,
-    #[serde(default)]
-    delivery: Option<engine_core::engine_events::InputDelivery>,
-    /// ACP lets any request carry `_meta`; it is accepted and ignored.
-    #[serde(rename = "_meta", default)]
-    _meta: Option<serde::de::IgnoredAny>,
-}
-
-/// Run the session's own `agent_list` tool for the client.
-#[derive(Debug, serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct DirectAgentListRequest {
-    session_id: String,
-    #[serde(rename = "_meta", default)]
-    _meta: Option<serde::de::IgnoredAny>,
-}
-
 /// The tool's own result, verbatim. `isError` reports a failed call; it does
 /// not prove that nothing was sent.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -3838,30 +3811,26 @@ fn direct_a2a_call(
     message: agent_client_protocol::UntypedMessage,
 ) -> Result<(String, &'static str, serde_json::Value), DirectToolError> {
     let (method, params) = message.into_parts();
-    // serde also accepts positional structs. ACP names every parameter.
-    if !params.is_object() {
+    let serde_json::Value::Object(mut fields) = params else {
         return Err(DirectToolError::Refused(
             "expected named A2A parameters".into(),
         ));
-    }
-    let invalid = |error: serde_json::Error| DirectToolError::Refused(error.to_string());
-    if method == DIRECT_SEND_METHOD {
-        let request: DirectSendRequest = serde_json::from_value(params).map_err(invalid)?;
-        tools::validate_send(&request.to, &request.message, Some(&request.summary))
-            .map_err(DirectToolError::Refused)?;
-        let mut input = json!({
-            "to": request.to,
-            "message": request.message,
-            "summary": request.summary,
-        });
-        if let Some(delivery) = request.delivery {
-            input["delivery"] = json!(delivery);
-        }
-        Ok((request.session_id, "send", input))
+    };
+    let Some(serde_json::Value::String(session_id)) = fields.remove("sessionId") else {
+        return Err(DirectToolError::Refused("expected a sessionId".into()));
+    };
+    // ACP owns the routing fields. Preserve the tool arguments exactly,
+    // including the distinction between omitted and explicit delivery.
+    fields.remove("_meta");
+    let input = serde_json::Value::Object(fields);
+    let name = if method == DIRECT_SEND_METHOD {
+        tools::validate_direct_send(&input).map_err(DirectToolError::Refused)?;
+        "send"
     } else {
-        let request: DirectAgentListRequest = serde_json::from_value(params).map_err(invalid)?;
-        Ok((request.session_id, "agent_list", json!({})))
-    }
+        tools::validate_agent_list(&input).map_err(DirectToolError::Refused)?;
+        "agent_list"
+    };
+    Ok((session_id, name, input))
 }
 
 /// A direct A2A failure on the wire, typed as `initialize` advertises with

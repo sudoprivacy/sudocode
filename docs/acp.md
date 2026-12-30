@@ -521,7 +521,9 @@ outcome, described below.
 
 - `_sudocode/a2a/send` with `{ "sessionId", "to", "message", "summary" }`
   runs the `send` tool. Use named parameters. Supply nonempty text in
-  `message` and a short preview in `summary`. The session binds the sender.
+  `message` and a nonblank preview in `summary`, including for broadcasts.
+  Omit `delivery` or pass the string `steer` or `queue`. An explicit null is
+  invalid. The session binds the sender.
   A sender override, structured message, positional array or unknown field
   produces an invalid-parameters error before tool submission. Embedded
   JSON text has no control semantics. Use `session/prompt` to drive a

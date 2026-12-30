@@ -9,7 +9,7 @@ permissions:
 # Only this disposable runner creates a preview tag. Neither checkout
 # has push credentials. The production tag, install pins and services stay put.
 env:
-  VFS_HEAD: 'd52c7e0a221f84c93e9c2ad659e5e9b9ca944cdf'
+  VFS_HEAD: '8572f0c077e03c9c103c92dffed149b0c078b3f1'
 
 jobs:
   formatting:
@@ -638,6 +638,7 @@ jobs:
           test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}"
           test -z "${NEXUSD_BIN:-}"
           test "$(sha256sum "rust/target/nexusd/$PREVIEW_TAG/nexusd-cluster.exe" | cut -d' ' -f1)" = "$PREVIEW_DAEMON_SHA"
+          cat >"$RUNNER_TEMP/paired-rpc-check.sh" <<'CHECK_RPC'
           # Read the actual tool selected by the regular session-mint harness.
           # Do not let its startup readiness loop hide a crashed client.
           rpc_client="$(source e2e/nexus-a2a/lib.sh && grpcurl_bin)"
@@ -655,6 +656,8 @@ jobs:
               END { exit !(seen == 1 && !crash) }
             ' "$1"
           }
+          CHECK_RPC
+          source "$RUNNER_TEMP/paired-rpc-check.sh"
           # A good readiness attempt after a failed process cannot erase it.
           sample="$RUNNER_TEMP/paired-crash-control.log"
           printf 'fatal error: fault\n   grpcurl: %s\n' "$rpc_client" >"$sample"
@@ -697,8 +700,12 @@ jobs:
             exit 1
           fi
           grep -F 'unsupported SUDOCODE_COHOST_PEER_STORAGE' "$RUNNER_TEMP/cohost-mode.log"
+          source "$RUNNER_TEMP/paired-rpc-check.sh"
           log="$RUNNER_TEMP/paired-cohost.log"
           NEXUSD_COHOST_BIN="$binary" bash e2e/nexus-a2a/run-cohost.sh --peer-stream 2>&1 | tee "$log"
+          check_client
+          check_session_log "$log"
+          grep -F 'COHOST_CONTROL_ISOLATED_OK live=1 refused=3 peer_frames=1' "$log"
           grep -F 'COHOST_PEER_STREAM_OK offline=1 replies=1 replay_appends=0 position=2' "$log"
           grep -F 'COHOST PEER STREAM E2E OK' "$log"
           git -C ../nexus-vfs diff --exit-code

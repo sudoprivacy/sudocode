@@ -552,6 +552,10 @@ fn live_cohost_stream_handoff() {
     // that same owner in the node's request to compare the same cursor.
     let request = json!({"agent_id":agent,"owner_id":agent,"zone_id":"root","model":model});
     assert!(cohost_rpc(&client, "managed_agent.start_session_v1", &request).is_err());
+    let mut live = request.clone();
+    live["session_protocol"] = json!(a2a::session::LIVE_SESSION_PROTOCOL);
+    let denied = cohost_rpc(&operator, "managed_agent.start_session_v1", &live).unwrap_err();
+    assert!(denied.contains("a node controller requires acp-mailbox/1"));
     let started = cohost_rpc(&operator, "managed_agent.start_session_v1", &request).unwrap();
     let controller = Controller::attach(&operator, &started, "");
     let mut cursor = 1;
@@ -592,6 +596,79 @@ fn live_cohost_stream_handoff() {
         );
     }
     eprintln!("COHOST_PEER_STREAM_OK offline=1 replies=1 replay_appends=0 position=2");
+    check_agent_controller(&endpoint, &operator, &peer, &model, &expected, ask);
+}
+
+// An Agent can be both the hosted session's controller and its peer. In
+// either order a mailbox handshake would claim or contaminate their stream.
+fn check_agent_controller(
+    endpoint: &str,
+    operator: &NexusVfsClient,
+    peer: &Mailbox,
+    model: &str,
+    expected: &str,
+    ask: MailboxEnvelope,
+) {
+    use a2a::session::{LIVE_SESSION_PROTOCOL, SESSION_PROTOCOL};
+    use serde_json::json;
+
+    let bundle = std::env::var("NEXUS_A2A_STREAM_CONTROLLER").unwrap();
+    let actor = runtime::nexus_mailbox::AgentCredential::load(&bundle)
+        .unwrap()
+        .agent;
+    let control = dial_bundle(endpoint, &bundle);
+    let sender = migrated(control.clone(), &actor, "");
+    let target = "cohost-control-peer";
+    let path = sender.transcript_path(target);
+    let start = |req: &serde_json::Value| cohost_rpc(&control, "managed_agent.start_session_v1", req);
+    let mut request = json!({"agent_id":target,"model":model});
+    let refuse_mailbox = |req: &serde_json::Value| {
+        let reason = start(req).unwrap_err();
+        assert!(reason.contains("session_protocol=acp-live/1"), "{reason}");
+    };
+    refuse_mailbox(&request);
+    request["session_protocol"] = json!(SESSION_PROTOCOL);
+    refuse_mailbox(&request);
+
+    request["session_protocol"] = json!(LIVE_SESSION_PROTOCOL);
+    let started = start(&request).unwrap();
+    let channel = &started["session_endpoint"];
+    assert_eq!(channel["controller"], actor);
+    assert_eq!(channel["protocol"], LIVE_SESSION_PROTOCOL);
+    assert_eq!(channel["transcript"], "");
+    let controller = Controller::attach(&control, &started, "");
+    wait_cohost_ready(&control, &started["session_id"]);
+    assert_eq!(
+        control.stat(&path, "").err().map(|e| e.kind()),
+        Some(std::io::ErrorKind::NotFound)
+    );
+
+    // The scripted model always sends its answer to the operator. Only
+    // the controller's original input should appear in this pair's log.
+    let input = MailboxEnvelope {
+        from: actor,
+        to: target.into(),
+        body: "ordinary input during live control PARITY_SCENARIO:cohost_reply".into(),
+        ..ask
+    };
+    sender.send(input.clone()).unwrap();
+    let mut cursor = 0;
+    wait_live_reply(peer, target, &mut cursor, expected);
+    wait_cohost_ready(&control, &started["session_id"]);
+    let sid = started["durable_session_id"].as_str().unwrap();
+    let history = read_cohost_transcript(operator, &format!("/sessions/{sid}/transcript.jsonl"));
+    assert!(String::from_utf8_lossy(&history).contains(&input.body));
+    cohost_rpc(
+        &control,
+        "managed_agent.cancel_v1",
+        &json!({"session_id":started["session_id"],"mode":"session"}),
+    )
+    .unwrap();
+    controller.wait_closed();
+    request["session_protocol"] = json!(SESSION_PROTOCOL);
+    refuse_mailbox(&request);
+    assert_eq!(control.stat(&path, "").unwrap().size, 1);
+    println!("COHOST_CONTROL_ISOLATED_OK live=1 refused=3 peer_frames=1");
 }
 
 /// A send to an agent that has NEVER RUN reaches it.

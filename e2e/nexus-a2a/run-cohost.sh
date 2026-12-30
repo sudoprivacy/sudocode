@@ -218,26 +218,6 @@ provision_model() {
     "${CARGO_TEST[@]}" live_mount_cohost_model -- --ignored --nocapture
 }
 
-# Run this mode in a separate invocation so its opt-in and data directory
-# cannot affect the ordinary co-host, recovery and shared SID cases.
-if [ "$peer_stream" = 1 ]; then
-  wait_writable
-  provision_model
-  if ! NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$RESUME_CLIENT_BUNDLE" \
-    NEXUS_A2A_MODEL_TLS_DIR="$(native_path "$WORK_DIR/data/tls")" \
-    NEXUS_A2A_STREAM_PEER_BUNDLE="$STREAM_AGENT_BUNDLE" \
-    NEXUS_A2A_TEST_REPLY_TO="$OPERATOR" NEXUS_A2A_TEST_REPLY_BODY="$REPLY" \
-    NEXUS_A2A_TEST_MODEL="$MODEL" \
-    "${CARGO_TEST[@]}" live_cohost_stream_handoff -- --ignored --exact --nocapture \
-    | tee "$WORK_DIR/stream.log"; then
-    tail -100 "$WORK_DIR/daemon.log" >&2
-    exit 1
-  fi
-  grep -F 'test result: ok. 1 passed; 0 failed;' "$WORK_DIR/stream.log" >/dev/null
-  echo "COHOST PEER STREAM E2E OK"
-  exit 0
-fi
-
 # v0.8.5's control plane takes `start_session_v1` from a session credential
 # only, and the front-door shape is how one is legitimately obtained: the node
 # cert that administers the allow-list is the daemon's own, sitting in the
@@ -260,6 +240,28 @@ done
 SESSION_BUNDLE="$(mint_session_bundle "$ENDPOINT" "$(shell_path "$FRONTDOOR_BUNDLE")" \
   "$OPERATOR" "$WORK_DIR/session-bundle")" \
   || { tail -40 "$WORK_DIR/daemon.log" >&2; exit 1; }
+
+# Run this mode in a separate invocation so its opt-in and data directory
+# cannot affect the ordinary co-host, recovery and shared SID cases.
+if [ "$peer_stream" = 1 ]; then
+  wait_writable
+  provision_model
+  if ! NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$RESUME_CLIENT_BUNDLE" \
+    NEXUS_A2A_MODEL_TLS_DIR="$(native_path "$WORK_DIR/data/tls")" \
+    NEXUS_A2A_STREAM_PEER_BUNDLE="$STREAM_AGENT_BUNDLE" \
+    NEXUS_A2A_STREAM_CONTROLLER="$(native_path "$SESSION_BUNDLE")" \
+    NEXUS_A2A_TEST_REPLY_TO="$OPERATOR" NEXUS_A2A_TEST_REPLY_BODY="$REPLY" \
+    NEXUS_A2A_TEST_MODEL="$MODEL" \
+    "${CARGO_TEST[@]}" live_cohost_stream_handoff -- --ignored --exact --nocapture \
+    | tee "$WORK_DIR/stream.log"; then
+    tail -100 "$WORK_DIR/daemon.log" >&2
+    exit 1
+  fi
+  grep -F 'test result: ok. 1 passed; 0 failed;' "$WORK_DIR/stream.log" >/dev/null
+  grep -F 'COHOST_CONTROL_ISOLATED_OK' "$WORK_DIR/stream.log" >/dev/null
+  echo "COHOST PEER STREAM E2E OK"
+  exit 0
+fi
 SESSION_RESUME_BUNDLE="$(mint_session_bundle "$ENDPOINT" "$(shell_path "$FRONTDOOR_BUNDLE")" \
   "$OPERATOR" "$WORK_DIR/session-resume-bundle")" \
   || { tail -40 "$WORK_DIR/daemon.log" >&2; exit 1; }

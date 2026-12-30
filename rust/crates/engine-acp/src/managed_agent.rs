@@ -166,6 +166,10 @@ pub struct SudoCodeSpawnAdapter {
 impl<K: KernelConvenience + KernelFsAccess + Send + Sync + 'static> SpawnTask<K>
     for SudoCodeSpawnAdapter
 {
+    fn peer_storage(&self) -> a2a::PeerStorage {
+        self.peer_storage
+    }
+
     fn spawn(
         &self,
         _kernel: Arc<K>,

@@ -1012,7 +1012,7 @@ async function checkClaudeInterruptedCommit(moved: boolean): Promise<void> {
   const cc = claudeInstallation('claude-interrupted-ack-' + moved, true), sessionId = randomUUID();
   const spool = cc.spool(sessionId), marker = path.join(cc.issuer, 'acp.jsonl');
   const barrier = marker + (moved ? '.hold-refresh' : '.hold-prepare');
-  for (const file of [marker + '.two', marker + '.no-spans', barrier]) fs.writeFileSync(file, '');
+  for (const file of [marker + '.two', marker + '.no-spans', marker + '.interrupted-ack', barrier]) fs.writeFileSync(file, '');
   const hook = () => cc.hook('--claude-deliver', {session_id:sessionId, hook_event_name:'FileChanged',
     file_path:spool, event:'change'});
   const deliveries = () => cc.deliveries(sessionId);

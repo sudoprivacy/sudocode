@@ -6,7 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { connectScode, type ScodeConnection } from '../src/scodeAcp';
 import { listScodeAgents, sendScodeMessage, verifyScodeNodeIdentity } from '../src/scodeA2a';
 import { openClaudeDelivery } from '../src/claudeDelivery';
-import { takeClaudeDeliveries } from '../src/claudeWake';
+import { holdClaudeDelivery, takeClaudeDeliveries } from '../src/claudeWake';
 import type { CodexConnection } from '../src/codexConnection';
 import { openCodexMailboxOwner } from '../src/codexMailboxOwner';
 import { MAILBOX_HOST_RECEIPT } from '../src/mailboxPresentation';
@@ -129,7 +129,7 @@ async function main() {
   const projects = path.join(claude.workspace, 'projects');
   const record = claudeHistory(projects, sessionId);
   const spool = path.join(claude.workspace, 'hook.jsonl');
-  const attachClaude = () => openClaudeDelivery({sessionId, projects, spool, actor:claude.actor, manualInbox:false,
+  const attachClaude = (file = spool) => openClaudeDelivery({sessionId, projects, spool:file, actor:claude.actor, manualInbox:false,
     stateDirectory:path.join(claude.workspace, 'state')});
   let delivery = attachClaude();
   let owner: Awaited<ReturnType<typeof openCodexMailboxOwner>> | undefined;
@@ -155,6 +155,13 @@ async function main() {
     // No polling, injected unread count or model inbox call initiates either wake.
     const forward = await send(left.wire, claude.actor, 'Codex to Claude');
     await until(() => right.observed.wakes > 0 && fs.existsSync(spool) && fs.statSync(spool).size > 0, snapshot);
+    // Stage the same unclaimed bytes with a lost ACK reply. A separate
+    // process test kills the bridge. Here both the consumer position
+    // and the typed response to the read target come from real VFS/ACP.
+    const interrupted = spool + '.pending';
+    fs.copyFileSync(spool, interrupted, fs.constants.COPYFILE_EXCL);
+    const original = fs.readFileSync(interrupted);
+    assert.ok(holdClaudeDelivery(interrupted, 'reserve'));
     const hook = takeClaudeDeliveries(spool, false);
     assert.ok(hook && hook.startsWith(MAILBOX_HOST_RECEIPT + '\n') && hook.includes(forward));
     assert.equal((await box.inspect()).unread, 1);
@@ -180,6 +187,20 @@ async function main() {
     assert.deepEqual(confirmed, [0]);
     assert.equal(takeClaudeDeliveries(spool, false), undefined);
     console.log('CLAUDE_STREAM_OK hook=unread truncated=unread stored=committed');
+
+    await delivery.close();
+    assert.equal(takeClaudeDeliveries(interrupted, false), undefined);
+    const held = path.join(interrupted + '.delivered', '0');
+    assert.equal(fs.readFileSync(held, 'utf8'), 'pending:' + original.length);
+    delivery = attachClaude(interrupted);
+    const recovered = delivery.attach(resumedClaude.wire, unread => confirmed.push(unread));
+    await until(() => fs.readFileSync(held, 'utf8') === String(original.length), snapshot);
+    assert.equal((await recovered.inspect()).unread, 0);
+    assert.equal(takeClaudeDeliveries(interrupted, false), undefined);
+    assert.deepEqual(fs.readFileSync(interrupted), original);
+    assert.deepEqual(confirmed, [0]);
+    assert.equal(resumedClaude.observed.commits, 1);
+    console.log('VFS_CLAUDE_ACK_RECOVERY_OK pending=1 reprinted=0 new_commits=0');
 
     const reverse = await send(resumedClaude.wire, codex.actor, 'Claude to Codex', 'queue');
     await until(() => left.observed.wakes > 0 && history.submissions.length > 0, snapshot);

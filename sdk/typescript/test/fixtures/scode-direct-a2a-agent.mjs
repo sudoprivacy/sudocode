@@ -96,7 +96,8 @@ const app = acp.agent({ name: 'hydra-direct-fixture', version: '1' })
       throw acp.RequestError.methodNotFound('_sudocode/session/peer_offer');
     }
     log({ method: 'peer_offer', params: ctx.params });
-    if (structuredMailbox && (published || existsSync(journal + '.retired-one')) &&
+    const interrupted = structuredMailbox && existsSync(journal + '.interrupted-ack');
+    if (structuredMailbox && (published || (interrupted && existsSync(journal + '.retired-one'))) &&
         (existsSync(journal + '.two') || existsSync(journal + '.hold-refresh'))) {
       if (ctx.params.ack?.length && existsSync(journal + '.hold-prepare')) {
         log({method:'held-prepare'});
@@ -106,7 +107,7 @@ const app = acp.agent({ name: 'hydra-direct-fixture', version: '1' })
         }
         throw new acp.RequestError(-32603, 'Stopped before commit', {reason:'mailbox_unavailable',phase:'prepare'});
       }
-      if (ctx.params.read?.frameId === 'conversation:0-100' && existsSync(journal + '.retired-one')) {
+      if (interrupted && ctx.params.read?.frameId === 'conversation:0-100' && existsSync(journal + '.retired-one')) {
         const reason = existsSync(journal + '.unknown-frame') ? 'unknown_frame' : 'frame_acknowledged';
         log({method:reason});
         throw new acp.RequestError(-32602, 'Read target unavailable', {reason, phase:'present'});

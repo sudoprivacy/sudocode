@@ -2,7 +2,7 @@
 //! binding and wakeups. It cannot select a different mailbox, cwd or permissions.
 use super::{
     collect_prompt_events, AcpError, Arc, Client, ConnectionTo, Delivery, Error, PromptEventResult,
-    PromptRequest, SessionEngine, SharedSessionRegistry, StopReason,
+    PromptRequest, PromptTarget, SessionEngine, SharedSessionRegistry, StopReason,
 };
 use engine_core::engine_events::{InputAction, InputSource, TurnInput};
 use engine_core::EngineDelegate;
@@ -74,6 +74,7 @@ async fn submit(
     job: &CronEntry,
 ) -> Result<u64, String> {
     let action = InputAction::Submit {
+        ack: engine_core::engine_events::InputAck::Commit,
         client_id: job.last_fire_id.clone().ok_or("missing claim")?,
         input: TurnInput {
             id: 0,
@@ -136,7 +137,7 @@ pub(super) async fn serve(
                 let progress = collect_prompt_events(
                     &mut events,
                     &engine,
-                    false,
+                    PromptTarget::Conversation,
                     &driver,
                     &cx,
                     &sid,
@@ -267,8 +268,16 @@ impl Watch {
         // A steer that missed the final safe point belongs to the next turn.
         // Keep the connection and its review policy alive until it drains.
         if self.pending() && matches!(progress.result, Ok((StopReason::EndTurn, _))) {
-            let next =
-                collect_prompt_events(events, engine, false, driver, cx, sid, &mut None).await;
+            let next = collect_prompt_events(
+                events,
+                engine,
+                PromptTarget::Conversation,
+                driver,
+                cx,
+                sid,
+                &mut None,
+            )
+            .await;
             progress.assistant_text.push_str(&next.assistant_text);
             progress.result = next.result;
             progress.context = next.context;

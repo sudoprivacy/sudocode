@@ -2234,9 +2234,10 @@ impl Mailbox {
     ///
     /// Returns `(messages, next_cursor)`. The caller persists `next_cursor`
     /// across calls. `block_ms == 0` is a pure non-blocking drain — a
-    /// seek-to-tail or a one-shot collect. `block_ms > 0` makes the FIRST read
-    /// a blocking tail read and then drains whatever else is buffered without
-    /// blocking, so a burst surfaces in one call.
+    /// seek-to-tail or a one-shot collect. `block_ms > 0` waits for a peer
+    /// delivery, then drains what is buffered. Own writes and session-control
+    /// frames advance the scan within that same deadline; they do not wake a
+    /// peer consumer merely to renew its lease and persist another empty batch.
     ///
     /// ## Why a blocking read rather than a watch
     ///
@@ -2275,14 +2276,23 @@ impl Mailbox {
     pub fn poll_conversation_records(
         &self,
         peer: &str,
-        cursor: u64,
+        mut cursor: u64,
         block_ms: u64,
     ) -> Result<(Vec<MailboxRecord>, u64), String> {
-        let (frames, next) = self.delivery_frames(peer, cursor, block_ms)?;
-        Ok((
-            frames.into_iter().flat_map(|frame| frame.records).collect(),
-            next,
-        ))
+        let started = std::time::Instant::now();
+        let budget = std::time::Duration::from_millis(block_ms);
+        loop {
+            let remaining = budget.saturating_sub(started.elapsed());
+            let wait_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+            let (frames, next) = self.delivery_frames(peer, cursor, wait_ms)?;
+            if !frames.is_empty() || next == cursor || started.elapsed() >= budget {
+                return Ok((
+                    frames.into_iter().flat_map(|frame| frame.records).collect(),
+                    next,
+                ));
+            }
+            cursor = next;
+        }
     }
 
     /// Whether `env` is for this reader rather than an echo of its own write.

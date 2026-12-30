@@ -146,6 +146,63 @@ async fn discovery_refreshes_live_limits_and_isolates_endpoint_and_key() {
     std::fs::remove_dir_all(&home).unwrap();
 }
 
+#[tokio::test]
+async fn discovery_reuses_the_route_client_and_survives_a_refresh_runtime_exit() {
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = Router::new().route(
+        "/v1/models",
+        get(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move {
+            Json(json!({"data":[{"id":format!("peer-{}", peer.port())}]}))
+        }),
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let home = tempfile::tempdir().unwrap();
+    let catalog = |key: &str| {
+        ModelCatalog::open(
+            home.path(),
+            DiscoverySource {
+                models_url: format!("http://{address}/v1/models"),
+                headers: BTreeMap::from([("x-api-key".into(), key.into())]),
+            },
+        )
+    };
+    let first = catalog("first");
+    let other = catalog("second");
+    let shared = catalog("first");
+    // Background refresh owns a short-lived runtime. Check keep-alive while
+    // it lives, then use the same catalog from a different runtime.
+    tokio::task::spawn_blocking(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            shared.refresh(true).await.unwrap();
+            let ids = shared.model_ids();
+            shared.refresh(true).await.unwrap();
+            assert_eq!(shared.model_ids(), ids, "refresh opened a new connection");
+            other.refresh(true).await.unwrap();
+            assert_ne!(other.model_ids(), ids, "different keys shared a connection");
+        });
+    })
+    .await
+    .unwrap();
+    first.refresh(true).await.unwrap();
+    assert_eq!(first.model_ids().len(), 1);
+    server.abort();
+}
+
 async fn assert_catalog_scopes(first: &ModelCatalog, second: &ModelCatalog) {
     first
         .scope(async {

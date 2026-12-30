@@ -162,8 +162,7 @@ impl State {
     }
 }
 
-/// Read-only handle captured before the session starts processing turns.
-/// It retains neither the writer lease nor the conversation lock.
+/// Read-only view of one transcript's tasks, independent of its writer lease.
 #[derive(Clone)]
 pub struct TaskReader {
     storage: Arc<snapshot::Snapshot>,
@@ -189,10 +188,7 @@ impl std::fmt::Debug for TaskStore {
 impl Session {
     #[must_use]
     pub fn task_reader(&self) -> Option<TaskReader> {
-        Some(TaskReader {
-            storage: Arc::clone(&self.sidecars()?.tasks),
-            sid: self.session_id.clone(),
-        })
+        Some(TaskReader::new(self.sidecars()?, &self.session_id))
     }
 
     pub fn task_store(&self) -> Result<TaskStore, String> {
@@ -200,10 +196,7 @@ impl Session {
             .sidecars()
             .ok_or("Goals require a persistent session")?;
         Ok(TaskStore {
-            reader: TaskReader {
-                storage: Arc::clone(&sidecars.tasks),
-                sid: self.session_id.clone(),
-            },
+            reader: TaskReader::new(sidecars, &self.session_id),
             interactions: Arc::clone(&sidecars.interactions),
             writer: self.persisted_writer()?,
             workspace_override: self.workspace_override(),
@@ -277,6 +270,13 @@ impl Session {
 }
 
 impl TaskReader {
+    pub(crate) fn new(sidecars: &snapshot::Sidecars, sid: &str) -> Self {
+        Self {
+            storage: Arc::clone(&sidecars.tasks),
+            sid: sid.to_owned(),
+        }
+    }
+
     fn read(&self) -> Result<State, String> {
         // Some backends have no conditional write support. Ordinary turns
         // with no task state must remain usable on those backends.

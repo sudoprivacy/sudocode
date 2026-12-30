@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import shutil
 import socket
 import stat
 import subprocess
@@ -312,7 +313,8 @@ def prepare(download, cache=None, *, variant=None):
     if archive.is_symlink() or binary.is_symlink():
         raise RuntimeError("Compiler-cache tool inputs must be regular private cache files")
     if not archive.exists():
-        download(definition["repository"], definition["release_tag"], definition["filename"], archive)
+        download(definition["repository"], definition["release_tag"], definition["filename"], archive,
+                 sha256=definition["sha256"])
     expected = executable_bytes(archive, definition)
     if binary.exists():
         if binary.read_bytes() != expected:
@@ -337,6 +339,18 @@ def compiler_frontend(command):
 # server first hashes the Rust toolchain, which takes tens of seconds on a cold
 # host; a server that never answers holds a compile for its 600 s idle timeout.
 PROBE_SECONDS = 120
+
+
+def probe_compiler(directory, environment, timeout):
+    """Give sccache the selected rustc. Probing a rustup shim can install +stable."""
+    compiler = environment.get("RUSTC") or "rustc"
+    path = environment.get("PATH")
+    executable, rustup = shutil.which(compiler, path=path), shutil.which("rustup", path=path)
+    if executable and rustup and os.path.samefile(executable, rustup):
+        selected = subprocess.check_output([rustup, "which", "rustc"], cwd=directory,
+                                           env=environment, timeout=timeout)
+        return os.fsdecode(selected).strip()
+    return compiler
 
 
 class Session:
@@ -522,7 +536,7 @@ class Session:
         if not self.answers_probe() or not self.forget_probe():
             # A server that takes requests but never answers would hold the
             # first cached compile until its idle timeout, then fail it.
-            self.fall_back(f"the cache server did not answer a probe compile within {PROBE_SECONDS}s")
+            self.fall_back("compiler-cache startup validation failed")
             return False
         return True
 
@@ -547,13 +561,19 @@ class Session:
         probe.mkdir(exist_ok=True)
         (probe / "probe.rs").write_text(f'pub const SCODE_CACHE_PROBE: &str = "{uuid.uuid4().hex}";' + "\n",
                                         encoding="utf-8")
+        environment = {**os.environ, **self.environment}
+        deadline = time.monotonic() + PROBE_SECONDS
         try:
-            result = subprocess.run([self.tool["executable"], "rustc", "--crate-name", "compiler_cache_probe",
+            compiler = probe_compiler(probe, environment, PROBE_SECONDS)
+            result = subprocess.run([self.tool["executable"], compiler, "--crate-name", "compiler_cache_probe",
                                      "--crate-type", "lib", "--emit", "metadata", "--out-dir", str(probe),
-                                     str(probe / "probe.rs")], cwd=probe, env={**os.environ, **self.environment},
-                                    capture_output=True, timeout=PROBE_SECONDS)
-        except subprocess.TimeoutExpired:
+                                     str(probe / "probe.rs")], cwd=probe, env=environment,
+                                    capture_output=True, timeout=max(0, deadline - time.monotonic()))
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f"COMPILER_CACHE: readiness compile failed: {error}", flush=True)
             return False
+        if result.returncode:
+            print(f"COMPILER_CACHE: readiness compile exited {result.returncode}", flush=True)
         return result.returncode == 0
 
     def forget_probe(self):
@@ -562,8 +582,11 @@ class Session:
             result = subprocess.run([self.tool["executable"], "--zero-stats"], cwd=self.directory,
                                     env={**os.environ, **self.environment}, capture_output=True,
                                     timeout=PROBE_SECONDS)
-        except subprocess.TimeoutExpired:
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f"COMPILER_CACHE: statistics reset failed: {error}", flush=True)
             return False
+        if result.returncode:
+            print(f"COMPILER_CACHE: statistics reset exited {result.returncode}", flush=True)
         return result.returncode == 0
 
     def build_wrapper(self):

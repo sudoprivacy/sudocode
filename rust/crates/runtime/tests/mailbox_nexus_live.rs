@@ -36,6 +36,9 @@
 //! * **Never read a just-sent frame without blocking.** See
 //!   [`DELIVERY_WAIT_MS`].
 
+// Import just the test deadlines. The full PTY support crate depends on runtime.
+#[path = "../../scode-test-support/src/budgets.rs"]
+mod budgets;
 #[path = "common/lease_fault.rs"]
 #[expect(
     dead_code,
@@ -46,6 +49,8 @@ mod lease_fault;
 mod managed_subprocess;
 #[path = "common/paused_transport.rs"]
 mod paused_transport;
+#[path = "common/peer_control.rs"]
+mod peer_control;
 #[path = "common/session_controller.rs"]
 mod session_controller;
 use session_controller::Controller;

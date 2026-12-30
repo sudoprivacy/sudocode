@@ -12,38 +12,37 @@ use crate::render::{theme, TextRole, RESET};
 use crate::repl_ui::{OutputSender, QuestionOptionView, QuestionPromptView, UiCommandSender};
 use crate::{show_slash_selection, LiveCli, SlashSelectionHandler};
 
-/// What the settings pickers show during a turn, taken by the runner when the
-/// turn starts. Settings change only between turns, so it stays accurate.
-#[derive(Clone, Default)]
+/// Picker fields from the engine's pre-turn display projection. Settings
+/// change only between turns, so no live session lock is needed here.
+#[derive(Clone)]
 pub(crate) struct SettingsView {
     model: String,
     models: Vec<String>,
     effort_preference: Option<String>,
     effort_effective: Option<String>,
     /// Effort levels for any model, without the session the turn holds.
-    effort_resolver: Option<EffortResolver>,
+    effort_resolver: EffortResolver,
 }
 
 impl SettingsView {
-    /// Taken under the session, before a turn starts.
-    pub(crate) fn capture(cli: &LiveCli) -> Self {
-        let (effort_preference, effort_effective) = cli.lifecycle.current_effort();
+    /// Uses the engine's pre-turn projection; opening a picker never locks a running model.
+    pub(crate) fn from_display(
+        display: &engine_core::engine_events::SessionDisplay,
+        effort_resolver: EffortResolver,
+    ) -> Self {
         Self {
-            model: cli.lifecycle.current_model(),
-            models: cli.lifecycle.known_models(),
-            effort_preference,
-            effort_effective,
-            effort_resolver: Some(cli.lifecycle.effort_resolver()),
+            model: display.model.clone(),
+            models: display.known_models.clone(),
+            effort_preference: display.effort_preference.clone(),
+            effort_effective: display.effort_effective.clone(),
+            effort_resolver,
         }
     }
 
     /// The resolved model and the effort levels it accepts; none when the
     /// model has no levels or cannot be resolved.
     fn effort_options(&self, model: &str) -> (String, Vec<String>) {
-        self.effort_resolver
-            .as_ref()
-            .and_then(|resolve| resolve(model).ok())
-            .unwrap_or_else(|| (model.to_string(), Vec::new()))
+        (self.effort_resolver)(model).unwrap_or_else(|_| (model.to_string(), Vec::new()))
     }
 }
 
@@ -55,7 +54,6 @@ pub(crate) struct PendingSettings {
 }
 
 pub(crate) type SharedPendingSettings = Arc<Mutex<PendingSettings>>;
-pub(crate) type SharedSettingsView = Arc<Mutex<SettingsView>>;
 
 /// Run `/model` or `/effort` while a turn is in progress. Returns the picker
 /// that takes the answer, when one opened.
@@ -205,6 +203,7 @@ pub(crate) fn model_question(models: &[String], current: &str) -> QuestionPrompt
         })
         .collect();
     QuestionPromptView {
+        question_id: None,
         presentation: runtime::QuestionPresentation::Question,
         title: Some("Model".to_string()),
         description: Some(format!("Current: {current}").into()),
@@ -241,6 +240,7 @@ pub(crate) fn effort_question(
         })
         .collect();
     QuestionPromptView {
+        question_id: None,
         presentation: runtime::QuestionPresentation::Question,
         title: Some("Reasoning effort".to_string()),
         description: Some(

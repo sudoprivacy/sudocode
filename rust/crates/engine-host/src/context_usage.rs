@@ -111,13 +111,7 @@ impl ContextUsage {
     }
 }
 
-/// Lightweight context meter for the status line; no file-derived prompt refresh.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct ContextOccupancy {
-    pub tokens: u32,
-    pub window: u32,
-    pub estimated: bool,
-}
+pub use engine_core::engine_events::ContextOccupancy;
 
 #[must_use]
 pub fn collect_context_occupancy(built: &BuiltRuntime) -> ContextOccupancy {

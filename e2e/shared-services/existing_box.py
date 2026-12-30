@@ -166,7 +166,8 @@ def run(args, root):
         'NEXUS_ADVERTISE_ADDR': endpoint, 'NEXUS_CLUSTER_INIT': 'sharedzone',
         'NEXUS_CLUSTER_INIT_MOUNTS': f'{peer_prefix}=sharedzone',
         'NEXUS_ACCEPT_ENROLLMENTS': 'true', 'RUST_LOG': 'info'}
-    daemon_log = (root / 'bootstrap.log').open('wb')
+    bootstrap_log = root / 'bootstrap.log'
+    daemon_log = bootstrap_log.open('wb')
     bootstrap = subprocess.Popen([str(args.daemon), '--bind-addr', bind_addr],
         env=native_env, stdout=daemon_log, stderr=subprocess.STDOUT)
     children = []
@@ -211,6 +212,13 @@ def run(args, root):
                 for role in ('voters', 'learners', 'witnesses')}
 
     def bootstrap_ready():
+        if (code := bootstrap.poll()) is not None:
+            raise AssertionError(f'Bootstrap Node exited {code} before readiness; see bootstrap.log')
+        # The TLS listener exists before the founder has created its zones.
+        # Use Nexus's topology barrier to start probing, then prove readiness
+        # over mTLS. Recovery below still probes the owner immediately.
+        if b'VFS data plane ready' not in bootstrap_log.read_bytes():
+            return None
         current = membership()
         # Wait for the original single-voter leaders and actual VFS reads;
         # retain the canonical mount's found check before the one durable write.
@@ -275,7 +283,6 @@ def run(args, root):
             return json.load(response)
 
     try:
-        wait_until(lambda: data.joinpath('tls/node.pem').is_file())
         before = wait_until(bootstrap_ready)
         assert all(item['nodeId'] == before['root']['nodeId'] for item in before.values())
         marker = base64.b64encode('original durable Box body 中文\x00'.encode()).decode()

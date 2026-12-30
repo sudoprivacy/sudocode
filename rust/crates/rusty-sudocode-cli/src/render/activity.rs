@@ -132,10 +132,10 @@ impl ActivityState {
         self.progress.writer()
     }
 
-    /// Prepare counters before submission; only engine events activate a turn.
-    pub(crate) fn prepare_turn(&self, model: &str, token_budget: Option<u32>) {
+    /// Reset renderer-owned counters when the turn worker starts. The ordered
+    /// engine bridge may already have observed compaction for this turn.
+    pub(crate) fn prepare_renderer(&self, model: &str, token_budget: Option<u32>) {
         self.progress.writer().reset();
-        self.compaction.set(None);
         self.phase.set(ActivityPhase::Working);
         self.metadata.set(TurnMetadata {
             start: Instant::now(),

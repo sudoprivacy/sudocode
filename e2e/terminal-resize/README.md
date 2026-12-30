@@ -99,6 +99,18 @@ contains short and heavy Markdown cases (36 observations); task-specific
 foreground/background performance comparisons are outside that reduced scope.
 Short keeps its 5/7 pairs and RSS peak/after checks; heavy keeps 3/3 pairs.
 
+Cancellation has two independent measurements, with 20 observations each per
+process: before the provider sends any response, and after a unique response
+paragraph is visible while the stream is still open. Both must reach the normal
+ready prompt after Escape. The shared `cancel_ms` budget applies separately to
+`cancel_wait_ms` and `cancel_stream_ms`; neither can hide a regression in the
+other. The evaluator checks the raw counts and recomputes both P95 summaries.
+This replaces a server-only SSE-start marker that raced client consumption and
+mixed different usage-persistence paths. It does not measure cancellation at
+every intermediate SSE byte boundary. The native interruption/usage tests retain
+their functional checks; the latency limits, paired rounds and other workloads
+are unchanged.
+
 The managed author-local acceptance runs the core matrix before push when CLI,
 engine-core, PTY helper/harness, rendering-driver or native observer inputs change.
 Scheduled or manual runs do not replace it. It uses isolated baseline, candidate and

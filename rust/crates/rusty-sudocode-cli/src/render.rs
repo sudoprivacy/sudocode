@@ -441,18 +441,14 @@ pub fn parse_token_budget(text: &str) -> Option<u32> {
 }
 
 fn parse_budget_token(token: &str) -> Option<u32> {
-    let token = token.strip_prefix('+')?;
-    if token.is_empty() {
-        return None;
-    }
-    let (num_str, suffix) = token.split_at(token.len() - 1);
-    let multiplier = match suffix.to_ascii_lowercase().as_str() {
-        "k" => 1_000.0,
-        "m" => 1_000_000.0,
-        "b" => 1_000_000_000.0,
+    let mut token = token.strip_prefix('+')?.chars();
+    let multiplier = match token.next_back()?.to_ascii_lowercase() {
+        'k' => 1_000.0,
+        'm' => 1_000_000.0,
+        'b' => 1_000_000_000.0,
         _ => return None,
     };
-    let value: f64 = num_str.parse().ok()?;
+    let value: f64 = token.as_str().parse().ok()?;
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,

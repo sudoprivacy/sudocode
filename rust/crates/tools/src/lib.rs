@@ -1979,8 +1979,9 @@ fn execute_tool_with_enforcer(
         "CronDelete" => from_value::<CronDeleteInput>(input).and_then(run_cron_delete),
         "CronList" => run_cron_list(input.clone()),
         "send" if !input.is_object() => Err("send expects an object".to_string()),
-        "send" => parse_send(&normalize_send_input(input))
-            .and_then(|input| run_send_message(input, fs)),
+        "send" => {
+            parse_send(&normalize_send_input(input)).and_then(|input| run_send_message(input, fs))
+        }
         _ => Err(format!("unsupported tool: {name}")),
     }
 }
@@ -3063,7 +3064,10 @@ pub fn validate_direct_send(input: &Value) -> Result<(), String> {
 
 // Recheck the effective input on execution because a hook can change it.
 fn parse_send(input: &Value) -> Result<SendMessageInput, String> {
-    if input.get("delivery").is_some_and(|value| !value.is_string()) {
+    if input
+        .get("delivery")
+        .is_some_and(|value| !value.is_string())
+    {
         return Err("delivery must be steer or queue".into());
     }
     let send: SendMessageInput = from_value(input)?;

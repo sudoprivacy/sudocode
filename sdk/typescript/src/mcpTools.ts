@@ -85,7 +85,7 @@ export function registerScodeMcpTools(server: McpServer,
     });
   });
   server.registerTool(MCP_TOOL.send,{
-    description:'Send exact plain text through the owned scode without model inference. Uses native send policy/hooks. Delivery steer (default) offers guidance at a supported model boundary; queue waits for the next turn. Neither cancels work or forces a change of direction. No automatic retry; a transport error after submission is Unknown.',
+    description:'Send exact plain text through the owned scode without model inference. Uses native send policy/hooks. Delivery steer (default) offers guidance at a supported model boundary. Queue waits for the next turn. Neither cancels work or forces a change of direction. The bridge never retries. The host retries sends marked for retry. Do not repeat a partial broadcast. A transport error after submission leaves the outcome unknown. Do not automatically resend.',
     inputSchema:z.object({to:z.string().min(1),message:z.string().min(1),summary:z.string().min(1),delivery:z.enum(['steer','queue']).optional()}).strict(),
   },async (input,extra) => external('send',input,extra,connection=>sendScodeMessage(connection,input)));
   server.registerTool(MCP_TOOL.agent_list,{

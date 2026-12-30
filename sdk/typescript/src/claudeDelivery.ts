@@ -7,7 +7,7 @@ import { mailboxTextBudget, openScodeMailbox, scodeInboxInput, scodeMailboxHeads
   type ScodeInboxInput, type ScodeMailbox, type ScodeMailboxHead, type ScodeMailboxOffer } from './scodeMailbox';
 import { journalHash, openCodexJournal } from './codexJournal';
 import { CLAUDE_MAILBOX_SUBMISSION_BYTES as NATIVE_HOOK_BYTES, MAILBOX_DELIVERY_PROVENANCE } from './mailboxPresentation';
-import { appendClaudeDelivery, createExclusive, prepareClaudeDelivery, retireClaudeDelivery } from './claudeWake';
+import { appendClaudeDelivery, createExclusive, holdClaudeDelivery, prepareClaudeDelivery } from './claudeWake';
 import { beforeClaudeSubmission, claudeBoundary, claudeStoredInputs, claudeSubmission } from './claudeTranscript';
 import { bindMailboxConsumption, mailboxEvidence, mailboxHeadKey, mailboxSubmissionProof, MailboxSubmissions } from './mailboxConsumption';
 
@@ -108,6 +108,7 @@ export function openClaudeDelivery(options: { manualInbox: boolean; stateDirecto
   const submissions = new MailboxSubmissions<NonNullable<Slot['delivery']>>();
   const slots = new Map<string, number>(), presented = new Map<string, number>();
   let lastDelivery: string | undefined;
+  let pending: ReturnType<typeof holdClaudeDelivery>;
   const remember = (hash: string, { key, n, delivery }: Slot) => {
     slots.set(hash, n);
     if (delivery) submissions.addDelivery(key, delivery, delivery);
@@ -147,6 +148,7 @@ export function openClaudeDelivery(options: { manualInbox: boolean; stateDirecto
         if (row.n !== (slots.get(hash) ?? 0) + 1) throw new Error('Delivery journal slots are not contiguous');
         remember(hash, row);
       }
+      pending = holdClaudeDelivery(spool, 'recover');
     } catch (error) { journal.close(); throw error; }
     log = journal; status = { state: 'idle' };
     void evaluate();
@@ -172,17 +174,26 @@ export function openClaudeDelivery(options: { manualInbox: boolean; stateDirecto
     }
   };
   let early: NodeJS.Timeout | undefined;
-  const releasePending = (commits: ScodeMailboxOffer['commits']) => {
-    let heads: ScodeMailboxHead[] | undefined;
-    try { heads = retireClaudeDelivery(spool, commits); }
+  const finishPending = (retired: boolean) => {
+    if (!pending) return false;
+    const {heads} = pending.entry;
+    try { pending.finish(retired); }
     catch (error) {
-      throw new Error('Mailbox commit returned but the pending Claude hook could not be checked. Inspect the spool before recovery. Do not repeat the ACK.', {cause:error});
+      throw new Error('Pending Claude hook could not be settled. Inspect the spool before recovery. Do not repeat the ACK.', {cause:error});
     }
+    pending = undefined;
     // An unclaimed mixed manual presentation is obsolete as a whole.
     // Release its spacing so the still-unread peers can be offered alone.
-    for (const head of heads ?? []) presented.delete(headId(head));
-    return !!heads;
+    for (const head of heads) {
+      if (retired) presented.delete(headId(head));
+      else presented.set(headId(head), performance.now());
+    }
+    return retired;
   };
+  const releasePending = (commits: ScodeMailboxOffer['commits']) =>
+    !!pending && finishPending(pending.entry.heads.some(head => commits.some(report =>
+      report.status !== 'refused' && report.conversation === head.conversation
+      && report.from <= head.start && head.start < report.to)));
   const cancelEarly = () => { clearTimeout(early); early = undefined; };
   const evaluate = (mode: 'normal' | 'after-commit' | 'receipt' = 'normal',
     stillAttached?: () => boolean): Promise<void> => {
@@ -195,6 +206,26 @@ export function openClaudeDelivery(options: { manualInbox: boolean; stateDirecto
         if (!currentOwner()) return;
         const heads = scodeMailboxHeads(offer);
         if (offer.unread && !heads.length) throw new Error('Unread mailbox has no offered head');
+        if (pending) {
+          // A scan may defer a contact even with unread=0. Only an exact
+          // target read can distinguish that from a crossed read position.
+          const {heads:old, frameIds} = pending.entry;
+          if (!old.length || (frameIds && frameIds.length !== old.length)) {
+            throw new Error('Invalid interrupted Claude presentation');
+          }
+          let retired = false;
+          for (const [i, head] of old.entries()) {
+            const id = frameIds?.[i];
+            const current = heads.find(h => h.conversation === head.conversation);
+            if (current?.start === head.start && current.deliveryId === head.deliveryId
+                && (!id || offer.frames.find(f => f.conversation === head.conversation)?.frameId === id)) continue;
+            if (!id) throw new Error('mailbox_recovery_required: missing original Claude frame identity');
+            retired = await attached.raw.acknowledged(head, id);
+            if (!currentOwner()) return;
+            if (retired) break;
+          }
+          finishPending(retired);
+        }
         const now = performance.now();
         for (const [id, at] of presented) if (now - at >= REDELIVERY_MS) presented.delete(id);
         if (!heads.length) { cancelEarly(); status = { state: 'idle' }; return; }
@@ -270,7 +301,8 @@ export function openClaudeDelivery(options: { manualInbox: boolean; stateDirecto
           const deliveredHeads = automatic ? [head] : heads;
           for (const each of deliveredHeads) presented.set(headId(each, selected.part), now);
           status = { state: 'submitted', delivery, deliveryId: head.deliveryId, submissions: n };
-          appendClaudeDelivery(spool, { delivery, heads:deliveredHeads, text });
+          const frameIds = deliveredHeads.map(h => offer.frames.find(f => f.conversation === h.conversation)!.frameId);
+          appendClaudeDelivery(spool, { delivery, heads:deliveredHeads, frameIds, text });
           if (automatic) {
             cancelEarly();
             early = setTimeout(() => {
@@ -315,10 +347,16 @@ export function openClaudeDelivery(options: { manualInbox: boolean; stateDirecto
       } catch (error) { process.stderr.write(`Delivery epoch not renewed: ${String(error)}\n`); }
     },
     attach(connection, confirmed) {
-      const opened = openScodeMailbox(connection, sessionId, RESULT_BYTES, maxTextBytes, wholeTextBytes, 'utf8',
-        ({commits, unread}) => {
+      const opened = openScodeMailbox(connection, sessionId, RESULT_BYTES, maxTextBytes, wholeTextBytes, 'utf8', {
+        beforeAck() {
+          if (closed || !log || !owns() || mailbox?.raw !== opened) throw new Error('Claude mailbox owner changed');
+          if (pending) throw new Error('mailbox_recovery_required: waiting for the earlier Claude ACK');
+          pending = holdClaudeDelivery(spool, 'reserve');
+        },
+        manualResult({commits, unread}) {
           if (owns() && releasePending(commits) && unread) void evaluate('after-commit');
-        });
+        },
+      });
       const consumption = bindMailboxConsumption(opened, { actor, threadId: sessionId, acpSessionId: connection.sessionId },
         async () => {
           if (closed || mailbox?.raw !== opened || !owns() || connection.closed) throw new Error('Claude mailbox owner changed');

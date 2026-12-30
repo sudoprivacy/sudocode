@@ -508,6 +508,92 @@ fn live_cohost_reads_its_inbox_and_replies() {
     }
 }
 
+/// One real co-host turn on an isolated WAL namespace. Prove both sides
+/// of the boundary by reopening the same principal over authenticated RPC.
+#[test]
+#[ignore = "requires e2e/nexus-a2a/run-cohost.sh --peer-stream"]
+fn live_cohost_stream_handoff() {
+    use serde_json::json;
+
+    let endpoint = std::env::var("NEXUS_A2A_TEST_ENDPOINT").unwrap();
+    let bundle = std::env::var("NEXUS_A2A_STREAM_PEER_BUNDLE").unwrap();
+    let agent = runtime::nexus_mailbox::AgentCredential::load(&bundle)
+        .unwrap()
+        .agent;
+    let user = std::env::var("NEXUS_A2A_TEST_REPLY_TO").unwrap();
+    let model = std::env::var("NEXUS_A2A_TEST_MODEL").unwrap();
+    let expected = std::env::var("NEXUS_A2A_TEST_REPLY_BODY").unwrap();
+    let client = dial(&endpoint);
+    let peer = migrated(client.clone(), &user, "");
+    let observer = Arc::new(migrated(dial_bundle(&endpoint, &bundle), &agent, ""));
+    let operator = Arc::new(model_operator());
+    let path = peer.transcript_path(&agent);
+    let ask = MailboxEnvelope {
+        from: user.clone(),
+        to: agent.clone(),
+        body: "offline input PARITY_SCENARIO:cohost_reply".into(),
+        kind: runtime::agent_mailbox::kinds::MESSAGE.into(),
+        timestamp: 0,
+        delivery: runtime::turn_input::InputDelivery::Queue,
+        send_id: None,
+        summary: None,
+        color: None,
+        request_id: None,
+    };
+    peer.send(ask.clone()).unwrap();
+    let first = observer.try_receive().unwrap().unwrap();
+    let pending = first.unread_frames(&user).unwrap();
+    assert_eq!(pending.start(), 0);
+    assert_eq!(pending.frames().len(), 1);
+    assert_eq!(pending.frames()[0].records()[0].envelope().body, ask.body);
+    drop(first);
+
+    // A plain agent certificate carries its own identity as owner. Pin
+    // that same owner in the node's request to compare the same cursor.
+    let request = json!({"agent_id":agent,"owner_id":agent,"zone_id":"root","model":model});
+    assert!(cohost_rpc(&client, "managed_agent.start_session_v1", &request).is_err());
+    let started = cohost_rpc(&operator, "managed_agent.start_session_v1", &request).unwrap();
+    let controller = Controller::attach(&operator, &started, "");
+    let mut cursor = 1;
+    wait_live_reply(&peer, &agent, &mut cursor, &expected);
+    wait_cohost_ready(&operator, &started["session_id"]);
+    assert!(observer.try_receive().unwrap().is_none());
+    let sid = started["durable_session_id"].as_str().unwrap();
+    let history = read_cohost_transcript(&operator, &format!("/sessions/{sid}/transcript.jsonl"));
+    assert!(String::from_utf8_lossy(&history).contains(&ask.body));
+    cohost_rpc(
+        &operator,
+        "managed_agent.cancel_v1",
+        &json!({"session_id":started["session_id"],"mode":"session"}),
+    )
+    .unwrap();
+    controller.wait_closed();
+
+    // Replay the embedded writer's original bytes through the network
+    // writer. A plain append or a different principal would add a third row.
+    let replies = peer.read_conversation(&agent).unwrap();
+    assert_eq!(replies.len(), 1);
+    let reply = &replies[0];
+    assert_eq!(reply.from, agent);
+    assert_eq!(reply.to, user);
+    assert!(reply.body.contains(&expected));
+    assert!(reply.send_id.is_some());
+    observer.send(reply.clone()).unwrap();
+    assert_eq!(client.stat(&path, "").unwrap().size, 2);
+    let next = observer.try_receive().unwrap().unwrap();
+    let end = next.unread_frames(&user).unwrap();
+    assert_eq!(end.start(), 2);
+    assert!(end.frames().is_empty());
+    let register = runtime::mailbox::InboxConvention::new("").reader_path(&agent, &user, &agent);
+    for sidecar in [&register, &format!("{register}.seen")] {
+        assert_eq!(
+            client.stat(sidecar, "").err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::NotFound)
+        );
+    }
+    eprintln!("COHOST_PEER_STREAM_OK offline=1 replies=1 replay_appends=0 position=2");
+}
+
 /// A send to an agent that has NEVER RUN reaches it.
 ///
 /// The durable-inbox promise: a message waits for its reader, so sending to an

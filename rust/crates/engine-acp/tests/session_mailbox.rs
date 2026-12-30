@@ -228,6 +228,7 @@ fn cohost_waits_for_permission_cancels_and_runs_the_next_turn() {
         &kernel,
         Arc::new(engine_acp::managed_agent::SudoCodeSpawnAdapter {
             authenticated_senders: false,
+            peer_storage: a2a::PeerStorage::Legacy,
         }),
     )
     .unwrap();

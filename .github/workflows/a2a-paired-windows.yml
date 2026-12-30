@@ -9,7 +9,7 @@ permissions:
 # Only this disposable runner creates a preview tag. Neither checkout
 # has push credentials. The production tag, install pins and services stay put.
 env:
-  VFS_HEAD: 'ca31ccfb5a9590b1d40863b55656ac99ce3e11be'
+  VFS_HEAD: 'ea72292ef351c05ef9a357ebcb44ae2659c7a4e6'
 
 jobs:
   formatting:
@@ -55,6 +55,10 @@ jobs:
               "rusty-sudocode-cli/tests/pty_cache_prefix.rs",
               "rusty-sudocode-cli/tests/acp_integration.rs",
               "engine-host/src/managed_context.rs", "engine-acp/src/managed_child.rs",
+              "engine-host/tests/cohost_peer_stream.rs", "engine-acp/src/managed_agent.rs",
+              "nexusd-cohost/src/main.rs", "engine-acp/tests/managed_harness/mod.rs",
+              "engine-acp/tests/cohost_mock_llm.rs", "engine-acp/tests/session_mailbox.rs",
+              "engine-acp/tests/session_mailbox_live.rs",
               "engine-acp/tests/managed_remote_live.rs", "rusty-sudocode-cli/tests/acp_managed_child.rs",
               "rusty-sudocode-cli/tests/pty_agent_duet.rs",
               "rusty-sudocode-cli/tests/support/acp_node_binding.rs",
@@ -448,6 +452,8 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked -p engine-acp --features mailbox --lib
+          cargo test --locked -p engine-host --test cohost_peer_stream -- --test-threads=1
+          cargo test --locked -p engine-acp --features mailbox --test cohost_mock_llm --test session_mailbox --test session_mailbox_live --no-run
           cargo test --locked -p rusty-sudocode-cli --test pty_a2a_overlay --test pty_node_record -- --test-threads=1
           cargo test --locked -p rusty-sudocode-cli --test pty_a2a_health -- --exact queued_sends_are_shown_until_the_queue_empties
           cargo test --locked -p rusty-sudocode-cli --test acp_integration node_binding:: -- --test-threads=1
@@ -652,4 +658,23 @@ jobs:
           grep -F 'VFS_NATIVE_WATCH_OK idle=130 workers=0 gap=1 independent=1 replay=0' "$log"
           grep -F 'VFS_STREAM_PASSIVE_HINT_OK' "$log"
           sha256sum rust/Cargo.toml rust/Cargo.lock ../nexus-vfs/Cargo.lock
+          git -C ../nexus-vfs diff --exit-code
+      - name: Exchange a peer stream between an embedded cohost and an authenticated RPC client
+        working-directory: scode
+        if: ${{ !cancelled() && steps.client.outcome == 'success' && steps.daemon.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          export PATH="/usr/bin:$PATH"
+          test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}${NEXUS_A2A_MODEL_LIVE:-}"
+          (cd rust && cargo build --locked -p nexusd-cohost --features daemon,driver-ai)
+          binary="$PWD/rust/target/debug/nexusd-cohost.exe"
+          test -x "$binary"
+          if SUDOCODE_COHOST_PEER_STORAGE=bad "$binary" --version >"$RUNNER_TEMP/cohost-mode.log" 2>&1; then
+            exit 1
+          fi
+          grep -F 'unsupported SUDOCODE_COHOST_PEER_STORAGE' "$RUNNER_TEMP/cohost-mode.log"
+          log="$RUNNER_TEMP/paired-cohost.log"
+          NEXUSD_COHOST_BIN="$binary" bash e2e/nexus-a2a/run-cohost.sh --peer-stream 2>&1 | tee "$log"
+          grep -F 'COHOST_PEER_STREAM_OK offline=1 replies=1 replay_appends=0 position=2' "$log"
+          grep -F 'COHOST PEER STREAM E2E OK' "$log"
           git -C ../nexus-vfs diff --exit-code

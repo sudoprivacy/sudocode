@@ -48,7 +48,14 @@ use engine_acp::managed_agent::SudoCodeSpawnAdapter;
 const BINARY_NAME: &str = "nexusd-cohost";
 
 fn main() -> Result<()> {
-    nexus_cluster::run_with_services(BINARY_NAME, |ctx| {
+    // A deployment decision, never taken from the spawned agent's labels.
+    // Only omission retains the old mailbox. Reject even non-Unicode input.
+    let peer_storage = match std::env::var("SUDOCODE_COHOST_PEER_STORAGE") {
+        Err(std::env::VarError::NotPresent) => a2a::PeerStorage::Legacy,
+        Ok(mode) if mode == a2a::PeerStorage::STREAM_V1 => a2a::PeerStorage::VfsStreamV1,
+        _ => anyhow::bail!("unsupported SUDOCODE_COHOST_PEER_STORAGE"),
+    };
+    nexus_cluster::run_with_services(BINARY_NAME, move |ctx| {
         let mut services = nexus_cluster::default_service_decls(ctx);
         // By NAME, not by position: the default set's order is nexus-vfs's
         // business, and an index would silently pick the wrong service the first
@@ -59,6 +66,7 @@ fn main() -> Result<()> {
         services.push(managed_agent::service_decl_with_spawn(Arc::new(
             SudoCodeSpawnAdapter {
                 authenticated_senders: ctx.auth_armed,
+                peer_storage,
             },
         )));
         services

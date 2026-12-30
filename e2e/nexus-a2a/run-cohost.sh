@@ -20,6 +20,7 @@
 # ## Usage
 #
 #   e2e/nexus-a2a/run-cohost.sh
+#   e2e/nexus-a2a/run-cohost.sh --peer-stream  # isolated migrated namespace
 #   NEXUSD_COHOST_BIN=/path/to/nexusd-cohost e2e/nexus-a2a/run-cohost.sh
 #   NEXUS_A2A_MODEL_LIVE=1 NEXUS_A2A_MODEL_URL=https://api.sudorouter.ai \
 #     NEXUS_A2A_MODEL_KEY=<key> e2e/nexus-a2a/run-cohost.sh
@@ -28,6 +29,12 @@ set -euo pipefail
 cd "$(dirname "$0")"
 # shellcheck source=lib.sh
 . ./lib.sh
+
+peer_stream=0
+if [ "${1:-}" = --peer-stream ]; then
+  peer_stream=1
+  [ "${NEXUS_A2A_MODEL_LIVE:-0}" = 0 ] || { echo "peer-stream uses only the mock" >&2; exit 1; }
+fi
 
 # NOT 2126: `serve-local` defaults to that, so a developer's own daemon is
 # already there and the assertions below would reach it instead of the co-host
@@ -178,7 +185,13 @@ RESUME_CLIENT_BUNDLE="$(authon_mint "$OPERATOR")"
 # credential below. It never drives the agent control plane itself.
 FRONTDOOR_ID="cohost-front-door"
 FRONTDOOR_BUNDLE="$(authon_mint "$FRONTDOOR_ID")"
-authon_boot
+if [ "$peer_stream" = 1 ]; then
+  STREAM_AGENT_BUNDLE="$(authon_mint "$AGENT")"
+  NEXUS_ALLOW_STORAGE_UPGRADE=true SUDOCODE_EXPERIMENT_VFS_PEER_STREAMS=1 \
+    SUDOCODE_COHOST_PEER_STORAGE=vfs-stream-v1 authon_boot
+else
+  authon_boot
+fi
 authon_wait_log "Zone '$AUTHON_ZONE' registered" 45
 
 wait_writable() {
@@ -204,6 +217,26 @@ provision_model() {
     NEXUS_A2A_MODEL_STORAGE="$(native_path "$WORK_DIR/model-cache")" \
     "${CARGO_TEST[@]}" live_mount_cohost_model -- --ignored --nocapture
 }
+
+# Run this mode in a separate invocation so its opt-in and data directory
+# cannot affect the ordinary co-host, recovery and shared SID cases.
+if [ "$peer_stream" = 1 ]; then
+  wait_writable
+  provision_model
+  if ! NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$RESUME_CLIENT_BUNDLE" \
+    NEXUS_A2A_MODEL_TLS_DIR="$(native_path "$WORK_DIR/data/tls")" \
+    NEXUS_A2A_STREAM_PEER_BUNDLE="$STREAM_AGENT_BUNDLE" \
+    NEXUS_A2A_TEST_REPLY_TO="$OPERATOR" NEXUS_A2A_TEST_REPLY_BODY="$REPLY" \
+    NEXUS_A2A_TEST_MODEL="$MODEL" \
+    "${CARGO_TEST[@]}" live_cohost_stream_handoff -- --ignored --exact --nocapture \
+    | tee "$WORK_DIR/stream.log"; then
+    tail -100 "$WORK_DIR/daemon.log" >&2
+    exit 1
+  fi
+  grep -F 'test result: ok. 1 passed; 0 failed;' "$WORK_DIR/stream.log" >/dev/null
+  echo "COHOST PEER STREAM E2E OK"
+  exit 0
+fi
 
 # v0.8.5's control plane takes `start_session_v1` from a session credential
 # only, and the front-door shape is how one is legitimately obtained: the node

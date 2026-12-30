@@ -132,6 +132,7 @@ pub fn spawn_managed_agent(
     let host: Arc<dyn SpawnHandle> = Arc::from(
         engine_acp::managed_agent::SudoCodeSpawnAdapter {
             authenticated_senders: false,
+            peer_storage: a2a::PeerStorage::Legacy,
         }
         .spawn_with_cleanup(
             Arc::clone(&kernel),

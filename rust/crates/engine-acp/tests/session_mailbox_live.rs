@@ -337,6 +337,7 @@ fn controller_workflow(compact: bool) {
         &kernel,
         Arc::new(engine_acp::managed_agent::SudoCodeSpawnAdapter {
             authenticated_senders: false,
+            peer_storage: a2a::PeerStorage::Legacy,
         }),
     )
     .unwrap();

@@ -838,6 +838,7 @@ fn managed_rpc_restores_history_on_a_new_pid_and_keeps_writing_the_same_vfs_sess
         &kernel,
         Arc::new(engine_acp::managed_agent::SudoCodeSpawnAdapter {
             authenticated_senders: false,
+            peer_storage: a2a::PeerStorage::Legacy,
         }),
     )
     .unwrap();

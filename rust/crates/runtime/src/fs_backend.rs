@@ -220,6 +220,42 @@ pub trait StreamAppender: Send + Sync {
     ) -> Result<u64, ConditionalContentError>;
 }
 
+// Bind the send and receive sides to one transport and one authenticated
+// principal. Only an explicit Busy is a standby result.
+pub(crate) trait PeerStreamBackend: FsBackend + StreamAppender {
+    fn receiver_zone(&self, actor: &str) -> Result<&str, String>;
+
+    fn claim_streams(&self) -> Result<a2a::RemoteReceiver<'static>, a2a::ReceiveError>;
+
+    fn receive_streams(&self, actor: &str) -> Result<Option<a2a::RemoteReceiver<'static>>, String> {
+        let zone = self.receiver_zone(actor)?;
+        let claim = self.claim_streams();
+        let owner = match claim {
+            Ok(owner) => owner,
+            Err(a2a::ReceiveError::Busy) => return Ok(None),
+            Err(error) => return Err(format!("stream receiver claim: {error:?}")),
+        };
+        if owner.actor() != actor || owner.zone() != zone {
+            let release = owner.release();
+            return Err(format!(
+                "stream receiver binding mismatch, release: {release:?}"
+            ));
+        }
+        Ok(Some(owner))
+    }
+}
+
+fn peer_zone(context: &HostZoneContext) -> Result<&str, String> {
+    if context.has_resource_restriction()
+        || !matches!(context.source(), ContextSource::TrustedLocal)
+    {
+        return Err("stream receiving requires an unrestricted authenticated peer transport".into());
+    }
+    context
+        .zone_id()
+        .ok_or_else(|| "missing receiver zone".into())
+}
+
 /// Unified filesystem abstraction.
 ///
 /// Every method mirrors a common `std::fs` operation. Implementations must be
@@ -1301,6 +1337,11 @@ pub struct KernelFsBackend<K: KernelConvenience> {
 /// Host operations needed by the in-process filesystem adapter.
 /// Implementations retain the caller's full identity and delegate to the kernel.
 pub trait KernelFsAccess {
+    /// Claim through the installed A2A service with the planted identity.
+    fn claim_peer_receiver(
+        self: Arc<Self>,
+        ctx: &OperationContext,
+    ) -> Result<a2a::RemoteReceiver<'static>, a2a::ReceiveError>;
     /// List direct children under the caller's zone, preserving directory errors.
     fn list_directory(
         &self,
@@ -1347,6 +1388,12 @@ pub trait KernelFsAccess {
 }
 
 impl KernelFsAccess for Kernel {
+    fn claim_peer_receiver(
+        self: Arc<Self>,
+        ctx: &OperationContext,
+    ) -> Result<a2a::RemoteReceiver<'static>, a2a::ReceiveError> {
+        a2a::RemoteReceiver::claim_embedded(self, ctx.clone())
+    }
     fn list_directory(
         &self,
         path: &str,
@@ -1791,6 +1838,61 @@ fn kernel_err(error: KernelError) -> io::Error {
     io::Error::new(kind, error)
 }
 
+impl<K: KernelConvenience + KernelFsAccess> PeerStreamBackend for KernelFsBackend<K> {
+    fn receiver_zone(&self, actor: &str) -> Result<&str, String> {
+        if self.ctx.agent_id.as_deref() != Some(actor)
+            || self.ctx.user_id.is_empty()
+            || !a2a::valid_agent_segment(actor)
+            || std::env::var_os(crate::zone_context::ENV_NEXUS_RESOURCE_SCOPE).is_some()
+        {
+            return Err("invalid or scoped co-host peer identity".into());
+        }
+        let zone = peer_zone(self.zone_context.as_ref().ok_or("missing co-host zone")?)?;
+        if zone != self.ctx.zone_id {
+            return Err("co-host peer zone mismatch".into());
+        }
+        Ok(zone)
+    }
+
+    fn claim_streams(&self) -> Result<a2a::RemoteReceiver<'static>, a2a::ReceiveError> {
+        Arc::clone(&self.kernel).claim_peer_receiver(&self.ctx)
+    }
+}
+
+impl<K: KernelConvenience + KernelFsAccess> StreamAppender for KernelFsBackend<K> {
+    fn observed_tail(&self, path: &str) -> io::Result<u64> {
+        self.authorize_target(path, ResourceAccessKind::Read)?;
+        if self.to_kernel(path)? != path || !crate::mailbox::is_conversation_transcript_path(path) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        self.authorize(path, Permission::Read)?;
+        let stat = self.stat_entry(path)?.ok_or(io::ErrorKind::NotFound)?;
+        if stat.entry_type != DT_STREAM {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(stat.size)
+    }
+
+    fn write_stream_once(
+        &self,
+        path: &str,
+        data: &[u8],
+        request_id: &[u8],
+    ) -> Result<u64, ConditionalContentError> {
+        let target = self
+            .authorize_target(path, ResourceAccessKind::Write)
+            .and_then(|()| self.to_kernel(path))
+            .map_err(|error| {
+                ConditionalContentError::Failed(KernelError::PermissionDenied(error.to_string()))
+            })?;
+        if target != path || !crate::mailbox::is_conversation_transcript_path(path) {
+            return Err(ConditionalContentError::Unsupported);
+        }
+        self.kernel
+            .write_stream_once(path, &self.ctx, data, request_id)
+    }
+}
+
 impl<K: KernelConvenience + KernelFsAccess + Send + Sync + 'static> FsBackend
     for KernelFsBackend<K>
 {
@@ -1900,9 +2002,11 @@ impl<K: KernelConvenience + KernelFsAccess + Send + Sync + 'static> FsBackend
         self.authorize_target(path, ResourceAccessKind::Write)?;
         let path = &self.to_kernel(path)?;
         self.authorize(path, Permission::Write)?;
-        // Idempotent: an existing entry (DT_STREAM to append to, or a DT_REG
-        // from a prior degraded run) is left as-is.
-        if self.stat_entry(path)?.is_some() {
+        // A migrated transcript requires a typed WAL reopen even for an
+        // existing inode. Other logs retain their original fallback.
+        let durable_peer = retention == a2a::DURABLE_TRANSCRIPT_RETENTION as u64
+            && crate::mailbox::is_conversation_transcript_path(path);
+        if !durable_peer && self.stat_entry(path)?.is_some() {
             return Ok(());
         }
         if let Some(parent) = std::path::Path::new(path).parent() {
@@ -1915,39 +2019,39 @@ impl<K: KernelConvenience + KernelFsAccess + Send + Sync + 'static> FsBackend
         // unavailable we degrade to a DT_REG so the transcript stays durable
         // on the local metastore — never a bounded, node-local "memory"
         // stream that would silently lose history on restart.
-        let created_stream = self
-            .kernel
-            .sys_setattr(
-                path,
-                &self.ctx,
-                i32::from(DT_STREAM),
-                "",    // backend_name
-                None,  // backend
-                None,  // metastore
-                None,  // raft_backend
-                "wal", // io_profile — durable raft-replicated stream
-                &self.ctx.zone_id,
-                false, // is_external
-                usize::try_from(retention).map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "stream retention exceeds platform capacity",
-                    )
-                })?, // capacity == cold-storage retention budget
-                None,  // read_fd
-                None,  // write_fd
-                None,  // mime_type
-                None,  // modified_at_ms
-                None,  // content_id
-                None,  // size
-                None,  // version
-                None,  // created_at_ms
-                None,  // link_target
-                None,  // source
-                None,  // remote_metastore
-            )
-            .is_ok();
-        if !created_stream {
+        let created_stream = self.kernel.sys_setattr(
+            path,
+            &self.ctx,
+            i32::from(DT_STREAM),
+            "",    // backend_name
+            None,  // backend
+            None,  // metastore
+            None,  // raft_backend
+            "wal", // io_profile — durable raft-replicated stream
+            &self.ctx.zone_id,
+            false, // is_external
+            usize::try_from(retention).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "stream retention exceeds platform capacity",
+                )
+            })?, // capacity == cold-storage retention budget
+            None,  // read_fd
+            None,  // write_fd
+            None,  // mime_type
+            None,  // modified_at_ms
+            None,  // content_id
+            None,  // size
+            None,  // version
+            None,  // created_at_ms
+            None,  // link_target
+            None,  // source
+            None,  // remote_metastore
+        );
+        if durable_peer {
+            return created_stream.map(|_| ()).map_err(kernel_err);
+        }
+        if created_stream.is_err() {
             // Degrade to a durable regular file; `append` detects the
             // non-stream entry and uses read-concat-write.
             self.write(path, b"")?;
@@ -2412,50 +2516,6 @@ impl NexusVfsFsBackend {
         }
     }
 
-    /// Workspace path resolution grants no receive authority. Only an
-    /// explicitly provisioned child may receive for its own actor.
-    fn receiver_zone(&self, actor: &str) -> Result<&str, String> {
-        let disallowed = self.workspace.as_ref().is_some_and(|workspace| {
-            workspace.peer_storage.is_legacy() || workspace.agent != actor
-        });
-        if disallowed
-            || self.zone_context.has_resource_restriction()
-            || !matches!(self.zone_context.source(), ContextSource::TrustedLocal)
-        {
-            return Err(
-                "stream receiving requires an unrestricted authenticated peer transport".into(),
-            );
-        }
-        self.zone_context
-            .zone_id()
-            .ok_or_else(|| "missing receiver zone".into())
-    }
-
-    /// Reuse the verified, unscoped channel. Never create a second client.
-    pub(crate) fn receive_streams(
-        &self,
-        actor: &str,
-    ) -> Result<Option<a2a::RemoteReceiver<'static>>, String> {
-        let zone = self.receiver_zone(actor)?;
-        let client = Arc::clone(&self.client);
-        let credential = self.auth_token.clone();
-        let claim = a2a::RemoteReceiver::claim_with_cancellation(move |method, payload, cancel| {
-            client.call_with_cancellation(method, payload, &credential, cancel)
-        });
-        let owner = match claim {
-            Ok(owner) => owner,
-            Err(a2a::ReceiveError::Busy) => return Ok(None),
-            Err(error) => return Err(format!("stream receiver claim: {error:?}")),
-        };
-        if owner.actor() != actor || owner.zone() != zone {
-            let release = owner.release();
-            return Err(format!(
-                "stream receiver binding mismatch, release: {release:?}"
-            ));
-        }
-        Ok(Some(owner))
-    }
-
     /// Bind an explicit narrowing scope to an already authenticated transport.
     #[must_use]
     pub fn from_arc_mtls_with_scope(
@@ -2743,6 +2803,25 @@ fn verify_link(
             }
             Err(e) => return Err(e),
         }
+    }
+}
+
+impl PeerStreamBackend for NexusVfsFsBackend {
+    fn receiver_zone(&self, actor: &str) -> Result<&str, String> {
+        if self.workspace.as_ref().is_some_and(|workspace| {
+            workspace.peer_storage.is_legacy() || workspace.agent != actor
+        }) {
+            return Err("stream receiver requires its provisioned workspace identity".into());
+        }
+        peer_zone(&self.zone_context)
+    }
+
+    fn claim_streams(&self) -> Result<a2a::RemoteReceiver<'static>, a2a::ReceiveError> {
+        let client = Arc::clone(&self.client);
+        let credential = self.auth_token.clone();
+        a2a::RemoteReceiver::claim_with_cancellation(move |method, payload, cancel| {
+            client.call_with_cancellation(method, payload, &credential, cancel)
+        })
     }
 }
 

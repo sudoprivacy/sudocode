@@ -18,7 +18,9 @@
 use std::sync::Arc;
 
 use crate::agent_mailbox::MailboxEnvelope;
-use crate::fs_backend::{FsBackend, StreamAppender};
+use crate::fs_backend::{
+    FsBackend, KernelFsAccess, KernelFsBackend, PeerStreamBackend, StreamAppender,
+};
 use crate::send_outbox::StreamRequest;
 use kernel::kernel::conditional_content::ConditionalContentError;
 use kernel::kernel::KernelError::StreamReceiptExpired;
@@ -232,8 +234,7 @@ impl InboxConvention {
 }
 
 type BackendResolver = dyn Fn() -> Result<Arc<dyn FsBackend>, String> + Send + Sync;
-type StreamResolver =
-    dyn Fn() -> Result<Arc<crate::fs_backend::NexusVfsFsBackend>, String> + Send + Sync;
+type StreamResolver = dyn Fn() -> Result<Arc<dyn PeerStreamBackend>, String> + Send + Sync;
 type SendBinding = (Arc<dyn FsBackend>, Option<Arc<dyn StreamAppender>>);
 
 /// A fixed transport, or a host's still-unavailable binding to that transport.
@@ -953,6 +954,37 @@ impl Mailbox {
             + Sync
             + 'static,
     ) -> Self {
+        Self::stream_resolving(actor, resolve)
+    }
+
+    /// Pin the planted co-host context before erasing its transport type.
+    ///
+    /// # Errors
+    /// A stream namespace requires explicit opt-in and an authenticated,
+    /// unrestricted actor. No legacy receiver is created on rejection.
+    pub fn for_cohost<K: kernel::kernel::convenience::KernelConvenience + KernelFsAccess>(
+        backend: Arc<KernelFsBackend<K>>,
+        actor: String,
+        authenticated_senders: bool,
+        storage: a2a::PeerStorage,
+    ) -> Result<Self, String> {
+        if storage.is_legacy() {
+            return Ok(Self::daemon_absolute(backend, actor)
+                .with_authenticated_senders(authenticated_senders));
+        }
+        if !authenticated_senders {
+            return Err("managed peer streams require authenticated senders".into());
+        }
+        crate::nexus_mailbox::check_peer_storage(storage)?;
+        backend.receiver_zone(&actor)?;
+        Ok(Self::stream_resolving(actor, move || Ok(backend.clone())))
+    }
+
+    fn stream_resolving<B: PeerStreamBackend + 'static>(
+        actor: String,
+        resolve: impl Fn() -> Result<Arc<B>, String> + Send + Sync + 'static,
+    ) -> Self {
+        let resolve = move || -> Result<Arc<dyn PeerStreamBackend>, String> { Ok(resolve()?) };
         Self::with_backend(
             MailboxBackend::Stream(Arc::new(resolve)),
             actor,

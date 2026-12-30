@@ -100,6 +100,20 @@ impl ManagedRuntimeContext {
     where
         K: KernelConvenience + KernelFsAccess + Send + Sync + 'static,
     {
+        Self::cohost_with_storage(kernel, desc, authenticated_senders, PeerStorage::Legacy)
+    }
+
+    /// Use only the daemon owner's storage declaration. Session options,
+    /// labels and workspace paths cannot select a different peer namespace.
+    pub fn cohost_with_storage<K>(
+        kernel: &Arc<K>,
+        desc: &AgentDescriptor,
+        authenticated_senders: bool,
+        peer_storage: PeerStorage,
+    ) -> Result<Self, String>
+    where
+        K: KernelConvenience + KernelFsAccess + Send + Sync + 'static,
+    {
         let primary_repo = desc
             .repos
             .iter()
@@ -120,7 +134,7 @@ impl ManagedRuntimeContext {
         // makes (zone-scoped ResourceRef checks), rather than trusting
         // caller-supplied owner/zone/name strings.
         let fs = KernelFsBackend::for_agent_descriptor(Arc::clone(kernel), desc, workspace_root);
-        let fs: Arc<dyn FsBackend> = Arc::new(match &local_directory {
+        let fs = Arc::new(match &local_directory {
             Some(directory) => fs
                 .with_local_workspace(directory)
                 .map_err(|error| format!("co-host: bind project directory: {error}"))?,
@@ -143,8 +157,12 @@ impl ManagedRuntimeContext {
                 }) as Arc<dyn FsLock>
             }))
         });
-        let mailbox = Mailbox::daemon_absolute(Arc::clone(&fs), desc.name.clone())
-            .with_authenticated_senders(authenticated_senders);
+        let mailbox = Mailbox::for_cohost(
+            Arc::clone(&fs),
+            desc.name.clone(),
+            authenticated_senders,
+            peer_storage,
+        )?;
         let mut context = Self::assemble(desc, fs, local_directory, mailbox, session_locks);
         context.lease_release_failure = lease_release_failure;
         Ok(context)

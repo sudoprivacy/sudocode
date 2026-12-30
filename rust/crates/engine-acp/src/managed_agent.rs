@@ -159,6 +159,8 @@ pub struct SudoCodeSpawnAdapter {
     /// every conversation writer is authenticated and stamped, so peers'
     /// senders are verified.
     pub authenticated_senders: bool,
+    /// Fixed for the daemon's provisioned namespace before any agent starts.
+    pub peer_storage: a2a::PeerStorage,
 }
 
 impl<K: KernelConvenience + KernelFsAccess + Send + Sync + 'static> SpawnTask<K>
@@ -205,8 +207,13 @@ impl SudoCodeSpawnAdapter {
                 .session_transport
                 .clone()
                 .ok_or("managed session has no ACP transport")?;
-            let context = ManagedRuntimeContext::cohost(&kernel, desc, self.authenticated_senders)?
-                .with_runtime_observation(options.runtime_observation.clone());
+            let context = ManagedRuntimeContext::cohost_with_storage(
+                &kernel,
+                desc,
+                self.authenticated_senders,
+                self.peer_storage,
+            )?
+            .with_runtime_observation(options.runtime_observation.clone());
             let lease_release_failure = context.lease_release_failure();
             startup_lease_failure = Some(Arc::clone(&lease_release_failure));
             let prepared = prepare_managed_agent(&context, options.resume_session_id.as_deref())

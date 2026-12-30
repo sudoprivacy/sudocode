@@ -8,6 +8,9 @@ jobs:
   recovery:
     runs-on: windows-latest
     timeout-minutes: 20
+    env:
+      CODEX_SHA256: 943ad74573ce3d54e8d052600ce1a43e2aeeba8b9622743915ec4505c94409c4
+      PYTHONUTF8: '1'
     defaults:
       run:
         working-directory: sdk/typescript
@@ -22,3 +25,46 @@ jobs:
       - run: npm run build
       - run: npm run check
       - run: node dist/testing/mailboxOwnerIntegration.cjs
+      - name: Verify the published stock Windows executable before running it
+        id: native_cli
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $env:RUNNER_TEMP 'codex.exe'
+          Invoke-WebRequest -Uri 'https://github.com/openai/codex/releases/download/rust-v0.174.0/codex-x86_64-pc-windows-msvc.exe' -OutFile $exe
+          $digest = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+          if ($digest -ne $env:CODEX_SHA256) { throw 'Release digest mismatch' }
+          Write-Output "Verified stock CLI $digest"
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $admin = [Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          Write-Output "Windows runner elevated=$admin"
+      - name: Prove a busy thread accepts only its own turn and stores the exact input
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -u - <<'PY'
+          import json, os, subprocess, sys
+          from pathlib import Path
+          temp = Path(os.environ['RUNNER_TEMP'])
+          def driver(file):
+              return json.dumps([sys.executable, str(Path('test/fixtures', file).resolve())])
+          for case in ['active-request-loss', 'active-recovery', 'active-steer', 'active-wake-steer']:
+              output = temp / ('receipt-' + case)
+              result = subprocess.run(['node', 'test/nativeCodexMailbox.cjs', '--case', case,
+                  '--codex', str(temp/'codex.exe'), '--driver', driver('nativeCodexTui.windows.py'),
+                  '--process-probe', driver('nativeWindowsProcess.py'), '--explicit-private-socket',
+                  '--temp-root', str(temp), '--output', str(output)])
+              r = json.loads((output/'receipt.json').read_bytes())
+              print('NATIVE_BUSY', json.dumps({k:r.get(k) for k in (
+                  'case','nativeVersion','nativePid','stages','status','steer','recovery','cleanup','firstFailure')}))
+              expected, proof = ('PASS_NATIVE_ACTIVE_RECOVERY','recovery') if case in ('active-recovery','active-request-loss') else ('PASS_NATIVE_STEER_OWNER_REOPEN','steer')
+              if (result.returncode or r['status'] != expected
+                  or r['case'] != case or r[proof]['commits'] != 1
+                  or r['inputs'][str(temp/'codex.exe')] != os.environ['CODEX_SHA256']
+                  or not r['explicitPrivateSocket'] or r['liveEndpointUsed'] or r['liveConfigChanged']
+                  or {row['nativePid'] for row in r['modelRequests']} != {r['nativePid']}
+                  or not r['cleanup'] or not all(c.get('joined') for c in r['cleanup'])):
+                  raise SystemExit('Stock host did not qualify busy-thread delivery')
+              if case == 'active-request-loss':
+                  assert r[proof]['attempts'] == 2 and r[proof]['accepted'] == 1 and r[proof]['afterIdleMs'] >= 60000
+          PY

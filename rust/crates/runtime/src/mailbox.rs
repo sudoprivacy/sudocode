@@ -1272,9 +1272,7 @@ impl Mailbox {
     /// # Errors
     /// Returns an error when the register exists but cannot be read or parsed.
     pub fn read_position(&self, peer: &str) -> Result<Option<u64>, String> {
-        self.conversation_reader(peer)
-            .load()
-            .map(|register| register.map(|r| r.read_offset))
+        self.conversation_reader(peer).load()
     }
 
     /// Read without advancing the durable cursor. The returned receipt holds
@@ -1295,7 +1293,7 @@ impl Mailbox {
         let Some(reader) = self.conversation_reader(peer).acquire(Arc::clone(seat))? else {
             return Ok(None);
         };
-        let (messages, next) = self.poll_conversation(peer, reader.offset, 0)?;
+        let (messages, next) = self.poll_conversation(peer, reader.cursor.position(), 0)?;
         Ok(Some(UnreadBatch {
             messages,
             next,
@@ -1355,10 +1353,7 @@ impl Mailbox {
     /// # Errors
     /// Returns an error when the register or the transcript cannot be read.
     pub fn unread_frames(&self, peer: &str) -> Result<UnreadFrames, String> {
-        let start = self
-            .conversation_reader(peer)
-            .load()?
-            .map_or(0, |register| register.read_offset);
+        let start = self.read_position(peer)?.unwrap_or(0);
         let (frames, _) = self.delivery_frames(peer, start, 0)?;
         Ok(UnreadFrames { start, frames })
     }
@@ -1417,13 +1412,13 @@ impl Mailbox {
         let Some(mut reader) = self.conversation_reader(peer).acquire(Arc::clone(seat))? else {
             return Ok(CommitOutcome::Refused(CommitRefusalReason::LeaseLost));
         };
-        if reader.offset >= end {
+        if reader.cursor.position() >= end {
             return Ok(CommitOutcome::Already);
         }
-        if reader.offset != start {
+        if reader.cursor.position() != start {
             return Ok(CommitOutcome::Refused(CommitRefusalReason::PositionMoved));
         }
-        match reader.commit(end) {
+        match reader.commit(end, &[]) {
             Ok(()) => Ok(CommitOutcome::Committed),
             Err(refusal) if refusal.loss.is_some() || !reader.is_valid() => {
                 Ok(CommitOutcome::Refused(CommitRefusalReason::LeaseLost))
@@ -1614,11 +1609,12 @@ impl Mailbox {
             let start = if existing_send_id {
                 0
             } else {
-                let reader = self.conversation_reader(&envelope.to);
-                crate::cursor_fence::load_plain(backend.as_ref(), &reader.path)
+                self.conversation_reader(&envelope.to)
+                    .legacy
+                    .position(backend.as_ref())
                     .ok()
                     .flatten()
-                    .map_or(0, |register| register.read_offset)
+                    .unwrap_or(0)
             };
             let search = LegacySearch {
                 start,
@@ -2556,31 +2552,7 @@ impl Mailbox {
     }
 }
 
-/// An agent's durable position in one conversation. Exclusive ownership comes
-/// from the agent's receiver seat. Where that seat is an expiring lease, writes to this
-/// register are additionally fenced by a conditional write when the backend has
-/// one ([`crate::cursor_fence`]), so a holder that outlived its lease cannot
-/// overwrite a newer holder's position.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ReaderRegister {
-    /// Identity of the claim that committed this record. The backend lock
-    /// controls current runtime ownership; this value identifies durable writes.
-    #[serde(default)]
-    pub holder: String,
-    /// Offset past the last envelope this agent has taken responsibility for.
-    #[serde(default)]
-    pub read_offset: u64,
-    /// Which claim wrote this register, on a backend whose writes are
-    /// conditional (see [`crate::cursor_fence`]). Zero, and left out of the
-    /// stored form, everywhere else.
-    #[serde(default, skip_serializing_if = "is_unfenced")]
-    pub epoch: u64,
-}
-
-#[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if signature
-fn is_unfenced(epoch: &u64) -> bool {
-    *epoch == 0
-}
+pub use a2a::legacy::ReaderRegister;
 
 /// How long a claimed seat stays claimed without being renewed.
 ///
@@ -2640,27 +2612,20 @@ fn sleep_unless_aborted(abort: &crate::HookAbortSignal, ms: u64) {
     let _ = abort.wait_timeout(std::time::Duration::from_millis(ms));
 }
 
-/// A fresh claim identity, independent of clocks, devices and OS PID reuse.
-fn claim_id() -> String {
-    uuid::Uuid::new_v4().to_string()
-}
-
 /// A durable cursor, claimed under the agent's receiver seat.
 pub struct ConversationReader {
     backend: MailboxBackend,
-    path: String,
-    holder: String,
+    legacy: a2a::legacy::Reader,
     agent: String,
 }
 
 impl ConversationReader {
-    /// The register as currently stored, or `None` if this agent has never read
-    /// this conversation.
-    fn load(&self) -> Result<Option<ReaderRegister>, String> {
+    /// The durable position, or `None` before the first read.
+    fn load(&self) -> Result<Option<u64>, String> {
         if matches!(&self.backend, MailboxBackend::Stream(_)) {
             return Err("stream progress is private to the receiving instance".into());
         }
-        crate::cursor_fence::load_plain(self.backend.resolve()?.as_ref(), &self.path)
+        self.legacy.position(self.backend.resolve()?.as_ref())
     }
 
     /// Claim this conversation's register through [`crate::cursor_fence`] under
@@ -2672,16 +2637,13 @@ impl ConversationReader {
         if !seat.is_valid() {
             return Ok(None);
         }
-        let Some((cursor, offset)) =
-            crate::cursor_fence::RegisterCursor::claim(backend, self.path, self.holder)?
-        else {
+        let Some(cursor) = self.legacy.claim(backend)? else {
             return Ok(None);
         };
         record_cursor_guarantee(&self.agent, cursor.guarantee());
         Ok(Some(OwnedReader {
             lease: seat,
             cursor,
-            offset,
         }))
     }
 }
@@ -3027,7 +2989,6 @@ struct OwnedReader {
     /// The agent's receiver seat, shared by every conversation it reads.
     lease: Arc<HeldLease>,
     cursor: crate::cursor_fence::RegisterCursor,
-    offset: u64,
 }
 
 impl OwnedReader {
@@ -3035,7 +2996,7 @@ impl OwnedReader {
         self.lease.is_valid()
     }
 
-    fn commit(&mut self, offset: u64) -> Result<(), CommitRefusal> {
+    fn commit(&mut self, offset: u64, records: &[MailboxRecord]) -> Result<(), CommitRefusal> {
         let confirmed = self.lease.confirm();
         if !matches!(confirmed, Ok(true)) {
             // Read the loss now: it is what refused this commit. The lease
@@ -3052,13 +3013,11 @@ impl OwnedReader {
         // The lease held. A write that fails now is the register's failure,
         // even if the lease is lost while it is in flight.
         self.cursor
-            .commit(offset)
+            .commit(offset, records.iter().filter_map(Delivery::send))
             .map_err(|message| CommitRefusal {
                 loss: None,
                 message,
-            })?;
-        self.offset = offset;
-        Ok(())
+            })
     }
 }
 
@@ -3090,7 +3049,7 @@ impl UnreadBatch {
     }
     pub fn acknowledge(mut self) -> Result<(), String> {
         self.reader
-            .commit(self.next)
+            .commit(self.next, &[])
             .map_err(|refusal| refusal.message)
     }
 }
@@ -3118,11 +3077,8 @@ impl Mailbox {
     #[must_use]
     pub fn conversation_reader(&self, peer: &str) -> ConversationReader {
         ConversationReader {
-            path: self
-                .convention
-                .reader_path(&self.self_id, peer, &self.self_id),
             backend: self.backend.clone(),
-            holder: claim_id(),
+            legacy: a2a::legacy::Reader::new(&self.convention.root, &self.self_id, peer),
             agent: self.self_id.clone(),
         }
     }
@@ -4078,12 +4034,9 @@ struct ConversationTail {
 }
 
 // Native push and ACP share the receiving instance, head and commit API.
-// Only a legacy tail owns a register and a history of retried sends.
+// The legacy cursor owns its compatibility state.
 enum TailProgress<'a> {
-    Register {
-        reader: &'a mut OwnedReader,
-        seen: SeenSends,
-    },
+    Register(&'a mut OwnedReader),
     Stream(Option<UnreadFrames>),
 }
 
@@ -4096,7 +4049,7 @@ struct TailPage {
 impl TailProgress<'_> {
     fn identity(&self) -> (&str, Option<u64>) {
         match self {
-            Self::Register { reader, .. } => (reader.cursor.holder(), Some(reader.offset)),
+            Self::Register(reader) => (reader.cursor.holder(), Some(reader.cursor.position())),
             // Never expose a server capability as the diagnostic holder.
             Self::Stream(_) => ("", None),
         }
@@ -4107,12 +4060,12 @@ impl TailProgress<'_> {
         let peer = tail.peer.as_str();
         let first = match self {
             Self::Stream(first) => first.take(),
-            Self::Register { reader, .. } => {
+            Self::Register(reader) => {
                 let mailbox = &owner.mailbox;
-                let (records, end) =
-                    mailbox.poll_conversation_records(peer, reader.offset, tail.block_ms)?;
+                let start = reader.cursor.position();
+                let (records, end) = mailbox.poll_conversation_records(peer, start, tail.block_ms)?;
                 return Ok(TailPage {
-                    start: reader.offset,
+                    start,
                     end,
                     records,
                 });
@@ -4155,7 +4108,7 @@ impl TailProgress<'_> {
 
     fn commit(&mut self, tail: &ConversationTail, page: &TailPage) -> Result<(), CommitRefusal> {
         match self {
-            Self::Register { reader, .. } => reader.commit(page.end),
+            Self::Register(reader) => reader.commit(page.end, &page.records),
             Self::Stream(_) => {
                 match tail
                     .receiver
@@ -4171,11 +4124,11 @@ impl TailProgress<'_> {
         }
     }
 
-    fn handover(&self, record: &MailboxRecord, start: u64) -> Option<Delivery> {
+    fn handover(&mut self, record: &MailboxRecord, start: u64) -> Option<Delivery> {
         match self {
-            Self::Register { seen, .. } => {
+            Self::Register(reader) => {
                 let delivery = Delivery::of(record);
-                if matches!(&delivery, Delivery::Send(send) if seen.ids.contains(send)) {
+                if matches!(&delivery, Delivery::Send(send) if reader.cursor.delivered(send)) {
                     return None;
                 }
                 Some(delivery)
@@ -4191,11 +4144,7 @@ impl TailProgress<'_> {
     fn settled(&mut self, tail: &ConversationTail, page: &TailPage) {
         let mailbox = &tail.receiver.mailbox;
         match self {
-            Self::Register { seen, .. } => {
-                if mailbox.handovers.committed(&page.records, seen) {
-                    mailbox.store_seen_sends(&tail.peer, seen);
-                }
-            }
+            Self::Register(_) => mailbox.handovers.committed(&page.records),
             Self::Stream(_) => mailbox.handovers.retire_before(&tail.peer, page.end),
         }
     }
@@ -4238,18 +4187,11 @@ impl ConversationTail {
                     continue;
                 }
             };
-            // Re-read legacy history on each fresh claim.
-            self.poll_reader(
-                TailProgress::Register {
-                    reader: &mut reader,
-                    seen: mailbox.load_seen_sends(peer),
-                },
-                &scope,
-            );
+            self.poll_reader(TailProgress::Register(&mut reader), &scope);
         }
     }
     /// Offer `records` in order, and say how that ended.
-    fn offer_batch(&self, progress: &TailProgress<'_>, page: &TailPage) -> BatchEnd {
+    fn offer_batch(&self, progress: &mut TailProgress<'_>, page: &TailPage) -> BatchEnd {
         for record in &page.records {
             let Some(delivery) = progress.handover(record, page.start) else {
                 continue;
@@ -4316,7 +4258,7 @@ impl ConversationTail {
                     continue;
                 }
             };
-            let ended = self.offer_batch(&progress, &page);
+            let ended = self.offer_batch(&mut progress, &page);
             if ended == BatchEnd::Taken {
                 retry_delay_ms = DELIVERY_RETRY_INITIAL_MS;
                 stall_repeats = 0;
@@ -4395,37 +4337,6 @@ impl ConversationTail {
 /// gap of their back-off, unless a mailbox says otherwise.
 pub const OUTBOX_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// How many delivered sends a conversation tail remembers.
-const SEEN_SENDS_CAP: usize = 512;
-
-/// The sends a reader recently delivered from one conversation, oldest first.
-///
-/// A sender that could not confirm an append retries the same envelope with
-/// the same `send_id`, so one send can be in the transcript twice. Bounded,
-/// because a retry normally follows its original closely and a sender gives up
-/// on a send within a day.
-#[derive(Default, serde::Serialize, serde::Deserialize)]
-struct SeenSends {
-    ids: std::collections::VecDeque<(String, String)>,
-}
-
-impl SeenSends {
-    /// Remember `sends`; whether any of them was new.
-    fn extend(&mut self, sends: impl IntoIterator<Item = (String, String)>) -> bool {
-        let before = self.ids.len();
-        for send in sends {
-            if !self.ids.contains(&send) {
-                self.ids.push_back(send);
-            }
-        }
-        let grew = self.ids.len() > before;
-        while self.ids.len() > SEEN_SENDS_CAP {
-            self.ids.pop_front();
-        }
-        grew
-    }
-}
-
 /// What one record delivers: its send when it names one, so that a retry at
 /// another position is the same delivery, else the record itself.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -4441,12 +4352,18 @@ enum Delivery {
 }
 
 impl Delivery {
-    fn of(record: &MailboxRecord) -> Self {
+    fn send(record: &MailboxRecord) -> Option<(String, String)> {
         let envelope = record.envelope();
-        match envelope.send_id.as_deref().filter(|id| !id.is_empty()) {
-            Some(id) => Self::Send((envelope.from.clone(), id.to_string())),
-            None => Self::Record(record.delivery_id().to_string()),
-        }
+        envelope
+            .send_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .map(|id| (envelope.from.clone(), id.to_owned()))
+    }
+
+    fn of(record: &MailboxRecord) -> Self {
+        Self::send(record)
+            .map_or_else(|| Self::Record(record.delivery_id().to_owned()), Self::Send)
     }
 }
 
@@ -4569,67 +4486,12 @@ impl Handovers {
         }
     }
 
-    /// The batch `records` is committed: its deliveries are settled, and its
-    /// sends are remembered in `seen`. Whether `seen` changed.
-    fn committed(&self, records: &[MailboxRecord], seen: &mut SeenSends) -> bool {
+    /// Release in-memory offers only after the cursor commit succeeds.
+    fn committed(&self, records: &[MailboxRecord]) {
         let deliveries: Vec<_> = records.iter().map(Delivery::of).collect();
         let mut open = self.open();
         for delivery in &deliveries {
             open.remove(delivery);
-        }
-        drop(open);
-        seen.extend(
-            deliveries
-                .into_iter()
-                .filter_map(|delivery| match delivery {
-                    Delivery::Send(send) => Some(send),
-                    Delivery::Record(_) | Delivery::Stream { .. } => None,
-                }),
-        )
-    }
-}
-
-impl Mailbox {
-    /// Where this agent records the sends it recently delivered from `peer`:
-    /// beside its read position in that conversation.
-    fn seen_sends_path(&self, peer: &str) -> String {
-        format!(
-            "{}.seen",
-            self.convention
-                .reader_path(&self.self_id, peer, &self.self_id)
-        )
-    }
-
-    /// Best-effort: a record that cannot be read only lets a repeat through.
-    fn load_seen_sends(&self, peer: &str) -> SeenSends {
-        let path = self.seen_sends_path(peer);
-        let loaded = self
-            .backend
-            .resolve()
-            .and_then(|backend| match backend.read(&path) {
-                Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SeenSends::default()),
-                Err(e) => Err(e.to_string()),
-            });
-        loaded.unwrap_or_else(|error| {
-            tracing::warn!(%path, %error, "mailbox delivered-send record unreadable; starting empty");
-            SeenSends::default()
-        })
-    }
-
-    /// Best-effort, for the same reason as [`Self::load_seen_sends`].
-    fn store_seen_sends(&self, peer: &str, seen: &SeenSends) {
-        let path = self.seen_sends_path(peer);
-        let stored = serde_json::to_vec(seen)
-            .map_err(|e| e.to_string())
-            .and_then(|bytes| {
-                self.backend
-                    .resolve()?
-                    .write(&path, &bytes)
-                    .map_err(|e| e.to_string())
-            });
-        if let Err(error) = stored {
-            tracing::warn!(%path, %error, "mailbox delivered-send record not saved");
         }
     }
 }

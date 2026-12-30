@@ -9,7 +9,7 @@ permissions:
 # Only this disposable runner creates a preview tag. Neither checkout
 # has push credentials. The production tag, install pins and services stay put.
 env:
-  VFS_HEAD: 'acefa67a86c6da6eca6e788f3f0d2617963cd677'
+  VFS_HEAD: '2943560425b56b289d91d936259a320d20079719'
 
 jobs:
   formatting:
@@ -45,6 +45,7 @@ jobs:
               "engine-host/src/peer.rs", "runtime/src/config_schema.rs", "runtime/src/experiments.rs",
               "runtime/src/agent_mailbox.rs", "runtime/src/fs_backend.rs", "runtime/src/hooks.rs", "runtime/src/mailbox.rs", "runtime/src/nexus_mailbox.rs",
               "runtime/tests/receiver_single_lease.rs", "runtime/tests/mailbox_append_reconcile.rs",
+              "runtime/src/cursor_fence.rs", "runtime/tests/cursor_fence.rs",
               "nexus-vfs-client/src/lib.rs",
               "nexus-vfs-client/tests/metadata_visibility.rs",
               "runtime/src/send_outbox.rs", "runtime/tests/mailbox_nexus_live.rs",
@@ -434,7 +435,11 @@ jobs:
         if: ${{ !cancelled() && steps.client.outcome == 'success' }}
         working-directory: scode/rust
         run: |
+          set -euo pipefail
           cargo test --locked --no-fail-fast -p runtime --test receiver_single_lease --test mailbox_delivery --test mailbox_append_reconcile --test send_outbox
+          cargo test --locked --no-fail-fast -p runtime --test cursor_fence --test cursor_fence_processes --test receiver_retry_diagnostics -- --test-threads=1 | tee "$RUNNER_TEMP/legacy-progress.log"
+          grep -F 'test invalid_legacy_positions_refuse_read_and_claim_without_overwrite ... ok' "$RUNNER_TEMP/legacy-progress.log"
+          grep -F 'test disk_reader_recognizes_existing_legacy_delivery_history ... ok' "$RUNNER_TEMP/legacy-progress.log"
       - name: Check ACP, REPL and pending node bindings
         if: ${{ !cancelled() && steps.client.outcome == 'success' }}
         working-directory: scode/rust

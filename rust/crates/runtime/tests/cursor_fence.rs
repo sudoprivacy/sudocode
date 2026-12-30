@@ -388,6 +388,58 @@ fn the_disk_lock_keeps_its_plain_store() {
 }
 
 #[test]
+fn invalid_legacy_positions_refuse_read_and_claim_without_overwrite() {
+    const AGENT: &str = "fence-invalid-register";
+    for raw in [
+        r#"{"holder":"old"}"#,
+        r#"{"read_offset":4,"unknown":1}"#,
+    ] {
+        let root = tmp_root("invalid-register");
+        send(&root, AGENT, "must stay unread");
+        let path = convention(&root).reader_path(AGENT, PEER, AGENT);
+        let cas = Arc::new(FileCasBackend::new());
+        cas.write_if_version(&path, None, raw.as_bytes()).unwrap();
+        let backends: [Arc<dyn FsBackend>; 2] = [cas, Arc::new(StdFsBackend)];
+        for backend in backends {
+            let inbox = mailbox(backend, &root, AGENT);
+            assert!(inbox.read_position(PEER).is_err());
+            let error = inbox.read_unread(PEER).err().expect("invalid claim");
+            assert!(error.contains("reader register"), "{error}");
+            assert_eq!(std::fs::read(&path).unwrap(), raw.as_bytes());
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[test]
+fn disk_reader_recognizes_existing_legacy_delivery_history() {
+    const AGENT: &str = "fence-historical-reader";
+    let root = tmp_root("historical-reader");
+    send(&root, AGENT, "old retry");
+    let inbox = mailbox(Arc::new(StdFsBackend), &root, AGENT);
+    let (records, _) = inbox.poll_conversation(PEER, 0, 0).unwrap();
+    let id = records[0].send_id.as_ref().unwrap();
+    let path = convention(&root).reader_path(AGENT, PEER, AGENT);
+    std::fs::create_dir_all(Path::new(&path).parent().unwrap()).unwrap();
+    std::fs::write(&path, br#"{"read_offset":0}"#).unwrap();
+    let history = format!("{path}.seen");
+    let old = serde_json::json!({"ids": [[PEER, id]]});
+    std::fs::write(&history, old.to_string()).unwrap();
+    send(&root, AGENT, "first new message");
+
+    let seen: Seen = Arc::default();
+    let receiver = start(Arc::new(StdFsBackend), &root, AGENT, "A", &seen);
+    wait_until("new position", || caught_up(&root, AGENT, 0));
+    drop(receiver);
+    assert_eq!(bodies(&seen, "A"), ["first new message"]);
+    let raw = std::fs::read(history).unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(saved["ids"][0], old["ids"][0]);
+    assert_eq!(saved["ids"].as_array().unwrap().len(), 2);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn an_exhausted_claim_epoch_fails_closed() {
     const AGENT: &str = "fence-epoch-exhausted";
     let root = tmp_root("epoch-exhausted");

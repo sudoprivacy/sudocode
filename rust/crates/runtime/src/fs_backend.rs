@@ -92,23 +92,7 @@ fn write_atomic_staged<F: FsBackend + ?Sized>(fs: &F, path: &str, data: &[u8]) -
     result
 }
 
-/// What the storage returned for one committed version of a path. Opaque:
-/// callers compare tokens for equality and hand them back, never interpret
-/// them as a content generation or a metadata version.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VersionToken(pub Vec<u8>);
-
-/// The result of [`FsBackend::write_if_version`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WriteOutcome {
-    /// The write is visible, and this is the new version.
-    Committed(VersionToken),
-    /// The path was not at the expected version; nothing visible changed.
-    /// `current` is `None` when the path does not exist.
-    Conflict { current: Option<VersionToken> },
-    /// The request went out but whether it committed is not known.
-    Unknown,
-}
+pub use contracts::{VersionToken, WriteOutcome};
 
 // ---------------------------------------------------------------------------
 // Metadata types

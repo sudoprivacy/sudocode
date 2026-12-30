@@ -376,6 +376,7 @@ export function openCodexMailboxWake(options: {
   } catch (error) { log.close(); throw error; }
   let status: CodexMailboxWakeStatus = { state: 'idle' };
   let closed = false, chain: Promise<void> = Promise.resolve();
+  const recoveryMs = 60_000;
   let idleSince: number | undefined;
   const evaluate = (trigger: 'event' | 'after-commit' | 'recovery' = 'recovery'): Promise<void> => {
     const task = chain.then(async () => {
@@ -426,7 +427,7 @@ export function openCodexMailboxWake(options: {
         if (view.recoveryIdle) idleSince ??= performance.now();
         else idleSince = undefined;
         const retryable = (slot: Slot) => view.finished.has(slot.clientId)
-          || (trigger === 'recovery' && idleSince !== undefined && performance.now() - idleSince >= 60000);
+          || (trigger === 'recovery' && idleSince !== undefined && performance.now() - idleSince >= recoveryMs);
         const runningWake = [...view.running].some(isWake);
         const steerTurn = view.queueEmpty && options.commit && view.storedInputs ? view.activeTurn : undefined;
         if ([...view.queued].some(isWake) || (runningWake && !steerTurn)) { status = { state: 'waiting' }; return; }
@@ -511,8 +512,21 @@ export function openCodexMailboxWake(options: {
     });
     chain = task; return task;
   };
-  const timer = setInterval(() => { void evaluate(); }, 60000);
-  timer.unref();
+  // The first idle observation can fall just after the timer starts.
+  // If a check straddles the idle deadline, revisit it once instead of
+  // waiting another full interval. Only evaluate can authorize a retry.
+  function scheduleRecovery(delay = recoveryMs): NodeJS.Timeout {
+    return setTimeout(async () => {
+      const started = performance.now();
+      await evaluate();
+      if (closed) return;
+      const due = idleSince === undefined ? undefined : idleSince + recoveryMs;
+      const remaining = due !== undefined && due > started && status.state === 'waiting'
+        ? Math.max(1, Math.ceil(due - performance.now())) : recoveryMs;
+      timer = scheduleRecovery(Math.min(recoveryMs, remaining));
+    }, delay).unref();
+  }
+  let timer = scheduleRecovery();
   return {
     evaluate,
     recover<T>(read: () => Promise<T>) {
@@ -551,6 +565,6 @@ export function openCodexMailboxWake(options: {
       idleSince = undefined; void evaluate('event');
     },
     status: () => ({ ...status }),
-    async close() { closed = true; clearInterval(timer); await chain; log.close(); status = { state: 'closed' }; },
+    async close() { closed = true; clearTimeout(timer); await chain; log.close(); status = { state: 'closed' }; },
   };
 }

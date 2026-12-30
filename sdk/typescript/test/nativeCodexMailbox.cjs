@@ -882,8 +882,9 @@ const endpoint = http.createServer((req, res) => {
           await wait(async () => {
             if (endpointFailure) throw new Error(endpointFailure);
             return adds().length > 1 && !!adds()[1].result;
-          }, 130000, 'Periodic recovery submitted the previously lost input');
+          }, 75000, 'Periodic recovery submitted the previously lost input without a second full interval');
           assert(adds()[1].afterIdleMs >= 60000);
+          assert(adds()[1].afterIdleMs < 75000);
           assert.notEqual(adds()[1].params.clientUserMessageId, first.params.clientUserMessageId);
           assert.notEqual(sha(wakeJournal), firstLog);
         } else {

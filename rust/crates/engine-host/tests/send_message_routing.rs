@@ -40,14 +40,11 @@ type Provisions = Arc<Mutex<Vec<String>>>;
 
 /// A backend that records what a send does and refuses everything else.
 ///
-/// `append`, `write`, `create_dir_all`, `is_append_stream` and
-/// `create_append_log` are what a send reaches: the message itself, the
-/// chat-list entry that makes the conversation discoverable, the directory
-/// holding that entry, and the stream the message is appended to. The rest
-/// panic rather than return plausible defaults — a send that starts reading or
-/// renaming is doing something these tests do not describe, and a silent
-/// default would hide it.
+/// A fresh legacy send reads its own position once before the append.
+/// Reject any other read so a routing error cannot hide behind a
+/// generic missing-file response.
 struct RecordingBackend {
+    expected_position: Mutex<Option<String>>,
     appends: Appends,
     provisions: Provisions,
 }
@@ -71,6 +68,7 @@ impl FsBackend for RecordingBackend {
     }
 
     fn append(&self, path: &str, data: &[u8]) -> io::Result<()> {
+        assert!(self.expected_position.lock().unwrap().is_none());
         self.appends
             .lock()
             .expect("appends poisoned")
@@ -102,8 +100,15 @@ impl FsBackend for RecordingBackend {
         Ok(runtime::mailbox::is_conversation_transcript_path(path))
     }
 
-    fn read(&self, _: &str) -> io::Result<Vec<u8>> {
-        unreachable!("a send does not read")
+    fn read(&self, path: &str) -> io::Result<Vec<u8>> {
+        let expected = self
+            .expected_position
+            .lock()
+            .unwrap()
+            .take()
+            .expect("unexpected mailbox read");
+        assert_eq!(path, expected);
+        Err(io::ErrorKind::NotFound.into())
     }
     /// A plain write, recorded alongside the rest of what a send creates.
     ///
@@ -165,17 +170,20 @@ fn transcript_with(peer: &str) -> String {
 /// Given to the dispatcher exactly as the host gives it the A2A session's
 /// mailbox, so the test exercises the real handover. Per-executor rather than
 /// per-process, so each test gets its own and they need not run in any order.
-fn nexus_executor() -> (CliToolExecutor, Appends, Provisions) {
+fn nexus_executor(peer: Option<&str>) -> (CliToolExecutor, Appends, Provisions) {
+    let convention = InboxConvention::new(String::new());
+    let position = peer.map(|name| convention.reader_path(SESSION_AGENT, name, SESSION_AGENT));
     let appends: Appends = Arc::new(Mutex::new(Vec::new()));
     let provisions: Provisions = Arc::new(Mutex::new(Vec::new()));
     let mut executor = executor();
     let mailbox = Arc::new(Mailbox::new(
         Arc::new(RecordingBackend {
+            expected_position: Mutex::new(position),
             appends: Arc::clone(&appends),
             provisions: Arc::clone(&provisions),
         }),
         SESSION_AGENT.to_string(),
-        InboxConvention::new(String::new()),
+        convention,
     ));
     executor.set_mailbox(mailbox);
     (executor, appends, provisions)
@@ -230,7 +238,7 @@ fn every_spelling_and_shape_reaches_the_same_inbox() {
             r#"{"to":"mac-ai","body":"body field, new name","summary":"s"}"#,
         ),
     ] {
-        let (executor, appends, provisions) = nexus_executor();
+        let (executor, appends, provisions) = nexus_executor(Some("mac-ai"));
         let result =
             call(&executor, tool, input).unwrap_or_else(|e| panic!("`{tool}` must not fail: {e}"));
 
@@ -295,13 +303,14 @@ fn every_spelling_and_shape_reaches_the_same_inbox() {
 /// stream cannot be taken back.
 #[test]
 fn a_plain_text_send_without_a_summary_is_refused_and_writes_nothing() {
-    let (executor, appends, _provisions) = nexus_executor();
+    let (executor, appends, provisions) = nexus_executor(None);
     let error = call(
         &executor,
         "send",
         r#"{"to":"mac-ai","message":"unlabelled"}"#,
     )
     .expect_err("a plain-text send with no summary must be refused");
+    assert!(provisions.lock().unwrap().is_empty());
 
     assert!(
         error.contains("summary"),
@@ -316,7 +325,7 @@ fn a_plain_text_send_without_a_summary_is_refused_and_writes_nothing() {
 #[test]
 fn control_fields_and_sender_overrides_never_provision_a_peer() {
     for tool in ["send", "SendMessage", "send_message"] {
-        let (executor, appends, provisions) = nexus_executor();
+        let (executor, appends, provisions) = nexus_executor(None);
         for input in [
             r#"{"to":"mac-ai","message":{"type":"shutdown_request"}}"#,
             r#"{"to":"mac-ai","message":"","summary":"empty"}"#,
@@ -325,7 +334,8 @@ fn control_fields_and_sender_overrides_never_provision_a_peer() {
             r#"{"to":"mac-ai","message":"hello","summary":"s","sender":"other"}"#,
             r#"{"to":"mac-ai","message":"stop","summary":"s","kind":"shutdown_request"}"#,
         ] {
-            call(&executor, tool, input).expect_err("control or spoofed sender admitted");
+            let err = call(&executor, tool, input).expect_err("control or spoofed sender admitted");
+            assert!(!err.contains("join error"), "{err}");
             assert!(appends.lock().unwrap().is_empty());
             assert!(provisions.lock().unwrap().is_empty());
         }
@@ -341,7 +351,7 @@ fn control_fields_and_sender_overrides_never_provision_a_peer() {
 /// is DERIVED from the name rather than branched on.
 #[test]
 fn a_local_looking_recipient_resolves_through_the_same_convention() {
-    let (executor, appends, _provisions) = nexus_executor();
+    let (executor, appends, _provisions) = nexus_executor(Some("sub-agent-1"));
     call(
         &executor,
         "send",
@@ -365,7 +375,7 @@ fn a_local_looking_recipient_resolves_through_the_same_convention() {
 /// the local one carried. One send means one envelope shape.
 #[test]
 fn the_envelope_carries_its_summary_over_nexus() {
-    let (executor, appends, _provisions) = nexus_executor();
+    let (executor, appends, _provisions) = nexus_executor(Some("mac-ai"));
     call(
         &executor,
         "send",
@@ -410,7 +420,7 @@ fn the_envelope_carries_a_send_time_over_nexus() {
         .expect("clock after epoch")
         .as_secs();
 
-    let (executor, appends, _provisions) = nexus_executor();
+    let (executor, appends, _provisions) = nexus_executor(Some("mac-ai"));
     call(
         &executor,
         "send",

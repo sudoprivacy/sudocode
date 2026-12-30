@@ -41,6 +41,7 @@ jobs:
               "engine-acp/src/session_driver.rs", "engine-core/src/session_inputs.rs",
               "engine-core/tests/prompt_waits_for_binding.rs", "engine-events/src/lib.rs",
               "engine-host/src/session_engine.rs", "runtime/src/session.rs", "rusty-sudocode-cli/src/input_queue.rs",
+              "engine-host/tests/send_message_routing.rs",
               "engine-core/src/input_queue.rs", "tools/src/lib.rs", "tools/tests/agent_list_discovery.rs",
               "engine-host/src/peer.rs", "runtime/src/config_schema.rs", "runtime/src/experiments.rs",
               "runtime/src/agent_mailbox.rs", "runtime/src/fs_backend.rs", "runtime/src/hooks.rs", "runtime/src/mailbox.rs", "runtime/src/nexus_mailbox.rs",
@@ -481,6 +482,7 @@ jobs:
           cargo test --locked -p engine-host --test send_message_routing -- --test-threads=1 | tee "$RUNNER_TEMP/a2a-routing.log"
           grep -F 'test a_plain_text_send_without_a_summary_is_refused_and_writes_nothing ... ok' "$RUNNER_TEMP/a2a-routing.log"
           grep -F 'test control_fields_and_sender_overrides_never_provision_a_peer ... ok' "$RUNNER_TEMP/a2a-routing.log"
+          grep -F 'test every_spelling_and_shape_reaches_the_same_inbox ... ok' "$RUNNER_TEMP/a2a-routing.log"
           cargo test --locked -p rusty-sudocode-cli --test pty_cache_prefix -- --exact acp_progress_is_private_to_the_session_and_each_child
       - name: Check native applications against loopback model requests and durable input
         if: ${{ !cancelled() && steps.native_cli.outcome == 'success' && steps.client.outcome == 'success' }}

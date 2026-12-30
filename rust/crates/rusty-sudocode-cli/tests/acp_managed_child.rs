@@ -441,6 +441,28 @@ fn a_managed_child_serves_its_sessions_on_its_daemon() {
     );
 }
 
+#[test]
+#[ignore = "requires the original managed daemon before storage activation"]
+fn a_managed_stream_requires_storage_activation() {
+    let actor = node_home::StreamActor::fixture("NEXUS_A2A_MANAGED_STREAM_CHILD");
+    let daemon = NexusVfsFsBackend::from_arc_mtls(actor.dial(), String::new(), "root");
+    // Prove this exact credential can already read and write on this leader.
+    let workspace = stream_workspace(&actor);
+    daemon.create_dir_all(&workspace).unwrap();
+    assert!(daemon.stat(&workspace).unwrap().is_dir);
+    let observer = Arc::new(actor.mailbox());
+    let Err(error) = observer.try_receive() else {
+        panic!("unexpected seat response before the storage upgrade");
+    };
+    assert_eq!(error, "stream receiver claim: Unknown");
+    assert!(daemon.stat(&workspace).unwrap().is_dir);
+    eprintln!("MANAGED_PEER_BEFORE_UPGRADE_OK writable=1 receiver=unknown");
+}
+
+fn stream_workspace(actor: &node_home::StreamActor) -> String {
+    format!("/managed-stream-{}/workspace", actor.name)
+}
+
 fn stream_child(
     actor: &node_home::StreamActor,
     vars: &[(&str, &str)],
@@ -457,7 +479,7 @@ fn stream_child(
         credential_directory: actor.bundle.clone(),
         peer_storage: PeerStorage::VfsStreamV1,
     };
-    frame.workspace_vfs_root = format!("/managed-stream-{}/workspace", actor.name);
+    frame.workspace_vfs_root = stream_workspace(actor);
     let shell = journey.home.path().join("shell");
     std::fs::create_dir_all(&shell).unwrap();
     frame.shell_root = Some(shell);
@@ -511,6 +533,8 @@ fn a_managed_child_commits_only_its_provisioned_peer_stream() {
     refuse(journey, frame, "cannot widen a descriptor scope");
 
     // An independent receiver owns the pending frame across the first child.
+    let daemon = NexusVfsFsBackend::from_arc_mtls(actor.dial(), String::new(), "root");
+    assert!(daemon.stat(&stream_workspace(&actor)).unwrap().is_dir);
     let observer = Arc::new(actor.mailbox());
     let owner = observer.try_receive().unwrap().unwrap();
     let peer_mail = peer.mailbox();
@@ -525,8 +549,6 @@ fn a_managed_child_commits_only_its_provisioned_peer_stream() {
     };
     pending();
     let (journey, frame) = stream_child(&actor, &[STREAM_EXPERIMENT]);
-    let daemon = NexusVfsFsBackend::from_arc_mtls(actor.dial(), String::new(), "root");
-    daemon.create_dir_all(&frame.workspace_vfs_root).unwrap();
     let (first, _home, _) = open_stream_session(journey, &frame);
     assert!(first.close().success());
     pending();

@@ -322,21 +322,23 @@ mint_session_bundle() {
     || { echo "!! MintSessionAgent rpc failed" >&2; return 1; }
   "$JQ" -e '.success == true' >/dev/null <<<"$resp" \
     || { echo "!! MintSessionAgent refused: $resp" >&2; return 1; }
-  mkdir -p "$out_dir"
-  subject="$("$JQ" -r .subjectId <<<"$resp")"
-  server_name="$("$JQ" -r .server_name "$frontdoor/credential.json")"
-  "$JQ" -r .agentCertPem <<<"$resp" | base64 -d >"$out_dir/agent.pem"
-  "$JQ" -r .agentKeyPem <<<"$resp" | base64 -d >"$out_dir/agent-key.pem"
-  "$JQ" -r .caPem <<<"$resp" | base64 -d >"$out_dir/ca.pem"
-  cat >"$out_dir/credential.json" <<JSON
-{
-  "version": 1,
-  "agent": "$subject",
-  "server_name": "$server_name",
-  "ca": "ca.pem",
-  "cert": "agent.pem",
-  "key": "agent-key.pem"
-}
-JSON
+  mkdir -p "$out_dir" || return 1
+  # Native jq on Windows otherwise writes CRLF into the decoder. Even a
+  # partial decode must stop before the credential manifest is published.
+  subject="$("$JQ" -ej .subjectId <<<"$resp")" || return 1
+  server_name="$("$JQ" -ej .server_name "$frontdoor/credential.json")" || return 1
+  local field file
+  for field in agentCertPem agentKeyPem caPem; do
+    case "$field" in
+      agentCertPem) file=agent.pem ;;
+      agentKeyPem) file=agent-key.pem ;;
+      caPem) file=ca.pem ;;
+    esac
+    "$JQ" -ej ".${field} | strings | select(length > 0)" <<<"$resp" | base64 -d >"$out_dir/$file" || return 1
+    [ -s "$out_dir/$file" ] || return 1
+  done
+  "$JQ" -n --arg agent "$subject" --arg server "$server_name" \
+    '{version:1,agent:$agent,server_name:$server,ca:"ca.pem",cert:"agent.pem",key:"agent-key.pem"}' \
+    >"$out_dir/credential.json" || return 1
   printf '%s' "$out_dir"
 }

@@ -646,6 +646,7 @@ jobs:
           grep -F 'VFS_DIRECTORY_FIRST_CONTROL refills=2 deferred=2' "$log"
           grep -F 'VFS_ADMISSION_OK contacts=130 held=128 deferred=2 scoped=1' "$log"
           grep -F 'VFS_NATIVE_ADMISSION_OK held=128 fifo=2 replay=1 cancelled=1 poll_failed=0' "$log"
+          grep -F 'MANAGED_PEER_BEFORE_UPGRADE_OK writable=1 receiver=unknown' "$log"
           grep -F 'MANAGED_PEER_STREAM_OK scoped_refusals=2 disabled=1 offline=1 position=1' "$log"
           grep -F 'MANAGED PEER STREAM E2E OK' "$log"
           grep -F 'VFS_NATIVE_WATCH_OK idle=130 workers=0 gap=1 independent=1 replay=0' "$log"

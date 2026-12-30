@@ -135,20 +135,6 @@ NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$SESSION_BUNDLE" \
 grep -F 'test result: ok. 1 passed; 0 failed;' "$AUTHON_DATA_DIR/managed-child.log" >/dev/null
 echo 'MANAGED SCODE CHILD E2E OK'
 
-# Keep the managed receive test on the isolated daemon and off live providers.
-if [ "${NEXUS_A2A_MODEL_LIVE:-0}" != 1 ]; then
-  echo '== managed child: native consumption on a fresh peer stream =='
-  STREAM_CHILD="$(mint_session_bundle "$ENDPOINT" "$(shell_path "$FRONTDOOR_BUNDLE")" \
-    stream-operator "$AUTHON_DATA_DIR/managed-stream-bundle")"
-  NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_MANAGED_STREAM_CHILD="$(native_path "$STREAM_CHILD")" \
-    NEXUS_A2A_MANAGED_STREAM_PEER="$STREAM_PEER" \
-    cargo_in_workspace test "${MANIFEST[@]}" --locked -q -p rusty-sudocode-cli --test acp_managed_child \
-    a_managed_child_commits_only_its_provisioned_peer_stream \
-    -- --ignored --exact --nocapture | tee "$AUTHON_DATA_DIR/managed-stream.log"
-  grep -F 'test result: ok. 1 passed; 0 failed;' "$AUTHON_DATA_DIR/managed-stream.log" >/dev/null
-  echo 'MANAGED PEER STREAM E2E OK'
-fi
-
 echo '== existing terminal: managed native CLI, real file read and retirement =='
 NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$SESSION_BUNDLE" \
   SCODE_TEST_BIN="$(native_path "$SCODE_BIN")" \
@@ -188,4 +174,27 @@ if [ -n "${NEXUS_A2A_NATIVE_BENCHMARK_DIR:-}" ]; then
   "$PYTHON" ./managed-comparisons.py --render-driver "$(driver_artifact benchmark_render_performance)" \
     --browser-driver "$(driver_artifact benchmark_hyperlinks)" --candidate "$RELEASE_BIN" \
     --output "$NEXUS_A2A_NATIVE_BENCHMARK_DIR"
+fi
+
+# The legacy paths above keep their original storage gate. Compare the same
+# authenticated client and workspace across a restart of this scratch node.
+if [ "${NEXUS_A2A_MODEL_LIVE:-0}" != 1 ]; then
+  echo '== managed child: native consumption on a fresh peer stream =='
+  STREAM_CHILD="$(mint_session_bundle "$ENDPOINT" "$(shell_path "$FRONTDOOR_BUNDLE")" \
+    stream-operator "$AUTHON_DATA_DIR/managed-stream-bundle")"
+  managed_stream_case() {
+    local log="$AUTHON_DATA_DIR/$1.log"
+    NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_MANAGED_STREAM_CHILD="$(native_path "$STREAM_CHILD")" \
+      NEXUS_A2A_MANAGED_STREAM_PEER="$STREAM_PEER" \
+      cargo_in_workspace test "${MANIFEST[@]}" --locked -q -p rusty-sudocode-cli --test acp_managed_child \
+      "$1" -- --ignored --exact --nocapture | tee "$log"
+    grep -F 'test result: ok. 1 passed; 0 failed;' "$log" >/dev/null
+  }
+  managed_stream_case a_managed_stream_requires_storage_activation
+  authon_stop
+  NEXUS_ALLOW_STORAGE_UPGRADE=true authon_boot
+  authon_wait_log "Zone '$AUTHON_ZONE' registered" 45
+  authon_wait_log 'VFS data plane ready' 45
+  managed_stream_case a_managed_child_commits_only_its_provisioned_peer_stream
+  echo 'MANAGED PEER STREAM E2E OK'
 fi

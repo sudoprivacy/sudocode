@@ -9,7 +9,7 @@ permissions:
 # Only this disposable runner creates a preview tag. Neither checkout
 # has push credentials. The production tag, install pins and services stay put.
 env:
-  VFS_HEAD: '43f2d55d52cac2865e5434a66ac959d73f34c6e5'
+  VFS_HEAD: '1c99da782cebd49f6762bfe25f6a3613307428f5'
 
 jobs:
   formatting:
@@ -694,6 +694,7 @@ jobs:
           grep -F 'MANAGED_PEER_BEFORE_UPGRADE_OK writable=1 receiver=unknown' "$log"
           grep -F 'MANAGED_PEER_STREAM_OK scoped_refusals=2 disabled=1 offline=1 position=1' "$log"
           grep -F 'MANAGED PEER STREAM E2E OK' "$log"
+          grep -F 'VFS_IDLE_SCAN_OK contacts=130 scoped_heads=0 native_heads=0 appended_heads=1' "$log"
           grep -F 'VFS_NATIVE_WATCH_OK idle=130 workers=0 gap=1 independent=1 replay=0' "$log"
           grep -F 'VFS_STREAM_PASSIVE_HINT_OK' "$log"
           sha256sum rust/Cargo.toml rust/Cargo.lock ../nexus-vfs/Cargo.lock

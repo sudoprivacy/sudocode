@@ -540,6 +540,8 @@ impl StreamSeat {
                 }
                 return Ok(None);
             }
+            #[cfg(test)]
+            tests::HEAD_CALLS.set(tests::HEAD_CALLS.get() + 1);
             let (start, data) = match inbox.head(peer, 0) {
                 Err(
                     error @ (a2a::ReceiveError::MissingTranscript
@@ -715,17 +717,38 @@ impl MailboxReceiver {
     /// # Errors
     /// Authentication, ownership, transport and storage errors fail the scan.
     pub fn inspect_unread(&self, peer: &str) -> Result<Option<UnreadFrames>, String> {
-        self.inspect_contact(peer, &mut None)
+        self.inspect_contact(peer, None, &mut None)
+    }
+
+    // Shared by native discovery and ACP inventory. Do not retain hints
+    // across scans, turns or route changes. The inbox excludes pending heads.
+    fn idle_positions(
+        &self,
+        selected: &[&str],
+    ) -> Result<std::collections::HashMap<String, u64>, String> {
+        let mut empty = std::collections::HashMap::new();
+        if let Some(streams) = &self.streams {
+            for batch in selected.chunks(a2a::RemoteInbox::INSPECTION_BATCH) {
+                let hints = self.checked(|_| streams.call(|inbox| inbox.idle_positions(batch)))?;
+                empty.extend(hints);
+            }
+        }
+        Ok(empty)
     }
 
     fn inspect_contact(
         &self,
         peer: &str,
+        idle: Option<u64>,
         deferred: &mut Option<String>,
     ) -> Result<Option<UnreadFrames>, String> {
-        self.checked(|mailbox| match &self.streams {
-            Some(streams) => streams.read(mailbox, peer, StreamRead::Scan(deferred)),
-            None => mailbox.unread_frames(peer).map(Some),
+        self.checked(|mailbox| match (&self.streams, idle) {
+            (Some(_), Some(start)) => Ok(Some(UnreadFrames {
+                start,
+                frames: Vec::new(),
+            })),
+            (Some(streams), None) => streams.read(mailbox, peer, StreamRead::Scan(deferred)),
+            (None, _) => mailbox.unread_frames(peer).map(Some),
         })
     }
 
@@ -742,17 +765,24 @@ impl MailboxReceiver {
         admits: impl Fn(&str) -> bool,
         mut map: impl FnMut(&str, &UnreadFrames) -> T,
     ) -> Result<Vec<T>, String> {
+        let selected: Vec<_> = contacts
+            .iter()
+            .map(String::as_str)
+            .filter(|peer| admits(peer))
+            .collect();
+        let empty = self.idle_positions(&selected)?;
         let start = self
             .first_deferred
-            .as_ref()
-            .and_then(|name| contacts.iter().position(|peer| peer == name))
+            .as_deref()
+            .and_then(|name| selected.iter().position(|peer| *peer == name))
             .unwrap_or(0);
-        let (before, after) = contacts.split_at(start);
+        let (before, after) = selected.split_at(start);
         let mut deferred = None;
         let mut rows = Vec::new();
-        let mut inspect = |group: &[String]| -> Result<usize, String> {
-            for peer in group.iter().filter(|peer| admits(peer)) {
-                if let Some(page) = self.inspect_contact(peer, &mut deferred)? {
+        let mut inspect = |group: &[&str]| -> Result<usize, String> {
+            for &peer in group {
+                let idle = empty.get(peer).copied();
+                if let Some(page) = self.inspect_contact(peer, idle, &mut deferred)? {
                     rows.push(map(peer, &page));
                 }
             }
@@ -3633,12 +3663,12 @@ enum NativeContact {
 }
 
 impl MailboxReceiver {
-    fn native_contact(&self, peer: &str) -> Result<NativeContact, String> {
+    fn native_contact(&self, peer: &str, idle: Option<u64>) -> Result<NativeContact, String> {
         if self.streams.is_none() {
             return Ok(NativeContact::Tail(None));
         }
         let mut deferred = None;
-        match self.inspect_contact(peer, &mut deferred)? {
+        match self.inspect_contact(peer, idle, &mut deferred)? {
             Some(page) if page.frames.is_empty() => {
                 self.mailbox.handovers.retire_before(peer, page.start);
                 Ok(NativeContact::Idle)
@@ -3677,8 +3707,17 @@ fn discover_tails(
             );
         }
     }
-    match receiver.list_conversations() {
-        Ok(peers) => {
+    let inventory = receiver.list_conversations().and_then(|peers| {
+        let selected: Vec<_> = peers
+            .iter()
+            .filter(|peer| !tailing.contains_key(*peer))
+            .map(String::as_str)
+            .collect();
+        let empty = receiver.idle_positions(&selected)?;
+        Ok((peers, empty))
+    });
+    match inventory {
+        Ok((peers, empty)) => {
             diagnostics.succeeded("conversation discovery");
             let mut idle = Vec::new();
             for peer in &peers {
@@ -3688,7 +3727,7 @@ fn discover_tails(
                 if abort.is_aborted() || !receiver.is_valid() {
                     break;
                 }
-                let first = match receiver.native_contact(peer) {
+                let first = match receiver.native_contact(peer, empty.get(peer).copied()) {
                     Ok(NativeContact::Idle) => {
                         idle.push(peer.clone());
                         continue;
@@ -4674,6 +4713,12 @@ mod tests {
         }
     }
 
+    // Count actual per-contact head calls on the scanning thread only.
+    // Worker threads and the renewal thread cannot affect this observation.
+    std::thread_local! {
+        pub(super) static HEAD_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     /// Continue on the same isolated receiver after the ACP route handoff.
     #[test]
     #[ignore = "requires the populated 130-contact founder from the authenticated A2A suite"]
@@ -4771,7 +4816,7 @@ mod tests {
             .any(|event| event.stall == DeliveryStall::PollFailed));
         drop(owner);
 
-        let resumed = mailbox.try_receive().unwrap().unwrap();
+        let mut resumed = mailbox.try_receive().unwrap().unwrap();
         for (index, expected) in [(0, 4), (1, 2), (2, 0), (128, 0), (129, 0)] {
             let page = resumed.unread_frames(&contacts[index]).unwrap();
             assert_eq!(page.start(), expected);
@@ -4780,7 +4825,6 @@ mod tests {
         eprintln!("VFS_NATIVE_ADMISSION_OK held=128 fifo=2 replay=1 cancelled=1 poll_failed=0");
 
         // Drain the exact outstanding heads before testing idle discovery.
-        let resumed = Arc::new(resumed);
         for (i, peer) in contacts.iter().enumerate() {
             let page = resumed.unread_frames(peer).unwrap();
             if i == 1 {
@@ -4798,6 +4842,31 @@ mod tests {
                 CommitOutcome::Committed
             );
         }
+        // A scoped inventory must filter before contacting the service. The
+        // extra name is deliberately absent from the authenticated directory.
+        let mut scoped = contacts.clone();
+        scoped.push("outside-scope".into());
+        HEAD_CALLS.set(0);
+        let positions = resumed
+            .scan_unread(
+                &scoped,
+                |peer| peer != "outside-scope",
+                |peer, page| {
+                    assert!(page.frames().is_empty());
+                    (peer.to_owned(), page.start())
+                },
+            )
+            .unwrap();
+        assert_eq!(positions.len(), contacts.len());
+        for (i, (peer, position)) in positions.iter().enumerate() {
+            assert_eq!(peer, &contacts[i]);
+            assert_eq!(*position, [5, 2].get(i).copied().unwrap_or(1));
+        }
+        assert_eq!(HEAD_CALLS.get(), 0);
+        // An explicit read still uses the ordinary authenticated head.
+        assert_eq!(resumed.unread_frames(&contacts[0]).unwrap().start(), 5);
+        assert_eq!(HEAD_CALLS.replace(0), 1);
+        let resumed = Arc::new(resumed);
         let manifest = std::env::var("NEXUS_A2A_SCAN_BUNDLES").unwrap();
         let bundles = std::fs::read_to_string(manifest).unwrap();
         let mut lines = bundles.lines();
@@ -4831,11 +4900,13 @@ mod tests {
         for (i, (sender, body)) in sends.into_iter().enumerate() {
             // Write after scanning but before the wait RPC registers.
             let wait = scan(&mut tails);
+            assert_eq!(HEAD_CALLS.get(), 0);
             assert_eq!(tails.len(), i);
             let peer = sender.self_id();
             sender.send(note(peer, mailbox.self_id(), body)).unwrap();
             assert!(wait.wait(&shutdown), "missed append from {peer}");
             drop(scan(&mut tails));
+            assert_eq!(HEAD_CALLS.replace(0), 1);
             assert_eq!(tails.len(), i + 1);
             assert!(tails.contains_key(peer));
             let (name, actual) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -4856,6 +4927,7 @@ mod tests {
             let page = reopened.unread_frames(sender.self_id()).unwrap();
             assert!(page.frames().is_empty());
         }
+        eprintln!("VFS_IDLE_SCAN_OK contacts=130 scoped_heads=0 native_heads=0 appended_heads=1");
         eprintln!("VFS_NATIVE_WATCH_OK idle=130 workers=0 gap=1 independent=1 replay=0");
     }
 

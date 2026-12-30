@@ -3842,13 +3842,15 @@ pub(crate) async fn run_acp_on_transport(
                             ));
                     subagent_completions.store(completion_version, Ordering::SeqCst);
                     let mut meta = initialize_meta(subagent_version);
-                    *owner_browser
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                        owner_browser::OwnerBrowser::negotiate(
-                            req.client_capabilities.meta.as_ref(),
-                            &mut meta,
-                        );
+                    if !native_control {
+                        *owner_browser
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            owner_browser::OwnerBrowser::negotiate(
+                                req.client_capabilities.meta.as_ref(),
+                                &mut meta,
+                            );
+                    }
                     meta.get_mut("sudocode").unwrap()["sessionRecovery"] = json!({"version":1,"historyFormat":"sudocode-conversation-jsonl/1"});
                     let mut negotiate = |key: &str, supported: bool| {
                         let enabled = supported

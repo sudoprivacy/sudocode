@@ -838,7 +838,9 @@ fn local_browser_bearer_stays_out_of_the_restored_session_transport() {
     let mut previous = String::new();
     for _ in 0..2 {
         let (mut host, init) = Host::connect(&env, false, &[], &caps);
-        let offer = &init["_meta"]["sudocode"]["ownerBrowser"];
+        let meta = &init["_meta"]["sudocode"];
+        assert_eq!(meta["sessionRecovery"]["version"], 1);
+        let offer = &meta["ownerBrowser"];
         let digest = offer["tokenSha256"].as_str().unwrap();
         assert_eq!(offer.as_object().unwrap().len(), 2);
         assert_eq!(digest.len(), 64);

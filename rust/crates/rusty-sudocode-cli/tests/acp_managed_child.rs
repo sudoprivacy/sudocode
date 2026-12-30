@@ -573,7 +573,25 @@ fn a_managed_child_commits_only_its_provisioned_peer_stream() {
     assert!(daemon.exists(&history).unwrap());
     assert!(child.close().success());
     actor.assert_handoff(&peer, 1);
-    assert_eq!(peer_mail.read_conversation(&actor.name).unwrap().len(), 1);
+    // The stream view filters the caller's own writes. Check the physical
+    // frame independently and prove consumption itself sent no reply.
+    let path = observer.transcript_path(&peer.name);
+    assert_eq!(path, peer_mail.transcript_path(&actor.name));
+    assert!(daemon.is_append_stream(&path).unwrap());
+    let (bytes, next, eof) = daemon.tail_read(&path, 0, 0).unwrap();
+    assert!(!eof);
+    assert_eq!(next, 1);
+    let frame = runtime::agent_mailbox::MailboxEnvelope::from_bytes(&bytes).unwrap();
+    assert_eq!(frame.from, peer.name);
+    assert_eq!(frame.to, actor.name);
+    assert_eq!(frame.body, body);
+    assert!(frame.send_id.is_some());
+    assert!(daemon.tail_read(&path, next, 0).unwrap().2);
+    let received = observer.read_conversation(&peer.name).unwrap();
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].send_id, frame.send_id);
+    let replies = peer_mail.read_conversation(&actor.name).unwrap();
+    assert!(replies.is_empty());
     eprintln!("MANAGED_PEER_STREAM_OK scoped_refusals=2 disabled=1 offline=1 position=1");
 }
 

@@ -2418,8 +2418,9 @@ impl Mailbox {
         Ok((out, cursor))
     }
 
-    /// Read the whole conversation with `peer` (batch read). Primarily for the
-    /// coordinator's multi-turn loop, which drains between turns.
+    /// Read from the start without advancing consumption. A stream returns
+    /// deliveries to this participant and filters ordinary self-writes.
+    /// A legacy byte log returns all parseable envelopes in the file.
     pub fn read_conversation(&self, peer: &str) -> Result<Vec<MailboxEnvelope>, String> {
         let path = self.transcript_path(peer);
         let is_stream = self.backend_frames(&path)?;

@@ -333,19 +333,50 @@ fn split_frontmatter(contents: &str) -> Option<(&str, &str)> {
 /// Iterate `(key, raw_value)` pairs from a frontmatter block. Ignores
 /// blank lines and lines starting with `#` (YAML comments). Splits on
 /// the FIRST `:` — subsequent colons stay in the value (so URLs and
-/// timestamps survive intact).
+/// timestamps survive intact). When a key has an empty inline value,
+/// subsequent `- item` YAML block-sequence lines are accumulated and
+/// joined with `", "`.
 fn parse_frontmatter_kv(frontmatter: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut pending_list: Option<(String, Vec<String>)> = None;
+
+    let flush_pending = |pending: &mut Option<(String, Vec<String>)>,
+                         out: &mut Vec<(String, String)>| {
+        if let Some((k, items)) = pending.take() {
+            out.push((k, items.join(", ")));
+        }
+    };
+
     for line in frontmatter.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
+        if let Some((_, ref mut items)) = pending_list {
+            let is_indented = line.starts_with(' ') || line.starts_with('\t');
+            if is_indented {
+                if let Some(rest) = trimmed.strip_prefix("- ") {
+                    let item = strip_quotes(rest).trim();
+                    if !item.is_empty() {
+                        items.push(item.to_string());
+                    }
+                    continue;
+                }
+            }
+            flush_pending(&mut pending_list, &mut out);
+        }
         let Some((key, value)) = trimmed.split_once(':') else {
             continue;
         };
-        out.push((key.trim().to_string(), value.trim().to_string()));
+        let key_str = key.trim().to_string();
+        let val_str = value.trim().to_string();
+        if val_str.is_empty() {
+            pending_list = Some((key_str, Vec::new()));
+        } else {
+            out.push((key_str, val_str));
+        }
     }
+    flush_pending(&mut pending_list, &mut out);
     out
 }
 

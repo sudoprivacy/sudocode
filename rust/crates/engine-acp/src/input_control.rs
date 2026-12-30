@@ -32,7 +32,7 @@ pub(crate) enum WireAction {
         #[serde(default)]
         delivery: InputDelivery,
         #[serde(default)]
-        room: Option<engine_core::engine_events::RoomContext>,
+        room: Option<Box<engine_core::engine_events::RoomContext>>,
     },
     Flush,
     FlushOrCancel,
@@ -69,7 +69,7 @@ impl WireAction {
                                 engine_core::engine_events::ContentBlock::Image { data, mime_type }
                             })
                             .collect(),
-                        room: room.map(engine_core::engine_events::RoomContext::sanitized),
+                        room: room.map(|r| Box::new((*r).sanitized())),
                     };
                 let context = Some(PromptContext {
                     trace_id: client_id.clone(),

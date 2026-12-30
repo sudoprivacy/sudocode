@@ -228,8 +228,10 @@ impl PreparedManagedAgent {
         let merged = SessionProfileOverrides {
             persona_prompt: None,
             allowed_tools: session_profile.allowed_tools.or(self.profile.allowed_tools),
-            disallowed_tools: match (self.profile.disallowed_tools, session_profile.disallowed_tools)
-            {
+            disallowed_tools: match (
+                self.profile.disallowed_tools,
+                session_profile.disallowed_tools,
+            ) {
                 (Some(mut a), Some(b)) => {
                     for item in b {
                         if !a.contains(&item) {

@@ -297,6 +297,14 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
     }
 
     fn authorize(&mut self, index: usize, prompter: &mut Option<&mut dyn PermissionPrompter>) {
+        if !self.executor.is_tool_enabled(&self.calls[index].name) {
+            let reason = format!(
+                "tool `{}` is disabled by this agent profile",
+                self.calls[index].name
+            );
+            self.complete(index, ToolOutput::text(reason.clone()), true, Some(reason));
+            return;
+        }
         let call = &mut self.calls[index];
         let context = PermissionContext::new(
             call.pre_hook.permission_override(),

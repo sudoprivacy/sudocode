@@ -351,6 +351,7 @@ impl SessionEngine {
     /// Initialize engine-owned state after the host has prepared its session.
     /// Auth overrides and transcript replacement remain explicit host policy.
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn from_session(
         session: AcpCliSession,
         allowed_tools: Option<AllowedToolSet>,

@@ -1262,7 +1262,10 @@ async fn run_one_turn(
     tasks: &runtime::background_tasks::BackgroundTasks,
     controls: &mut InteractionControls,
 ) -> Option<ShutdownReason> {
-    let turn_room = input.inputs.iter().find_map(|item| item.room.clone());
+    let turn_room = input
+        .inputs
+        .iter()
+        .find_map(|item| item.room.as_deref().cloned());
     let table = requests.turn_with_room(turn_room);
     let abort = delegate.abort_signal();
     abort.reset();

@@ -105,7 +105,7 @@ pub struct TurnInput {
     /// Native image blocks travel with the input through queueing and steering.
     pub attachments: Vec<crate::ContentBlock>,
     /// Optional group-room provenance for attention correlation.
-    pub room: Option<RoomContext>,
+    pub room: Option<Box<RoomContext>>,
 }
 
 /// Identity and display projection; expanded prompt content stays with its owner.
@@ -117,7 +117,7 @@ pub struct InputView {
     /// Byte ranges of `display` that were pasted rather than typed.
     pub pasted: Vec<std::ops::Range<usize>>,
     /// Optional group-room provenance for attention correlation.
-    pub room: Option<RoomContext>,
+    pub room: Option<Box<RoomContext>>,
 }
 
 /// How an input was drawn in scrollback. It is saved with the message the
@@ -131,7 +131,7 @@ pub struct InputEcho {
     /// Byte ranges of `display` that were pasted rather than typed.
     pub pasted: Vec<std::ops::Range<usize>>,
     /// Optional group-room provenance retained for display reconstruction.
-    pub room: Option<RoomContext>,
+    pub room: Option<Box<RoomContext>>,
 }
 
 impl TurnInput {
@@ -251,7 +251,7 @@ impl InputEcho {
             None => None,
             Some(value) => serde_json::from_str::<RoomContext>(&value.render())
                 .ok()
-                .map(RoomContext::sanitized),
+                .map(|r| Box::new(r.sanitized())),
         };
         Some(Self {
             source,

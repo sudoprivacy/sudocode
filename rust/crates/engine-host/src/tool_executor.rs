@@ -99,15 +99,21 @@ impl CliToolExecutor {
     fn check_allowed_tool(&self, name: &str) -> Result<(), ToolError> {
         let canonical = tools::canonicalize_tool_name(name);
         if self.disallowed_tools.as_ref().is_some_and(|denied| {
-            denied.contains(name) || denied.contains(&canonical)
+            denied.contains(name)
+                || denied.contains(&canonical)
+                || denied
+                    .iter()
+                    .any(|entry| tools::canonicalize_tool_name(entry) == canonical)
         }) {
             return Err(ToolError::new(format!(
                 "tool `{name}` is disabled by this agent profile"
             )));
         }
-        if self.allowed_tools.as_ref().is_some_and(|allowed| {
-            !allowed.contains(name) && !allowed.contains(&canonical)
-        }) {
+        if self
+            .allowed_tools
+            .as_ref()
+            .is_some_and(|allowed| !allowed.contains(name) && !allowed.contains(&canonical))
+        {
             return Err(ToolError::new(format!(
                 "tool `{name}` is not enabled by the current --allowedTools setting"
             )));

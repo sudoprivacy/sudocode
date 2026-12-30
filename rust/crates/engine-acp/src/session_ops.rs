@@ -390,8 +390,10 @@ pub(crate) fn build_new_session(
         &mut prompt_overrides,
         profile.persona_prompt.as_deref(),
     );
-    let (allowed_tools, disallowed_tools) =
-        engine_host::managed_agent::resolve_profile_tool_sets(config.allowed_tools.clone(), &profile);
+    let (allowed_tools, disallowed_tools) = engine_host::managed_agent::resolve_profile_tool_sets(
+        config.allowed_tools.clone(),
+        &profile,
+    );
     let permission_mode = match profile.permission_mode.as_deref() {
         Some(raw) => Some(
             engine_host::managed_agent::parse_profile_permission_mode(raw)
@@ -456,6 +458,7 @@ fn load_failure_attributes(
 
 /// Open a persisted session (`session/load`). The caller has entered the cwd
 /// lease + scope.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn open_loaded_session(
     config: &SdkAcpConfig,
     registry: &SessionRegistry,
@@ -493,8 +496,10 @@ pub(crate) fn open_loaded_session(
         error => crate::AcpError::internal(format!("failed to load session: {error}")),
     })?;
     registry.attach_completion_writer(&session, &cwd)?;
-    let (allowed_tools, disallowed_tools) =
-        engine_host::managed_agent::resolve_profile_tool_sets(config.allowed_tools.clone(), &profile);
+    let (allowed_tools, disallowed_tools) = engine_host::managed_agent::resolve_profile_tool_sets(
+        config.allowed_tools.clone(),
+        &profile,
+    );
     let permission_mode = match profile.permission_mode.as_deref() {
         Some(raw) => Some(
             engine_host::managed_agent::parse_profile_permission_mode(raw)

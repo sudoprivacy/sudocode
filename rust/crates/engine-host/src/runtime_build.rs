@@ -872,6 +872,7 @@ fn prompt_inputs(
     })
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn build_runtime_with_plugin_state(
     host: &HostContext,
     mut session: Session,

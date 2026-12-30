@@ -51,6 +51,7 @@ impl InputClient {
                 pasted,
                 source,
                 attachments: Vec::new(),
+                room: None,
             },
             delivery,
             context: None,

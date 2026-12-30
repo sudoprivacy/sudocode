@@ -1123,6 +1123,7 @@ impl SessionDriver {
                 source,
                 pasted: Vec::new(),
                 attachments: Vec::new(),
+                room: None,
             },
             delivery: InputDelivery::Queue,
             context: None,

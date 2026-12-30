@@ -43,7 +43,7 @@ pub use runtime::session_interactions::{
     Interaction, InteractionReply, InteractionRequest, InteractionSnapshot, InteractionStatus,
 };
 pub use runtime::turn_input::{
-    InputDelivery, InputEcho, InputSource, InputView, InteractionReceipt, TurnInput,
+    InputDelivery, InputEcho, InputSource, InputView, InteractionReceipt, RoomContext, TurnInput,
 };
 pub use runtime::{
     // Prompt-cache + auto-compaction telemetry (AssistantEvent::PromptCache,

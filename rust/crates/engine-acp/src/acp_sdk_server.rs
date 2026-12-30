@@ -880,6 +880,7 @@ async fn submit_native_prompt(
                                 engine_core::engine_events::ContentBlock::Image { data, mime_type }
                             })
                             .collect(),
+                        room: None,
                     },
                     delivery: engine_core::engine_events::InputDelivery::Queue,
                     context: Some(Box::new(engine_core::PromptContext {
@@ -2019,6 +2020,7 @@ fn peer_input_action(
             source: engine_core::engine_events::InputSource::Peer,
             pasted: Vec::new(),
             attachments: Vec::new(),
+            room: None,
         },
         delivery: message.delivery,
         context: None,

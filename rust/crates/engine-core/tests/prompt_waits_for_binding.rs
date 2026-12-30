@@ -599,6 +599,7 @@ fn a_prompt_behind_a_direct_call_gets_its_own_input_ids_back() {
         source: engine_events::InputSource::Human,
         pasted: Vec::new(),
         attachments: Vec::new(),
+        room: None,
     });
     session.send(EngineCommand::Prompt {
         blocks: vec![ContentBlock::Text {

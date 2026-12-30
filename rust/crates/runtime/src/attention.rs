@@ -23,6 +23,10 @@ pub struct AttentionRequest {
     pub phase: RequestPhase,
     /// None means the current session, not an unidentified remote peer.
     pub agent: Option<SubagentIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room: Option<crate::turn_input::RoomContext>,
     pub summary: String,
 }
 

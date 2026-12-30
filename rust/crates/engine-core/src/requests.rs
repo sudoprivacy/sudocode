@@ -24,6 +24,7 @@ pub(crate) struct RequestTable {
     next_id: Arc<AtomicU64>,
     interaction: runtime::PromptQueue,
     scope: Option<Arc<AtomicBool>>,
+    room: Option<engine_events::RoomContext>,
 }
 
 #[derive(Default)]
@@ -54,7 +55,9 @@ impl RequestState {
     fn publish(&mut self, tx: &EventSink) {
         for request in self.pending.values_mut() {
             if let (Some(attention), Some(origin)) = (&mut request.attention, &request.origin) {
-                attention.agent = Some(origin.identity());
+                let ident = origin.identity();
+                attention.agent_id = Some(ident.agent_id.clone());
+                attention.agent = Some(ident);
             }
         }
         let reason = self.pending.values().find_map(|request| {
@@ -112,8 +115,13 @@ impl RequestTable {
     /// A turn owns its foreground requests; detached children retain the
     /// session registry and can ask after that turn has completed normally.
     pub(crate) fn turn(&self) -> Self {
+        self.turn_with_room(None)
+    }
+
+    pub(crate) fn turn_with_room(&self, room: Option<engine_events::RoomContext>) -> Self {
         Self {
             scope: Some(Arc::new(AtomicBool::new(false))),
+            room,
             ..self.clone()
         }
     }
@@ -270,13 +278,20 @@ impl RequestTable {
             )),
             _ => None,
         };
+        let origin_ident = agent
+            .as_ref()
+            .map(runtime::PermissionPromptOrigin::identity);
+        let agent_id = origin_ident
+            .as_ref()
+            .map(|ident| ident.agent_id.clone())
+            .or_else(|| self.room.as_ref().and_then(|room| room.agent_id.clone()));
         let attention = detail.map(|(reason, prefix, summary)| AttentionRequest {
             id,
             reason,
             phase: RequestPhase::Queued,
-            agent: agent
-                .as_ref()
-                .map(runtime::PermissionPromptOrigin::identity),
+            agent: origin_ident,
+            agent_id,
+            room: self.room.clone(),
             summary: prefix
                 .chars()
                 .chain(if prefix.is_empty() { "" } else { " · " }.chars())

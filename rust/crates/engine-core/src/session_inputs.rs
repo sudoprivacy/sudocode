@@ -388,6 +388,7 @@ impl State {
                     source,
                     pasted: Vec::new(),
                     attachments: Vec::new(),
+                    room: None,
                 },
                 engine_events::InputDelivery::Steer,
                 inbox.as_ref(),

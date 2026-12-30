@@ -83,6 +83,7 @@ async fn submit(
             source: InputSource::Scheduled,
             pasted: Vec::new(),
             attachments: Vec::new(),
+            room: None,
         },
         delivery: job.delivery,
         draft: None,

@@ -44,6 +44,56 @@ pub struct InteractionReceipt {
     pub revision: u64,
 }
 
+/// Optional group-room provenance carried through the single `engine-core` seam
+/// so host-rendered attention requests identify the originating room/turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomContext {
+    pub room_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hop_index: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+}
+
+impl RoomContext {
+    /// Trims identifiers and strips untrusted markup from display strings.
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        let trim_opt = |v: Option<String>| {
+            v.map(|s| s.trim().chars().take(120).collect::<String>())
+                .filter(|s| !s.is_empty())
+        };
+        let sender_name = self.sender_name.and_then(|raw| {
+            let neutralized = crate::agent_mailbox::neutralize_untrusted_markup(&raw);
+            let cleaned: String = neutralized
+                .replace(['\r', '\n'], " ")
+                .trim()
+                .chars()
+                .take(120)
+                .collect();
+            (!cleaned.is_empty()).then_some(cleaned)
+        });
+        Self {
+            room_id: self.room_id.trim().chars().take(120).collect(),
+            thread_id: trim_opt(self.thread_id),
+            root_message_id: trim_opt(self.root_message_id),
+            turn_id: trim_opt(self.turn_id),
+            sender_name,
+            hop_index: self.hop_index,
+            agent_id: trim_opt(self.agent_id),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnInput {
     pub id: u64,
@@ -54,6 +104,8 @@ pub struct TurnInput {
     pub pasted: Vec<std::ops::Range<usize>>,
     /// Native image blocks travel with the input through queueing and steering.
     pub attachments: Vec<crate::ContentBlock>,
+    /// Optional group-room provenance for attention correlation.
+    pub room: Option<RoomContext>,
 }
 
 /// Identity and display projection; expanded prompt content stays with its owner.
@@ -64,6 +116,8 @@ pub struct InputView {
     pub source: InputSource,
     /// Byte ranges of `display` that were pasted rather than typed.
     pub pasted: Vec<std::ops::Range<usize>>,
+    /// Optional group-room provenance for attention correlation.
+    pub room: Option<RoomContext>,
 }
 
 /// How an input was drawn in scrollback. It is saved with the message the
@@ -76,6 +130,8 @@ pub struct InputEcho {
     pub display: String,
     /// Byte ranges of `display` that were pasted rather than typed.
     pub pasted: Vec<std::ops::Range<usize>>,
+    /// Optional group-room provenance retained for display reconstruction.
+    pub room: Option<RoomContext>,
 }
 
 impl TurnInput {
@@ -87,6 +143,7 @@ impl TurnInput {
             display: self.display.clone(),
             source: self.source,
             pasted: self.pasted.clone(),
+            room: self.room.clone(),
         }
     }
 }
@@ -98,6 +155,7 @@ impl InputView {
             source: self.source,
             display: self.display.clone(),
             pasted: self.pasted.clone(),
+            room: self.room.clone(),
         }
     }
 }
@@ -144,6 +202,13 @@ impl InputEcho {
                 .collect();
             object.insert("pasted".to_string(), JsonValue::Array(ranges));
         }
+        if let Some(room) = &self.room {
+            object.insert(
+                "room".to_string(),
+                JsonValue::parse(&serde_json::to_string(room).expect("room context serializes"))
+                    .expect("room context is JSON"),
+            );
+        }
         JsonValue::Object(object)
     }
 
@@ -182,10 +247,17 @@ impl InputEcho {
                 })
                 .collect::<Option<_>>()?,
         };
+        let room = match object.get("room") {
+            None => None,
+            Some(value) => serde_json::from_str::<RoomContext>(&value.render())
+                .ok()
+                .map(RoomContext::sanitized),
+        };
         Some(Self {
             source,
             display,
             pasted,
+            room,
         })
     }
 }

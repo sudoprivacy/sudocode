@@ -95,6 +95,7 @@ impl<R> QueuedInput<R> {
                 source,
                 pasted: Vec::new(),
                 attachments: Vec::new(),
+                room: None,
             },
             receipt,
             is_command: false,

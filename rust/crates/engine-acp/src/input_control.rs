@@ -31,6 +31,8 @@ pub(crate) enum WireAction {
         content: Vec<ContentBlock>,
         #[serde(default)]
         delivery: InputDelivery,
+        #[serde(default)]
+        room: Option<engine_core::engine_events::RoomContext>,
     },
     Flush,
     FlushOrCancel,
@@ -51,6 +53,7 @@ impl WireAction {
                 draft,
                 content,
                 delivery,
+                room,
             } => {
                 let (text, images) = crate::acp_sdk_server::extract_content_from_blocks(&content)?;
                 let input =
@@ -66,6 +69,7 @@ impl WireAction {
                                 engine_core::engine_events::ContentBlock::Image { data, mime_type }
                             })
                             .collect(),
+                        room: room.map(engine_core::engine_events::RoomContext::sanitized),
                     };
                 let context = Some(PromptContext {
                     trace_id: client_id.clone(),

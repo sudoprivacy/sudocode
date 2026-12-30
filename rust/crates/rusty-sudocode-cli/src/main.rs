@@ -3580,6 +3580,7 @@ fn run_repl_iocraft_dispatch(
                                 display: item.display.clone(),
                                 pasted: item.pasted.clone(),
                                 source: item.source,
+                                room: None,
                             },
                             item.delivery,
                         );

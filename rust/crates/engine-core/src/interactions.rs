@@ -483,6 +483,7 @@ impl SessionInteractions {
                 source: InputSource::Interaction(receipt),
                 pasted: Vec::new(),
                 attachments: Vec::new(),
+                room: None,
             };
             if delivery.owner == InteractionDeliveryOwner::Host {
                 sink.send(EngineEvent::InteractionInput(input))

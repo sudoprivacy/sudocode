@@ -390,10 +390,7 @@ fn the_disk_lock_keeps_its_plain_store() {
 #[test]
 fn invalid_legacy_positions_refuse_read_and_claim_without_overwrite() {
     const AGENT: &str = "fence-invalid-register";
-    for raw in [
-        r#"{"holder":"old"}"#,
-        r#"{"read_offset":4,"unknown":1}"#,
-    ] {
+    for raw in [r#"{"holder":"old"}"#, r#"{"read_offset":4,"unknown":1}"#] {
         let root = tmp_root("invalid-register");
         send(&root, AGENT, "must stay unread");
         let path = convention(&root).reader_path(AGENT, PEER, AGENT);

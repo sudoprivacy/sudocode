@@ -4063,7 +4063,8 @@ impl TailProgress<'_> {
             Self::Register(reader) => {
                 let mailbox = &owner.mailbox;
                 let start = reader.cursor.position();
-                let (records, end) = mailbox.poll_conversation_records(peer, start, tail.block_ms)?;
+                let (records, end) =
+                    mailbox.poll_conversation_records(peer, start, tail.block_ms)?;
                 return Ok(TailPage {
                     start,
                     end,
@@ -4362,8 +4363,7 @@ impl Delivery {
     }
 
     fn of(record: &MailboxRecord) -> Self {
-        Self::send(record)
-            .map_or_else(|| Self::Record(record.delivery_id().to_owned()), Self::Send)
+        Self::send(record).map_or_else(|| Self::Record(record.delivery_id().to_owned()), Self::Send)
     }
 }
 

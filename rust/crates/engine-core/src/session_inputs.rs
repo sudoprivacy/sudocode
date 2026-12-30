@@ -56,7 +56,10 @@ impl Admission {
         client_id: String,
         id: u64,
     ) {
-        if let Some(entry) = accepted.get_mut(&(source, client_id)).filter(|a| a.id == id) {
+        if let Some(entry) = accepted
+            .get_mut(&(source, client_id))
+            .filter(|a| a.id == id)
+        {
             entry.committed = true;
         }
     }
@@ -432,7 +435,12 @@ impl State {
             .queue
             .commit_for_turn(input, |receipt| receipt.ack == InputAck::TurnEnd);
         if let Some(receipt) = receipt {
-            Admission::confirm(&mut self.accepted, input.source, receipt.client_id, input.id);
+            Admission::confirm(
+                &mut self.accepted,
+                input.source,
+                receipt.client_id,
+                input.id,
+            );
         }
     }
 

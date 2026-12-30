@@ -552,7 +552,8 @@ impl SessionDriver {
                     "cumulativeUsage":crate::input_control::usage(complete.session_usage),
                 }))
             }
-            EngineEvent::TurnFailed { message, .. } | EngineEvent::PromptRejected { message, .. }
+            EngineEvent::TurnFailed { message, .. }
+            | EngineEvent::PromptRejected { message, .. }
                 if active_turn().is_some() =>
             {
                 Some(serde_json::json!({"kind":"error", "message":message}))
@@ -806,10 +807,9 @@ impl SessionDriver {
             Some(cx) => self.input(action, cx).await?,
             None => self.request_input(action).await?,
         };
-        let admission = engine_core::engine_events::InputAdmission::from_receipt(
-            &receipt, source, client_id,
-        )
-        .ok_or("missing input receipt")?;
+        let admission =
+            engine_core::engine_events::InputAdmission::from_receipt(&receipt, source, client_id)
+                .ok_or("missing input receipt")?;
         loop {
             let check = {
                 let current = changes.borrow_and_update();

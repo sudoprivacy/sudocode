@@ -1092,6 +1092,26 @@ impl FsBackend for StdFsBackend {
         std::fs::write(path, data)
     }
 
+    fn create_append_log(&self, path: &str, _retention: u64) -> io::Result<()> {
+        // Either side may provision first. A check followed by an empty
+        // write could truncate the other side's first successful append.
+        let path = std::path::Path::new(path);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        match std::fs::File::create_new(path) {
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                if std::fs::symlink_metadata(path)?.is_file() {
+                    Ok(())
+                } else {
+                    Err(e)
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     fn append(&self, path: &str, data: &[u8]) -> io::Result<()> {
         use std::io::Write;
         let mut file = std::fs::OpenOptions::new()

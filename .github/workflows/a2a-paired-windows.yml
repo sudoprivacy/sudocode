@@ -6,12 +6,103 @@ on:
 permissions:
   contents: read
 
+# Only this disposable runner creates a preview tag. Neither checkout
+# has push credentials. The production tag, install pins and services stay put.
+env:
+  VFS_HEAD: '0e7bae466c476a76737f8e103ffa7284af5e8518'
+
 jobs:
+  distribution:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    outputs:
+      tag: ${{ steps.source.outputs.tag }}
+      archive_sha256: ${{ steps.measured.outputs.archive_sha256 }}
+      daemon_sha256: ${{ steps.measured.outputs.daemon_sha256 }}
+      operator_sha256: ${{ steps.measured.outputs.operator_sha256 }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: nexi-lab/nexus-vfs
+          ref: ${{ env.VFS_HEAD }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: ./.github/actions/setup-protoc
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+      - name: Bind preview version and read the native Windows size cap
+        id: source
+        run: |
+          set -euo pipefail
+          test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}"
+          test "$(git rev-parse HEAD)" = "$VFS_HEAD"
+          git rev-parse HEAD 'HEAD^{tree}'
+          rustc -Vv
+          tag="v0.0.0-a2a.${VFS_HEAD:0:12}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "NEXUSD_BUILD_VERSION=$tag" >> "$GITHUB_ENV"
+          python - <<'PY'
+          import os, re
+          from pathlib import Path
+          workflow = Path(".github/workflows/cluster-binary-build.yml").read_text(encoding="utf-8")
+          blocks = [b for b in workflow.split("          - os: ") if
+                    re.search(r"(?m)^            artifact_name: nexusd-cluster-windows-x86_64$", b)]
+          assert len(blocks) == 1
+          caps = re.findall(r"(?m)^            max_size_bytes: (\d+)\b", blocks[0])
+          assert len(caps) == 1 and int(caps[0]) > 0
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as out:
+              print("MAX_SIZE_BYTES=" + caps[0], file=out)
+          PY
+      - name: Build the optimized Windows release pair
+        run: |
+          set -euo pipefail
+          python scripts/ci/build_cluster_release.py --package nexus-cluster --bin nexusd-cluster
+          python scripts/ci/build_cluster_release.py --package nexus-cluster --bin nexus-agent-enroll --features operator-agent-enrollment
+          target/release/nexusd-cluster.exe --version | grep -F "$NEXUSD_BUILD_VERSION"
+          target/release/nexus-agent-enroll.exe --help
+      - name: Run the existing distribution packager and extracted-file checks
+        id: package
+        uses: ./.github/actions/package-cluster
+        with:
+          binary-dir: target/release
+          package-dir: nexusd-cluster-windows-x86_64
+      - name: Bind archive and both binaries to the original output and budget
+        id: measured
+        env:
+          ARCHIVE: ${{ steps.package.outputs.archive }}
+        run: |
+          set -euo pipefail
+          result=0
+          for exe in nexusd-cluster nexus-agent-enroll; do
+            count=$(stat -c '%s' "target/release/$exe.exe")
+            echo "A2A_PREVIEW_SIZE $exe $count max=$MAX_SIZE_BYTES"
+            if [ "$count" -gt "$MAX_SIZE_BYTES" ]; then result=1; fi
+          done
+          for item in archive:"$ARCHIVE" daemon:target/release/nexusd-cluster.exe operator:target/release/nexus-agent-enroll.exe; do
+            digest=$(sha256sum "${item#*:}" | cut -d' ' -f1)
+            echo "${item%%:*}_sha256=$digest" | tee -a "$GITHUB_OUTPUT"
+          done
+          git diff --exit-code
+          exit "$result"
+      - name: Stage the test archive only for this workflow
+        uses: actions/upload-artifact@v4
+        with:
+          name: a2a-unpublished-windows-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.package.outputs.archive }}
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
   pair:
+    needs: distribution
     runs-on: windows-latest
     timeout-minutes: 120
     env:
-      VFS_HEAD: '0e7bae466c476a76737f8e103ffa7284af5e8518'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
@@ -55,7 +146,8 @@ jobs:
         with:
           repository: nexi-lab/nexus-vfs
           ref: ${{ env.VFS_HEAD }}
-          path: .ci-vfs
+          path: nexus-vfs
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -187,55 +279,113 @@ jobs:
           python e2e/terminal-resize/setup_windows.py (Join-Path $env:RUNNER_TEMP 'scode-terminal-host') --native-target $target
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           (Join-Path $target 'debug/deps') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-      - name: Bind both sides to the same VFS source in the disposable checkout
+      - uses: actions/download-artifact@v4
+        with:
+          name: a2a-unpublished-windows-${{ github.run_id }}-${{ github.run_attempt }}
+          path: preview/${{ needs.distribution.outputs.tag }}
+      - name: Resolve all VFS crates from one local Git tag and match the staged release
         id: source
         working-directory: scode
+        env:
+          PREVIEW_TAG: ${{ needs.distribution.outputs.tag }}
+          ARCHIVE_SHA: ${{ needs.distribution.outputs.archive_sha256 }}
+          DAEMON_SHA: ${{ needs.distribution.outputs.daemon_sha256 }}
+          OPERATOR_SHA: ${{ needs.distribution.outputs.operator_sha256 }}
         run: |
           set -euo pipefail
-          git rev-parse HEAD HEAD^{tree}
-          git -C ../.ci-vfs rev-parse HEAD HEAD^{tree}
-          test "$(git -C ../.ci-vfs rev-parse HEAD)" = "$VFS_HEAD"
-          git -C ../.ci-vfs diff --exit-code
+          test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}"
+          git rev-parse HEAD 'HEAD^{tree}'
+          git -C ../nexus-vfs rev-parse HEAD 'HEAD^{tree}'
+          test "$(git -C ../nexus-vfs rev-parse HEAD)" = "$VFS_HEAD"
+          test "$PREVIEW_TAG" = "v0.0.0-a2a.${VFS_HEAD:0:12}"
+          git -C ../nexus-vfs diff --exit-code
+          git -C ../nexus-vfs tag --no-sign "$PREVIEW_TAG" "$VFS_HEAD"
+          test "$(git -C ../nexus-vfs rev-parse "refs/tags/$PREVIEW_TAG^{commit}")" = "$VFS_HEAD"
           python - <<'PY'
-          import json, subprocess, tomllib
+          import hashlib, json, os, subprocess, tomllib, zipfile
           from pathlib import Path
-          def graph(cwd, *flags):
-              return json.loads(subprocess.check_output(
-                  ["cargo", "metadata", "--format-version", "1", *flags], cwd=cwd))
-          root = Path("../.ci-vfs").resolve()
-          paths = {p["name"]: Path(p["manifest_path"]).parent.relative_to(root)
-                   for p in graph(root, "--locked", "--no-deps")["packages"]}
+          head = os.environ["VFS_HEAD"]
+          tag = os.environ["PREVIEW_TAG"]
           repo = "https://github.com/nexi-lab/nexus-vfs"
+          checkout = Path("../nexus-vfs").resolve(strict=True)
+          git = checkout.as_uri()
+          stage = Path("../preview").resolve(strict=True)
+          archive = stage / tag / "nexusd-cluster-windows-x86_64.zip"
+          def digest(f):
+              return hashlib.file_digest(f, "sha256").hexdigest()
+          with archive.open("rb") as f:
+              sha = digest(f)
+          assert sha == os.environ["ARCHIVE_SHA"]
+          with zipfile.ZipFile(archive) as z:
+              for exe, key in (("nexusd-cluster.exe", "DAEMON_SHA"), ("nexus-agent-enroll.exe", "OPERATOR_SHA")):
+                  matches = [entry for entry in z.infolist() if Path(entry.filename).name == exe]
+                  assert len(matches) == 1 and matches[0].filename.replace(chr(92), "/") == archive.stem + "/" + exe
+                  with z.open(matches[0]) as f:
+                      assert digest(f) == os.environ[key]
           manifest = Path("rust/Cargo.toml")
           text = manifest.read_text(encoding="utf-8")
-          deps = tomllib.loads(text)["workspace"]["dependencies"]
-          linked = {}
-          # service-host also reads the declared release tag to check its
-          # published runtime metadata. Overlay resolution, never that tag.
-          overlay = [f'[patch."{repo}"]']
+          original = tomllib.loads(text)
+          deps = original["workspace"]["dependencies"]
+          linked = set()
           for name, dep in deps.items():
               if not isinstance(dep, dict) or dep.get("git") != repo:
                   continue
               assert dep["tag"] == "v0.8.29-rc.26"
               package = dep.get("package", name)
               assert package not in linked
-              linked[package] = root / paths[package]
-              overlay.append(f'"{package}" = {{ path = "../../.ci-vfs/{paths[package].as_posix()}" }}')
+              linked.add(package)
+              dep.update(git=git, tag=tag)
           assert len(linked) == 11, linked
-          manifest.write_text(text + "\n" + "\n".join(overlay) + "\n", encoding="utf-8", newline="\n")
-          assert tomllib.loads(manifest.read_text(encoding="utf-8"))["workspace"]["dependencies"] == deps
-          # Include Linux-only dev dependencies and optional daemon features
-          # in the source audit. The build and every test still run on Windows.
-          actual = graph("rust", "--all-features")["packages"]
-          for name, base in linked.items():
-              assert any(p["name"] == name and Path(p["manifest_path"]).parent == base
-                         for p in actual), (name, base)
-          lock = tomllib.loads(Path("rust/Cargo.lock").read_text(encoding="utf-8"))
-          assert not any("nexi-lab/nexus-vfs" in p.get("source", "") for p in lock["package"])
-          print("Bound local VFS crates:", sorted(linked))
+          updated = text.replace(f'git = "{repo}", tag = "v0.8.29-rc.26"', f'git = "{git}", tag = "{tag}"')
+          assert tomllib.loads(updated) == original and not any(k in original for k in ("patch","replace"))
+          manifest.write_text(updated, encoding="utf-8", newline="\n")
+          metadata = Path("rust/crates/service-host/runtime-artifacts.json")
+          runtime = json.loads(metadata.read_text(encoding="utf-8-sig"))
+          key = f"{tag}/{archive.name}"
+          assert key not in runtime["sha256"]
+          runtime["sha256"][key] = sha
+          metadata.write_text(json.dumps(runtime, indent=2) + "\n", encoding="utf-8", newline="\n")
+          def graph(*opts):
+              return json.loads(subprocess.check_output(
+                  ["cargo", "metadata", "--format-version", "1", "--all-features", *opts], cwd="rust"))
+          upstream = json.loads(subprocess.check_output(
+              ["cargo", "metadata", "--format-version", "1", "--no-deps", "--locked"], cwd=checkout))
+          versions = {(p["name"], p["version"]) for p in upstream["packages"]}
+          graph()
+          actual = graph("--locked")["packages"]
+          locked = tomllib.loads(Path("rust/Cargo.lock").read_text(encoding="utf-8"))["package"]
+          for packages in (actual, locked):
+              rows = [p for p in packages if "nexus-vfs" in (p.get("source") or "")]
+              sources = {p["source"] for p in rows}
+              assert len(sources) == 1, sources
+              source = sources.pop()
+              assert source.lower() == f"git+{git}?tag={tag}#{head}".lower(), source
+              assert linked <= {p["name"] for p in rows}
+              assert all(p.get("source") == source for p in packages if (p["name"], p["version"]) in versions and p["name"] in linked)
+          print("A2A_PREVIEW_PIN", tag, head, sha, sorted(linked))
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as out:
+              print("NEXUS_RELEASE_BASE=" + stage.as_uri(), file=out)
+              print("PREVIEW_TAG=" + tag, file=out)
+              print("PREVIEW_DAEMON_SHA=" + os.environ["DAEMON_SHA"], file=out)
           PY
-          sha256sum rust/Cargo.toml rust/Cargo.lock ../.ci-vfs/Cargo.lock
+          sha256sum rust/Cargo.toml rust/Cargo.lock rust/crates/service-host/runtime-artifacts.json ../nexus-vfs/Cargo.lock
           (cd rust && cargo tree --locked -i oid-registry)
+      - name: Exercise the regular cold fetch and cached daemon lookup
+        id: daemon
+        working-directory: scode
+        run: |
+          set -euo pipefail
+          test -z "${NEXUSD_BIN:-}"
+          export NEXUSD_CACHE="$PWD/rust/target/nexusd"
+          test ! -e "$NEXUSD_CACHE/$PREVIEW_TAG"
+          daemon=$(bash e2e/nexus-a2a/fetch-daemon.sh)
+          test -x "$daemon"
+          test "$(sha256sum "$daemon" | cut -d' ' -f1)" = "$PREVIEW_DAEMON_SHA"
+          "$daemon" --version | grep -F "$PREVIEW_TAG"
+          cached=$(bash e2e/nexus-a2a/fetch-daemon.sh)
+          test "$cached" = "$daemon"
+          test "$(sha256sum "$cached" | cut -d' ' -f1)" = "$PREVIEW_DAEMON_SHA"
+          echo "A2A_PREVIEW_DAEMON $PREVIEW_TAG $PREVIEW_DAEMON_SHA"
       - name: Build the paired client and inventory live checks
         id: client
         working-directory: scode/rust
@@ -362,13 +512,6 @@ jobs:
               raise SystemExit('Failed cases: ' + ', '.join(failed))
           print('WINDOWS_STOCK_CODEX_CASES_OK', len(expected))
           PY
-      - name: Build the real VFS daemon for a fresh fixture
-        id: daemon
-        if: ${{ success() && steps.source.outcome == 'success' }}
-        working-directory: .ci-vfs
-        run: |
-          cargo build --locked -p nexus-cluster --bin nexusd-cluster
-          sha256sum target/debug/nexusd-cluster.exe
       - name: Verify the published Claude Code executable for the native pair
         id: native_pair
         if: ${{ !cancelled() && steps.native_cli.outcome == 'success' && steps.daemon.outcome == 'success' }}
@@ -406,10 +549,10 @@ jobs:
         if: ${{ !cancelled() && steps.client.outcome == 'success' && steps.daemon.outcome == 'success' }}
         run: |
           set -euo pipefail
-          export NEXUSD_BIN="$(cd ../.ci-vfs && pwd)/target/debug/nexusd-cluster.exe"
           export PATH="/usr/bin:$PATH"
           test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}"
-          test -x "$NEXUSD_BIN"
+          test -z "${NEXUSD_BIN:-}"
+          test "$(sha256sum "rust/target/nexusd/$PREVIEW_TAG/nexusd-cluster.exe" | cut -d' ' -f1)" = "$PREVIEW_DAEMON_SHA"
           log="$RUNNER_TEMP/paired-cross-node.log"
           test -n "$SCODE_NATIVE_PAIR_CONFIG"
           bash e2e/nexus-a2a/run-cross-node.sh 2>&1 | tee "$log"
@@ -440,17 +583,17 @@ jobs:
           grep -F 'VFS_CLAUDE_ACK_RECOVERY_OK pending=1 reprinted=0 new_commits=0' "$log"
           grep -F 'VFS_STREAM_RELOAD_OK owners=2 redispatched=0' "$log"
           grep -F 'CROSS-NODE E2E OK' "$log"
-          git -C ../.ci-vfs diff --exit-code
+          git -C ../nexus-vfs diff --exit-code
       - name: Exercise the isolated daemon, restart, receiver migration and managed process
         working-directory: scode
         if: ${{ !cancelled() && steps.client.outcome == 'success' && steps.daemon.outcome == 'success' }}
         run: |
           set -euo pipefail
-          export NEXUSD_BIN="$(cd ../.ci-vfs && pwd)/target/debug/nexusd-cluster.exe"
           # Keep the Windows supervisor's Bash child in the same Git Bash installation.
           export PATH="/usr/bin:$PATH"
           test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}"
-          test -x "$NEXUSD_BIN"
+          test -z "${NEXUSD_BIN:-}"
+          test "$(sha256sum "rust/target/nexusd/$PREVIEW_TAG/nexusd-cluster.exe" | cut -d' ' -f1)" = "$PREVIEW_DAEMON_SHA"
           log="$RUNNER_TEMP/paired-e2e.log"
           bash e2e/nexus-a2a/run.sh 2>&1 | tee "$log"
           awk '/== .*one durable receiver with authenticated native and ACP readers ==/ {found=1;next}
@@ -467,5 +610,5 @@ jobs:
           grep -F 'VFS_NATIVE_ADMISSION_OK held=128 fifo=2 replay=1 cancelled=1 poll_failed=0' "$log"
           grep -F 'VFS_NATIVE_WATCH_OK idle=130 workers=0 gap=1 independent=1 replay=0' "$log"
           grep -F 'VFS_STREAM_PASSIVE_HINT_OK' "$log"
-          sha256sum rust/Cargo.toml rust/Cargo.lock ../.ci-vfs/Cargo.lock
-          git -C ../.ci-vfs diff --exit-code
+          sha256sum rust/Cargo.toml rust/Cargo.lock ../nexus-vfs/Cargo.lock
+          git -C ../nexus-vfs diff --exit-code

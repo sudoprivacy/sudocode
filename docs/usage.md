@@ -794,6 +794,12 @@ ANSI only at the terminal boundary. External program output still has one ANSI
 decoder. There is no second Markdown implementation for the live canvas, and
 these presentation changes do not alter stored messages or model input.
 
+When a provider streams thinking, the REPL previews the unfinished line in
+dim text as fragments arrive. It keeps Markdown punctuation literal. A newline
+or the end of the block moves the line into scrollback once. The preview uses
+the same size and display limits as live answer prose. A provider that sends
+one final summary gives the REPL just one update to display.
+
 Code colors follow Codex's default Catppuccin Mocha (dark) and Latte (light)
 themes, including inline code, Bash command previews, language grammars, and
 added/removed diff fills. Bash commands are highlighted in both running and

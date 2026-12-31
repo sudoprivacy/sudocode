@@ -45,6 +45,7 @@ REVIEWED_VERIFIER_LAYOUTS = {
     "153985d8725e35ae5abb9b09fe776671d7f337f8bb6a265337bc4810cd3e3232",
     "15f0a040b7d5ec3a0815ddb3909896112a3b0c16389dd5b2a8f36b4b2ad2b525",
     "c98e3a86b6acf876737523c4b6fd1052a135b757a52faa4945392dbd44462968",
+    "d65039723f4140bd6fd1e10d55ab3418aa4f08f07b0dc3926d760339d6a1b051",
 }
 
 
@@ -564,7 +565,7 @@ POLICY_FIXTURE_INPUTS = {
     ".github/scripts/local_acceptance.py": [
         "100644",
         "blob",
-        "f449b6c122364fa544ca856ce68cb1edeb754859"
+        "439d8b3a6aba540009b531d0d86b2c39cd709914"
     ],
     ".github/scripts/nexus_pin_workflow_e2e.py": [
         "100644",

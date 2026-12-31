@@ -636,6 +636,7 @@ except subprocess.TimeoutExpired:
         "e9be3603ef2402aa7ed98b62b2ad7729418d4f8ebacacafc01401e1aa542d825",
         "f9e36f3eec4e5cd782b6672a39badc2f6a42b24b96efa33cd68926779f0e4237",
         "d26949c3cc5dfe2c5832d98b44ffbaf4dfacccbfd3a240f19931c40ae8c38772",
+        "46862bbfef815c5463af0332c65e847adab5e3d51c39ab920ae5641a6aff2a6c",
     }
     if source_layout not in reviewed_sources:
         print("LOCAL_ACCEPTANCE_RESOURCE_SOURCE_REFUSED=" + canonical({
@@ -2142,6 +2143,12 @@ def local_proof_directory(directory):
     return directory / "checkpoint"
 
 
+def windows_path_excess(output):
+    """Characters by which a run directory is too long for its native fixtures.
+    They add up to 161 below it, and MSVC's linker cannot open paths over 259."""
+    return max(0, len(str(output)) + 161 - 259)
+
+
 def default_output(prefix=""):
     """A new run's directory. Fixtures build inside it and MSVC's linker cannot
     open paths over 259 characters, so the head stays out of the path:
@@ -2786,6 +2793,9 @@ def perform_check(args, attempt):
     output = Path(args.output or default_output()).resolve()
     if output == ROOT or ROOT in output.parents:
         raise RuntimeError("Keep acceptance outputs outside the source checkout")
+    if os.name == "nt" and "native-workspace" in needed and windows_path_excess(output):
+        print(f"LOCAL_ACCEPTANCE_PATH_LENGTH: {output} is {windows_path_excess(output)} characters too long for "
+              "MSVC's linker, so native-workspace can fail with LNK1104. Pass a shorter --output.", flush=True)
     output.mkdir(parents=True, exist_ok=False)
     attempt.update(head=head, tree=value("rev-parse", f"{head}^{{tree}}"), base=base,
                    branch=git("symbolic-ref", "--quiet", "--short", "HEAD", check=False).stdout.decode().strip() or None,
@@ -3289,6 +3299,10 @@ def host_findings(names=None):
                          "authenticated" if status is not None and not isinstance(status, Exception)
                          and not status.returncode else "install the native gh and run `gh auth login`"))
     if os.name == "nt" and native:
+        excess = windows_path_excess(default_output("parallel-") / "author")
+        findings.append(("run folder length", not excess, "default run folders fit MSVC's linker" if not excess else
+                         f"{Path.home()} makes default run folders up to {excess} characters too long for MSVC's "
+                         "linker (LNK1104); pass a shorter --output"))
         pwsh = shutil.which("pwsh.exe")
         findings.append(("PowerShell 7", bool(pwsh), pwsh or "add an existing PowerShell 7 directory to PATH, or "
                          "`winget install --id Microsoft.PowerShell --exact --source winget`"))

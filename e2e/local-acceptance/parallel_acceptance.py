@@ -379,11 +379,15 @@ def run_case(output, order):
         assert len(started_workers) == 2
         helper = load("parallel_fixture_refreshed_helper", managed)
         helper.ROOT = work
-        current_retry = argparse.Namespace(remote="origin", output=str(output / "current-retry"),
-                                           title="Parallel fixture", body_file=None)
-        helper.start_pr(current_retry, api=http_api)
-        assert json.loads((output / "current-retry/parallel-attempt.json").read_text())["runner_refreshes"] == 0
-        assert not (output / "current-retry/author").exists()
+        current_retry = argparse.Namespace(remote="origin", output=None, title="Parallel fixture", body_file=None)
+        home = output / "default-home"
+        with patch.object(Path, "home", return_value=home):
+            helper.start_pr(current_retry, api=http_api)
+        current_output = Path(current_retry.output)
+        # A 33-character home path leaves this much for MSVC's linker.
+        assert len(str((current_output / "author").relative_to(home.resolve()))) <= 64, current_output
+        assert json.loads((current_output / "parallel-attempt.json").read_text())["runner_refreshes"] == 0
+        assert not (current_output / "author").exists()
         assert before == (helper.sha(author_log.read_bytes()), author_log.stat().st_mtime_ns)
         assert len(started_workers) == 2
         replayed_resume = order == "ci-first"

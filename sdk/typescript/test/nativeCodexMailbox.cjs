@@ -1008,6 +1008,10 @@ const endpoint = http.createServer((req, res) => {
         }, 10000, 'User interruption completes');
         const history = await request('thread/turns/list', { threadId: thread.id, limit: 100, itemsView: 'full', sortDirection: 'desc' });
         assert.equal(history.data.find(row => row.id === humanTurn)?.status, 'interrupted');
+        const {completedNativeTurn} = require('./fixtures/nativeHostPair.cjs');
+        await assert.rejects(completedNativeTurn(traced, thread.id, humanTurn),
+          {code:'ERR_ASSERTION', actual:'interrupted', expected:'completed'});
+        stage('native-send-proof-refused-interrupted-turn');
         stage('actual-user-interrupted-queue');
       }
     }

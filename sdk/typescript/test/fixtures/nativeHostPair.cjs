@@ -63,6 +63,26 @@ if (require.main === module) {
   }
 }
 
+// A live thread/read loads history before sampling the running state. If
+// the turn ends in between, Codex can project the earlier in-progress row
+// as interrupted. Observe idle *before* asking for history, then require a
+// completed row on this exact turn. Never retry a terminal interruption.
+async function completedNativeTurn(native, threadId, turnId) {
+  const {thread: live} = await native.request('thread/read', {threadId, includeTurns:false});
+  assert.equal(live.id, threadId);
+  if (live.status.type === 'active') return false;
+  assert.equal(live.status.type, 'idle');
+  const {thread} = await native.request('thread/read', {threadId, includeTurns:true});
+  assert.equal(thread.id, threadId);
+  const turn = thread.turns.find(t => t.id === turnId);
+  if (!turn || turn.status === 'inProgress') return false;
+  assert.equal(turn.status, 'completed');
+  assert.equal(thread.status.type, 'idle');
+  assert.equal(thread.turns.at(-1).id, turnId);
+  return {threadId, turnId, before:live.status.type, after:thread.status.type, status:turn.status};
+}
+exports.completedNativeTurn = completedNativeTurn;
+
 // A separate root takes the same private actor after both original receivers
 // have joined. Only the native model endpoint issues tool calls. There is no
 // direct SDK send, app-server tool RPC, fake ACP or enrollment in this case.
@@ -155,11 +175,9 @@ exports.prepareSend = async ({config, root, work, threadId, receipt, sdkRuntime,
       proof.turn = started.turn.id;
       await wait(async () => {
         if (failure()) throw new Error(String(failure()));
-        const result = await native.request('thread/read', {threadId, includeTurns:true});
-        const turn = result.thread.turns.find(t => t.id === proof.turn);
-        if (!turn || turn.status === 'inProgress') return false;
-        assert.equal(turn.status, 'completed');
-        return true;
+        if (proof.completed.length < names.length) return false;
+        proof.completion = await completedNativeTurn(native, threadId, proof.turn);
+        return proof.completion;
       }, 30000, 'Model-directed native list and send');
       assert.deepEqual(proof.completed, ['agent_list', 'send']);
       assert.equal(commands().length, 4);

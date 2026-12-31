@@ -1565,7 +1565,7 @@ def native_guard_files():
         "e2e/local-acceptance/cohost_acceptance.py": "39cd3a272fdcc7aab3d1434911238924edd208fd247db80ae7cb90e6abb80dc0",
         "e2e/local-acceptance/contract_reads_acceptance.py": "0334d86aff40b82a03fc7dd1c668b2f15ab5606e252096819a05d72059c8ebf1",
         "e2e/local-acceptance/deferred_push_acceptance.py": "336686a3ebec10e1dce88c10090dc0192e1d31326e60a072ab7a84dd97975f06",
-        "e2e/local-acceptance/dependency_scope_acceptance.py": "7f956068b42fb793b0414a1e8d0a5900852a3a2793026445c3275e30f252c825",
+        "e2e/local-acceptance/dependency_scope_acceptance.py": "4f580ef755859f35c9d5dfd7e19e26b733f8c04b6243d5498ac76d67a65c3234",
         "e2e/local-acceptance/docker_health_acceptance.py": "b345936241f10efa0aa44541886f7e41a09284b2925d0e97a74b37ef0e3dde92",
         "e2e/local-acceptance/examples_acceptance.py": "0c681b8cde0f60c773cfb0eee82f6b0262dd3f7f79d437591cca0daaaae7f581",
         "e2e/local-acceptance/fixture_environment.py": "8b6985281d33187318caa091aea0947f8f6b45ac1c66de65f85f7893a8a444a1",

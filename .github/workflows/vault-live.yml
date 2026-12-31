@@ -20,8 +20,27 @@ permissions:
 
 jobs:
   live:
+    name: live (${{ matrix.platform }})
     if: github.event_name == 'workflow_dispatch' || !github.event.pull_request.draft
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # `platform` and `vault` are the names the daemon and Vault plugin
+        # releases give each platform; `macos-latest` is an arm64 runner.
+        include:
+          - platform: linux-x86_64
+            os: ubuntu-latest
+            vault: linux-x86_64
+            plugin: libnexus_vault.so
+          - platform: macos-aarch64
+            os: macos-latest
+            vault: macos-arm64
+            plugin: libnexus_vault.dylib
+          - platform: windows-x86_64
+            os: windows-latest
+            vault: windows-x86_64
+            plugin: nexus_vault.dll
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -40,20 +59,29 @@ jobs:
         run: |
           set -euo pipefail
           source e2e/vault-live/lib.sh
-          CACHE="$RUNNER_TEMP/vault-archives"
-          out="$RUNNER_TEMP/vault-evidence"
+          temp="$RUNNER_TEMP"
+          # Git Bash and native programs both read this form of a Windows path.
+          if command -v cygpath >/dev/null 2>&1; then temp="$(cygpath -m "$temp")"; fi
+          CACHE="$temp/vault-archives"
+          out="$temp/vault-evidence"
           mkdir -p "$out"
-          tag="$(fetch_artifacts linux-x86_64 linux-x86_64 libnexus_vault.so)"
-          artifact_versions "$CACHE/$tag" > "$out/versions.env"
+          select_live_test "${{ matrix.platform }}"
+          tag="$(fetch_artifacts "${{ matrix.platform }}" "${{ matrix.vault }}" "${{ matrix.plugin }}")"
+          {
+            echo "HOST=$(uname -srm)"
+            artifact_versions "$CACHE/$tag"
+          } > "$out/versions.env"
           (cd rust && cargo fetch --locked)
           run_live_test "$CACHE/$tag" "$out"
+          # The cases skip, and so pass, without the artifacts; never count that.
+          ! grep -q 'skipping the live Vault acceptance' "$out/cargo-test.log"
           for report in b_list_and_use c_other_owner c_owner_as_agent d_service_missing e_replaced_bundle f_other_agent g_not_admitted h_restart i_revoked_agent j_withheld k_unknown_outcome; do
             test -s "$out/$report.json"
           done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: vault-live-evidence
+          name: vault-live-evidence-${{ matrix.platform }}
           path: |
             ${{ runner.temp }}/vault-evidence/versions.env
             ${{ runner.temp }}/vault-evidence/*.json

@@ -89,7 +89,9 @@ extract_one() {
     local archive="$1" name="$2" dir="$3" scratch
     scratch="$(mktemp -d)"
     case "$archive" in
-        *.zip) unzip -q "$archive" -d "$scratch" ;;
+        # Windows' own tar reads zip. Git Bash's tar does not, and hosted
+        # runners' Git Bash has no unzip.
+        *.zip) "$(cygpath -S)/tar.exe" -xf "$archive" -C "$scratch" ;;
         *) tar -xzf "$archive" -C "$scratch" ;;
     esac
     local found

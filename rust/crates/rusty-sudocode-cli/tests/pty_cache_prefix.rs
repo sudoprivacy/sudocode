@@ -3,6 +3,8 @@
 #[path = "support/acp_pty.rs"]
 mod acp_pty;
 mod common;
+#[path = "support/acp_host_managed_goal.rs"]
+mod host_managed_goal;
 #[path = "support/https_gateway.rs"]
 mod https_gateway;
 #[path = "support/request_evidence.rs"]
@@ -240,6 +242,11 @@ impl CaptureState {
             });
             all.len()
         };
+        if request["model"] == "managed-chat-fixture" {
+            let body = host_managed_goal::chat_response(&request);
+            respond(&mut socket, "200 OK", "text/event-stream", &body);
+            return;
+        }
         if let Some(release) = self.held_response.lock().unwrap().take() {
             let _ = release.recv_timeout(WAIT);
         }

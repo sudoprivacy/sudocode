@@ -9,7 +9,7 @@ use agent_client_protocol::ByteStreams;
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
-use crate::acp_sdk_server::{new_session_registry, run_acp_on_transport, SdkAcpConfig};
+use crate::acp_sdk_server::{run_acp_on_transport, stdio_registry, SdkAcpConfig};
 
 /// Run the ACP server on stdin/stdout.
 ///
@@ -32,7 +32,7 @@ pub async fn run_acp_stdio_server(config: SdkAcpConfig) -> Result<(), Box<dyn st
     // that reader nor needs a platform-specific probe.
     run_acp_on_transport(
         &config,
-        new_session_registry(),
+        stdio_registry()?,
         ByteStreams::new(
             tokio::io::stdout().compat_write(),
             ExitOnStdinEof(tokio::io::stdin()).compat(),

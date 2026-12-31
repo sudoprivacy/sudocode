@@ -40,11 +40,11 @@ pub async fn with_projected_request<F: std::future::Future>(
 }
 
 pub(crate) fn request_bound() -> bool {
-    PROJECTED_REQUEST.try_with(|b| *b).unwrap_or(false)
+    runtime::managed_dispatch::enabled() || PROJECTED_REQUEST.try_with(|b| *b).unwrap_or(false)
 }
 
 pub(crate) fn projected() -> bool {
-    PROJECTED_REQUEST.try_with(|_| ()).is_ok()
+    runtime::managed_dispatch::enabled() || PROJECTED_REQUEST.try_with(|_| ()).is_ok()
 }
 
 impl ProviderClient {
@@ -100,6 +100,19 @@ impl ProviderClient {
         resolved: &ResolvedProvider,
         mode: Option<AuthMode>,
     ) -> Result<Self, ApiError> {
+        if runtime::managed_dispatch::enabled()
+            && (!matches!(
+                resolved.api_format,
+                ApiFormat::AnthropicMessages | ApiFormat::OpenAiCompletions
+            ) || resolved.kind == ProviderKind::Codex
+                || !matches!(&resolved.credential, Credential::ApiKey(key) | Credential::Token(key) if !key.trim().is_empty())
+                || !resolved.extra_body.is_empty()
+                || !resolved.base_url.starts_with("http://127.0.0.1:"))
+        {
+            return Err(ApiError::Configuration(
+                "invalid host-managed provider".into(),
+            ));
+        }
         match resolved.api_format {
             ApiFormat::AnthropicMessages => {
                 let auth = match &resolved.credential {
@@ -365,14 +378,16 @@ impl ProviderClient {
         request: &MessageRequest,
         trace_id: Option<&str>,
     ) -> Result<MessageResponse, ApiError> {
-        match self {
+        let response = match self {
             Self::Anthropic(client) => client.send_message(request, trace_id).await,
             Self::Xai(client) | Self::OpenAi(client) => {
                 client.send_message(request, trace_id).await
             }
             Self::Codex(client) => client.send_message(request, trace_id).await,
             Self::Gemini(client) => client.send_message(request, trace_id).await,
-        }
+        }?;
+        runtime::managed_dispatch::model_finished();
+        Ok(response)
     }
 
     pub async fn stream_message(
@@ -594,6 +609,9 @@ impl MessageStream {
             };
             match result {
                 Ok(Some(event)) => {
+                    if matches!(&event, StreamEvent::MessageStop(_)) {
+                        runtime::managed_dispatch::model_finished();
+                    }
                     // History progress can reach the caller before inference
                     // starts. Keep the replay request until model events arrive.
                     if !matches!(&event, StreamEvent::HistoryMigration { .. }) {

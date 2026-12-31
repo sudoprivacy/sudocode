@@ -219,7 +219,9 @@ opt-in while refusing duplicate snapshots with unchanged contents.
 They run in the authenticated Linux merge-queue
 job; the native workspace retains the ordinary resource-scope PTY.
 
-That job also requires `NEXUS_A2A_NATIVE_BENCHMARK_DIR`: the same release
+`managed-performance.yml` sets `NEXUS_A2A_NATIVE_BENCHMARK_DIR` nightly, on
+demand and for PRs that change these comparisons. They take about two hours,
+so they do not run in the merge queue. The same release
 executable is measured first as direct/direct calibration, then direct/managed.
 Separate paired matrices cover a management-only connection and an initialized
 ACP frontend consuming the same session's output. Both modes run the core and

@@ -14,6 +14,9 @@ pub(crate) fn prepare_and_push_images(
     images: &[(String, String)],
     cwd: &Path,
 ) -> Result<(), String> {
+    if runtime::managed_dispatch::enabled() {
+        return Err("managed goal requires text input".into());
+    }
     let catalog = engine.model_catalog();
     let _scope = catalog
         .as_ref()

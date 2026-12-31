@@ -45,6 +45,8 @@ pub enum Experiment {
     SharedSessionHistory,
     /// Session-owned question/review/approval lifecycle under acceptance.
     NonblockingInteractions,
+    /// Host-authorized, single-dispatch goals on a dedicated ACP connection.
+    HostManagedGoal,
     /// Accept an owner-provisioned node with VFS-managed peer progress.
     VfsPeerStreams,
 }
@@ -60,6 +62,7 @@ impl Experiment {
         Experiment::McpConfigServers,
         Experiment::SharedSessionHistory,
         Experiment::NonblockingInteractions,
+        Experiment::HostManagedGoal,
         Experiment::VfsPeerStreams,
     ];
 
@@ -72,6 +75,7 @@ impl Experiment {
             Experiment::McpConfigServers => "mcpConfigServers",
             Experiment::SharedSessionHistory => "sharedSessionHistory",
             Experiment::NonblockingInteractions => "nonblockingInteractions",
+            Experiment::HostManagedGoal => "hostManagedGoal",
             Experiment::VfsPeerStreams => "vfsPeerStreams",
         }
     }
@@ -84,6 +88,7 @@ impl Experiment {
             Experiment::McpConfigServers => "MCP_CONFIG_SERVERS",
             Experiment::SharedSessionHistory => "SHARED_SESSION_HISTORY",
             Experiment::NonblockingInteractions => "NONBLOCKING_INTERACTIONS",
+            Experiment::HostManagedGoal => "HOST_MANAGED_GOAL",
             Experiment::VfsPeerStreams => "VFS_PEER_STREAMS",
         }
     }
@@ -98,6 +103,7 @@ impl Experiment {
             Experiment::McpConfigServers => Some("SUDOCODE_ENABLE_MCP"),
             Experiment::SharedSessionHistory
             | Experiment::NonblockingInteractions
+            | Experiment::HostManagedGoal
             | Experiment::VfsPeerStreams => None,
         }
     }

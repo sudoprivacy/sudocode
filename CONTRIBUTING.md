@@ -938,7 +938,7 @@ process-argument permission races while preserving native command failures.
 Hosted complementary builds use the available compiler CPUs. That hosted-only
 setting is applied after cache restore; local author builds keep one worker and
 all test commands, deadlines and compiler priorities stay unchanged.
-Full logs and partial failures remain under ~/.nexus/local-acceptance/results/.
+Full logs and partial failures remain under ~/.nexus/local-acceptance/runs/.
 Deterministic workspace cases use the checksum-pinned nextest runner. Workspace,
 resize and service dispatch verify its original pinned archive and
 executable before compilation. A missing download or corrupt cache fails before
@@ -1250,8 +1250,9 @@ receipt/signature/envelope files live in immutable numbered generations; an atom
 abrupt process exit can therefore retain earlier completed profiles without
 running exception cleanup. Failed and unrun profiles remain required. Ordinary pushes
 automatically discover compatible checkpoints for the exact head, base and native
-host, including explicit `--output` directories. Each external output gets one
-atomic discovery reference under `~/.nexus/local-acceptance/results/<head>/`;
+host, including explicit `--output` directories. Each output, by default
+`~/.nexus/local-acceptance/runs/<timestamp>/`, gets one atomic discovery
+reference under `~/.nexus/local-acceptance/results/<head>/`;
 the original receipt, signature and logs remain in their output directory. The
 required command prints `LOCAL_ACCEPTANCE_OUTPUT_INDEX` with both paths. These
 references only locate evidence: reuse still verifies its signature, source,

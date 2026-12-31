@@ -224,6 +224,7 @@ impl SessionSource {
 }
 
 pub struct SessionEngine {
+    managed_goal: std::sync::OnceLock<Arc<engine_core::ManagedGoal>>,
     interaction_journal:
         std::sync::Mutex<Option<std::sync::Arc<runtime::session_interactions::InteractionJournal>>>,
     agent_directory: std::sync::RwLock<runtime::attention::AgentDirectoryReader>,
@@ -277,6 +278,15 @@ impl SessionEngine {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(guard));
         self
+    }
+
+    /// Establish the private writer before attaching the engine to its pump.
+    pub fn open_managed_goal(&self, fresh: bool) -> Result<(), String> {
+        let store = self.lock_session().runtime.session().task_store()?;
+        let goal = engine_core::ManagedGoal::open(store, fresh)?;
+        self.managed_goal
+            .set(Arc::new(goal))
+            .map_err(|_| "goal writer already open".into())
     }
 
     /// Validate the actual executor at session registration. An attached node
@@ -389,6 +399,7 @@ impl SessionEngine {
     ) -> Result<Self, String> {
         let runtime_identity = SessionSource::new(&session);
         Ok(Self {
+            managed_goal: std::sync::OnceLock::new(),
             interaction_journal: std::sync::Mutex::default(),
             agent_directory: std::sync::RwLock::new(session.runtime.agent_directory.clone()),
             runtime_observation: session.host.runtime_observation.clone(),
@@ -1669,7 +1680,14 @@ impl engine_core::EngineDelegate for SessionEngine {
         Ok(())
     }
 
+    fn managed_goal(&self) -> Option<Arc<engine_core::ManagedGoal>> {
+        self.managed_goal.get().cloned()
+    }
+
     fn goal_continuation(&self) -> Result<Option<engine_core::engine_events::TurnInput>, String> {
+        if self.managed_goal.get().is_some() {
+            return Ok(None);
+        }
         let tasks = self.background_tasks.summary();
         if self.background_tasks.is_paused()
             || tasks.terminals + tasks.agents + tasks.execution_unconfirmed > 0

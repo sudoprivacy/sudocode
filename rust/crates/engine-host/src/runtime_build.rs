@@ -649,7 +649,37 @@ pub fn build_engine_runtime(
     abort_signal: runtime::HookAbortSignal,
     reasoning_effort: Option<String>,
 ) -> Result<BuiltRuntime, Box<dyn std::error::Error>> {
-    let mut runtime = build_runtime_for_host(host, session, handle_id, config, session_mcp)?;
+    build_engine_runtime_with_denylist(
+        host,
+        session,
+        handle_id,
+        config,
+        session_mcp,
+        abort_signal,
+        reasoning_effort,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_engine_runtime_with_denylist(
+    host: &HostContext,
+    session: Session,
+    handle_id: &str,
+    config: RuntimeConfig,
+    session_mcp: &std::collections::BTreeMap<String, runtime::ScopedMcpServerConfig>,
+    abort_signal: runtime::HookAbortSignal,
+    reasoning_effort: Option<String>,
+    disallowed_tools: Option<AllowedToolSet>,
+) -> Result<BuiltRuntime, Box<dyn std::error::Error>> {
+    let mut runtime = build_runtime_for_host_with_denylist(
+        host,
+        session,
+        handle_id,
+        config,
+        session_mcp,
+        disallowed_tools,
+    )?;
     runtime = runtime.with_hook_abort_signal(abort_signal);
     if let Some(rt) = runtime.runtime.as_mut() {
         let settings = ConfigLoader::default_for(&host.config_root).load()?;
@@ -665,10 +695,21 @@ pub fn build_engine_runtime(
 
 pub fn build_runtime_for_host(
     host: &HostContext,
+    session: Session,
+    session_id: &str,
+    config: RuntimeConfig,
+    session_mcp: &std::collections::BTreeMap<String, runtime::ScopedMcpServerConfig>,
+) -> Result<BuiltRuntime, Box<dyn std::error::Error>> {
+    build_runtime_for_host_with_denylist(host, session, session_id, config, session_mcp, None)
+}
+
+pub fn build_runtime_for_host_with_denylist(
+    host: &HostContext,
     mut session: Session,
     session_id: &str,
     config: RuntimeConfig,
     session_mcp: &std::collections::BTreeMap<String, runtime::ScopedMcpServerConfig>,
+    disallowed_tools: Option<AllowedToolSet>,
 ) -> Result<BuiltRuntime, Box<dyn std::error::Error>> {
     let loader = ConfigLoader::default_for(&host.config_root);
     let file_config = loader.load()?;
@@ -687,6 +728,7 @@ pub fn build_runtime_for_host(
         config,
         runtime_plugin_state,
         session_mcp,
+        disallowed_tools,
     )
 }
 
@@ -870,6 +912,28 @@ fn prompt_inputs(
     })
 }
 
+fn compute_api_allowed_tools(
+    base_allowed_tools: Option<&AllowedToolSet>,
+    disallowed_tools: Option<&AllowedToolSet>,
+    tool_registry: &GlobalToolRegistry,
+) -> Option<AllowedToolSet> {
+    let Some(denied) = disallowed_tools.filter(|denied| !denied.is_empty()) else {
+        return base_allowed_tools.cloned();
+    };
+    let mut effective = base_allowed_tools
+        .cloned()
+        .unwrap_or_else(|| tool_registry.registered_tool_names());
+    effective.retain(|entry| {
+        let canonical = tools::canonicalize_tool_name(entry);
+        !denied.contains(entry)
+            && !denied.contains(&canonical)
+            && !denied
+                .iter()
+                .any(|d| tools::canonicalize_tool_name(d) == canonical)
+    });
+    Some(effective)
+}
+
 pub(crate) fn build_runtime_with_plugin_state(
     host: &HostContext,
     mut session: Session,
@@ -877,6 +941,7 @@ pub(crate) fn build_runtime_with_plugin_state(
     mut config: RuntimeConfig,
     runtime_plugin_state: RuntimePluginState,
     session_mcp: &std::collections::BTreeMap<String, runtime::ScopedMcpServerConfig>,
+    disallowed_tools: Option<AllowedToolSet>,
 ) -> Result<BuiltRuntime, Box<dyn std::error::Error>> {
     // Persist the model in session metadata so resumed sessions can report it.
     if session.model.is_none() {
@@ -907,6 +972,12 @@ pub(crate) fn build_runtime_with_plugin_state(
         session_mcp,
         peer.as_ref(),
     );
+    let base_allowed_tools = config.allowed_tools.clone();
+    config.allowed_tools = compute_api_allowed_tools(
+        base_allowed_tools.as_ref(),
+        disallowed_tools.as_ref(),
+        &tool_registry,
+    );
     let policy = cleanup_mcp_on_error(
         permission_policy(
             config.permission_mode,
@@ -933,11 +1004,9 @@ pub(crate) fn build_runtime_with_plugin_state(
         mcp_state.as_deref(),
     )?;
     client = configure_response_archive(client, &session, &feature_config);
-    let mut tool_executor = CliToolExecutor::new(
-        config.allowed_tools,
-        tool_registry.clone(),
-        mcp_state.clone(),
-    );
+    let mut tool_executor =
+        CliToolExecutor::new(base_allowed_tools, tool_registry.clone(), mcp_state.clone())
+            .with_disallowed_tools(disallowed_tools);
     #[cfg(unix)]
     tool_executor.bind_vault(session_id);
     tool_executor.managed_mcp = client.managed_mcp.clone();

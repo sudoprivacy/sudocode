@@ -28,7 +28,7 @@ use crate::config::{
 use crate::context_usage::{
     collect_context_occupancy, collect_context_usage, ContextOccupancy, ContextUsage,
 };
-use crate::runtime_build::{build_engine_runtime, BuiltRuntime, RuntimeConfig};
+use crate::runtime_build::{build_engine_runtime_with_denylist, BuiltRuntime, RuntimeConfig};
 use crate::session::{
     canonical_session_cwd, context_overflow_user_message, create_managed_session_handle_for,
     load_session_reference, new_cli_session_for, SessionHandle,
@@ -123,10 +123,11 @@ impl AcpCliSession {
         mcp_servers: std::collections::BTreeMap<String, runtime::ScopedMcpServerConfig>,
         prompt_overrides: runtime::SystemPromptOverrides,
         abort_signal: runtime::HookAbortSignal,
+        disallowed_tools: Option<AllowedToolSet>,
         reasoning_effort: Option<String>,
     ) -> Result<Self, String> {
         let memory = config.memory;
-        let runtime = build_engine_runtime(
+        let runtime = build_engine_runtime_with_denylist(
             &host,
             session,
             &handle.id,
@@ -134,6 +135,7 @@ impl AcpCliSession {
             &mcp_servers,
             abort_signal.clone(),
             reasoning_effort,
+            disallowed_tools,
         )
         .map_err(|error| error.to_string())?;
         Ok(Self {
@@ -246,6 +248,7 @@ pub struct SessionEngine {
     /// context"). `shutdown_background` tears down without blocking.
     tokio_runtime: Option<tokio::runtime::Runtime>,
     allowed_tools: Option<AllowedToolSet>,
+    disallowed_tools: std::sync::Mutex<Option<AllowedToolSet>>,
     /// Effective permission mode — the engine's SSOT (the renderer no longer
     /// keeps a copy). Resolved once at build from the CLI override / default;
     /// `/permissions` mutates it in place and every runtime rebuild reads it.
@@ -350,9 +353,11 @@ impl SessionEngine {
     /// Initialize engine-owned state after the host has prepared its session.
     /// Auth overrides and transcript replacement remain explicit host policy.
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn from_session(
         session: AcpCliSession,
         allowed_tools: Option<AllowedToolSet>,
+        disallowed_tools: Option<AllowedToolSet>,
         permission_mode: PermissionMode,
         reasoning_effort: Option<String>,
         auth_mode: Option<AuthMode>,
@@ -372,6 +377,7 @@ impl SessionEngine {
             session: std::sync::Mutex::new(session),
             tokio_runtime: Some(Self::build_async_runtime()?),
             allowed_tools,
+            disallowed_tools: std::sync::Mutex::new(disallowed_tools),
             permission_mode: std::sync::Mutex::new(permission_mode),
             reasoning_effort: std::sync::Mutex::new(reasoning_effort),
             auth_mode: std::sync::Mutex::new(auth_mode),
@@ -418,11 +424,13 @@ impl SessionEngine {
             prompt_overrides,
             abort_signal,
             None,
+            None,
         )
         .map_err(|e| format!("build hosted session engine: {e}"))?;
         Self::from_session(
             session,
             allowed_tools,
+            None,
             permission_mode,
             None,
             Some(auth_mode),
@@ -446,6 +454,38 @@ impl SessionEngine {
         model: &str,
         model_flag_raw: Option<&str>,
         allowed_tools: Option<AllowedToolSet>,
+        permission_mode_override: Option<PermissionMode>,
+        reasoning_effort: Option<String>,
+        auth_mode: Option<AuthMode>,
+    ) -> Result<Self, String> {
+        Self::build_with_denylist(
+            cwd,
+            mcp_servers,
+            prompt_overrides,
+            memory,
+            system_prompt,
+            model,
+            model_flag_raw,
+            allowed_tools,
+            None,
+            permission_mode_override,
+            reasoning_effort,
+            auth_mode,
+        )
+    }
+
+    /// Build a single-session engine for `cwd` with an optional session tool denylist.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_denylist(
+        cwd: &Path,
+        mcp_servers: &std::collections::BTreeMap<String, runtime::ScopedMcpServerConfig>,
+        prompt_overrides: runtime::SystemPromptOverrides,
+        memory: runtime::memory::MemoryMode,
+        system_prompt: SystemPrompt,
+        model: &str,
+        model_flag_raw: Option<&str>,
+        allowed_tools: Option<AllowedToolSet>,
+        disallowed_tools: Option<AllowedToolSet>,
         permission_mode_override: Option<PermissionMode>,
         reasoning_effort: Option<String>,
         auth_mode: Option<AuthMode>,
@@ -482,6 +522,7 @@ impl SessionEngine {
             mcp_servers.clone(),
             prompt_overrides,
             abort_signal,
+            disallowed_tools.clone(),
             reasoning_effort.clone(),
         )
         .map_err(|e| format!("failed to build runtime: {e}"))?;
@@ -493,6 +534,7 @@ impl SessionEngine {
         Self::from_session(
             session,
             allowed_tools,
+            disallowed_tools,
             permission_mode,
             reasoning_effort,
             auth_mode,
@@ -512,6 +554,42 @@ impl SessionEngine {
     pub fn open_persisted(
         cwd: &Path,
         handle: SessionHandle,
+        session: runtime::Session,
+        mcp_servers: &std::collections::BTreeMap<String, runtime::ScopedMcpServerConfig>,
+        prompt_overrides: runtime::SystemPromptOverrides,
+        memory: runtime::memory::MemoryMode,
+        system_prompt: SystemPrompt,
+        model: &str,
+        model_flag_raw: Option<&str>,
+        allowed_tools: Option<AllowedToolSet>,
+        permission_mode_override: Option<PermissionMode>,
+        reasoning_effort: Option<String>,
+        auth_mode: Option<AuthMode>,
+    ) -> Result<Self, String> {
+        Self::open_persisted_with_denylist(
+            cwd,
+            handle,
+            session,
+            mcp_servers,
+            prompt_overrides,
+            memory,
+            system_prompt,
+            model,
+            model_flag_raw,
+            allowed_tools,
+            None,
+            permission_mode_override,
+            reasoning_effort,
+            auth_mode,
+        )
+    }
+
+    /// Build a single-session engine wrapping an already-persisted transcript
+    /// with an optional session tool denylist.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_persisted_with_denylist(
+        cwd: &Path,
+        handle: SessionHandle,
         mut session: runtime::Session,
         mcp_servers: &std::collections::BTreeMap<String, runtime::ScopedMcpServerConfig>,
         prompt_overrides: runtime::SystemPromptOverrides,
@@ -520,6 +598,7 @@ impl SessionEngine {
         model: &str,
         model_flag_raw: Option<&str>,
         allowed_tools: Option<AllowedToolSet>,
+        disallowed_tools: Option<AllowedToolSet>,
         permission_mode_override: Option<PermissionMode>,
         reasoning_effort: Option<String>,
         auth_mode: Option<AuthMode>,
@@ -557,6 +636,7 @@ impl SessionEngine {
             mcp_servers.clone(),
             prompt_overrides,
             abort_signal,
+            disallowed_tools.clone(),
             reasoning_effort.clone(),
         )
         .map_err(|e| format!("failed to build runtime: {e}"))?;
@@ -564,6 +644,7 @@ impl SessionEngine {
         Self::from_session(
             session,
             allowed_tools,
+            disallowed_tools,
             permission_mode,
             reasoning_effort,
             auth_mode,
@@ -581,6 +662,35 @@ impl SessionEngine {
         prompt_overrides: runtime::SystemPromptOverrides,
         memory: runtime::memory::MemoryMode,
     ) -> Result<(), String> {
+        let disallowed_tools = self
+            .disallowed_tools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let reasoning_effort = self
+            .reasoning_effort
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        self.reconfigure_with_options(
+            mcp_servers,
+            prompt_overrides,
+            memory,
+            disallowed_tools,
+            reasoning_effort,
+        )
+    }
+
+    /// Apply session/load options including `disallowed_tools` and `reasoning_effort`
+    /// to this live context, rolling back all options if rebuilding fails.
+    pub fn reconfigure_with_options(
+        &self,
+        mcp_servers: std::collections::BTreeMap<String, runtime::ScopedMcpServerConfig>,
+        prompt_overrides: runtime::SystemPromptOverrides,
+        memory: runtime::memory::MemoryMode,
+        disallowed_tools: Option<AllowedToolSet>,
+        reasoning_effort: Option<String>,
+    ) -> Result<(), String> {
         if !self.allows_session_replacement {
             return Err("hosted sessions are configured through their controller".into());
         }
@@ -591,12 +701,34 @@ impl SessionEngine {
         let previous_servers = std::mem::replace(&mut session.session_mcp_servers, mcp_servers);
         let previous_prompt = std::mem::replace(&mut session.prompt_overrides, prompt_overrides);
         let previous_memory = std::mem::replace(&mut session.memory, memory);
+        let previous_disallowed_tools = std::mem::replace(
+            &mut *self
+                .disallowed_tools
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            disallowed_tools,
+        );
+        let previous_reasoning_effort = std::mem::replace(
+            &mut *self
+                .reasoning_effort
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            reasoning_effort,
+        );
         let snapshot = session.runtime.session().clone();
         let handle = session.handle.clone();
         if let Err(error) = self.rebuild_locked(&mut session, snapshot, handle) {
             session.session_mcp_servers = previous_servers;
             session.prompt_overrides = previous_prompt;
             session.memory = previous_memory;
+            *self
+                .disallowed_tools
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = previous_disallowed_tools;
+            *self
+                .reasoning_effort
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = previous_reasoning_effort;
             return Err(error);
         }
         Ok(())
@@ -663,7 +795,12 @@ impl SessionEngine {
             session.memory,
         )?;
         system_prompt.extend_dynamic_sections(self.host_prompt_sections.clone());
-        let runtime = build_engine_runtime(
+        let disallowed_tools = self
+            .disallowed_tools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let runtime = build_engine_runtime_with_denylist(
             &session.host,
             new_session,
             &handle.id,
@@ -683,6 +820,7 @@ impl SessionEngine {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone(),
+            disallowed_tools,
         )
         .map_err(|e| e.to_string())?;
         let runtime = match inherited_known_date {

@@ -96,15 +96,15 @@ impl CliToolExecutor {
     }
 
     fn check_allowed_tool(&self, name: &str) -> Result<(), ToolError> {
-        if self.tool_registry.is_denied(name) {
-            return Err(ToolError::new(format!("tool `{name}` is denied by policy")));
-        }
         if self.allowed_tools.as_ref().is_some_and(|allowed| {
             !allowed.contains(name) && !allowed.contains(&tools::canonicalize_tool_name(name))
         }) {
             return Err(ToolError::new(format!(
                 "tool `{name}` is not enabled by the current --allowedTools setting"
             )));
+        }
+        if self.tool_registry.is_denied(name) {
+            return Err(ToolError::new(format!("tool `{name}` is denied by policy")));
         }
         Ok(())
     }

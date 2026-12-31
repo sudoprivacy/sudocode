@@ -219,6 +219,10 @@ pub trait EngineDelegate: Send + Sync + 'static {
         None
     }
 
+    fn managed_goal(&self) -> Option<Arc<crate::ManagedGoal>> {
+        None
+    }
+
     /// One registry owned by the engine session, shared by every turn driver.
     fn background_tasks(&self) -> Option<runtime::background_tasks::BackgroundTasks> {
         None
@@ -1650,7 +1654,24 @@ fn execute_input(
         tx: prompter.tx.clone(),
         table: prompter.table.clone(),
     }));
-    delegate.run_turn(blocks, observer, prompter)
+    match (
+        delegate.managed_goal(),
+        input.context.and_then(|c| c.host_managed_goal),
+    ) {
+        (None, None) => delegate.run_turn(blocks, observer, prompter),
+        (Some(goal), Some(claim)) => {
+            let [ContentBlock::Text { text }] = blocks.as_slice() else {
+                return Err(RuntimeError::new(
+                    "managed goals require a single text prompt",
+                ));
+            };
+            let prompt = text.clone();
+            goal.execute(claim, &prompt, &delegate.abort_signal(), || {
+                delegate.run_turn(blocks, observer, prompter)
+            })
+        }
+        _ => Err(RuntimeError::new("missing host-managed goal authorization")),
+    }
 }
 
 /// Short human label for a turn (first non-empty line of the first text block).

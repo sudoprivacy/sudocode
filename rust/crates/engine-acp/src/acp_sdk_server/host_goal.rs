@@ -46,10 +46,10 @@ pub(super) fn prompt(
         || management
         || !claim.is_some_and(Value::is_object)
         || !matches!(req.prompt.as_slice(), [ContentBlock::Text(t)] if t.text.trim() == t.text)
-        || !ns.and_then(Value::as_object).is_some_and(|m| {
-            m.keys()
-                .all(|k| matches!(k.as_str(), KEY | "expectedContext"))
-        })
+        // expectedContext belongs to the completion journal. It is not
+        // active on this transport, so accepting it would silently discard
+        // a caller's precondition before making a billable request.
+        || ns.and_then(Value::as_object).is_none_or(|m| m.len() != 1)
     {
         return Err(AcpError::invalid_params(
             "expected one authorized text prompt",

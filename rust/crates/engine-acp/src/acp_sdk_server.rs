@@ -678,7 +678,6 @@ struct ManagedCapabilities {
 
 #[derive(Debug, Clone, Copy, Default)]
 struct SessionMethods {
-    host_goal: bool,
     memory: bool,
     tasks: bool,
     cron: bool,
@@ -722,7 +721,7 @@ async fn drive_prompt(
     // Bang mode skips host system reminders before looking for the command.
     let is_management =
         is_slash_command || commands::bash_mode::parse_bang_prompt(&prompt_text).is_some();
-    let claim = host_goal::prompt(&req, capabilities.session.host_goal, is_management)?;
+    let claim = host_goal::prompt(&req, registry.managed_root.is_some(), is_management)?;
     let driver = registry
         .driver(&sid)
         .ok_or_else(|| AcpError::invalid_params("Unknown session"))?;
@@ -3011,6 +3010,11 @@ impl SessionRegistry {
 
     /// The agent `session_id` answers as.
     fn agent_of(&self, session_id: &str) -> Option<String> {
+        // A private host has no peer identity. Advertising peer status or
+        // starting the inbox receiver would attach a mailbox and enable cron.
+        if self.managed_root.is_some() {
+            return None;
+        }
         self.lock_sessions()
             .get(session_id)
             .map(|entry| entry.agent.clone())
@@ -3793,8 +3797,10 @@ pub(crate) async fn run_acp_on_transport(
         // a native session. Standard ACP hosts pass through unchanged.
         .on_receive_dispatch(
             async move |dispatch: Dispatch, cx: ConnectionTo<Client>| {
+                // Private initialization admits tasks v1 and hostManagedGoal v1
+                // together, so tasks cannot be true before both have passed.
                 if managed && matches!(&dispatch, Dispatch::Request(m, _) | Dispatch::Notification(m)
-                    if !host_goal::permitted(m.method(), ConnectionCapabilities::snapshot(&ingress).session.host_goal)) {
+                    if !host_goal::permitted(m.method(), ConnectionCapabilities::snapshot(&ingress).session.tasks)) {
                     dispatch.respond_with_error(Error::invalid_params().data("private goal session requires host authorization"), cx)?;
                     return Ok(Handled::Yes);
                 }
@@ -3882,6 +3888,7 @@ pub(crate) async fn run_acp_on_transport(
                         }
                         enabled
                     };
+                    negotiate(host_goal::KEY, managed);
                     *capabilities
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) =
@@ -3892,16 +3899,15 @@ pub(crate) async fn run_acp_on_transport(
                                 evidence: negotiate("managedMcpEvidence", !hosted),
                             },
                             session: SessionMethods {
-                                host_goal: negotiate(host_goal::KEY, managed),
                                 tasks: negotiate("tasks", true),
                                 // The native terminal owns settings and can replace the
                                 // active transcript behind its stable control address.
-                                cron: negotiate("sessionCron", !native_control),
-                                memory: negotiate("memoryManagement", !native_control),
+                                cron: negotiate("sessionCron", !native_control && !managed),
+                                memory: negotiate("memoryManagement", !native_control && !managed),
                             },
                             vault_approval: negotiate(
                                 "vaultApproval",
-                                !native_control && engine_host::vault_available(),
+                                !native_control && !managed && engine_host::vault_available(),
                             ),
                         };
                     // Hosted sessions have no client of their own to own peer

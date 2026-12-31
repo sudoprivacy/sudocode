@@ -378,14 +378,16 @@ impl ProviderClient {
         request: &MessageRequest,
         trace_id: Option<&str>,
     ) -> Result<MessageResponse, ApiError> {
-        match self {
+        let response = match self {
             Self::Anthropic(client) => client.send_message(request, trace_id).await,
             Self::Xai(client) | Self::OpenAi(client) => {
                 client.send_message(request, trace_id).await
             }
             Self::Codex(client) => client.send_message(request, trace_id).await,
             Self::Gemini(client) => client.send_message(request, trace_id).await,
-        }
+        }?;
+        runtime::managed_dispatch::model_finished();
+        Ok(response)
     }
 
     pub async fn stream_message(
@@ -607,6 +609,9 @@ impl MessageStream {
             };
             match result {
                 Ok(Some(event)) => {
+                    if matches!(&event, StreamEvent::MessageStop(_)) {
+                        runtime::managed_dispatch::model_finished();
+                    }
                     // History progress can reach the caller before inference
                     // starts. Keep the replay request until model events arrive.
                     if !matches!(&event, StreamEvent::HistoryMigration { .. }) {

@@ -36,6 +36,7 @@ pub struct Dispatch {
     credential: OnceLock<(HeaderName, HeaderValue)>,
     attempts: AtomicU64,
     unresolved: AtomicBool,
+    model_open: AtomicBool,
 }
 
 #[must_use]
@@ -108,6 +109,7 @@ impl Dispatch {
             credential: OnceLock::new(),
             attempts: AtomicU64::new(0),
             unresolved: AtomicBool::new(false),
+            model_open: AtomicBool::new(false),
         }))
     }
 
@@ -122,7 +124,7 @@ impl Dispatch {
 
     #[must_use]
     pub fn unresolved(&self) -> bool {
-        self.unresolved.load(Ordering::Acquire)
+        self.unresolved.load(Ordering::Acquire) || self.model_open.load(Ordering::Acquire)
     }
 
     fn request(&self, url: &str) -> Result<reqwest::RequestBuilder, String> {
@@ -184,6 +186,11 @@ pub async fn send_model(
     if dispatch.unresolved.swap(true, Ordering::AcqRel) {
         return Err(DENIED.into());
     }
+    // A 200 response starts a stream. It cannot certify that the model
+    // finished. Tools may run during the stream, a second inference may not.
+    if dispatch.model_open.swap(true, Ordering::AcqRel) {
+        return Err(UNKNOWN.into());
+    }
     dispatch.attempts.fetch_add(1, Ordering::Release);
     let response = request.send().await.map_err(|_| UNKNOWN)?;
     if !response.status().is_success() {
@@ -191,6 +198,12 @@ pub async fn send_model(
     }
     dispatch.unresolved.store(false, Ordering::Release);
     Ok(response)
+}
+
+/// Only a decoded final response or a provider terminal event closes a
+/// model call. EOF, cancellation and a failed parse leave it unresolved.
+pub fn model_finished() {
+    let _ = ACTIVE.try_with(|dispatch| dispatch.model_open.store(false, Ordering::Release));
 }
 
 #[derive(Deserialize)]

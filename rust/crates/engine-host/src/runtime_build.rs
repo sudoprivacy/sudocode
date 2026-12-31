@@ -109,16 +109,21 @@ impl HostContext {
         // afterwards would leave the kernel's view of who is writing and the
         // prompt's claim about who this is free to disagree.
         let agent_name = agent_name_under(&cwd);
-        if joins_automatically(&agent_name, &cwd) {
+        let managed = runtime::managed_dispatch::enabled();
+        if !managed && joins_automatically(&agent_name, &cwd) {
             crate::peer::allow_join(&agent_name);
         }
         let (fs, kernel) = crate::local_kernel::boot_session_host(&cwd, &extra_roots, &agent_name)?;
-        let runtime_observation = match crate::peer::attach(&agent_name) {
-            crate::peer::Peer::Disk(_) => Some(Arc::new(
-                crate::local_runtime::LocalRuntimeHost::new(kernel, &agent_name)?,
-            )
-                as Arc<dyn runtime::runtime_status::RuntimeObservationHost>),
-            crate::peer::Peer::Node(node) => Some(node.observation_host(kernel)),
+        let runtime_observation = if managed {
+            None
+        } else {
+            match crate::peer::attach(&agent_name) {
+                crate::peer::Peer::Disk(_) => Some(Arc::new(
+                    crate::local_runtime::LocalRuntimeHost::new(kernel, &agent_name)?,
+                )
+                    as Arc<dyn runtime::runtime_status::RuntimeObservationHost>),
+                crate::peer::Peer::Node(node) => Some(node.observation_host(kernel)),
+            }
         };
         Ok(Self {
             runtime_observation,
@@ -718,6 +723,10 @@ fn runtime_prompt_snapshot(
     plugin_load_outcome: &PluginLoadOutcome,
     peer: Option<&crate::peer::Peer>,
 ) -> runtime::SessionPromptSnapshot {
+    if runtime::managed_dispatch::enabled() {
+        // A private host workspace has no user skills or peer catalog.
+        return desired;
+    }
     let system_prompt = if let Some(snapshot) = session.prompt_snapshot().filter(|snapshot| {
         snapshot.compatible_with(
             &desired.prompt,
@@ -781,7 +790,7 @@ fn configure_response_archive(
 ) -> EngineApiClient {
     // A restored model may replay protected tool results even if the new
     // prompt has no managed services. History never restores dispatch rights.
-    if session.restricted_history() {
+    if runtime::managed_dispatch::enabled() || session.restricted_history() {
         if let Some(tracer) = client.session_tracer() {
             tracer.restrict_content();
         }

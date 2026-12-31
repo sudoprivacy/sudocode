@@ -193,6 +193,15 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
         }
     }
 
+    fn deny(&mut self, index: usize) {
+        self.complete(
+            index,
+            ToolOutput::text("policy_denied".to_owned()),
+            true,
+            None,
+        );
+    }
+
     fn admit(&mut self, prompter: &mut Option<&mut dyn PermissionPrompter>) {
         let mut inflight = self
             .calls
@@ -214,18 +223,20 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
                     break;
                 }
                 call.phase = Phase::Preparing;
+                if crate::managed_dispatch::enabled()
+                    && (!crate::managed_dispatch::tool_allowed(&call.name)
+                        || !self.executor.is_tool_enabled(&call.name))
+                {
+                    self.deny(index);
+                    continue;
+                }
                 inflight += 1;
                 // Managed arguments and results must not enter plugin hooks or
                 // durable permission prompts. The executor still requires a live
                 // foreground model call and a host grant for these exact bytes.
                 if let Some(turn) = self.executor.managed_mcp(&call.name, &call.input) {
                     if turn.blocked_by(&self.policy, &call.name, &call.input) {
-                        self.complete(
-                            index,
-                            ToolOutput::text("policy_denied".to_owned()),
-                            true,
-                            None,
-                        );
+                        self.deny(index);
                         continue;
                     }
                     call.phase = Phase::Authorized;

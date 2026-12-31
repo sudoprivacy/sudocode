@@ -6,6 +6,9 @@ use std::collections::BTreeMap;
 
 #[must_use]
 pub fn model_catalog_for_resolved(resolved: &ResolvedProvider) -> Option<ModelCatalog> {
+    if runtime::managed_dispatch::enabled() {
+        return None;
+    }
     Some(ModelCatalog::open(
         &runtime::default_config_home(),
         discovery_source(resolved)?,

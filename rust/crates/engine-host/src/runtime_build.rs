@@ -548,6 +548,9 @@ impl Drop for BuiltRuntime {
 pub fn plugin_load_outcome_for_cwd(
     cwd: &Path,
 ) -> Result<PluginLoadOutcome, Box<dyn std::error::Error>> {
+    if runtime::managed_dispatch::enabled() {
+        return Ok(PluginLoadOutcome::default());
+    }
     let loader = ConfigLoader::default_for(cwd);
     let runtime_config = loader.load()?;
     let plugin_manager = build_plugin_manager(cwd, &loader, &runtime_config);
@@ -565,6 +568,23 @@ pub fn build_runtime_plugin_state_with_loader(
     // below is one consumer). First call wins; ACP session rebuilds
     // against the same config are no-ops.
     runtime::experiments::init_config_flags(runtime_config.experiments().clone());
+    if runtime::managed_dispatch::enabled() {
+        if !session_mcp.is_empty() {
+            return Err("managed goal cannot use MCP".into());
+        }
+        // Do not even instantiate plugins, command hooks, or MCP transports
+        // in a worker whose only tool authority is its dispatch.
+        return Ok(RuntimePluginState {
+            feature_config: runtime_config
+                .feature_config()
+                .clone()
+                .with_hooks(runtime::RuntimeHookConfig::default()),
+            tool_registry: GlobalToolRegistry::builtin(),
+            plugin_registry: PluginRegistry::default(),
+            plugin_load_outcome: PluginLoadOutcome::default(),
+            mcp_state: None,
+        });
+    }
     let plugin_manager = build_plugin_manager(cwd, loader, runtime_config);
     let plugin_registry_report = plugin_manager.plugin_registry_report()?;
     let plugin_load_outcome = plugin_registry_report.load_outcome();
@@ -794,6 +814,22 @@ fn extend_session_tools(
     session_mcp: &std::collections::BTreeMap<String, runtime::ScopedMcpServerConfig>,
     peer: Option<&crate::peer::Peer>,
 ) {
+    if runtime::managed_dispatch::enabled() {
+        config.allowed_tools = Some(
+            runtime::managed_dispatch::TOOLS
+                .iter()
+                .copied()
+                .filter(|name| {
+                    config
+                        .allowed_tools
+                        .as_ref()
+                        .is_none_or(|allowed| allowed.contains(*name))
+                })
+                .map(str::to_owned)
+                .collect(),
+        );
+        return;
+    }
     // per-session injected MCP tools bypass the global --allowed-tools gate:
     // they are explicitly requested for this session and their names are only
     // known at runtime, so add their qualified names to the allow-list when
@@ -896,7 +932,7 @@ pub(crate) fn build_runtime_with_plugin_state(
     // Select one peer namespace. A configured but unavailable node keeps a
     // mailbox that reports its errors on A2A IO; it is never an empty scope
     // that could make tools deliver to disk. Cohost injects its own mailbox.
-    let peer = if host.mailbox.is_some() {
+    let peer = if runtime::managed_dispatch::enabled() || host.mailbox.is_some() {
         None
     } else {
         Some(crate::peer::attach(&host.resolved_agent_name()))

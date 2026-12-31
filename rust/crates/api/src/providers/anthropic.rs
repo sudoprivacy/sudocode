@@ -807,6 +807,10 @@ impl AnthropicClient {
         // the request as oversized, reject immediately without a network
         // round trip.
         registry::preflight_message_request(request)?;
+        if runtime::managed_dispatch::enabled() {
+            // The host grants inference only, never a second count_tokens upload.
+            return Ok(());
+        }
 
         let Some(limit) = model_token_limit(&request.model) else {
             return Ok(());

@@ -158,9 +158,18 @@ impl EngineApiClient {
         if !self.enable_tools {
             return None;
         }
-        Some(
-            self.request_tool_definitions(&request.messages, &request.pre_compact_discovered_tools),
-        )
+        let mut tools =
+            self.request_tool_definitions(&request.messages, &request.pre_compact_discovered_tools);
+        if runtime::managed_dispatch::enabled() {
+            tools.retain(|t| runtime::managed_dispatch::tool_allowed(&t.name));
+            if let Some(read) = tools.iter_mut().find(|t| t.name == "read_file") {
+                read.description = Some("Read a text file in the host workspace.".into());
+                if let Some(properties) = read.input_schema["properties"].as_object_mut() {
+                    properties.retain(|key, _| key == "path");
+                }
+            }
+        }
+        Some(tools)
     }
 
     fn foreground_tools(
@@ -169,6 +178,9 @@ impl EngineApiClient {
         publish: bool,
     ) -> Option<Vec<api::ToolDefinition>> {
         let mut tools = self.request_tools(request)?;
+        if runtime::managed_dispatch::enabled() {
+            return Some(tools);
+        }
         if let Some(turn) = self.managed_mcp.active() {
             // Bound dynamic schemas relative to this model. The normal request
             // preflight also includes these definitions in the context budget.
@@ -285,7 +297,11 @@ impl EngineApiClient {
             ProviderClient::from_resolved_with_access(resolved, Some(auth_mode), access)?
                 .with_prompt_cache(PromptCache::new(session_id));
         let sink = Arc::new(SudoclawLogSink::new()?);
-        client = client.with_session_tracer(SessionTracer::new(session_id, sink));
+        let tracer = SessionTracer::new(session_id, sink);
+        if runtime::managed_dispatch::enabled() {
+            tracer.restrict_content();
+        }
+        client = client.with_session_tracer(tracer);
 
         // Same selector `doctor` reports through, so an error names the account
         // the report shows. Best-effort: a client that cannot name its account
@@ -440,7 +456,7 @@ impl EngineApiClient {
             session_id: self.session_id.clone(),
             account: self.account.clone(),
             model: self.model.clone(),
-            retry_request: Some(EmptyResponseRetry {
+            retry_request: (!runtime::managed_dispatch::enabled()).then_some(EmptyResponseRetry {
                 request: message_request,
                 is_post_tool,
                 knowledge,
@@ -685,6 +701,9 @@ impl EngineApiClient {
         request: ApiRequest,
         allow_tools: bool,
     ) -> Result<AssistantEventStream, RuntimeError> {
+        if runtime::managed_dispatch::enabled() && self.managed_mcp.active().is_some() {
+            return Err(RuntimeError::new("managed goal cannot use MCP"));
+        }
         self.prepare_cache_ttl();
         let catalog = self.catalog.clone();
         let request = async {
@@ -791,6 +810,10 @@ fn runtime_error_from_api(
     tracer: Option<&SessionTracer>,
     error: &api::ApiError,
 ) -> RuntimeError {
+    if runtime::managed_dispatch::enabled() {
+        // The host reconciles delivery and budget before any replay.
+        return RuntimeError::new("模型请求未完成，请先核对执行结果。");
+    }
     // Strip upstream diagnostics before creating engine events. Both ACP
     // listeners and the RPC error data can otherwise replay provider echoes.
     let message = if tracer.is_some_and(SessionTracer::content_restricted) {

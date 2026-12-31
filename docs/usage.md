@@ -484,7 +484,7 @@ rejects redirects and responses over 8 MiB.
 
 Each hit includes the upstream summary once as `snippet` and preserves any
 source metadata (`rank`, `site_name`, `date`, `authority`, `rerank_score`).
-If the endpoint supplies `raw_content`, a persistent session with
+If the endpoint supplies `raw_content`, a session with
 `read_tool_output` enabled can store it separately. A successful write
 adds a session-local `bodyRef` to that hit. Forks do not inherit the page.
 A missing reference leaves the summary usable. The limits are 128 KiB per
@@ -492,6 +492,23 @@ page, 2 MiB per search and 16 MiB per session. `bodyTruncated` indicates
 whether the stored page was shortened. Shared storage uses a short
 exclusive lease while saving pages. A busy or lost lease leaves the
 affected hits with summaries only.
+
+Built-in subagents with `WebSearch` can read their own pages. A custom
+agent with an explicit tool list needs both `WebSearch` and
+`read_tool_output`. When the host sets `--allowedTools`, workers also
+respect that list for `WebSearch`, `WebFetch` and `read_tool_output`.
+Each worker keeps its
+own pages in memory under the same limits and discards them on exit.
+Parents, siblings and forks cannot resolve each other's references.
+Return the supporting excerpts and URLs to the caller. Excerpts already
+read can remain in the transcript.
+
+To disable direct fetches while keeping search and page reads, set
+`SUDOCODE_DENIED_TOOLS=WebFetch` before starting `scode`. The host's
+comma-separated tool names add to the effective `permissions.deny`
+rules. Whole-tool denials hide the tool and block calls in the session
+and its workers. Argument-specific rules still allow other arguments.
+This does not restrict network access through other tools such as a shell.
 
 When a search exceeds the 50,000-byte tool output budget, the inline
 preview keeps source links and available page references together.

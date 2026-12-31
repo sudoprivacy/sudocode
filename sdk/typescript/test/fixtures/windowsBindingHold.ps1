@@ -8,7 +8,10 @@ try {
     [Console]::Out.WriteLine('held')
     [Console]::Out.Flush()
     $releaseMode = [Console]::In.ReadLine()
-    if ($releaseMode -eq 'delayed') { Start-Sleep -Milliseconds 250 }
+    # Keep command discovery and module loading out of the timed section.
+    if ($releaseMode -eq 'delayed') { [System.Threading.Thread]::Sleep(250) }
 } finally {
     $bindingStream.Dispose()
 }
+[Console]::Out.WriteLine('released')
+[Console]::Out.Flush()

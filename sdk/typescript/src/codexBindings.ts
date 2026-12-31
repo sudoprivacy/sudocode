@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { channel } from 'node:diagnostics_channel';
 import { closeSync, createReadStream, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync,
   realpathSync, unlinkSync, writeSync } from 'node:fs';
 import { rename } from 'node:fs/promises';
@@ -6,6 +7,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import * as path from 'node:path';
 import { SCODE_PROFILE_OPTIONS, type ScodeAcpConfig } from './scodeAcp';
+
+// One local observation per blocked publication. Never expose a binding,
+// path, actor or error object on the process-wide diagnostics channel.
+const bindingRetry = channel('sudocode.codex.binding.retry');
 
 export interface CodexAgentClaim {
   version: 1;
@@ -172,10 +177,13 @@ export async function writeBinding(directory: string, binding: CodexBinding, cre
         }
         try { await rename(temporary, file); break; }
         catch (error) {
+          const first = firstError === undefined;
           firstError ??= error;
+          const code = (error as NodeJS.ErrnoException).code ?? '';
           if (process.platform !== 'win32'
-              || !['EPERM', 'EACCES', 'EBUSY'].includes((error as NodeJS.ErrnoException).code ?? '')
+              || !['EPERM', 'EACCES', 'EBUSY'].includes(code)
               || performance.now() >= deadline) throw firstError;
+          if (first && bindingRetry.hasSubscribers) bindingRetry.publish({state: binding.state, code});
           await delay(Math.min(20, Math.max(1, deadline - performance.now())));
         }
       }

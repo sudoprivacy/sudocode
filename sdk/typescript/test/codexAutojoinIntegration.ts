@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { channel } from 'node:diagnostics_channel';
 import { once } from 'node:events';
 import { createServer } from 'node:net';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
@@ -639,6 +640,17 @@ async function main() {
       const submitted: CodexAgentClaim[]=[];
       let holder: ChildProcess | undefined;
       let holderExit: Promise<unknown> | undefined;
+      let output='',error='';
+      const retry=channel('sudocode.codex.binding.retry');
+      const refusals: Array<{state:string;code:string}>=[];
+      // The clock starts at a real refused rename, never at process startup.
+      // This also rejects a run that never experienced any sharing violation.
+      const observe=(event:unknown)=>{
+        if(!holder || holder.exitCode!==null)return;
+        const {state,code}=event as {state:string;code:string};
+        refusals.push({state,code});
+        if(transient && state==='ready' && !holder.stdin!.writableEnded)holder.stdin!.end('delayed\n');
+      };
       const publicationConfig={...config,stateDirectory,async resolveAgent(claim:CodexAgentClaim){
         submitted.push(claim);
         const profile=await config.resolveAgent(claim);
@@ -647,19 +659,22 @@ async function main() {
           path.join(root,'test/fixtures/windowsBindingHold.ps1'),bindingFile],
         {stdio:['pipe','pipe','pipe'],windowsHide:true});
         holderExit=once(holder,'close');
-        let output='',error='';holder.stdout!.on('data',bytes=>{output+=String(bytes);});
+        holder.stdout!.on('data',bytes=>{output+=String(bytes);});
         holder.stderr!.on('data',bytes=>{error+=String(bytes);});
         const end=Date.now()+5000;
         while(!output.includes('held')) {
           assert.equal(holder.exitCode,null,error);assert.ok(Date.now()<end,'Windows binding holder did not become ready');
           await new Promise(resolve=>setTimeout(resolve,10));
         }
-        if(transient)holder.stdin!.end('delayed\n');
         return profile;
       }};
+      retry.subscribe(observe);
       try {
         owner=await connectCodexAutojoin(publicationConfig);
         assert.equal(submitted.length,1,'local publication must never resubmit enrollment');
+        console.log('BINDING_RENAME_REFUSED '+JSON.stringify({transient,refusals,holder:output.trim()}));
+        assert.deepEqual(refusals.map(row=>row.state),transient?['ready']:['ready','recovery_required']);
+        assert.ok(refusals.every(row=>['EPERM','EACCES','EBUSY'].includes(row.code)));
         if(transient) {
           assert.equal(owner.status()[0].state,'connected',
             'transient Windows binding replacement must retain the original enrollment: '+String(owner.status()[0].error));
@@ -685,8 +700,12 @@ async function main() {
           const retained=JSON.parse(fs.readFileSync(bindingFile,'utf8'));
           assert.equal(retained.actor,submitted[0].actor);assert.equal(retained.operationId,submitted[0].operationId);
         }
+        await holderExit;
+        assert.equal(holder!.exitCode,0,error);
+        assert.deepEqual(output.trim().split(/\r?\n/),['held','released']);
         console.log('PASS Windows binding publication '+(transient?'temporary hold preserves original enrollment and restart':'persistent hold retains Unknown without re-enrollment'));
       } finally {
+        retry.unsubscribe(observe);
         if(holder?.exitCode===null && !holder.stdin!.writableEnded)holder.stdin!.end('release\n');
         if(holderExit)await holderExit;
         await owner?.close();owner=undefined;

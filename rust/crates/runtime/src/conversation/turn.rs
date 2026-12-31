@@ -513,7 +513,22 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             })
         });
         let assistant = build_assistant_message(events);
-        if assistant.is_err() && !response.cancelled {
+        // Streaming may have displayed reasoning before there was an answer.
+        // Appending a failure marker and a continuation prompt at this point
+        // changes the history and prevents a provider from redelivering an
+        // already committed reply. Keep signed blocks and tool checkpoints.
+        let interrupted_reasoning = response.assistant_index.is_none()
+            && response
+                .error
+                .as_ref()
+                .is_some_and(|error| error.stream_continuation_delay().is_some())
+            && assistant.as_ref().is_ok_and(|reply| {
+                reply.message.blocks.iter().all(|block| {
+                    matches!(block, ContentBlock::Thinking { signature, .. }
+                        if signature.as_deref().is_none_or(str::is_empty))
+                })
+            });
+        if (assistant.is_err() || interrupted_reasoning) && !response.cancelled {
             if let Some(error) = response.error.take() {
                 // An accepted request can report input usage without a reply.
                 if let Some(usage) = usage_on_failure {

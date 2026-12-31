@@ -1315,6 +1315,17 @@ impl MessageStream {
                         "response ended before the first message event",
                     ));
                 }
+                // A proxy can close exactly between SSE frames and deliver a
+                // complete HTTP body. Without a model stop this is still an
+                // interruption. Route it through the same recovery and usage
+                // accounting as a truncated HTTP body.
+                if self.completion == MessageCompletion::Streaming {
+                    return Err(ApiError::incomplete_stream(
+                        "Anthropic",
+                        &self.request.model,
+                        "response ended before a stop reason or message_stop",
+                    ));
+                }
                 return Ok(None);
             }
 

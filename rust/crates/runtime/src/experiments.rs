@@ -149,7 +149,9 @@ fn resolved(experiment: Experiment) -> Option<bool> {
     if let Some(enabled) = env_flag(&generic) {
         return Some(enabled);
     }
-    CONFIG_FLAGS.get().map(|flags| configured(experiment, flags))
+    CONFIG_FLAGS
+        .get()
+        .map(|flags| configured(experiment, flags))
 }
 
 /// Parse an env var as a tri-state flag: `Some(true)` for truthy,

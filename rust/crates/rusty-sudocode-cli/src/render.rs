@@ -1627,7 +1627,14 @@ fn line_closes_fence(line: &str, opener: FenceMarker) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ResponsePosition {
     is_started: bool,
+    reasoning: Option<bool>,
     visible_col: usize,
+}
+
+impl ResponsePosition {
+    pub(crate) fn is_reasoning(self) -> bool {
+        self.reasoning.is_some()
+    }
 }
 
 pub(crate) struct ResponseGlyphState {
@@ -1642,6 +1649,7 @@ impl ResponseGlyphState {
     pub(crate) fn position(&self, is_new_block: bool) -> ResponsePosition {
         ResponsePosition {
             is_started: self.started,
+            reasoning: self.reasoning,
             visible_col: if is_new_block { 0 } else { self.visible_col },
         }
     }
@@ -1649,6 +1657,7 @@ impl ResponseGlyphState {
     pub(crate) fn from_position(width: usize, position: ResponsePosition) -> Self {
         let mut state = Self::new(width);
         state.started = position.is_started;
+        state.reasoning = position.reasoning;
         state.visible_col = position.visible_col;
         state
     }

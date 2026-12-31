@@ -54,12 +54,8 @@ pub(crate) enum RenderOutcome {
 /// Stateful terminal renderer for one turn's event stream.
 pub(crate) struct EngineEventRenderer {
     markdown: MarkdownStreamState,
-    /// Buffers thinking deltas until a line is complete so reasoning is emitted
-    /// one dim line at a time, not one `\x1b[2m…\x1b[0m` pair per streamed delta
-    /// (the fragmentation bug). Kept separate from `markdown` because thinking is
-    /// shown as raw dim prose, deliberately not run through the answer's markdown
-    /// renderer (its ANSI resets would cancel the dim, and its parser state must
-    /// not interleave with the answer across the block boundary).
+    /// The REPL previews this unfinished line as literal, dim prose. History
+    /// receives it once, at a newline or when the reasoning block closes.
     thinking_pending: String,
     renderer: TerminalRenderer,
     glyph: ResponseGlyphState,
@@ -314,17 +310,10 @@ impl EngineEventRenderer {
         }
     }
 
-    /// Emit buffered thinking text up to the last complete line, one dim line
-    /// at a time, leaving any trailing partial line in `thinking_pending` for
-    /// the next delta (or the `end_thinking` flush). Dimming per line — rather
-    /// than per delta — is what collapses the stream of `\x1b[2m…\x1b[0m`
-    /// fragments into clean, copy-safe reasoning lines while staying live.
-    fn flush_thinking_lines(&mut self) {
-        while let Some(newline) = self.thinking_pending.find('\n') {
-            let line: String = self.thinking_pending.drain(..=newline).collect();
-            let rendered = crate::cli::format::reasoning::line(&line);
-            self.write_response(&rendered, OutputBlock::Reasoning);
-        }
+    fn commit_thinking_line(&mut self) {
+        let rendered = crate::cli::format::reasoning::line(&self.thinking_pending);
+        self.thinking_pending.clear();
+        self.write_response(&rendered, OutputBlock::Reasoning);
     }
 
     fn begin_thinking(&mut self) {
@@ -348,14 +337,8 @@ impl EngineEventRenderer {
         }
         if self.thinking_printed {
             self.thinking_printed = false;
-            // Emit any trailing partial line (a block that ended without a final
-            // newline) before closing, so the last reasoning sentence is not
-            // dropped. `flush_thinking_lines` only emits up to the last newline;
-            // the remainder lives in `thinking_pending` until here.
             if !self.thinking_pending.is_empty() {
-                let rendered = crate::cli::format::reasoning::line(&self.thinking_pending);
-                self.thinking_pending.clear();
-                self.write_response(&rendered, OutputBlock::Reasoning);
+                self.commit_thinking_line();
             }
             self.glyph.end_reasoning();
             // Close partial lines before a legacy spinner pause clears its
@@ -370,7 +353,9 @@ impl EngineEventRenderer {
             return self.render_event(event);
         }
         let delta = match &event {
-            EngineEvent::TextDelta { text, .. } if !text.is_empty() => {
+            EngineEvent::TextDelta { text, .. } | EngineEvent::ThinkingDelta { text }
+                if !text.is_empty() =>
+            {
                 Some(PreviewDelta::from_source(text))
             }
             _ => None,
@@ -388,12 +373,17 @@ impl EngineEventRenderer {
             return;
         }
         let committed = std::mem::take(output);
-        let is_new_block = self.block != Some(OutputBlock::Assistant);
+        let (source, block) = if self.thinking_active {
+            (self.thinking_pending.as_str(), OutputBlock::Reasoning)
+        } else {
+            (self.markdown.pending_source(), OutputBlock::Assistant)
+        };
+        let is_new_block = self.block != Some(block);
         let position = PreviewPosition {
             response: self.glyph.position(is_new_block),
             starts_block: is_new_block,
         };
-        let preview = if self.markdown.pending_source().is_empty() {
+        let preview = if source.is_empty() {
             PreviewUpdate::Clear
         } else if committed.is_empty() {
             PreviewUpdate::Append {
@@ -403,7 +393,6 @@ impl EngineEventRenderer {
         } else if delta.is_none() {
             PreviewUpdate::Reposition(position)
         } else {
-            let source = self.markdown.pending_source();
             let is_frozen = source.len() > MAX_SOURCE_BYTES;
             PreviewUpdate::Reset {
                 source: if is_frozen {
@@ -475,8 +464,13 @@ impl EngineEventRenderer {
                         self.glyph.begin_reasoning();
                         self.thinking_printed = true;
                     }
-                    self.thinking_pending.push_str(&text);
-                    self.flush_thinking_lines();
+                    // Scan only the new delta, even for a long single line.
+                    for part in text.split_inclusive('\n') {
+                        self.thinking_pending.push_str(part);
+                        if part.ends_with('\n') {
+                            self.commit_thinking_line();
+                        }
+                    }
                 }
                 RenderOutcome::Continue
             }
@@ -653,10 +647,10 @@ impl Drop for EngineEventRenderer {
     fn drop(&mut self) {
         // Cancellation can drop the consumer before TurnComplete is received.
         // Preserve the visible partial response and clear it in the same batch.
-        if self.preview_output.is_some() && !self.markdown.pending_source().is_empty() {
-            self.end_thinking();
-            self.flush_markdown();
-            self.write_history(HistoryPart::Finish);
+        if self.preview_output.is_some()
+            && (!self.thinking_pending.is_empty() || !self.markdown.pending_source().is_empty())
+        {
+            self.finish_turn();
             self.publish_preview(None);
         }
     }

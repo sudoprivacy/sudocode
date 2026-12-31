@@ -46,6 +46,7 @@ enum ResponseKind {
     ResponsesDoneKeepAlive,
     NativeHeartbeat,
     NativeThinkingDrop,
+    NativeThinkingEof,
     ChatHeartbeat,
     ChatAnnotations,
     ResponsesHeartbeat,
@@ -1979,9 +1980,8 @@ fn write_retry_fixture(socket: &mut TcpStream, kind: ResponseKind, index: usize)
             "200 OK\r\nContent-Type: text/event-stream",
             ": heartbeat\n\n",
         ),
-        // Complete HTTP body, interrupted model stream. No signature,
-        // answer text, tool call or message_stop has arrived.
-        (ResponseKind::NativeThinkingDrop, 0) => (
+        // No signature, answer text, tool call or message_stop has arrived.
+        (ResponseKind::NativeThinkingDrop | ResponseKind::NativeThinkingEof, 0) => (
             "200 OK\r\nContent-Type: text/event-stream",
             concat!(
                 "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"live\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"sonnet\",\"content\":[],\"usage\":{\"input_tokens\":12,\"output_tokens\":0}}}\n\n",
@@ -1991,10 +1991,14 @@ fn write_retry_fixture(socket: &mut TcpStream, kind: ResponseKind, index: usize)
         ),
         _ => return false,
     };
+    let length = if matches!(kind, ResponseKind::NativeThinkingDrop) {
+        body.len() + 1 // Truncate HTTP as well as the model stream.
+    } else {
+        body.len()
+    };
     let _ = write!(
         socket,
-        "HTTP/1.1 {headers}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
+        "HTTP/1.1 {headers}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
     );
     true
 }
@@ -2096,6 +2100,7 @@ fn check_liveness_with_provider(
             kind,
             ResponseKind::NativeHeartbeat
                 | ResponseKind::NativeThinkingDrop
+                | ResponseKind::NativeThinkingEof
                 | ResponseKind::ChatHeartbeat
                 | ResponseKind::ChatAnnotations
                 | ResponseKind::ResponsesHeartbeat
@@ -2267,6 +2272,7 @@ fn heartbeat_only_streams_replay_before_the_first_provider_event() {
 #[test]
 fn interrupted_thinking_retries_the_unanswered_prompt() {
     check_liveness(ResponseKind::NativeThinkingDrop, "2", 2, true);
+    check_liveness(ResponseKind::NativeThinkingEof, "2", 2, true);
 }
 
 #[test]
@@ -3082,6 +3088,7 @@ impl ResponseKind {
             self,
             ResponseKind::NativeHeartbeat
                 | ResponseKind::NativeThinkingDrop
+                | ResponseKind::NativeThinkingEof
                 | ResponseKind::ChatHeartbeat
                 | ResponseKind::ChatAnnotations
                 | ResponseKind::ResponsesHeartbeat
@@ -3312,7 +3319,10 @@ impl ResponseCheck<'_> {
         let env = self.env;
         let screen = self.screen;
         let log_path = self.log_path;
-        if matches!(kind, ResponseKind::NativeThinkingDrop) {
+        if matches!(
+            kind,
+            ResponseKind::NativeThinkingDrop | ResponseKind::NativeThinkingEof
+        ) {
             assert!(
                 common::screen_contains(screen, "continuing (1/3)"),
                 "{screen}"

@@ -41,33 +41,7 @@ impl Host {
         extra_env: &[(&str, &str)],
         capabilities: &Value,
     ) -> Self {
-        let args: &[&str] = if allow_tools {
-            &["--dangerously-skip-permissions", "acp"]
-        } else {
-            &["--permission-mode", "workspace-write", "acp"]
-        };
-        let trace = extra_env
-            .iter()
-            .find_map(|(key, value)| (*key == "SCODE_LOG_PATH").then(|| PathBuf::from(value)))
-            .or_else(|| std::env::var_os("SCODE_LOG_PATH").map(PathBuf::from))
-            .unwrap_or_else(|| env.workspace_root().join("acp-requests.jsonl"));
-        let trace_text = trace.to_string_lossy().into_owned();
-        let mut variables = extra_env.to_vec();
-        if !variables.iter().any(|(key, _)| *key == "SCODE_LOG_PATH") {
-            variables.push(("SCODE_LOG_PATH", trace_text.as_ref()));
-        }
-        let mut terminal = env.spawn_protocol_with_env(args, &variables);
-        terminal.resize(40, 4096).unwrap();
-        terminal.set_default_timeout(common::LIVE_TURN_BUDGET);
-        let mut host = Self {
-            terminal,
-            session: String::new(),
-            id: 0,
-            last_read: String::new(),
-            trace,
-            responses: std::collections::VecDeque::new(),
-            incoming: Vec::new(),
-        };
+        let mut host = Self::spawn(env, allow_tools, extra_env);
         let init = host.request(
             "initialize",
             &json!({"protocolVersion":1,"clientCapabilities":capabilities}),
@@ -91,6 +65,36 @@ impl Host {
             .clone_into(&mut host.session);
         assert_eq!(host.runtime_status()["foreground"], json!({"state":"idle"}));
         host
+    }
+
+    pub(crate) fn spawn(env: &TestEnv, allow_tools: bool, extra_env: &[(&str, &str)]) -> Self {
+        let args: &[&str] = if allow_tools {
+            &["--dangerously-skip-permissions", "acp"]
+        } else {
+            &["--permission-mode", "workspace-write", "acp"]
+        };
+        let trace = extra_env
+            .iter()
+            .find_map(|(key, value)| (*key == "SCODE_LOG_PATH").then(|| PathBuf::from(value)))
+            .or_else(|| std::env::var_os("SCODE_LOG_PATH").map(PathBuf::from))
+            .unwrap_or_else(|| env.workspace_root().join("acp-requests.jsonl"));
+        let trace_text = trace.to_string_lossy().into_owned();
+        let mut variables = extra_env.to_vec();
+        if !variables.iter().any(|(key, _)| *key == "SCODE_LOG_PATH") {
+            variables.push(("SCODE_LOG_PATH", trace_text.as_ref()));
+        }
+        let mut terminal = env.spawn_protocol_with_env(args, &variables);
+        terminal.resize(40, 4096).unwrap();
+        terminal.set_default_timeout(common::LIVE_TURN_BUDGET);
+        Self {
+            terminal,
+            session: String::new(),
+            id: 0,
+            last_read: String::new(),
+            trace,
+            responses: std::collections::VecDeque::new(),
+            incoming: Vec::new(),
+        }
     }
 
     pub(crate) fn request(&mut self, method: &str, params: &Value) -> Value {

@@ -317,6 +317,7 @@ pub(crate) struct SessionObservationRequest {
 // Served from the catch-all dispatch rather than as typed handlers: every typed
 // handler nests the server's type one level deeper, and the chain is already at
 // the depth the compiler lays out by default in every crate that runs it.
+mod host_goal;
 mod scheduled;
 const TASKS_METHOD: &str = "_sudocode/session/tasks";
 const RUNTIME_STATUS_METHOD: &str = "_sudocode/session/status";
@@ -720,6 +721,7 @@ async fn drive_prompt(
     // Bang mode skips host system reminders before looking for the command.
     let is_management =
         is_slash_command || commands::bash_mode::parse_bang_prompt(&prompt_text).is_some();
+    let claim = host_goal::prompt(&req, registry.managed_root.is_some(), is_management)?;
     let driver = registry
         .driver(&sid)
         .ok_or_else(|| AcpError::invalid_params("Unknown session"))?;
@@ -751,7 +753,8 @@ async fn drive_prompt(
     // Connection setup can yield. Stop or replacement during that wait must
     // still invalidate the original prompt admission.
     let engine = validate_prompt_admission(&registry, &sid, &admitted_engine, admitted_epoch)?;
-    let context = prompt_context(&req, capabilities.mcp, is_management)?;
+    let mut context = prompt_context(&req, capabilities.mcp, is_management)?;
+    context.host_managed_goal = claim;
     let evidence = context
         .knowledge
         .as_ref()
@@ -962,6 +965,7 @@ fn prompt_context(
         })
         .transpose()?;
     Ok(engine_core::PromptContext {
+        host_managed_goal: None,
         knowledge,
         trace_id: trace.unwrap_or_default().to_owned(),
         expected_context,
@@ -2556,6 +2560,18 @@ pub fn new_session_registry() -> SharedSessionRegistry {
     Arc::new(SessionRegistry::default())
 }
 
+pub(crate) fn stdio_registry() -> std::io::Result<SharedSessionRegistry> {
+    let managed_root = if runtime::managed_dispatch::enabled() {
+        Some(std::env::current_dir()?.canonicalize()?)
+    } else {
+        None
+    };
+    Ok(Arc::new(SessionRegistry {
+        managed_root,
+        ..SessionRegistry::default()
+    }))
+}
+
 /// Per-process registry of live ACP sessions.
 ///
 /// It carries three things the server needs *outside* the delegate:
@@ -2573,6 +2589,7 @@ pub fn new_session_registry() -> SharedSessionRegistry {
 ///   paths additionally take the [`WorkspaceCwdLease`] for it (see there).
 #[derive(Default)]
 pub struct SessionRegistry {
+    managed_root: Option<PathBuf>,
     native_control: bool,
     sessions: Mutex<HashMap<String, SessionEntry>>,
     completion_routes: Mutex<HashMap<String, CompletionRoute>>,
@@ -2993,6 +3010,11 @@ impl SessionRegistry {
 
     /// The agent `session_id` answers as.
     fn agent_of(&self, session_id: &str) -> Option<String> {
+        // A private host has no peer identity. Advertising peer status or
+        // starting the inbox receiver would attach a mailbox and enable cron.
+        if self.managed_root.is_some() {
+            return None;
+        }
         self.lock_sessions()
             .get(session_id)
             .map(|entry| entry.agent.clone())
@@ -3756,7 +3778,8 @@ pub(crate) async fn run_acp_on_transport(
         )]));
     }
     let native_control = registry.native_control;
-    let hosted = registry.hosted_factory.is_some() || native_control;
+    let managed = registry.managed_root.is_some();
+    let hosted = registry.hosted_factory.is_some() || native_control || managed;
     // Per connection: whether this client opted into sub-agent events at
     // `initialize`. Sessions it creates or loads get a sub-agent route.
     let subagent_events = Arc::new(AtomicBool::new(false));
@@ -3766,6 +3789,7 @@ pub(crate) async fn run_acp_on_transport(
     let task_completions = Arc::new(AtomicBool::new(false));
     let capabilities = Arc::new(Mutex::new(ConnectionCapabilities::default()));
 
+    let ingress = Arc::clone(&capabilities);
     Agent
         .builder()
         .name("scode")
@@ -3773,6 +3797,13 @@ pub(crate) async fn run_acp_on_transport(
         // a native session. Standard ACP hosts pass through unchanged.
         .on_receive_dispatch(
             async move |dispatch: Dispatch, cx: ConnectionTo<Client>| {
+                // Private initialization admits tasks v1 and hostManagedGoal v1
+                // together, so tasks cannot be true before both have passed.
+                if managed && matches!(&dispatch, Dispatch::Request(m, _) | Dispatch::Notification(m)
+                    if !host_goal::permitted(m.method(), ConnectionCapabilities::snapshot(&ingress).session.tasks)) {
+                    dispatch.respond_with_error(Error::invalid_params().data("private goal session requires host authorization"), cx)?;
+                    return Ok(Handled::Yes);
+                }
                 let allowed = match &dispatch {
                     Dispatch::Request(message, _) | Dispatch::Notification(message) => matches!(
                         message.method(),
@@ -3802,6 +3833,12 @@ pub(crate) async fn run_acp_on_transport(
                 async move |req: InitializeRequest,
                             responder: Responder<InitializeResponse>,
                             cx: ConnectionTo<Client>| {
+                    if managed && ![host_goal::KEY, "tasks"].iter().all(|key|
+                        subagent_completions::negotiated(req.client_capabilities.meta.as_ref(), key)
+                    ) {
+                        responder.respond_with_error(Error::invalid_params().data("hostManagedGoal and tasks v1 required"))?;
+                        return Ok(());
+                    }
                     let input = if hosted {
                         PeerInput::default()
                     } else {
@@ -3823,7 +3860,7 @@ pub(crate) async fn run_acp_on_transport(
                     }
                     registry.bind_native(&cx);
                     let subagent_version =
-                        subagent_events_version(req.client_capabilities.meta.as_ref());
+                        subagent_events_version(req.client_capabilities.meta.as_ref()).filter(|_| !managed);
                     subagent_events.store(subagent_version.is_some(), Ordering::SeqCst);
                     let tasks = !hosted
                         && subagent_completions::negotiated(
@@ -3851,6 +3888,7 @@ pub(crate) async fn run_acp_on_transport(
                         }
                         enabled
                     };
+                    negotiate(host_goal::KEY, managed);
                     *capabilities
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) =
@@ -3864,12 +3902,12 @@ pub(crate) async fn run_acp_on_transport(
                                 tasks: negotiate("tasks", true),
                                 // The native terminal owns settings and can replace the
                                 // active transcript behind its stable control address.
-                                cron: negotiate("sessionCron", !native_control),
-                                memory: negotiate("memoryManagement", !native_control),
+                                cron: negotiate("sessionCron", !native_control && !managed),
+                                memory: negotiate("memoryManagement", !native_control && !managed),
                             },
                             vault_approval: negotiate(
                                 "vaultApproval",
-                                !native_control && engine_host::vault_available(),
+                                !native_control && !managed && engine_host::vault_available(),
                             ),
                         };
                     // Hosted sessions have no client of their own to own peer
@@ -3896,17 +3934,23 @@ pub(crate) async fn run_acp_on_transport(
                         capabilities.insert("nativeTerminalControl".into(),
                             json!({"version":1,"inputOwner":"shared","answers":"firstValid"}));
                     }
+                    if managed {
+                        meta.get_mut("sudocode").unwrap().as_object_mut().unwrap()
+                            .retain(|key, _| matches!(key.as_str(), host_goal::KEY | "tasks"));
+                    }
                     let resp = InitializeResponse::new(req.protocol_version)
                         .agent_info(implementation.clone())
                         .agent_capabilities(
                             AgentCapabilities::new()
                                 .load_session(!native_control)
-                                .mcp_capabilities(McpCapabilities::new().http(!native_control).sse(!native_control))
-                                .prompt_capabilities(PromptCapabilities::new().image(true))
+                                .mcp_capabilities(McpCapabilities::new().http(!native_control && !managed).sse(!native_control && !managed))
+                                .prompt_capabilities(PromptCapabilities::new().image(!managed))
                                 .session_capabilities(
-                                    SessionCapabilities::new()
-                                        .close(SessionCloseCapabilities::new())
-                                        .list(SessionListCapabilities::new()),
+                                    if managed {
+                                        SessionCapabilities::new().close(SessionCloseCapabilities::new())
+                                    } else {
+                                        SessionCapabilities::new().close(SessionCloseCapabilities::new()).list(SessionListCapabilities::new())
+                                    },
                                 ),
                         )
                         .meta(meta);
@@ -3928,6 +3972,10 @@ pub(crate) async fn run_acp_on_transport(
                 async move |req: NewSessionRequest,
                             responder: Responder<NewSessionResponse>,
                             cx: ConnectionTo<Client>| {
+                    if !host_goal::workspace(registry.managed_root.as_deref(), &req.cwd, !req.mcp_servers.is_empty(), req.meta.as_ref()) {
+                        responder.respond_with_error(Error::invalid_params().data("expected private workspace"))?;
+                        return Ok(());
+                    }
                     let host_context = match host_context_from_meta(req.meta.as_ref()) {
                         Ok(value) => value,
                         Err(error) => {
@@ -3959,7 +4007,7 @@ pub(crate) async fn run_acp_on_transport(
                     };
                     let registry = Arc::clone(&registry);
                     let config = config.clone();
-                    let commands = session_ops::available_commands();
+                    let commands = if managed { &[] } else { session_ops::available_commands() };
                     let peer_offers = Arc::clone(&peer_offers);
                     let cx_notify = cx.clone();
                     let completions_enabled = subagent_completions.load(Ordering::SeqCst);
@@ -4011,6 +4059,9 @@ pub(crate) async fn run_acp_on_transport(
                                     memory,
                                 )?,
                             };
+                            if managed {
+                                engine.open_managed_goal(true).map_err(AcpError::invalid_params)?;
+                            }
                             let session_id = engine.session_handle().id;
                             Ok::<_, AcpError>((engine, session_id, cwd))
                         })
@@ -4313,6 +4364,10 @@ pub(crate) async fn run_acp_on_transport(
                 async move |req: LoadSessionRequest,
                             responder: Responder<LoadSessionResponse>,
                             cx: ConnectionTo<Client>| {
+                    if !host_goal::workspace(registry.managed_root.as_deref(), &req.cwd, !req.mcp_servers.is_empty(), req.meta.as_ref()) {
+                        responder.respond_with_error(Error::invalid_params().data("expected private workspace"))?;
+                        return Ok(());
+                    }
                     let host_context = match host_context_from_meta(req.meta.as_ref()) {
                         Ok(value) => value,
                         Err(error) => {
@@ -4337,7 +4392,7 @@ pub(crate) async fn run_acp_on_transport(
                     };
                     let registry = Arc::clone(&registry);
                     let config = config.clone();
-                    let commands = session_ops::available_commands();
+                    let commands = if managed { &[] } else { session_ops::available_commands() };
                     let peer_offers = Arc::clone(&peer_offers);
                     let cx_notify = cx.clone();
                     let sid = req.session_id.to_string();
@@ -4397,6 +4452,9 @@ pub(crate) async fn run_acp_on_transport(
                             })?;
                             let _scope = WorkspaceRootScope::enter(lease_cwd);
                             let mcp_servers = acp_mcp_servers_to_scoped(&req.mcp_servers, &cwd);
+                            if managed && load_registry.engine(&sid).is_some() {
+                                return Err(AcpError::invalid_params("session already open"));
+                            }
                             let (engine, cwd) = session_ops::open_loaded_session(
                                 &config,
                                 &load_registry,
@@ -4406,6 +4464,9 @@ pub(crate) async fn run_acp_on_transport(
                                 prompt_overrides,
                                 memory,
                             )?;
+                            if managed {
+                                engine.open_managed_goal(false).map_err(AcpError::invalid_params)?;
+                            }
                             let session_id = engine.session_handle().id;
                             Ok::<_, AcpError>((engine, session_id, cwd))
                         })
@@ -4950,6 +5011,15 @@ pub(crate) async fn run_acp_on_transport(
                 // its first cron request on; one watcher per connection.
                 let cron_watching = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 async move |dispatch: Dispatch, cx: ConnectionTo<Client>| match dispatch {
+                    Dispatch::Request(message, responder) if managed && matches!(message.method(), host_goal::METHOD | TASKS_METHOD) => {
+                        let registry = Arc::clone(&registry);
+                        let (method, params) = message.into_parts();
+                        cx.spawn(async move {
+                            responder.respond_with_result(host_goal::control(&registry, params, method == TASKS_METHOD).await)?;
+                            Ok(())
+                        })?;
+                        Ok(Handled::Yes)
+                    }
                     Dispatch::Request(message, responder) if crate::recovery::RecoveryRequest::matches_method(message.method()) => {
                         let registry = Arc::clone(&registry);
                         let connection = cx.clone();

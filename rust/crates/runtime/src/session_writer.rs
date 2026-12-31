@@ -35,6 +35,9 @@ pub struct SessionWriter {
     backend: CommitBackend,
     transcript: PathBuf,
     instance_id: uuid::Uuid,
+    // All TaskStore clones for this writer share a snapshot cursor. Once
+    // opened as managed, a missing sidecar never becomes a fresh task store.
+    pub(crate) managed_goal: std::sync::OnceLock<Mutex<Option<[u8; 32]>>>,
     cursor: Mutex<Option<String>>,
     deleted: AtomicBool,
     append_uncertain: AtomicBool,
@@ -233,6 +236,7 @@ impl SessionWriter {
             backend: CommitBackend::Native(fs),
             transcript: transcript.to_path_buf(),
             instance_id: uuid::Uuid::new_v4(),
+            managed_goal: std::sync::OnceLock::new(),
             cursor: Mutex::default(),
             deleted: AtomicBool::new(false),
             append_uncertain: AtomicBool::new(false),
@@ -274,6 +278,7 @@ impl SessionWriter {
             backend: CommitBackend::Stream(fs),
             transcript: transcript.to_path_buf(),
             instance_id: uuid::Uuid::new_v4(),
+            managed_goal: std::sync::OnceLock::new(),
             cursor: Mutex::default(),
             deleted: AtomicBool::new(false),
             append_uncertain: AtomicBool::new(false),
@@ -354,6 +359,7 @@ impl SessionWriter {
             },
             transcript: transcript.to_path_buf(),
             instance_id: uuid::Uuid::new_v4(),
+            managed_goal: std::sync::OnceLock::new(),
             cursor: Mutex::default(),
             deleted: AtomicBool::new(false),
             append_uncertain: AtomicBool::new(false),

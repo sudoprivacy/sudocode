@@ -1766,6 +1766,95 @@ the standalone CLI's `SUDOCODE_TODO_STORE` override is a source or destination
 for ACP progress. A temporary worker keeps its own list for the duration of
 its run. Sharing a working directory does not share a todo list.
 
+### Private host-managed goal turn (experimental v1)
+
+This extension is disabled by default. Start a dedicated `scode acp` child
+with `SUDOCODE_EXPERIMENT_HOST_MANAGED_GOAL=1`. The controller owns the
+stdio connection, a private configuration home, a working directory and
+durable session storage. Isolate all four from ordinary ACP and tools. Give
+the process a single model route with a short-lived relay credential and
+no provider credentials. The experiment does not sandbox its own process.
+An untrusted client, shared home, ordinary transcript, or an unverified
+relay cannot serve as this boundary.
+
+1. Send `tasks: {"version":1}` and `hostManagedGoal: {"version":1}` under
+   `initialize.params.clientCapabilities._meta.sudocode`. Require both
+   in `result._meta.sudocode`. Never fall back to ordinary prompts.
+2. Send `session/new` once for an unbound session or `session/load` with its
+   original session ID. Use the canonical startup directory, empty
+   `mcpServers`, and `_meta.sudocode = {"memory":"disabled"}`. A missing,
+   rolled-back or unreadable binding requires reconciliation. Never replace
+   it with a fresh session. The host must retain the last acknowledged
+   revision and all outstanding dispatches independently of this storage.
+   Private v2 snapshots carry a checksum in the same atomic write. Reload
+   rejects damaged or unchecked experimental snapshots. The checksum detects
+   accidental corruption. It cannot authenticate the writer or detect an
+   intact older copy. Ordinary v1 sessions keep their existing format.
+3. Mutate through `_sudocode/session/goal`. A first bind takes this shape.
+
+```json
+{
+  "sessionId": "session-…",
+  "binding": {
+    "tenant_id":"t", "user_id":"u", "session_instance_id":"i",
+    "binding_id":"b", "storage_id":"s"
+  },
+  "action":"bind", "operation_id":"bind-1",
+  "writer_epoch":1, "expected_native_revision":0,
+  "spec":{"objective":"Review the report","how_to_verify":"Cite the source"}
+}
+```
+
+Each control returns `{sessionId,snapshot}`. Preserve the binding and use
+a distinct operation ID per intent. Retrying the original operation returns
+its saved result. A conflicting payload fails. After retiring an old writer,
+bind without a spec at a higher epoch and the observed revision. A bind
+advances the revision. Other controls are `replace` (spec), `pause`,
+`resume`, `resolveProposal` (matching `proposal_id` and boolean `accept`),
+`achieve`, `reopen`, `clear`, and `seal`. A resume does not send a prompt.
+The optional spec strings are `context`, `constraints`, and `how_to_verify`.
+
+A bind taking over an unacknowledged terminal dispatch returns a compact
+`recovery_only: true` snapshot. It retains the full dispatch, writer epoch,
+revision, seal and goal identity, status and task reference. The proposal
+fields carry its ID or null. This receipt reserves room to acknowledge even
+when the task text is large. Read the current tasks snapshot for full content
+before editing or reviewing. If recovery space runs out, reconcile manually.
+
+For a single explicit turn send one trimmed text block via `session/prompt`.
+Its `_meta.sudocode.hostManagedGoal` contains the binding, current
+`writer_epoch`, `expected_native_revision`, `goal_id`, `not_after_ms` (Unix
+milliseconds), `prompt_sha256` (lowercase SHA-256 of the exact UTF-8 text),
+`egress_url` and an `execution` object. The latter contains the immutable
+`dispatch_id`, `grant_id`, `run_id`, positive `prompt_seq` and original
+`writer_epoch`. Only a paused goal without a blocking reason, proposal or
+outstanding dispatch is eligible. Model completion pauses for host review.
+Only the host can confirm achievement. There is no automatic next turn.
+
+The relay listens on `http://127.0.0.1:PORT` at the exact model path
+`/v1/chat/completions` or `/v1/messages`. Model and `/v1/tools` requests
+carry the projected bearer or API key, `x-sudocode-dispatch-id` and
+`x-sudocode-grant-id`. Model calls also supply `x-sudocode-call-id`,
+`x-sudocode-attempt-id` and `x-sudocode-attempt: 1`. The controller checks
+current authority and registers each attempt before sending upstream.
+Only foreground `read_file` and `write_file` can request remote text file
+access. Validate `{dispatch_id,grant_id,tool_call_id,name,arguments}` against
+approved paths and permissions. Reply with `{content,is_error}`. There is no
+local file fallback. Native tools are limited to `get_goal`, `update_goal`
+and `TodoWrite` under the existing tool restrictions.
+
+Read `_sudocode/session/tasks` with `sessionId`, `binding` and optionally
+either `operation_id` or `dispatch_id`. The private snapshot exposes the
+writer epoch, native revision, proposal, goal and requested or pending
+dispatch. Issue `cancelDispatch` or `ackReceipt` through the control method
+with the original `execution` and the current writer's credentials. An
+early cancellation prevents delivery. A cancellation request is not proof
+of termination. Verify the immutable identity, revisions, terminal status
+and attempt count, persist the result and settle usage before acknowledging.
+If the connection fails, query the original dispatch. Never replay an
+uncertain model or file operation. Unknown results remain pending. When
+storage cannot reserve terminal receipt space, new work is refused.
+
 ### Outstanding request attention (v1)
 
 `initialize.result._meta.sudocode.attention.version = 1` advertises a read-only

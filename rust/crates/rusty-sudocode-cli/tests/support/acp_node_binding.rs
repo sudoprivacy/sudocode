@@ -87,13 +87,15 @@ async fn setup_and_first_acp_receiver_agree_on_peer_stream_settings() {
         }
         let result = check.output().await.unwrap();
         let stderr = String::from_utf8_lossy(&result.stderr);
+        let report: Value = serde_json::from_slice(&result.stdout).unwrap();
         let expected = if disable {
-            assert!(!result.status.success());
-            assert!(stderr.contains("experimental.vfsPeerStreams"), "{stderr}");
+            assert_eq!(result.status.code(), Some(1), "{report}");
+            assert_eq!(report["type"], "error", "{report}");
+            let reason = report["error"].as_str().expect("JSON failure reason");
+            assert!(reason.contains("experimental.vfsPeerStreams"), "{report}");
             "experimental.vfsPeerStreams"
         } else {
             assert!(result.status.success(), "{stderr}");
-            let report: Value = serde_json::from_slice(&result.stdout).unwrap();
             assert_eq!(report["agent"]["name"], "stream-settings-agent");
             assert_eq!(report["agent"]["credential"], "missing");
             "ask the node owner to mint"

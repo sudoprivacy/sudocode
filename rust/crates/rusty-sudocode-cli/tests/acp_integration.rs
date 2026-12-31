@@ -626,6 +626,8 @@ async fn scenario_initialize(client: &mut AcpTestClient) {
         "systemPromptOverride",
         "systemPromptAppend",
         "sessionMemory",
+        "sessionReasoningEffort",
+        "sessionDisallowedTools",
     ] {
         assert_eq!(
             result["_meta"]["sudocode"][flag].as_bool(),
@@ -11897,4 +11899,479 @@ async fn acp_cron_registered_delivery_uses_a_scoped_native_turn() {
     assert!(wrong["error"].is_object(), "{wrong}");
     client.shutdown().await;
     workspace.cleanup();
+}
+
+// ---------------------------------------------------------------------------
+// `_meta.sudocode.reasoningEffort` and `_meta.sudocode.disallowedTools`
+// ---------------------------------------------------------------------------
+
+async fn run_prompt_and_collect_messages_requests(
+    client: &mut AcpTestClient,
+    server: &MockAnthropicService,
+    session_id: &str,
+    prompt_text: &str,
+) -> (Vec<Value>, Value, Vec<Value>) {
+    let before = server.captured_requests().await.len();
+    let (notifs, resp) = client
+        .send_request(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{ "type": "text", "text": prompt_text }]
+            }),
+        )
+        .await;
+    assert!(
+        resp["result"].get("stopReason").is_some(),
+        "prompt should complete: {resp}"
+    );
+    let captured = server.captured_requests().await;
+    let model_requests: Vec<Value> = captured[before..]
+        .iter()
+        .filter(|r| !r.path.contains("count_tokens"))
+        .map(|r| {
+            serde_json::from_str(&r.raw_body)
+                .unwrap_or_else(|e| panic!("valid JSON /v1/messages body ({e}): {}", r.raw_body))
+        })
+        .collect();
+    assert!(
+        !model_requests.is_empty(),
+        "prompt should reach /v1/messages"
+    );
+    (notifs, resp, model_requests)
+}
+
+async fn assert_invalid_session_meta_rejected(
+    client: &mut AcpTestClient,
+    cwd: &Path,
+    existing_session_id: &str,
+    bad_metas: &[Value],
+) {
+    for bad_meta in bad_metas {
+        let new_resp = session_new_with_meta(client, cwd, bad_meta.clone()).await;
+        assert_eq!(
+            new_resp["error"]["code"].as_i64(),
+            Some(-32602),
+            "session/new with invalid _meta.sudocode {bad_meta} must return -32602; got: {new_resp}"
+        );
+
+        let (_, load_resp) = client
+            .send_request(
+                "session/load",
+                json!({
+                    "sessionId": existing_session_id,
+                    "cwd": cwd.to_string_lossy(),
+                    "mcpServers": [],
+                    "_meta": { "sudocode": bad_meta },
+                }),
+            )
+            .await;
+        assert_eq!(
+            load_resp["error"]["code"].as_i64(),
+            Some(-32602),
+            "session/load with invalid _meta.sudocode {bad_meta} must return -32602; got: {load_resp}"
+        );
+    }
+}
+
+fn request_tool_names(body: &Value) -> Vec<&str> {
+    body["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("tools array missing in request: {body}"))
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect()
+}
+
+fn deferred_tools_section_from_request(body: &Value) -> String {
+    let system_text = match &body["system"] {
+        Value::String(s) => s.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|b| b["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => panic!("unexpected system shape: {other}"),
+    };
+    let start = system_text
+        .find("<available-deferred-tools>")
+        .unwrap_or_else(|| panic!("missing <available-deferred-tools> in system: {system_text}"));
+    let end = system_text[start..]
+        .find("</available-deferred-tools>")
+        .map_or(system_text.len(), |offset| start + offset);
+    system_text[start..end].to_string()
+}
+
+fn seed_opus_5_6_workspace(server: &MockAnthropicService) -> TestWorkspace {
+    let workspace = TestWorkspace::new("reasoning-effort");
+    workspace.create();
+    workspace.write_sudocode_json(&server.base_url());
+    // Register `claude-opus-5-6` (default effort "medium") so `session/set_model`
+    // with `opus` switches to a model with a distinct default from `sonnet` ("high").
+    let mut cfg: Value = serde_json::from_str(
+        &fs::read_to_string(workspace.config_home.join("sudocode.json")).unwrap(),
+    )
+    .unwrap();
+    cfg["models"]["claude-opus-5-6"] = json!({
+        "alias": "claude-opus-5-6",
+        "name": "Claude Opus 5.6",
+        "input": ["text"],
+        "providers": {
+            "api-key": { "provider": "anthropic", "model": "claude-opus-5-6" }
+        }
+    });
+    fs::write(
+        workspace.config_home.join("sudocode.json"),
+        serde_json::to_string_pretty(&cfg).unwrap(),
+    )
+    .unwrap();
+    workspace
+}
+
+async fn assert_reasoning_effort_survives_model_switch(
+    client: &mut AcpTestClient,
+    server: &MockAnthropicService,
+    session_id: &str,
+    expected_effort: &str,
+) {
+    let (_, set_resp) = client
+        .send_request(
+            "session/set_model",
+            json!({ "sessionId": session_id, "modelId": "opus" }),
+        )
+        .await;
+    assert!(
+        set_resp.get("error").is_none(),
+        "session/set_model should succeed: {set_resp}"
+    );
+    let (_, _, reqs) = run_prompt_and_collect_messages_requests(
+        client,
+        server,
+        session_id,
+        &format!("{SCENARIO_PREFIX}streaming_text after-set-model-{expected_effort}"),
+    )
+    .await;
+    assert_eq!(reqs[0]["model"], "claude-opus-5-6");
+    assert_eq!(
+        reqs[0]["output_config"]["effort"], expected_effort,
+        "reasoningEffort={expected_effort} must survive session/set_model"
+    );
+}
+
+async fn assert_session_load_reasoning_effort(
+    client: &mut AcpTestClient,
+    server: &MockAnthropicService,
+    cwd: &Path,
+    session_id: &str,
+    effort: Option<&str>,
+    expected_effort: &str,
+) {
+    let mut params = json!({
+        "sessionId": session_id,
+        "cwd": cwd.to_string_lossy(),
+        "mcpServers": [],
+    });
+    if let Some(level) = effort {
+        params["_meta"] = json!({ "sudocode": { "reasoningEffort": level } });
+    }
+    let (_, load_resp) = client.send_request("session/load", params).await;
+    assert!(
+        load_resp.get("error").is_none(),
+        "session/load reasoningEffort={effort:?} should succeed: {load_resp}"
+    );
+    let (_, _, reqs) = run_prompt_and_collect_messages_requests(
+        client,
+        server,
+        session_id,
+        &format!("{SCENARIO_PREFIX}streaming_text load-{expected_effort}"),
+    )
+    .await;
+    assert_eq!(reqs[0]["output_config"]["effort"], expected_effort);
+}
+
+/// `_meta.sudocode.reasoningEffort` contract:
+/// - `initialize` advertises `_meta.sudocode.sessionReasoningEffort: true`
+/// - `"low" | "medium" | "high"` on `session/new` overrides the model default in
+///   outgoing `/v1/messages` `output_config.effort`
+/// - persists across `session/set_model` (`session/setModel`)
+/// - can be set/overridden on `session/load`, and omitting it on `session/load`
+///   falls back to the CLI/model default
+/// - invalid values strictly return `-32602` on both `session/new` and `session/load`
+#[tokio::test]
+async fn acp_session_reasoning_effort_overrides_persists_and_validates() {
+    let server = MockAnthropicService::spawn()
+        .await
+        .expect("mock service should start");
+    let workspace = seed_opus_5_6_workspace(&server);
+    let root = workspace.root.clone();
+
+    let mut client = spawn_stdio_client(&workspace);
+    scenario_initialize(&mut client).await;
+
+    // Baseline: `sonnet` (claude-sonnet-4-6) defaults to "high".
+    let plain = scenario_session_new(&mut client, &root).await;
+    let (_, _, reqs) = run_prompt_and_collect_messages_requests(
+        &mut client,
+        &server,
+        &plain,
+        &format!("{SCENARIO_PREFIX}streaming_text plain"),
+    )
+    .await;
+    assert_eq!(reqs[0]["model"], "claude-sonnet-4-6");
+    assert_eq!(reqs[0]["output_config"]["effort"], "high");
+
+    // Valid values on session/new override the model default.
+    let mut sessions = Vec::new();
+    for level in ["low", "medium", "high"] {
+        let resp =
+            session_new_with_meta(&mut client, &root, json!({ "reasoningEffort": level })).await;
+        let sid = session_id_of(&resp);
+        let (_, _, reqs) = run_prompt_and_collect_messages_requests(
+            &mut client,
+            &server,
+            &sid,
+            &format!("{SCENARIO_PREFIX}streaming_text effort-{level}"),
+        )
+        .await;
+        assert_eq!(
+            reqs[0]["output_config"]["effort"], level,
+            "session/new reasoningEffort={level} must override model default"
+        );
+        sessions.push((level, sid));
+    }
+
+    // Switching to `opus` (claude-opus-5-6, default "medium") preserves the
+    // session's reasoningEffort across runtime rebuilds.
+    for (level, sid) in &sessions {
+        if matches!(*level, "low" | "high") {
+            assert_reasoning_effort_survives_model_switch(&mut client, &server, sid, level).await;
+        }
+    }
+
+    // Warm session/load overrides or resets to CLI/model default ("high" on sonnet).
+    assert_session_load_reasoning_effort(
+        &mut client,
+        &server,
+        &root,
+        &plain,
+        Some("medium"),
+        "medium",
+    )
+    .await;
+    assert_session_load_reasoning_effort(&mut client, &server, &root, &plain, None, "high").await;
+
+    // Validation: invalid values on both session/new and session/load return -32602.
+    let invalid_metas: Vec<Value> = [
+        json!(""),
+        json!("   "),
+        json!("auto"),
+        json!("xhigh"),
+        json!("max"),
+        json!("HIGH"),
+        json!(42),
+        Value::Null,
+    ]
+    .into_iter()
+    .map(|v| json!({ "reasoningEffort": v }))
+    .collect();
+    assert_invalid_session_meta_rejected(&mut client, &root, &plain, &invalid_metas).await;
+    client.shutdown().await;
+
+    // Cold session/load in a new process also honours _meta.sudocode.reasoningEffort.
+    let mut cold_client = spawn_stdio_client(&workspace);
+    scenario_initialize(&mut cold_client).await;
+    assert_session_load_reasoning_effort(
+        &mut cold_client,
+        &server,
+        &root,
+        &plain,
+        Some("low"),
+        "low",
+    )
+    .await;
+    cold_client.shutdown().await;
+    workspace.cleanup();
+}
+
+async fn assert_bash_blocked_before_permission(
+    client: &mut AcpTestClient,
+    server: &MockAnthropicService,
+    session_id: &str,
+    expect_cron_list_omitted: bool,
+) -> Value {
+    let (notifs, _, reqs) = run_prompt_and_collect_messages_requests(
+        client,
+        server,
+        session_id,
+        &format!("{SCENARIO_PREFIX}bash_permission_prompt_approved"),
+    )
+    .await;
+    assert!(
+        !notifs
+            .iter()
+            .any(|m| is_server_request(m, "session/request_permission")),
+        "disallowed Bash must never trigger session/request_permission; got: {notifs:?}"
+    );
+    assert!(
+        !request_tool_names(&reqs[0]).contains(&"bash"),
+        "disallowed Bash must be omitted from outgoing API tools: {:?}",
+        request_tool_names(&reqs[0])
+    );
+    if expect_cron_list_omitted {
+        assert!(
+            !deferred_tools_section_from_request(&reqs[0]).contains("CronList"),
+            "disallowed CronList must be omitted from <available-deferred-tools>"
+        );
+    }
+    assert!(
+        reqs.len() >= 2
+            && reqs[1]
+                .to_string()
+                .contains("disabled by this session's disallowedTools setting"),
+        "tool refusal must be sent back to model; reqs: {reqs:?}"
+    );
+    reqs[0].clone()
+}
+
+/// `_meta.sudocode.disallowedTools` contract:
+/// - `initialize` advertises `_meta.sudocode.sessionDisallowedTools: true`
+/// - `["Bash", "CronList"]` omits `bash` from outgoing API tool schemas and
+///   `CronList` from `<available-deferred-tools>`
+/// - blocks `bash` execution BEFORE `session/request_permission` (zero
+///   `session/request_permission` requests emitted)
+/// - persists across `session/set_model` (`session/setModel`)
+/// - works on `session/load` (and omitting it on `session/load` clears the
+///   session denylist)
+/// - invalid values strictly return `-32602` on both `session/new` and `session/load`
+#[tokio::test]
+async fn acp_session_disallowed_tools_filters_schemas_blocks_before_permission_and_validates() {
+    let server = MockAnthropicService::spawn()
+        .await
+        .expect("mock service should start");
+    let workspace = TestWorkspace::new("disallowed-tools");
+    workspace.create();
+    workspace.write_sudocode_json(&server.base_url());
+    let root = workspace.root.clone();
+
+    let mut client = spawn_stdio_client_for(&workspace, "sonnet", "workspace-write");
+    scenario_initialize(&mut client).await;
+
+    // Baseline plain session exposes `bash` in `tools` and `CronList` in deferred tools.
+    let plain = scenario_session_new(&mut client, &root).await;
+    let (_, _, reqs) = run_prompt_and_collect_messages_requests(
+        &mut client,
+        &server,
+        &plain,
+        &format!("{SCENARIO_PREFIX}streaming_text baseline-tools"),
+    )
+    .await;
+    assert!(request_tool_names(&reqs[0]).contains(&"bash"));
+    assert!(deferred_tools_section_from_request(&reqs[0]).contains("CronList"));
+
+    // session/new with disallowedTools: ["Bash", "CronList"].
+    let resp = session_new_with_meta(
+        &mut client,
+        &root,
+        json!({ "disallowedTools": ["Bash", "CronList"] }),
+    )
+    .await;
+    let denied_sid = session_id_of(&resp);
+    assert_bash_blocked_before_permission(&mut client, &server, &denied_sid, true).await;
+
+    // Persists across session/set_model (use a fresh disallowed session so
+    // the mock sees no prior tool_result and issues a fresh `bash` tool_use).
+    let switch_resp = session_new_with_meta(
+        &mut client,
+        &root,
+        json!({ "disallowedTools": ["Bash", "CronList"] }),
+    )
+    .await;
+    let switch_sid = session_id_of(&switch_resp);
+    let (_, set_resp) = client
+        .send_request(
+            "session/set_model",
+            json!({ "sessionId": switch_sid, "modelId": "claude-opus" }),
+        )
+        .await;
+    assert!(set_resp.get("error").is_none(), "{set_resp}");
+    let after_switch =
+        assert_bash_blocked_before_permission(&mut client, &server, &switch_sid, true).await;
+    assert_eq!(after_switch["model"], "claude-opus-4-6");
+
+    // Warm session/load applies disallowedTools, and omitting it clears the denylist.
+    let (_, load_denied_resp) = client
+        .send_request(
+            "session/load",
+            json!({
+                "sessionId": plain,
+                "cwd": root.to_string_lossy(),
+                "mcpServers": [],
+                "_meta": { "sudocode": { "disallowedTools": ["Bash"] } },
+            }),
+        )
+        .await;
+    assert!(
+        load_denied_resp.get("error").is_none(),
+        "{load_denied_resp}"
+    );
+    assert_bash_blocked_before_permission(&mut client, &server, &plain, false).await;
+
+    let (_, load_clear_resp) = client
+        .send_request(
+            "session/load",
+            json!({ "sessionId": plain, "cwd": root.to_string_lossy(), "mcpServers": [] }),
+        )
+        .await;
+    assert!(load_clear_resp.get("error").is_none(), "{load_clear_resp}");
+    let (_, _, reqs) = run_prompt_and_collect_messages_requests(
+        &mut client,
+        &server,
+        &plain,
+        &format!("{SCENARIO_PREFIX}streaming_text cleared-denylist"),
+    )
+    .await;
+    assert!(request_tool_names(&reqs[0]).contains(&"bash"));
+
+    // Validation: invalid values on both session/new and session/load return -32602.
+    let invalid_metas: Vec<Value> = [
+        json!([]),
+        json!([""]),
+        json!(["  "]),
+        json!("Bash"),
+        json!([123]),
+        Value::Null,
+        json!(["Bash", ""]),
+    ]
+    .into_iter()
+    .map(|v| json!({ "disallowedTools": v }))
+    .collect();
+    let cold_plain = scenario_session_new(&mut client, &root).await;
+    assert_invalid_session_meta_rejected(&mut client, &root, &plain, &invalid_metas).await;
+    client.shutdown().await;
+
+    assert_cold_session_load_disallowed_bash(&workspace, &server, &cold_plain).await;
+    workspace.cleanup();
+}
+
+async fn assert_cold_session_load_disallowed_bash(
+    workspace: &TestWorkspace,
+    server: &MockAnthropicService,
+    session_id: &str,
+) {
+    let mut cold_client = spawn_stdio_client_for(workspace, "sonnet", "workspace-write");
+    scenario_initialize(&mut cold_client).await;
+    let (_, cold_load_resp) = cold_client
+        .send_request(
+            "session/load",
+            json!({
+                "sessionId": session_id,
+                "cwd": workspace.root.to_string_lossy(),
+                "mcpServers": [],
+                "_meta": { "sudocode": { "disallowedTools": ["Bash"] } },
+            }),
+        )
+        .await;
+    assert!(cold_load_resp.get("error").is_none(), "{cold_load_resp}");
+    assert_bash_blocked_before_permission(&mut cold_client, server, session_id, false).await;
+    cold_client.shutdown().await;
 }

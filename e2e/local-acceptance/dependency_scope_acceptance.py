@@ -247,7 +247,8 @@ def workflow_scope(output, environment):
     # The two-hour comparisons run in their own workflow, not per queue entry.
     comparisons = (SOURCE / ".github/workflows/managed-performance.yml").read_text(encoding="utf-8")
     assert "NEXUS_A2A_NATIVE_BENCHMARK_DIR" not in workflow
-    assert "  schedule:" in comparisons.splitlines()
+    nightly = comparisons.splitlines()
+    assert nightly[nightly.index("  schedule:") + 1].startswith("    - cron: ")
     assert "          NEXUS_A2A_NATIVE_BENCHMARK_DIR: " in comparisons
     mailbox_upload = "Retain mailbox fault inventory and exact case results"
     syscall_upload = "Retain native syscall fault evidence"

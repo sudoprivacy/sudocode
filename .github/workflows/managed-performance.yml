@@ -18,6 +18,7 @@ on:
       - e2e/terminal-resize/**
       - '!e2e/terminal-resize/**/*.md'
       - rust/crates/scode-benchmark-drivers/**
+      - rust/crates/rusty-sudocode-cli/tests/common/**
       - rust/crates/rusty-sudocode-cli/tests/pty_hyperlinks.rs
       - rust/crates/rusty-sudocode-cli/tests/pty_render_performance.rs
 

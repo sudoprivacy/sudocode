@@ -1629,7 +1629,7 @@ def stage_profile_executor(root, policy_ref, name, policy_root):
     selection = {key: policy[key] for key in ["version", "repository", "checks"]}
     data = json.dumps(selection, sort_keys=True, separators=(",", ":")).encode()
     actual_scope = hashlib.sha256(data).hexdigest()
-    if actual_scope != "8679ddfbda5cb62ae550019d13071d3e91aa7ef155583c23c522031ec46c7e18":
+    if actual_scope != "dec473ef0a6d9cf18843a8a8b22b7e663ccdc779969bb5356f1e726133786742":
         raise RuntimeError(f"Native grouping scope policy changed: SHA256 {actual_scope}. "
                            "Update the selection digest in .github/local-acceptance/checks.py stage_profile_executor, "
                            "then rerun contract-update through the installed hook. No grouping guard has started.")

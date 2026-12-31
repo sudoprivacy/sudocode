@@ -1,9 +1,28 @@
 import { z } from 'zod';
 import { hostText, requireReceiptPath } from './mailboxPresentation';
-import { journalHash } from './codexJournal';
+import { journalHash, type openCodexJournal } from './codexJournal';
 import { scodeMailboxRanges, type openScodeMailbox, type ScodeMailboxHead, type ScodeMailboxOffer } from './scodeMailbox';
 
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
+export const MAX_MAILBOX_SUBMISSIONS = 3;
+export const mailboxSlot = z.object({
+  key:z.object({conversation:z.string().min(1), start:z.number().int().nonnegative().safe(),
+    epoch:z.string().min(1), part:z.number().int().positive().safe().optional()}),
+  n:z.number().int().min(1).max(MAX_MAILBOX_SUBMISSIONS),
+  // Older slots have no clock. Never backfill it or use it to authorize a retry.
+  reservedAt:z.string().datetime().optional(),
+});
+
+/** Capture the local time just before syncing the slot. It says nothing
+ * about peer arrival, native acceptance, or consumption. */
+export function reserveMailboxSlot<T extends z.infer<typeof mailboxSlot>>(
+  journal: Pick<ReturnType<typeof openCodexJournal>, 'append'>, slot: T,
+) {
+  const recorded = {...slot, reservedAt:new Date().toISOString()};
+  journal.append(recorded);
+  return recorded;
+}
+
 // A non-final part cannot retire a frame. This negative hint only saves
 // a redundant read. Its absence never authorizes a commit.
 export const mailboxSubmissionProof = z.object({

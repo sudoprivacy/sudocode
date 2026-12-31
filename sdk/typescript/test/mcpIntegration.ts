@@ -412,6 +412,10 @@ async function checkClaudeProgress(scenario: 'independent' | 'unstable' | 'early
       const a = await claim(0, 'first-only', 'second-only');
       const remaining = suffix ? 'trusted-three' : 'trusted-one';
       const log = () => journal(path.join(cc.state, sessionId + '.delivery.jsonl'));
+      const slot = log()[0].value as {reservedAt:string; key:object; n:number};
+      assert.equal(new Date(slot.reservedAt).toISOString(), slot.reservedAt);
+      assert.equal('reservedAt' in slot.key, false);
+      assert.equal(presented()[0].delivery, `${journalHash(slot.key)}:${slot.n}`);
       assert.doesNotMatch(presented()[0].text, /scode_inbox/);
       await bridge.client.close();
       if (suffix) {
@@ -428,6 +432,8 @@ async function checkClaudeProgress(scenario: 'independent' | 'unstable' | 'early
         5000, 'detect degraded presentation');
       assert.equal(presented().length, 1, 'a degraded inventory cannot repeat an automatic input as manual');
       assert.match((await bridge.status()).delivery.error, /mailbox_recovery_required/);
+      assert.deepEqual(log()[0].value, slot);
+      if (!suffix) console.log('CLAUDE_WAKE_TIMELINE_OK reserved=1 identity=stable reopened=1');
       fs.writeFileSync(missing, 'other-first');
       await bridge.client.close();
       bridge = await cc.bridge(sessionId);

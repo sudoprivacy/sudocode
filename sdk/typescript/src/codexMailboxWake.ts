@@ -2,7 +2,8 @@ import { performance } from 'node:perf_hooks';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { CodexRequestError, type CodexConnection, type CodexNotification } from './codexConnection';
-import { type bindMailboxConsumption, mailboxEvidence, mailboxHeadKey, mailboxSubmissionProof, MailboxSubmissions } from './mailboxConsumption';
+import { type bindMailboxConsumption, mailboxEvidence, mailboxHeadKey, mailboxSlot, mailboxSubmissionProof,
+  MailboxSubmissions, MAX_MAILBOX_SUBMISSIONS, reserveMailboxSlot } from './mailboxConsumption';
 import { journalHash, openCodexJournal } from './codexJournal';
 import { CODEX_MAILBOX_SUBMISSION_BYTES, MAILBOX_DELIVERY_PROVENANCE, MAILBOX_HOST_RECEIPT } from './mailboxPresentation';
 
@@ -20,8 +21,7 @@ const partNumber = z.number().int().nonnegative().safe();
 const offerSchema = z.object({ heads: z.array(headSchema), text: z.string(), receipts: z.array(digest).optional(),
   followingStarts:mailboxSubmissionProof.shape.followingStarts,
   delivery:z.literal('steer').optional(), part:partNumber.optional(), more:z.literal(true).optional() });
-const keySchema = z.object({ conversation: nonempty, start: z.number().int().nonnegative().safe(), epoch: nonempty, part:partNumber.positive().optional() });
-const slotSchema = z.object({ key: keySchema, n: z.number().int().min(1).max(3), clientId: nonempty,
+const slotSchema = mailboxSlot.extend({ clientId: nonempty,
   // Absent on old journals and manual offers. The budget still applies.
   // Queue receipts must follow the observed boundary. A steer receipt
   // must belong to the exact turn named in the original request.
@@ -44,7 +44,7 @@ export function mailboxSubmissionTextBudget(actor: string, threadId: string, enc
     throw new Error(`Mailbox submission budget must be qualified from 4096 to ${CODEX_MAILBOX_SUBMISSION_BYTES} bytes`);
   }
   const overhead = Math.max(...[MAILBOX_DELIVERY_PROVENANCE, MAILBOX_HOST_RECEIPT].map(header =>
-    Buffer.byteLength(JSON.stringify(submission(threadId, `scode-wake:${actor}:${'0'.repeat(64)}:3`, '', header)))));
+    Buffer.byteLength(JSON.stringify(submission(threadId, `scode-wake:${actor}:${'0'.repeat(64)}:${MAX_MAILBOX_SUBMISSIONS}`, '', header)))));
   const budget = encodedSubmissionBytes - overhead;
   if (budget < 1) throw new Error('Mailbox submission identity and provenance exceed the qualified budget');
   return budget;
@@ -332,6 +332,7 @@ export interface CodexMailboxWakeStatus {
   deliveryId?: string;
   clientId?: string;
   submissions?: number;
+  reservedAt?: string;
   detail?: string;
   error?: string;
 }
@@ -364,7 +365,7 @@ export function openCodexMailboxWake(options: {
       submitted.addDelivery(row.key, row.delivery, row);
     }
   };
-  const clientId = (key: z.infer<typeof keySchema>, n: number) => `scode-wake:${options.actor}:${journalHash(key)}:${n}`;
+  const clientId = (key: Slot['key'], n: number) => `scode-wake:${options.actor}:${journalHash(key)}:${n}`;
   try {
     for (const value of log.records) {
       const row = slotSchema.parse(value), hash = journalHash(row.key), previous = slots.get(hash) ?? [];
@@ -402,7 +403,7 @@ export function openCodexMailboxWake(options: {
           for (const head of heads) {
             const entries = slots.get(journalHash({ conversation: head.conversation, start: head.start, epoch }));
             const last = entries?.at(-1);
-            if (last && last.n < 3) pending.add(last.clientId);
+            if (last && last.n < MAX_MAILBOX_SUBMISSIONS) pending.add(last.clientId);
           }
           return pending;
         }, receiptAfter);
@@ -430,7 +431,14 @@ export function openCodexMailboxWake(options: {
           || (trigger === 'recovery' && idleSince !== undefined && performance.now() - idleSince >= recoveryMs);
         const runningWake = [...view.running].some(isWake);
         const steerTurn = view.queueEmpty && options.commit && view.storedInputs ? view.activeTurn : undefined;
-        if ([...view.queued].some(isWake) || (runningWake && !steerTurn)) { status = { state: 'waiting' }; return; }
+        const queuedWake = [...view.queued].filter(isWake);
+        if (queuedWake.length || (runningWake && !steerTurn)) {
+          const ids = queuedWake.length ? queuedWake : [...view.running].filter(isWake);
+          const [slot] = submitted.matching(ids);
+          status = { state:'waiting', detail:queuedWake.length ? 'Mailbox input queued in Codex' : 'Mailbox input in active turn',
+            ...(slot && {clientId:slot.clientId, submissions:slot.n, reservedAt:slot.reservedAt}) };
+          return;
+        }
         // A manual inventory cannot exclude a previous automatic input.
         // A fragment prefix also cannot be retried on its own when a later
         // part's submission boundary has vanished from the same history.
@@ -453,8 +461,11 @@ export function openCodexMailboxWake(options: {
           // that exception to retry a submission or re-present its head.
           if (runningWake && (last || [...submitted.matching([mailboxHeadKey(head)])]
             .some(row => view.running.has(row.clientId)))) continue;
-          if (previous.length === 3) {
-            exhausted ??= { state: 'delivery_exhausted', deliveryId: head.deliveryId, submissions: 3 }; continue;
+          if (previous.length === MAX_MAILBOX_SUBMISSIONS) {
+            exhausted ??= { state: 'delivery_exhausted', deliveryId: head.deliveryId, submissions: previous.length,
+              clientId:last?.clientId, reservedAt:last?.reservedAt,
+              detail:'No more attempts for this input until a new non-wake turn completes. Check the original native history.' };
+            continue;
           }
           // A wake produces its own native events. They may reconcile a
           // receipt or submit a new head, but must never retry this key.
@@ -499,16 +510,20 @@ export function openCodexMailboxWake(options: {
             ...(current.followingStarts && {followingStarts:current.followingStarts}),
             ...(current.more && {more:true}) };
           if (!sameServer()) throw new Error('Native mailbox connection changed before submission');
-          log.append(row); remember(row, previous, hash);
+          const recorded = reserveMailboxSlot(log, row);
+          remember(recorded, previous, hash);
           idleSince = undefined;
-          status = { state: 'submitted', deliveryId: head.deliveryId, clientId: row.clientId, submissions: row.n };
+          const attempt = { deliveryId: head.deliveryId, clientId: row.clientId, submissions: row.n };
+          status = { state:'waiting', ...attempt, reservedAt:recorded.reservedAt,
+            detail:inTurn ? 'Awaiting turn/steer response' : 'Awaiting thread/queue/add response' };
           // Even an RPC error or a lost response consumes this synced number.
           await options.native.request(inTurn ? 'turn/steer' : 'thread/queue/add', params);
+          status = { state:'submitted', ...attempt };
           return;
         }
         if (ambiguous.size) throw new Error('Native history repeats a mailbox submission ID');
         status = exhausted ?? waiting;
-      } catch (error) { idleSince = undefined; status = { ...status, state: 'blocked', error: String(error) }; }
+      } catch (error) { idleSince = undefined; status = { ...status, state: 'blocked', detail:undefined, error: String(error) }; }
     });
     chain = task; return task;
   };

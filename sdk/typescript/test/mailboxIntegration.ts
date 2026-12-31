@@ -59,7 +59,7 @@ async function wakeChild(directory: string): Promise<void> {
       }
       else if (input.kind === 'evaluate') await wake.evaluate();
       else if (input.kind === 'close') { await wake.close(); await native.close(); }
-      else throw new Error('Unknown process fixture command');
+      else if (input.kind !== 'status') throw new Error('Unknown process fixture command');
       process.send!({ id: input.id, result: wake.status() });
       if (input.kind === 'close') process.disconnect();
     })().catch(error => { process.send!({ id: input.id, error: String(error) }); });
@@ -93,7 +93,8 @@ async function main(): Promise<void> {
     items: [{ type: 'userMessage', clientId, content: [{ type: 'text', text: 'input' }] }] });
   const nativeCalls = () => calls.filter(row => row.method === 'thread/queue/add');
   let nativeFailure: unknown;
-  nativeServer.on('connection', (socket: WebSocket) => socket.on('message', bytes => {
+  let statusBeforeReply: (() => Promise<any>) | undefined;
+  nativeServer.on('connection', (socket: WebSocket) => socket.on('message', async bytes => {
     try {
       const call = JSON.parse(bytes.toString());
       if (!call.method) return;
@@ -124,6 +125,18 @@ async function main(): Promise<void> {
         // The cross-process observer must see the slot before native accepts it.
         const slots = rows(path.join(directory, 'wake.jsonl'));
         assert.equal(slots.at(-1).value.clientId, call.params.clientUserMessageId);
+        const reserved = slots.at(-1).value;
+        assert.equal(new Date(reserved.reservedAt).toISOString(), reserved.reservedAt);
+        assert.equal(reserved.key.reservedAt, undefined);
+        if (statusBeforeReply) {
+          // Hold the RPC response until the real owner has reported its current state.
+          const observation = await statusBeforeReply();
+          statusBeforeReply = undefined;
+          assert.equal(observation.state, 'waiting');
+          assert.match(observation.detail, /Awaiting thread\/queue\/add response/);
+          assert.equal(observation.clientId, reserved.clientId);
+          assert.equal(observation.reservedAt, reserved.reservedAt);
+        }
         assert.equal(call.params.threadId, 'root-thread');
         assert.equal(call.params.input[0].text, MAILBOX_DELIVERY_PROVENANCE + '\n' + deliveryText,
           'queue receives the fresh offer verbatim, including Unicode and opaque tokens');
@@ -473,15 +486,24 @@ async function main(): Promise<void> {
     assert.equal(nativeCalls().length, 0); assert.equal(rows(path.join(directory, 'wake.jsonl')).length, 0,
       'a head retired during native observation consumes no submission');
     await owner.request('set', { qualified: true, heads: [head], text: 'stale-body', nextOffer: { heads: [head], text: deliveryText } });
+    statusBeforeReply = () => owner.request('status');
     assert.equal((await owner.request('evaluate')).state, 'submitted', 'active thread uses its queue, never steering');
+    assert.equal(statusBeforeReply, undefined);
     const firstId = nativeCalls()[0].params.clientUserMessageId;
     assert.equal((await owner.request('evaluate')).state, 'waiting', 'queue page two blocks duplicate wakes');
+    const queued = await owner.request('status');
+    assert.equal(queued.detail, 'Mailbox input queued in Codex');
+    assert.equal(queued.clientId, firstId);
+    assert.equal(queued.reservedAt, rows(path.join(directory, 'wake.jsonl'))[0].value.reservedAt);
     await owner.close(); owner = await startWake(); await owner.request('set', { qualified: true, heads: [head] });
     assert.equal((await owner.request('evaluate')).state, 'waiting'); assert.equal(nativeCalls().length, 1);
+    assert.deepEqual(await owner.request('status'), queued);
     queue = []; turns = [makeTurn('wake-running', firstId, 'inProgress')];
     assert.equal((await owner.request('evaluate')).state, 'waiting'); assert.equal(nativeCalls().length, 1);
+    assert.deepEqual(await owner.request('status'), { ...queued, detail:'Mailbox input in active turn' });
     turns = [makeTurn('wake-finished', firstId)]; status = 'idle'; loseReply = true;
     assert.equal((await owner.request('evaluate')).state, 'blocked'); assert.equal(nativeCalls().length, 2);
+    assert.equal((await owner.request('status')).detail, undefined, 'lost response ends the in-flight observation');
     await owner.close(); owner = await startWake(); await owner.request('set', { qualified: true, heads: [head] });
     assert.equal((await owner.request('evaluate')).state, 'waiting', 'lost reply is reconciled from native queue after restart');
     const secondId = nativeCalls()[1].params.clientUserMessageId;
@@ -491,6 +513,10 @@ async function main(): Promise<void> {
     assert.equal((await owner.request('evaluate')).state, 'delivery_exhausted'); assert.equal(nativeCalls().length, 3);
     await owner.close(); owner = await startWake(); await owner.request('set', { qualified: true, heads: [head] });
     assert.equal((await owner.request('evaluate')).state, 'delivery_exhausted'); assert.equal(nativeCalls().length, 3);
+    const exhausted = await owner.request('status');
+    assert.equal(exhausted.clientId, thirdId);
+    assert.equal(exhausted.reservedAt, rows(path.join(directory, 'wake.jsonl'))[2].value.reservedAt);
+    assert.match(exhausted.detail, /new non-wake turn/);
     turns.unshift(makeTurn('fresh-human-turn', null));
     assert.equal((await owner.request('evaluate')).state, 'submitted'); assert.equal(nativeCalls().length, 4);
     const fourthId = nativeCalls()[3].params.clientUserMessageId;
@@ -522,6 +548,7 @@ async function main(): Promise<void> {
     fs.appendFileSync(path.join(directory, 'wake.jsonl'), '{torn');
     await assert.rejects(startWake(), /incomplete tail/);
     assert.equal(nativeCalls().length, 6, 'a damaged log cannot reuse a previously sent number');
+    console.log('CODEX_WAKE_TIMELINE_OK inflight=waiting queued=1 running=1 exhausted=3 reopened=1');
     console.log('PASS mailbox process boundaries: exact v3 ACP/MCP, strict host selection, serialized opaque ACKs/windows, typed errors, response loss, paged native reconciliation, persisted three-slot wake cap, actual 60 s delay. Native/model qualification remains separate.');
   } finally {
     for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');

@@ -340,6 +340,7 @@ export async function checkStoredDelivery(directory: string, config: CodexConnec
       const previous = rows(journal)[0].value;
       assert.deepEqual(previous.delivery.followingStarts, [225]);
       delete previous.delivery.followingStarts;
+      delete previous.reservedAt;
       const oldName = 'prior-batch', oldFile = path.join(directory, oldName + '.offers');
       const oldJournal = path.join(directory, oldName + '.journal');
       const writer = openCodexJournal(oldJournal, {kind:'codex-mailbox-wake-v1', actor:'original-actor', threadId});

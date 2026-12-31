@@ -9,7 +9,8 @@ import { journalHash, openCodexJournal } from './codexJournal';
 import { CLAUDE_MAILBOX_SUBMISSION_BYTES as NATIVE_HOOK_BYTES, MAILBOX_DELIVERY_PROVENANCE } from './mailboxPresentation';
 import { appendClaudeDelivery, createExclusive, holdClaudeDelivery, prepareClaudeDelivery } from './claudeWake';
 import { beforeClaudeSubmission, claudeBoundary, claudeStoredInputs, claudeSubmission } from './claudeTranscript';
-import { bindMailboxConsumption, mailboxEvidence, mailboxHeadKey, mailboxSubmissionProof, MailboxSubmissions } from './mailboxConsumption';
+import { bindMailboxConsumption, mailboxEvidence, mailboxHeadKey, mailboxSlot, mailboxSubmissionProof,
+  MailboxSubmissions, MAX_MAILBOX_SUBMISSIONS, reserveMailboxSlot } from './mailboxConsumption';
 
 /** Encoded bound of a `scode_inbox` result. */
 const RESULT_BYTES = 65536;
@@ -27,10 +28,7 @@ const HEARTBEAT_MS = 5_000;
 const STALE_MS = 30_000;
 const STANDBY = 'another bridge owns this session\'s deliveries';
 
-const nonempty = z.string().min(1);
-const keySchema = z.object({ conversation: nonempty, start: z.number().int().nonnegative().safe(), epoch: nonempty,
-  part:z.number().int().positive().safe().optional() });
-const slotSchema = z.object({ key: keySchema, n: z.number().int().min(1).max(3),
+const slotSchema = mailboxSlot.extend({
   delivery: mailboxSubmissionProof.extend({before: claudeBoundary.optional()}).optional() });
 const GENERATION = /^[1-9][0-9]*$/;
 
@@ -277,7 +275,10 @@ export function openClaudeDelivery(options: { manualInbox: boolean; stateDirecto
           // A receipt check can advance to an unseen fragment, never
           // redeliver an earlier one or consume its retry budget.
           if (mode === 'receipt' && (!selected.part || n !== 1)) continue;
-          if (n > 3) { exhausted ??= { state: 'delivery_exhausted', deliveryId: head.deliveryId, submissions: 3 }; continue; }
+          if (n > MAX_MAILBOX_SUBMISSIONS) {
+            exhausted ??= { state: 'delivery_exhausted', deliveryId: head.deliveryId, submissions: MAX_MAILBOX_SUBMISSIONS };
+            continue;
+          }
           const shown = presented.get(headId(head, selected.part));
           if (shown !== undefined && now - shown < REDELIVERY_MS) continue;
           const automatic = selected.receipts.length > 0;
@@ -296,8 +297,7 @@ export function openClaudeDelivery(options: { manualInbox: boolean; stateDirecto
           if (!currentOwner()) return;
           // The number and proof are durable before a hook can see the entry.
           const slot: Slot = { key, n, ...(proof && { delivery: proof }) };
-          journal.append(slot);
-          const delivery = remember(hash, slot);
+          const delivery = remember(hash, reserveMailboxSlot(journal, slot));
           const deliveredHeads = automatic ? [head] : heads;
           for (const each of deliveredHeads) presented.set(headId(each, selected.part), now);
           status = { state: 'submitted', delivery, deliveryId: head.deliveryId, submissions: n };

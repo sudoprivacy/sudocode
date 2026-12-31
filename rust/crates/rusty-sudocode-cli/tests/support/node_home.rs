@@ -197,7 +197,9 @@ impl StreamActor {
 
         let remote = self.via(peer).dial();
         let legacy = Mailbox::over_nexus_mtls(Arc::clone(&remote), self.name.clone(), "", "root");
-        let legacy = Arc::new(legacy);
+        let scratch = tempfile::tempdir().unwrap();
+        let outbox = runtime::send_outbox::SendOutbox::new(scratch.path());
+        let legacy = Arc::new(legacy.with_outbox(outbox.clone()));
         let streams = Arc::new(self.mailbox());
 
         // Hold both results until the two calls finish. Dropping the winner
@@ -243,11 +245,27 @@ impl StreamActor {
         for error in [read, write] {
             assert!(error.contains("legacy reader requires"), "{error}");
         }
+        // Both RPCs must return a permanent refusal. The caller's send_id
+        // alone does not identify a request at the storage layer.
+        let mut message = peer_envelope(&self.name, &peer.name, "old writer");
+        message.send_id = Some("legacy-id".into());
+        let log = legacy.transcript_path(&peer.name);
+        for error in [
+            remote.write(&log, message.to_bytes(), "").unwrap_err(),
+            remote.stream_write(&log, message.to_bytes(), "").unwrap_err(),
+        ] {
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(error.to_string().contains("requires an idempotent append"));
+        }
+        let error = legacy.send(message).unwrap_err();
+        assert!(error.contains("requires an idempotent append"), "{error}");
+        assert!(outbox.list().unwrap().is_empty());
+        assert_eq!(remote.stat(&log, "").unwrap().size, expected);
         drop(old);
         let owner = self.claim_at(&peer.name, expected);
         let nodes = if self.endpoint == peer.endpoint { 1 } else { 2 };
         eprintln!(
-            "VFS_MIXED_HANDOFF_OK nodes={nodes} position={expected} owners=1 stale=2 winner={winner} guarded=2"
+            "VFS_MIXED_HANDOFF_OK nodes={nodes} position={expected} owners=1 stale=2 winner={winner} guarded=2 unkeyed=3 queued=0"
         );
         owner
     }

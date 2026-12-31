@@ -772,10 +772,9 @@ fn live_migrated_peer_receipt() {
     // B's own output can retire without a host presentation. Two inbound
     // records have the same text but different logical send IDs.
     let send = migrated(Arc::clone(&client), &a, "");
-    // Create a durable transcript first. Reopening it from an older sender
-    // must preserve its retention policy and the original stamped echo.
+    // Reopening a durable transcript with a legacy mailbox cannot append
+    // even if its envelope already carries a plausible send_id.
     send.ensure_conversation(&b).unwrap();
-    send_to(&peer(), &b, &a, "outgoing", "").unwrap();
     let mut env = MailboxEnvelope {
         from: a.clone(),
         to: b.clone(),
@@ -792,6 +791,19 @@ fn live_migrated_peer_receipt() {
     control.kind = "session".to_owned();
     let scratch = tempfile::tempdir().unwrap();
     let queue = runtime::send_outbox::SendOutbox::new(scratch.path());
+    let mut outgoing = env.clone();
+    outgoing.from.clone_from(&b);
+    outgoing.to.clone_from(&a);
+    outgoing.body = "outgoing".into();
+    outgoing.send_id = Some(format!("echo-{}", fresh()));
+    let old = mailbox(&peer(), &b, "").with_outbox(queue.clone());
+    let error = old.send(outgoing.clone()).unwrap_err();
+    assert!(error.contains("requires an idempotent append"), "{error}");
+    assert!(queue.list().unwrap().is_empty());
+    assert_eq!(mb.poll_conversation(&a, 0, 0).unwrap().1, 0);
+    mb.send(outgoing.clone()).unwrap();
+    mb.send(outgoing).unwrap();
+    assert_eq!(mb.poll_conversation(&a, 0, 0).unwrap().1, 1);
     let waiting = Mailbox::migrated_nexus_resolving(a.clone(), || {
         Err("fixture is still waiting for the credential".into())
     })
@@ -915,10 +927,17 @@ fn live_migrated_peer_receipt() {
     let mut incompatible = env.clone();
     incompatible.from.clone_from(&legacy_agent);
     incompatible.kind = "session".into();
-    incompatible.send_id = None;
-    mailbox(&legacy, &legacy_agent, "")
-        .send(incompatible)
-        .unwrap();
+    incompatible.send_id = Some("incompatible-control".into());
+    let old = mailbox(&legacy, &legacy_agent, "").with_outbox(queue.clone());
+    let error = old.send(incompatible.clone()).unwrap_err();
+    assert!(error.contains("requires an idempotent append"), "{error}");
+    assert!(queue.list().unwrap().is_empty());
+    // A direct client can still supply a storage key for incompatible
+    // content. Preserve the independent reader-side refusal at offset 0.
+    let path = mb.transcript_path(&legacy_agent);
+    let bytes = incompatible.to_bytes();
+    let id = incompatible.send_id.as_deref().unwrap().as_bytes();
+    assert_eq!(legacy.write_stream_once(&path, &bytes, id, "").unwrap(), 0);
     let check_contact = || {
         let receiver = receiving().try_receive().unwrap().unwrap();
         assert!(receiver

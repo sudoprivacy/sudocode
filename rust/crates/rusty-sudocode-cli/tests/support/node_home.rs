@@ -231,11 +231,23 @@ impl StreamActor {
             legacy.commit_through(&peer.name, 0, 1).unwrap(),
             CommitOutcome::Refused(CommitRefusalReason::LeaseLost)
         );
-        assert_eq!(legacy.read_position(&peer.name).unwrap(), None);
         assert_eq!(owner.unread_frames(&peer.name).unwrap().start(), expected);
+        drop(owner);
+
+        // The previous owner is now gone. A real legacy grant must not
+        // authorize a read from offset zero or a separate register commit.
+        let old = legacy.try_receive().unwrap().expect("released receiver");
+        assert!(streams.try_receive().unwrap().is_none());
+        let read = old.unread_frames(&peer.name).err().expect("legacy replay");
+        let write = old.commit_through(&peer.name, 0, 1).unwrap_err();
+        for error in [read, write] {
+            assert!(error.contains("legacy reader requires"), "{error}");
+        }
+        drop(old);
+        let owner = self.claim_at(&peer.name, expected);
         let nodes = if self.endpoint == peer.endpoint { 1 } else { 2 };
         eprintln!(
-            "VFS_MIXED_HANDOFF_OK nodes={nodes} position={expected} owners=1 stale=2 winner={winner}"
+            "VFS_MIXED_HANDOFF_OK nodes={nodes} position={expected} owners=1 stale=2 winner={winner} guarded=2"
         );
         owner
     }

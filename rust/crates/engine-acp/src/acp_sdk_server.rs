@@ -2091,6 +2091,11 @@ fn initialize_meta(subagent_events: Option<u64>) -> Map<String, serde_json::Valu
     // ("enabled" | "disabled"), the per-session memory switch (see
     // `memory_mode_from_meta`).
     sudocode_ns.insert("sessionMemory".to_string(), json!(true));
+    // `session/new` / `session/load` accept `_meta.sudocode.reasoningEffort`
+    // ("low" | "medium" | "high") and `_meta.sudocode.disallowedTools`
+    // (non-empty array of tool names).
+    sudocode_ns.insert("sessionReasoningEffort".to_string(), json!(true));
+    sudocode_ns.insert("sessionDisallowedTools".to_string(), json!(true));
     // Only echoed to a client that asked: advertising it unasked would
     // change the `initialize` result every other client sees.
     if let Some(version) = subagent_events {
@@ -2337,6 +2342,68 @@ fn fork_source_from_meta(
         )));
     }
     Ok(Some(SessionForkSource { session_id, cwd }))
+}
+
+/// `_meta.sudocode` key: per-session reasoning effort (`"low" | "medium" | "high"`).
+pub const REASONING_EFFORT_META_KEY: &str = "reasoningEffort";
+/// `_meta.sudocode` key: per-session tool denylist (non-empty array of tool names).
+pub const DISALLOWED_TOOLS_META_KEY: &str = "disallowedTools";
+
+fn reasoning_effort_from_meta(
+    meta: Option<&agent_client_protocol_schema::Meta>,
+) -> Result<Option<String>, AcpError> {
+    let ns = meta.and_then(|m| m.get("sudocode"));
+    let Some(value) = ns.and_then(|ns| ns.get(REASONING_EFFORT_META_KEY)) else {
+        return Ok(None);
+    };
+    let Some(text) = value.as_str() else {
+        return Err(AcpError::invalid_params(format!(
+            "_meta.sudocode.{REASONING_EFFORT_META_KEY} must be \"low\", \"medium\", or \"high\""
+        )));
+    };
+    let trimmed = text.trim();
+    if matches!(trimmed, "low" | "medium" | "high") {
+        Ok(Some(trimmed.to_string()))
+    } else {
+        Err(AcpError::invalid_params(format!(
+            "_meta.sudocode.{REASONING_EFFORT_META_KEY} must be \"low\", \"medium\", or \"high\" (got {text:?})"
+        )))
+    }
+}
+
+fn disallowed_tools_from_meta(
+    meta: Option<&agent_client_protocol_schema::Meta>,
+) -> Result<Option<AllowedToolSet>, AcpError> {
+    let ns = meta.and_then(|m| m.get("sudocode"));
+    let Some(value) = ns.and_then(|ns| ns.get(DISALLOWED_TOOLS_META_KEY)) else {
+        return Ok(None);
+    };
+    let Some(array) = value.as_array() else {
+        return Err(AcpError::invalid_params(format!(
+            "_meta.sudocode.{DISALLOWED_TOOLS_META_KEY} must be a non-empty array of tool names"
+        )));
+    };
+    if array.is_empty() {
+        return Err(AcpError::invalid_params(format!(
+            "_meta.sudocode.{DISALLOWED_TOOLS_META_KEY} must not be empty"
+        )));
+    }
+    let mut out = AllowedToolSet::new();
+    for item in array {
+        let Some(text) = item.as_str() else {
+            return Err(AcpError::invalid_params(format!(
+                "_meta.sudocode.{DISALLOWED_TOOLS_META_KEY} must contain only non-empty strings"
+            )));
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(AcpError::invalid_params(format!(
+                "_meta.sudocode.{DISALLOWED_TOOLS_META_KEY} must not contain empty tool names"
+            )));
+        }
+        out.insert(trimmed.to_string());
+    }
+    Ok(Some(out))
 }
 
 fn non_empty_string_meta(
@@ -3886,7 +3953,10 @@ pub(crate) async fn run_acp_on_transport(
                         }] = json!({"version": 1});
                     }
                     if hosted {
-                        meta.get_mut("sudocode").unwrap()["sessionFork"] = json!(false);
+                        let sudocode = meta.get_mut("sudocode").unwrap();
+                        sudocode["sessionFork"] = json!(false);
+                        sudocode["sessionReasoningEffort"] = json!(false);
+                        sudocode["sessionDisallowedTools"] = json!(false);
                     }
                     if native_control {
                         let capabilities = meta.get_mut("sudocode").unwrap().as_object_mut().unwrap();
@@ -3957,6 +4027,20 @@ pub(crate) async fn run_acp_on_transport(
                             return Ok(());
                         }
                     };
+                    let reasoning_effort = match reasoning_effort_from_meta(req.meta.as_ref()) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            responder.respond_with_error(acp_error_to_sdk(&e))?;
+                            return Ok(());
+                        }
+                    };
+                    let disallowed_tools = match disallowed_tools_from_meta(req.meta.as_ref()) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            responder.respond_with_error(acp_error_to_sdk(&e))?;
+                            return Ok(());
+                        }
+                    };
                     let registry = Arc::clone(&registry);
                     let config = config.clone();
                     let commands = session_ops::available_commands();
@@ -3974,6 +4058,16 @@ pub(crate) async fn run_acp_on_transport(
                                 if fork_source.is_some() {
                                     return Err(AcpError::invalid_params(
                                         "fork requires a separate managed session",
+                                    ));
+                                }
+                                if reasoning_effort.is_some() {
+                                    return Err(AcpError::invalid_params(
+                                        "_meta.sudocode.reasoningEffort is not supported on hosted sessions",
+                                    ));
+                                }
+                                if disallowed_tools.is_some() {
+                                    return Err(AcpError::invalid_params(
+                                        "_meta.sudocode.disallowedTools is not supported on hosted sessions",
                                     ));
                                 }
                                 let mcp_servers =
@@ -4002,6 +4096,8 @@ pub(crate) async fn run_acp_on_transport(
                                     &mcp_servers,
                                     prompt_overrides,
                                     memory,
+                                    disallowed_tools,
+                                    reasoning_effort,
                                 )?,
                                 None => session_ops::build_new_session(
                                     &config,
@@ -4009,6 +4105,8 @@ pub(crate) async fn run_acp_on_transport(
                                     &mcp_servers,
                                     prompt_overrides,
                                     memory,
+                                    disallowed_tools,
+                                    reasoning_effort,
                                 )?,
                             };
                             let session_id = engine.session_handle().id;
@@ -4335,6 +4433,20 @@ pub(crate) async fn run_acp_on_transport(
                             return Ok(());
                         }
                     };
+                    let reasoning_effort = match reasoning_effort_from_meta(req.meta.as_ref()) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            responder.respond_with_error(acp_error_to_sdk(&e))?;
+                            return Ok(());
+                        }
+                    };
+                    let disallowed_tools = match disallowed_tools_from_meta(req.meta.as_ref()) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            responder.respond_with_error(acp_error_to_sdk(&e))?;
+                            return Ok(());
+                        }
+                    };
                     let registry = Arc::clone(&registry);
                     let config = config.clone();
                     let commands = session_ops::available_commands();
@@ -4381,6 +4493,16 @@ pub(crate) async fn run_acp_on_transport(
                                 return Ok((engine, sid, cwd));
                             }
                             if let Some(factory) = factory {
+                                if reasoning_effort.is_some() {
+                                    return Err(AcpError::invalid_params(
+                                        "_meta.sudocode.reasoningEffort is not supported on hosted sessions",
+                                    ));
+                                }
+                                if disallowed_tools.is_some() {
+                                    return Err(AcpError::invalid_params(
+                                        "_meta.sudocode.disallowedTools is not supported on hosted sessions",
+                                    ));
+                                }
                                 let mcp_servers = acp_mcp_servers_to_scoped(&req.mcp_servers, &cwd);
                                 let (engine, cwd) = factory.open(
                                     Some(&sid),
@@ -4405,6 +4527,8 @@ pub(crate) async fn run_acp_on_transport(
                                 mcp_servers,
                                 prompt_overrides,
                                 memory,
+                                disallowed_tools,
+                                reasoning_effort,
                             )?;
                             let session_id = engine.session_handle().id;
                             Ok::<_, AcpError>((engine, session_id, cwd))

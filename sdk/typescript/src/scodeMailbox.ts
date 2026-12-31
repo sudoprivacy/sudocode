@@ -28,14 +28,20 @@ const committed = z.enum(['committed', 'already', 'refused']);
 const reason = z.enum(['lease_lost', 'position_moved', 'token_invalid']).optional();
 const commit = z.object({ conversation: nonempty, from: offset, to: offset, status: committed, reason,
 }).superRefine((entry, ctx) => {
-  if ((entry.status === 'refused') !== (entry.reason !== undefined) || entry.to < entry.from) {
+  if ((entry.status === 'refused') !== (entry.reason !== undefined) || entry.to <= entry.from) {
     ctx.addIssue({ code: 'custom', message: 'Invalid mailbox commit outcome' });
+  }
+});
+// One acknowledged prefix per conversation, including on partial failure.
+const prefixes = z.array(commit).superRefine((entries, ctx) => {
+  if (new Set(entries.map(entry => entry.conversation)).size !== entries.length) {
+    ctx.addIssue({ code: 'custom', message: 'Duplicate mailbox commit outcome' });
   }
 });
 // A matched RPC failure ends this call, even if only some conversations
 // committed. Its reports are diagnostic. Only a new inventory may unblock
 // subsequent work. An arbitrary error or broken reply cannot do that.
-const reports = z.array(commit).optional();
+const reports = prefixes.optional();
 const unavailable = z.object({
   reason: z.literal('mailbox_unavailable'),
   phase: z.enum(['prepare', 'read', 'commit', 'refresh', 'present']),
@@ -57,17 +63,29 @@ const rejectedBudget = z.object({
   reason:z.literal('max_bytes_too_small'), phase:z.literal('present'), minimum:offset.positive(), commits:reports,
 }).strict();
 
+// Unmatched tokens need not produce a report. Each reported conversation
+// does require at least one distinct submitted token, even on partial failure.
+function reportsFit(input: ScodeInboxInput, entries: z.infer<typeof reports>): boolean {
+  return !entries?.length || entries.length <= new Set(input.ack).size;
+}
+
 function canRescanAfterAck(error: unknown, input: ScodeInboxInput): boolean {
   if (!(error instanceof ScodeMailboxError) || !(error.cause instanceof RequestError)) return false;
   const {code, data} = error.cause;
-  if (code === -32603) return unavailable.safeParse(data).success;
-  return code === -32602 && (rejectedInput.safeParse(data).success || rejectedBudget.safeParse(data).success
-    || (input.read !== undefined && rejectedTarget.safeParse(data).success));
+  if (code === -32603) {
+    const result = unavailable.safeParse(data);
+    return result.success && reportsFit(input, result.data.commits);
+  }
+  if (code !== -32602) return false;
+  if (rejectedInput.safeParse(data).success) return true;
+  const budget = rejectedBudget.safeParse(data);
+  const result = budget.success || input.read === undefined ? budget : rejectedTarget.safeParse(data);
+  return result.success && reportsFit(input, result.data.commits);
 }
 const offer = z.object({
   text: z.string(),
   nextConversation: nonempty.optional(),
-  commits: z.array(commit),
+  commits: prefixes,
   frames: z.array(z.object({
     frameId: nonempty, conversation: nonempty, deliveryIds: z.array(nonempty), bytes: offset,
     delivery: z.enum(['steer', 'queue']).optional(),
@@ -120,6 +138,11 @@ function frameRange(conversation: string, frameId: string) {
  * Offsets are local to a conversation. Filtered records can leave gaps. */
 export function scodeMailboxRanges(offer: ScodeMailboxOffer) {
   const ends = new Map<string, number>();
+  // The server refreshes after committing and before presenting. Only
+  // confirmed prefixes set a floor. A refused head can still be unread.
+  for (const report of offer.commits) {
+    if (report.status !== 'refused') ends.set(report.conversation, report.to);
+  }
   return offer.frames.map(frame => {
     const {start, end} = frameRange(frame.conversation, frame.frameId);
     if (!frame.deliveryIds.length) throw new Error('Mailbox frame lacks its original range or delivery identity');
@@ -226,11 +249,11 @@ export function openScodeMailbox(connection: ScodeConnection, threadId: string, 
       const verified = request.then(raw => {
         const response = offer.parse(raw);
         if (encodedTextBytes(response.text) > maxBytes) throw new Error('scode mailbox text exceeded its requested budget');
-        if (recovering) {
-          if (response.commits.length || response.unread < response.frames.length
-              || (response.unread && !response.frames.length)) throw new Error('Invalid mailbox recovery inventory');
-          scodeMailboxRanges(response);
+        if (!reportsFit(validated, response.commits) || response.unread < response.frames.length
+            || (response.unread && !response.frames.length)) {
+          throw new Error(recovering ? 'Invalid mailbox recovery inventory' : 'Invalid mailbox inventory');
         }
+        if (hasAck || recovering) scodeMailboxRanges(response);
         return { ...response, hostText: hostText(response) };
       }, error => {
         const remote = error as { code?: unknown; data?: unknown } | null;

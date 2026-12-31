@@ -289,6 +289,7 @@ jobs:
           set -euo pipefail
           npm run test:codex-mailbox-protocol | tee codex-protocol.log
           grep -F 'ACK_PRESENTATION_RECOVERY_OK immediate=scan late=scan malformed=blocked replay=0' codex-protocol.log
+          grep -F 'ACK_REFRESH_OK invalid=8 late-stale=blocked bounded=ok refused=ok unmatched=ok replay=0' codex-protocol.log
           grep -F 'PASS Codex receipt downgrade:' codex-protocol.log
           grep -F 'PASS Codex receipt suffix:' codex-protocol.log
           grep -F 'PASS Codex prior batch:' codex-protocol.log

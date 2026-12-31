@@ -262,7 +262,7 @@ async function main(): Promise<void> {
     const retiredId = 'conversation:0-100';
     const retiredError = {reason:'frame_acknowledged', phase:'present',
       commits:[{conversation:'conversation', from:0, to:100, status:'committed'}]};
-    for (const scenario of ['retired', 'invalid-report', 'wrong-code', 'wrong-phase', 'unexpected-target', 'oversize']) {
+    for (const scenario of ['retired', 'invalid-report', 'excess-report', 'wrong-code', 'wrong-phase', 'unexpected-target', 'oversize']) {
       const log = path.join(directory, `immediate-${scenario}.jsonl`);
       const wire = await connectScode({ scodeArgv: [process.execPath, fixture, log, scenario],
         workspace: directory, acpSessionId: 'acp-session', onPeerUnread() {} });
@@ -298,12 +298,56 @@ async function main(): Promise<void> {
       } finally { await mailbox.close(); await wire.close(); }
     }
 
+    // A syntactically successful RPC can contradict its own refresh. Neither
+    // the manual hook nor an automatic caller may release the pending input.
+    for (const [scenario, expected] of [
+      ['empty-range', /Invalid mailbox commit outcome/],
+      ['duplicate-prefix', /Duplicate mailbox commit outcome/],
+      ['extra-prefix', /Invalid mailbox inventory/],
+      ['missing-head', /Invalid mailbox inventory/],
+      ['missing-count', /Invalid mailbox inventory/],
+      ['stale-head', /Overlapping ACP frame ranges/],
+      ['stale-already', /Overlapping ACP frame ranges/],
+      ['unsolicited', /Invalid mailbox inventory/],
+      ['bounded-next', undefined],
+      ['refused-head', undefined],
+      ['unmatched', undefined],
+    ] as const) {
+      const log = path.join(directory, `refresh-${scenario}.jsonl`);
+      const wire = await connectScode({scodeArgv:[process.execPath, fixture, log, scenario],
+        workspace:directory, acpSessionId:'acp-session', onPeerUnread() {}});
+      const results: unknown[] = [];
+      const mailbox = openScodeMailbox(wire, 'root-thread', 8192, undefined, undefined, 'utf8', {
+        beforeAck() {}, manualResult(result) { results.push(result); },
+      });
+      try {
+        const token = scenario === 'refused-head' ? 'refuse' : scenario === 'unmatched' ? 'unknown' : 'fixture-ack';
+        const ack = scenario === 'extra-prefix' ? [token, token] : [token];
+        const first = scenario === 'unsolicited' ? mailbox.inspect()
+          : scenario === 'stale-already' ? mailbox.commit(ack, () => true) : mailbox.inbox({ack});
+        if (expected) {
+          await assert.rejects(first, expected);
+          if (scenario !== 'unsolicited') {
+            await assert.rejects(mailbox.inspect(), /reopen the mailbox owner/i);
+            await assert.rejects(mailbox.commit(ack, () => true), /reopen the mailbox owner/i);
+          }
+          assert.deepEqual(results, []);
+        } else {
+          await first;
+          const commits = scenario === 'unmatched' ? [] : scenario === 'bounded-next' ? retiredError.commits
+            : [{conversation:'conversation', from:0, to:100, status:'refused', reason:'lease_lost'}];
+          assert.deepEqual(results, [{commits, unread:scenario === 'bounded-next' ? 2 : 1}]);
+        }
+        assert.equal(rows(log).filter(row => row.method === 'offer-start').length, 1);
+      } finally { await mailbox.close(); await wire.close(); }
+    }
+
     // Hold the original ACP response beyond its deadline, then settle that same
     // request. An independently issued read must never replay its ACK.
     const lateOffers = await Promise.allSettled((['read', 'ack', 'refused', 'invalid', 'closed',
-      'commit-error', 'refresh-error', 'unrelated-error', 'retired'] as const).map(async scenario => {
+      'commit-error', 'refresh-error', 'unrelated-error', 'retired', 'stale-head'] as const).map(async scenario => {
       const log = path.join(directory, `late-${scenario}.jsonl`);
-      const wire = await connectScode({ scodeArgv: [process.execPath, fixture, log, 'hold-first-offer'],
+      const wire = await connectScode({ scodeArgv: [process.execPath, fixture, log, 'hold-first-offer', scenario],
         workspace: directory, acpSessionId: 'acp-session', onPeerUnread() {} });
       const mailbox = openScodeMailbox(wire, 'root-thread', 8192);
       try {
@@ -326,7 +370,7 @@ async function main(): Promise<void> {
         // The ACP round trip orders the assertions after the original reply.
         await wire.request('_fixture/unread', {});
         assert.equal(rows(log).filter(row => row.method === 'offer-start').length, 1);
-        if (scenario === 'invalid' || scenario === 'closed' || scenario === 'unrelated-error') {
+        if (scenario === 'invalid' || scenario === 'closed' || scenario === 'unrelated-error' || scenario === 'stale-head') {
           await assert.rejects(mailbox.inspect(), scenario === 'closed' ? /closed/ : expected);
           assert.equal(rows(log).filter(row => row.method === 'offer-start').length, 1);
         } else {
@@ -355,6 +399,7 @@ async function main(): Promise<void> {
     }));
     for (const result of lateOffers) if (result.status === 'rejected') throw result.reason;
     console.log('ACK_PRESENTATION_RECOVERY_OK immediate=scan late=scan malformed=blocked replay=0');
+    console.log('ACK_REFRESH_OK invalid=8 late-stale=blocked bounded=ok refused=ok unmatched=ok replay=0');
 
     // A lost ACP reply never causes an automatic replay; a timed-out live
     // transport is poisoned so a second call cannot overlap its unknown ACK.

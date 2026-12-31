@@ -165,6 +165,7 @@ const app = acp.agent({ name: 'mailbox-wire-fixture', version: '1' })
     if (retired && read?.frameId === 'conversation:0-100') {
       const data = {reason:'frame_acknowledged', phase:'present', ...(commits.length && {commits})};
       if (scenario === 'invalid-report') data.commits[0].to = -1;
+      if (scenario === 'excess-report') data.commits.push({...commits[0], conversation:'other'});
       if (scenario === 'wrong-phase') data.phase = 'prepare';
       log({method:'offer-end', error:data});
       throw new acp.RequestError(scenario === 'wrong-code' ? -32603 : -32602, 'Frame already acknowledged', data);
@@ -184,6 +185,21 @@ const app = acp.agent({ name: 'mailbox-wire-fixture', version: '1' })
     const response = { text, commits, frames: retired ? [] : [{ frameId: 'conversation:0-100', conversation: 'conversation',
       deliveryIds: ['delivery-one'], bytes: 100, window: read?.frameId === 'window' ? { index: read.window, count: 2 } : null,
       complete: read?.frameId !== 'window' || read.window === 1, redelivery: offered++ > 0 }], unread: retired ? 0 : 1 };
+    const refresh = scenario === 'hold-first-offer' ? input : scenario;
+    if (refresh === 'empty-range') commits[0].to = commits[0].from;
+    if (refresh === 'duplicate-prefix') commits.push({...commits[0]});
+    if (refresh === 'extra-prefix') commits.push({...commits[0], conversation:'other'});
+    if (refresh === 'missing-head') response.unread = 1;
+    if (refresh === 'unsolicited') commits.push({conversation:'other', from:0, to:100, status:'committed'});
+    if (['stale-head', 'stale-already', 'missing-count', 'bounded-next'].includes(refresh)) {
+      if (refresh === 'stale-already') commits[0].status = 'already';
+      const stale = refresh.startsWith('stale-');
+      response.unread = stale ? 1 : refresh === 'missing-count' ? 0 : 2;
+      response.frames = [{frameId:stale ? 'conversation:0-100' : 'conversation:100-200',
+        conversation:'conversation', deliveryIds:[stale ? 'delivery-one' : 'delivery-two'],
+        bytes:100, window:null, complete:true, redelivery:stale}];
+      if (!stale) response.text = 'Next unread head';
+    }
     log({ method: 'offer-end', response }); return response;
   })
   .onRequest(acp.methods.agent.session.close, () => { log({ method: 'session/close' }); return {}; });

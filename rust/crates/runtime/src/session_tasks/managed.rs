@@ -17,9 +17,12 @@ pub(super) const REQUIRED: &str = "host-managed goal authorization required";
 const CONFLICT: &str = "host-managed goal operation conflicts with stored state";
 const LOST: &str = "host-managed goal storage changed or missing";
 const INVALID: &str = "invalid host-managed goal request";
-// Leave room for one cancellation, the final usage and receipt, and an ack.
+// Reserve space for cancellation, final usage, a cold takeover and an ack.
+// An ack holds one bounded dispatch plus its IDs and operation digest. Even
+// with every 128-byte ID JSON-escaped twice, this fits in 4 KiB.
 // We never drop operation identities to make room for another dispatch.
 const WORK_LIMIT: usize = MAX_BYTES - 16 * 1024;
+const RECOVERY_LIMIT: usize = MAX_BYTES - 4 * 1024;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -274,6 +277,13 @@ impl Journal {
             .min_by_key(|d| d.status.terminal())
     }
 
+    fn recovery_dispatch(&self, action: Action) -> Option<&Dispatch> {
+        if action != Action::Bind {
+            return None;
+        }
+        self.pending().filter(|d| d.status.terminal())
+    }
+
     fn view(&self, state: &State, dispatch: Option<&Dispatch>) -> Value {
         json!({"native_revision": self.native_revision, "writer_epoch": self.writer_epoch,
             "sealed": self.sealed, "goal": state.tasks.goal, "task": state.tasks.spec(),
@@ -289,6 +299,9 @@ impl Journal {
     // Retried controls with new operation IDs cannot spend the bytes
     // reserved for stopping, finalizing and acknowledging the current turn.
     fn control_limit(&self, op: &Operation) -> usize {
+        if self.recovery_dispatch(op.action).is_some() {
+            return RECOVERY_LIMIT;
+        }
         match op
             .execution
             .as_ref()
@@ -422,6 +435,21 @@ impl Journal {
             Action::CancelDispatch | Action::AckReceipt => return Err(INVALID.into()),
         }
         self.advance()?;
+        if let Some(dispatch) = self.recovery_dispatch(op.action) {
+            // Repeating the entire task or a long model reason here could
+            // make recovery impossible before the new writer can acknowledge.
+            // A replay must identify the same result, even after later edits.
+            let goal =
+                state.tasks.goal.as_ref().map(
+                    |g| json!({"id":g.id, "status":g.status, "task_spec_ref":g.task_spec_ref}),
+                );
+            return Ok(
+                json!({"recovery_only":true, "native_revision":self.native_revision,
+                "writer_epoch":self.writer_epoch, "sealed":self.sealed, "goal":goal,
+                "proposal_id":state.tasks.proposed, "proposed":state.tasks.proposed,
+                "dispatch":dispatch}),
+            );
+        }
         Ok(self.view(state, self.pending()))
     }
 }

@@ -256,15 +256,20 @@ fn cancellation_before_delivery_and_receipts_survive_rebinding() {
     let mut rebind = action(&resumed, "bind", "rebind", 2);
     rejected(&mut resumed, GOAL, &rebind);
     rebind["writer_epoch"] = json!(2);
-    assert_eq!(
-        resumed.request(GOAL, &rebind)["snapshot"]["native_revision"],
-        3
-    );
+    let recovery = resumed.request(GOAL, &rebind);
+    let handoff = &recovery["snapshot"];
+    assert_eq!(handoff["native_revision"], 3);
+    assert_eq!(handoff["recovery_only"], true);
+    assert_eq!(handoff["goal"]["id"], done["goal"]["id"]);
+    assert_eq!(handoff["dispatch"], done["dispatch"]);
+    assert!(handoff.get("task").is_none());
+    assert_eq!(observe(&mut resumed)["task"], done["task"]);
     rejected(&mut resumed, PROMPT, &accepted);
     let mut ack = action(&resumed, "ackReceipt", "after-rebind", 2);
     ack["execution"] = execution(2);
     ack["writer_epoch"] = json!(2);
     resumed.request(GOAL, &ack);
+    assert_eq!(resumed.request(GOAL, &rebind), recovery);
     assert!(observe(&mut resumed)["dispatch"].is_null());
     assert_eq!(capture.bodies().len(), 1);
 

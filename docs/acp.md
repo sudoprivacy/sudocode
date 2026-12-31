@@ -1814,6 +1814,13 @@ advances the revision. Other controls are `replace` (spec), `pause`,
 `achieve`, `reopen`, `clear`, and `seal`. A resume does not send a prompt.
 The optional spec strings are `context`, `constraints`, and `how_to_verify`.
 
+A bind taking over an unacknowledged terminal dispatch returns a compact
+`recovery_only: true` snapshot. It retains the full dispatch, writer epoch,
+revision, seal and goal identity, status and task reference. The proposal
+fields carry its ID or null. This receipt reserves room to acknowledge even
+when the task text is large. Read the current tasks snapshot for full content
+before editing or reviewing. If recovery space runs out, reconcile manually.
+
 For a single explicit turn send one trimmed text block via `session/prompt`.
 Its `_meta.sudocode.hostManagedGoal` contains the binding, current
 `writer_epoch`, `expected_native_revision`, `goal_id`, `not_after_ms` (Unix

@@ -98,6 +98,76 @@ fn thinking_content_is_rendered_before_the_answer() {
 }
 
 #[test]
+fn unfinished_thinking_previews_before_the_signature_and_commits_once() {
+    for (text, expected) in [
+        ("Literal **partial** line", "✻ Literal **partial** line"),
+        ("Complete line.\nStill **partial**", "  Still **partial**"),
+    ] {
+        let env = TestEnv::new_mock("thinking-preview");
+        let gate = env.workspace_root().join("release-signature");
+        let path = env.workspace_root().join("sample.txt");
+        std::fs::write(&path, "sample").unwrap();
+        let batch = serde_json::json!([{
+            "id": "read", "name": "Read", "input": {"file_path": path},
+            "stream_wait_for": gate, "stream_pause_at": "thinking_delta",
+            "stream_thinking": [{"thinking": text, "signature": "fixture-signature"}]
+        }]);
+        let prompt = env.prompt(
+            &format!("Read the sample. TOOL_BATCH:{batch}"),
+            "tool_concurrency",
+        );
+        let mut session = env.spawn_with_env_at_size(
+            &["--permission-mode", "read-only"],
+            &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")],
+            50,
+            120,
+        );
+        common::expect_input_line_cleared(&session, env.timeout(), "initial prompt");
+        let marker = common::turn_status_marker(&session);
+        session.send(&format!("{prompt}\r")).unwrap();
+
+        // Observe the screen while the fixture cannot send the signature,
+        // a block boundary, or any answer text. Ignore the echoed JSON.
+        let shown_once = |screen: &str| {
+            screen
+                .lines()
+                .filter(|row| row.trim_end() == expected)
+                .count()
+                == 1
+                && (!text.contains('\n')
+                    || screen
+                        .lines()
+                        .filter(|row| row.trim_end() == "✻ Complete line.")
+                        .count()
+                        == 1)
+        };
+        common::expect_screen(
+            &session,
+            |s| gate.with_extension("ready").exists() && shown_once(s),
+            env.timeout(),
+            "unfinished reasoning is visible as literal prose before the signature",
+        );
+        session.send("keep-draft").unwrap();
+        common::expect_input_line(&session, "keep-draft", env.timeout(), "draft");
+        std::fs::write(&gate, "release").unwrap();
+        common::expect_turn_complete_with_input(
+            &session,
+            &marker,
+            "keep-draft",
+            env.timeout(),
+            "draft after handoff",
+        );
+        let screen = session.render(common::screen_contents);
+        assert!(
+            shown_once(&screen),
+            "history owns each reasoning line once: {screen}"
+        );
+        session.send("\x15/exit\r").unwrap();
+        assert_eq!(session.expect_eof().unwrap(), 0);
+    }
+}
+
+#[test]
 fn thinking_status_precedes_summary_and_signature() {
     let env = TestEnv::new_mock("thinking-status-before-summary");
     let gate = env.workspace_root().join("release-summary");

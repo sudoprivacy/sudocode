@@ -685,6 +685,10 @@ async fn stream_gated_concurrency(
             calls
                 .iter()
                 .find(|call| !call.stream_text_chunks.is_empty())
+        } else if index == Some(0) && delta_type == Some("thinking_delta") {
+            calls
+                .first()
+                .filter(|call| call.stream_pause_at == "thinking_delta")
         } else if index == Some(0)
             && thinking_count > 0
             && matches!(

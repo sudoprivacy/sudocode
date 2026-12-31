@@ -10,7 +10,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { connectScode, type ScodePeerUnread } from '../src/scodeAcp';
-import { openScodeMailbox, mailboxTextBudget } from '../src/scodeMailbox';
+import { openScodeMailbox, mailboxTextBudget, ScodeMailboxError } from '../src/scodeMailbox';
 import { registerScodeMcpTools } from '../src/mcpTools';
 import { connectCodex, type CodexConnectionConfig } from '../src/codexConnection';
 import { MAILBOX_DELIVERY_PROVENANCE } from '../src/mailboxPresentation';
@@ -257,10 +257,51 @@ async function main(): Promise<void> {
       await call(client, { ack: ['refuse'] });
     });
 
+    // A read can fail *after* the ACK in the same request took effect.
+    // Queue competing callers before settlement to check the wire boundary.
+    const retiredId = 'conversation:0-100';
+    const retiredError = {reason:'frame_acknowledged', phase:'present',
+      commits:[{conversation:'conversation', from:0, to:100, status:'committed'}]};
+    for (const scenario of ['retired', 'invalid-report', 'wrong-code', 'wrong-phase', 'unexpected-target', 'oversize']) {
+      const log = path.join(directory, `immediate-${scenario}.jsonl`);
+      const wire = await connectScode({ scodeArgv: [process.execPath, fixture, log, scenario],
+        workspace: directory, acpSessionId: 'acp-session', onPeerUnread() {} });
+      const mailbox = openScodeMailbox(wire, 'root-thread', 8192);
+      try {
+        const ack = ['fixture-ack'];
+        const read = scenario === 'oversize' ? scenario : retiredId;
+        const blocked = scenario === 'retired' ? /read the current mailbox/i : /reopen the mailbox owner/i;
+        await Promise.all([
+          assert.rejects(mailbox.inbox({ack, ...(scenario === 'unexpected-target' ? {} : {read})}), (error:unknown) => {
+            if (scenario === 'oversize') assert.match(String(error), /exceeded its requested budget/);
+            else {
+              assert.ok(error instanceof ScodeMailboxError);
+              if (scenario === 'retired') assert.deepEqual(error.rpcError, {code:-32602, data:retiredError});
+            }
+            return true;
+          }),
+          assert.rejects(mailbox.inbox({ack}), blocked),
+          assert.rejects(mailbox.inbox({read:retiredId}), blocked),
+        ]);
+        const calls = () => rows(log).filter(row => row.method === 'offer-start').map(row => row.params);
+        assert.equal(calls().length, 1);
+        if (scenario === 'retired') {
+          const current = await mailbox.inspect();
+          assert.equal(current.unread, 0);
+          assert.deepEqual(current.frames, []);
+          assert.equal(calls().length, 2);
+          assert.equal(calls()[1].ack, undefined);
+          assert.equal(calls()[1].read, undefined);
+          assert.equal(await mailbox.acknowledged({conversation:'conversation', start:0, deliveryId:'delivery-one'}, retiredId), true);
+        } else await assert.rejects(mailbox.inspect(), blocked);
+        assert.equal(calls().filter(p => p.ack).length, 1);
+      } finally { await mailbox.close(); await wire.close(); }
+    }
+
     // Hold the original ACP response beyond its deadline, then settle that same
     // request. An independently issued read must never replay its ACK.
     const lateOffers = await Promise.allSettled((['read', 'ack', 'refused', 'invalid', 'closed',
-      'commit-error', 'refresh-error', 'unrelated-error'] as const).map(async scenario => {
+      'commit-error', 'refresh-error', 'unrelated-error', 'retired'] as const).map(async scenario => {
       const log = path.join(directory, `late-${scenario}.jsonl`);
       const wire = await connectScode({ scodeArgv: [process.execPath, fixture, log, 'hold-first-offer'],
         workspace: directory, acpSessionId: 'acp-session', onPeerUnread() {} });
@@ -268,7 +309,8 @@ async function main(): Promise<void> {
       try {
         const expected = scenario === 'read' ? /read timed out/ : /ACK outcome unknown/;
         const ack = scenario === 'refused' ? ['refuse'] : ['fixture-ack'];
-        const target = scenario === 'invalid' ? 'oversize' : scenario.endsWith('-error') ? scenario : undefined;
+        const target = scenario === 'retired' ? retiredId
+          : scenario === 'invalid' ? 'oversize' : scenario.endsWith('-error') ? scenario : undefined;
         const original = scenario === 'read' ? mailbox.inspect()
           : mailbox.inbox({ ack, ...(target && {read:target}) });
         await assert.rejects(original, expected);
@@ -288,7 +330,8 @@ async function main(): Promise<void> {
           await assert.rejects(mailbox.inspect(), scenario === 'closed' ? /closed/ : expected);
           assert.equal(rows(log).filter(row => row.method === 'offer-start').length, 1);
         } else {
-          if (scenario === 'commit-error' || scenario === 'refresh-error') {
+          if (scenario === 'retired') assert.deepEqual(rows(log).find(row => row.method === 'offer-end').error, retiredError);
+          if (scenario === 'commit-error' || scenario === 'refresh-error' || scenario === 'retired') {
             // The original error can include a partial commit. Nothing
             // besides a new unfiltered read may leave the bridge first.
             await assert.rejects(mailbox.inbox({ack}), /read the current mailbox/i);
@@ -306,11 +349,12 @@ async function main(): Promise<void> {
             assert.equal(params.ack, undefined);
             assert.equal(params.read, undefined);
           }
-          assert.equal(offer.frames.length, scenario === 'ack' || scenario === 'refresh-error' ? 0 : 1);
+          assert.equal(offer.frames.length, scenario === 'ack' || scenario === 'refresh-error' || scenario === 'retired' ? 0 : 1);
         }
       } finally { await mailbox.close(); await wire.close(); }
     }));
     for (const result of lateOffers) if (result.status === 'rejected') throw result.reason;
+    console.log('ACK_PRESENTATION_RECOVERY_OK immediate=scan late=scan malformed=blocked replay=0');
 
     // A lost ACP reply never causes an automatic replay; a timed-out live
     // transport is poisoned so a second call cannot overlap its unknown ACK.

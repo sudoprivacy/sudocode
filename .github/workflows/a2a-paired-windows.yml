@@ -287,6 +287,7 @@ jobs:
         run: |
           set -euo pipefail
           npm run test:codex-mailbox-protocol | tee codex-protocol.log
+          grep -F 'ACK_PRESENTATION_RECOVERY_OK immediate=scan late=scan malformed=blocked replay=0' codex-protocol.log
           grep -F 'PASS Codex receipt downgrade:' codex-protocol.log
           grep -F 'PASS Codex receipt suffix:' codex-protocol.log
           grep -F 'PASS Codex prior batch:' codex-protocol.log
@@ -633,6 +634,7 @@ jobs:
           grep -F 'both-native-models-observed-one-automatic-return' "$log"
           grep -F 'PASS_NATIVE_ROUNDTRIP' "$log"
           grep -F 'VFS_NATIVE_ROUNDTRIP_OK positions=7,7 submissions=1' "$log"
+          grep -F 'VFS_ACK_PRESENTATION_OK position=8' "$log"
           grep -F 'VFS_CROSS_NODE_HANDOFF_OK position=4' "$log"
           grep -F 'woke a tail parked on' "$log"
           grep -F 'VFS_CROSS_NODE_HANDOFF_OK position=1' "$log"
@@ -698,6 +700,7 @@ jobs:
           grep -F 'VFS_CLAUDE_ACK_RECOVERY_OK pending=1 reprinted=0 new_commits=0' "$log"
           grep -F 'VFS_STREAM_RELOAD_OK owners=2 redispatched=0' "$log"
           grep -F 'E2E OK' "$log"
+          grep -F 'VFS_ACK_PRESENTATION_OK position=3' "$log"
           grep -F 'VFS_DIRECTORY_FIRST_CONTROL refills=2 deferred=2' "$log"
           grep -F 'VFS_ADMISSION_OK contacts=130 held=128 deferred=2 scoped=1' "$log"
           grep -F 'VFS_NATIVE_ADMISSION_OK held=128 fifo=2 replay=1 cancelled=1 poll_failed=0' "$log"

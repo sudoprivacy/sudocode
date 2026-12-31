@@ -162,6 +162,16 @@ const app = acp.agent({ name: 'mailbox-wire-fixture', version: '1' })
     }
     if (ctx.params.ack?.includes('refuse')) commits.push({ conversation: 'conversation', from: 0, to: 100,
       status: 'refused', reason: 'lease_lost' });
+    if (retired && read?.frameId === 'conversation:0-100') {
+      const data = {reason:'frame_acknowledged', phase:'present', ...(commits.length && {commits})};
+      if (scenario === 'invalid-report') data.commits[0].to = -1;
+      if (scenario === 'wrong-phase') data.phase = 'prepare';
+      log({method:'offer-end', error:data});
+      throw new acp.RequestError(scenario === 'wrong-code' ? -32603 : -32602, 'Frame already acknowledged', data);
+    }
+    if (scenario === 'unexpected-target' && commits.length) {
+      throw new acp.RequestError(-32602, 'No target requested', {reason:'unknown_frame', phase:'present', commits});
+    }
     if (read?.frameId === 'refresh-error') {
       const data = {reason:'mailbox_unavailable', phase:'refresh', commits};
       log({method:'offer-end', error:data});

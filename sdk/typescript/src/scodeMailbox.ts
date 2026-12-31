@@ -35,16 +35,35 @@ const commit = z.object({ conversation: nonempty, from: offset, to: offset, stat
 // A matched RPC failure ends this call, even if only some conversations
 // committed. Its reports are diagnostic. Only a new inventory may unblock
 // subsequent work. An arbitrary error or broken reply cannot do that.
+const reports = z.array(commit).optional();
 const unavailable = z.object({
   reason: z.literal('mailbox_unavailable'),
   phase: z.enum(['prepare', 'read', 'commit', 'refresh', 'present']),
-  commits: z.array(commit).optional(),
-});
+  commits: reports,
+}).strict();
 // A read-only target query is answered at presentation, after the receiver
 // has observed the consumer position. Missing or deferred is unknown.
 const passedFrame = z.object({
   reason: z.literal('frame_acknowledged'), phase: z.literal('present'),
 }).strict();
+// An ACK and a targeted read can share one RPC. scode commits before
+// presenting the target, so even a parameter error can follow a write.
+const rejectedInput = z.object({reason:z.literal('invalid_params'), phase:z.literal('prepare')}).strict();
+const rejectedTarget = passedFrame.extend({
+  reason:z.enum([passedFrame.shape.reason.value, 'unknown_frame', 'window_token_invalid', 'window_out_of_range']),
+  commits:reports,
+});
+const rejectedBudget = z.object({
+  reason:z.literal('max_bytes_too_small'), phase:z.literal('present'), minimum:offset.positive(), commits:reports,
+}).strict();
+
+function canRescanAfterAck(error: unknown, input: ScodeInboxInput): boolean {
+  if (!(error instanceof ScodeMailboxError) || !(error.cause instanceof RequestError)) return false;
+  const {code, data} = error.cause;
+  if (code === -32603) return unavailable.safeParse(data).success;
+  return code === -32602 && (rejectedInput.safeParse(data).success || rejectedBudget.safeParse(data).success
+    || (input.read !== undefined && rejectedTarget.safeParse(data).success));
+}
 const offer = z.object({
   text: z.string(),
   nextConversation: nonempty.optional(),
@@ -235,9 +254,11 @@ export function openScodeMailbox(connection: ScodeConnection, threadId: string, 
           clearTimeout(timer);
           if (!hasAck) {
             gate = recovering ? 'rescan' : undefined;
-          } else if (error instanceof ScodeMailboxError && error.cause instanceof RequestError
-              && error.cause.code === -32603 && unavailable.safeParse(error.cause.data).success) {
+          } else if (canRescanAfterAck(error, validated)) {
             gate = 'rescan';
+          } else {
+            // Apply the same fence whether the failure beat the timer or not.
+            gate ??= new ScodeMailboxError('ACK outcome unknown. Reopen the mailbox owner before continuing.');
           }
           reject(error);
         });

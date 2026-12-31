@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { connectScode, type ScodeConnection } from '../src/scodeAcp';
 import { listScodeAgents, sendScodeMessage, verifyScodeNodeIdentity } from '../src/scodeA2a';
+import { openScodeMailbox, scodeMailboxRanges, ScodeMailboxError } from '../src/scodeMailbox';
 import { openClaudeDelivery } from '../src/claudeDelivery';
 import { holdClaudeDelivery, takeClaudeDeliveries } from '../src/claudeWake';
 import type { CodexConnection } from '../src/codexConnection';
@@ -78,7 +79,7 @@ async function main() {
   const connections: ScodeConnection[] = [];
   const errors: string[] = [];
   async function connect(host: Host, unread: (n: number) => void, acpSessionId?: string) {
-    const observed = {wakes:0, commits:0, heads:new Set<string>(), hints:new Set<string>()};
+    const observed = {wakes:0, commits:0, heads:new Set<string>(), hints:new Set<string>(), offers:[] as string[]};
     const wire = await connectScode({
       scodeArgv, workspace:host.workspace, env:host.env, verifyNodeBinding:true, acpSessionId,
       onPeerUnread(event) {
@@ -87,7 +88,13 @@ async function main() {
       },
       onError(error) { errors.push(String(error)); },
       onProtocol(direction, message) {
-        if (direction !== 'incoming') return;
+        if (direction === 'outgoing') {
+          const request = message as {method?:string; params?:{ack?:string[]; read?:unknown}};
+          if (request.method === '_sudocode/session/peer_offer') {
+            observed.offers.push(request.params?.ack?.length ? 'ack' : request.params?.read ? 'target' : 'scan');
+          }
+          return;
+        }
         const result = (message as {result?: {
           commits?: Array<{status:string}>; frames?: Array<{frameId:string; deliveryIds:string[]; delivery?:string}>;
         }}).result;
@@ -125,6 +132,38 @@ async function main() {
     return body;
   }
   const threadId = randomUUID(), sessionId = randomUUID();
+  if (process.argv[3] === 'ack-presentation') {
+    // Use the actual producer, receiver, and read position. A presentation
+    // failure is not a successful call even when its ACK committed.
+    try {
+      const sender = await connect(codex, () => {});
+      const target = await connect(claude, () => {});
+      const raw = openScodeMailbox(target.wire, sessionId, 8192);
+      try {
+        assert.equal((await raw.inspect()).unread, 0);
+        const body = await send(sender.wire, claude.actor, 'ACK before target read');
+        await until(() => target.observed.wakes > 0, () => ({target:target.observed, errors}));
+        const offer = await raw.inspect();
+        assert.equal(offer.frames.length, 1);
+        assert.ok(offer.hostText?.includes(body));
+        const [{frameId, ackToken, start, end}] = scodeMailboxRanges(offer);
+        assert.ok(ackToken);
+        await assert.rejects(raw.inbox({ack:[ackToken], read:frameId}), (error:unknown) => {
+          assert.ok(error instanceof ScodeMailboxError);
+          assert.deepEqual(error.rpcError, {code:-32602, data:{reason:'frame_acknowledged', phase:'present',
+            commits:[{conversation:codex.actor, from:start, to:end, status:'committed'}]}});
+          return true;
+        });
+        await assert.rejects(raw.inbox({read:frameId}), /read the current mailbox/i);
+        const after = await raw.inspect();
+        assert.equal(after.unread, 0);
+        assert.deepEqual(after.frames, []);
+        assert.deepEqual(target.observed.offers, ['scan', 'scan', 'ack', 'scan']);
+        assert.deepEqual(errors, []);
+      } finally { await raw.close(); }
+    } finally { await Promise.all(connections.map(wire => wire.close())); }
+    return;
+  }
   const history = codexHistory(threadId);
   const projects = path.join(claude.workspace, 'projects');
   const record = claudeHistory(projects, sessionId);

@@ -844,7 +844,7 @@ async fn live_streams_host_consumption() {
     let (flag, value) = node_home::STREAM_EXPERIMENT;
     let pair = json!({"scodeArgv":argv, "codex":codex_config, "claude":claude_config}).to_string();
     let status = super::isolated_command(&left, Path::new("node"))
-        .arg(script)
+        .arg(&script)
         .arg(&pair)
         .env_remove(flag)
         .status()
@@ -856,7 +856,7 @@ async fn live_streams_host_consumption() {
     eprintln!("VFS_STREAM_SETTINGS_HOSTS_OK codex=2 claude=2");
     // CI can join the same real streams with two stock native hosts. A
     // second handoff must observe exactly two new frames and no unread tail.
-    if let Some(config) = std::env::var_os("SCODE_NATIVE_PAIR_CONFIG") {
+    let advanced = if let Some(config) = std::env::var_os("SCODE_NATIVE_PAIR_CONFIG") {
         let runner = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../sdk/typescript/test/fixtures/nativeHostPair.cjs");
         let exchange = |scenario: &'static str, position: u64| {
@@ -934,7 +934,22 @@ async fn live_streams_host_consumption() {
         // call send. No observer reads the mailbox until both hosts exit.
         exchange("host-roundtrip", 7).await;
         eprintln!("VFS_NATIVE_ROUNDTRIP_OK positions=7,7 submissions=1");
-    }
+        8
+    } else {
+        3
+    };
+    let status = super::isolated_command(&left, Path::new("node"))
+        .arg(&script)
+        .arg(&pair)
+        .arg("ack-presentation")
+        .env_remove(flag)
+        .status()
+        .await
+        .unwrap();
+    assert!(status.success(), "ACK presentation exited with {status}");
+    codex.assert_handoff(&claude, advanced);
+    claude.assert_handoff(&codex, advanced);
+    eprintln!("VFS_ACK_PRESENTATION_OK position={advanced}");
     assert!(model
         .captured_requests()
         .await

@@ -167,6 +167,10 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
         self.executor.managed_mcp(name, input).is_some()
     }
 
+    pub(super) fn can_read_tool_output(&self) -> bool {
+        self.executor.is_tool_enabled("read_tool_output")
+    }
+
     pub(super) fn is_finished(&self) -> bool {
         self.calls.iter().all(|call| call.phase == Phase::Complete) && self.updates.is_empty()
     }
@@ -354,6 +358,9 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
             .as_ref()
             .expect("context before first call")
             .clone();
+        if name == "WebSearch" && !executor.is_tool_enabled("read_tool_output") {
+            context.search_pages = None;
+        }
         context.tool_use_id = Some(call.id.clone());
         // A call the host made directly has no assistant message:
         // its tool sees the session as it is, not a model turn.

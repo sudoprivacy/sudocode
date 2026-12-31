@@ -1,5 +1,7 @@
 //! Session-scoped task state. Short commits share the transcript writer and
 //! use native fencing, conditional replacement, or a managed record log.
+mod managed;
+
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -97,6 +99,8 @@ struct State {
     progress: Option<Progress>,
     claim: Option<Claim>,
     outcomes: VecDeque<Outcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    managed: Option<managed::Journal>,
 }
 
 impl State {
@@ -109,13 +113,19 @@ impl State {
                 progress: None,
                 claim: None,
                 outcomes: VecDeque::new(),
+                managed: None,
             });
         };
         let state: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-        if state.version != 1 || state.session_id != sid {
+        // Older clients reject v2 rather than silently reinterpreting a
+        // managed binding as a standalone goal eligible for continuation.
+        if state.version != if state.managed.is_some() { 2 } else { 1 } || state.session_id != sid {
             return Err("Session task identity or version mismatch".into());
         }
         state.tasks.validate()?;
+        if let Some(journal) = &state.managed {
+            journal.validate(&state)?;
+        }
         if state
             .progress
             .as_ref()
@@ -283,7 +293,11 @@ impl TaskReader {
         if !self.storage.fs.fenced_locks() && !self.storage.exists()? {
             return State::decode(None, &self.sid);
         }
-        State::decode(self.storage.inspect()?.0.as_deref(), &self.sid)
+        let state = State::decode(self.storage.inspect()?.0.as_deref(), &self.sid)?;
+        if state.managed.is_some() {
+            return Err(managed::REQUIRED.into());
+        }
+        Ok(state)
     }
 
     /// One validated revision for the host. Never expose claims, outcomes or
@@ -307,18 +321,37 @@ impl TaskStore {
         let guard = self.writer.write()?;
         let (bytes, version) = self.reader.storage.read(&guard)?;
         let mut state = State::decode(bytes.as_deref(), &self.reader.sid)?;
+        if self.writer.managed_goal.get().is_some() || state.managed.is_some() {
+            return Err(managed::REQUIRED.into());
+        }
         let value = apply(&mut state)?;
-        state.tasks.validate()?;
-        let updated = serde_json::to_vec(&state).map_err(|e| e.to_string())?;
-        if bytes.as_deref() == Some(updated.as_slice()) {
-            return Ok(value);
-        }
-        let bytes = updated;
-        if bytes.len() > snapshot::MAX_BYTES {
-            return Err("Session tasks exceed the storage limit".into());
-        }
-        self.reader.storage.write(&version, &bytes, &guard)?;
+        self.commit(
+            &state,
+            &guard,
+            &version,
+            bytes.as_deref(),
+            snapshot::MAX_BYTES,
+        )?;
         Ok(value)
+    }
+
+    fn commit(
+        &self,
+        state: &State,
+        guard: &crate::session_writer::SessionWriteGuard<'_>,
+        version: &snapshot::Version,
+        previous: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<u8>, String> {
+        state.tasks.validate()?;
+        let bytes = serde_json::to_vec(state).map_err(|e| e.to_string())?;
+        if previous != Some(&bytes) {
+            if bytes.len() > limit {
+                return Err("Session tasks exceed the storage limit".into());
+            }
+            self.reader.storage.write(version, &bytes, guard)?;
+        }
+        Ok(bytes)
     }
 
     fn dispatch<T>(
@@ -326,6 +359,9 @@ impl TaskStore {
         command: Command,
         project: impl FnOnce(&State) -> T,
     ) -> Result<T, String> {
+        if self.writer.managed_goal.get().is_some() {
+            return Err(managed::REQUIRED.into());
+        }
         if matches!(command, Command::Get) {
             return Ok(project(&self.reader.read()?));
         }
@@ -379,6 +415,9 @@ impl TaskStore {
     }
 
     fn claim(&self) -> Result<Option<Uuid>, String> {
+        if self.writer.managed_goal.get().is_some() {
+            return Ok(None);
+        }
         let current = self.reader.read()?;
         if !current.tasks.ready() {
             return Ok(None);
@@ -463,11 +502,28 @@ pub struct TaskTurn {
     ticket: Option<Uuid>,
     started_with: Option<Uuid>,
     active: bool,
+    managed_dispatch: Option<String>,
 }
 
 impl TaskTurn {
     pub fn begin(store: TaskStore, ticket: Option<Uuid>) -> Result<(Self, Option<String>), String> {
-        let state = store.reader.read()?;
+        Self::begin_with_prompt(store, ticket, "")
+    }
+
+    pub(crate) fn begin_with_prompt(
+        store: TaskStore,
+        ticket: Option<Uuid>,
+        prompt: &str,
+    ) -> Result<(Self, Option<String>), String> {
+        let (state, managed_dispatch) = if store.writer.managed_goal.get().is_some() {
+            if ticket.is_some() || prompt.is_empty() {
+                return Err(managed::REQUIRED.into());
+            }
+            let (state, dispatch) = store.start_managed(prompt)?;
+            (state, Some(dispatch))
+        } else {
+            (store.reader.read()?, None)
+        };
         let owner = store.writer.execution_owner()?;
         if let Some(ticket) = ticket {
             if !state.tasks.ready()
@@ -491,6 +547,7 @@ impl TaskTurn {
             ticket,
             started_with: state.goal_id(),
             active: state.tasks.ready(),
+            managed_dispatch,
         };
         let context = state.tasks.spec().filter(|_| state.tasks.ready()).map(|spec| {
             let mut message = format!("<system-reminder>\nCurrent session goal\n{}\n", spec.markdown());
@@ -514,21 +571,28 @@ impl TaskTurn {
 
     fn change<T>(&self, f: impl FnOnce(&mut State) -> Result<T, String>) -> Result<T, String> {
         let mut bound = self.bound.lock().map_err(|_| "Task turn poisoned")?;
-        let (result, id) = self.store.change(|state| {
+        let apply = |state: &mut State| {
             if state.binding() != *bound {
                 return Err(
                     "The session goal changed. Read the current goal before continuing.".into(),
                 );
             }
             Ok((f(state)?, state.binding()))
-        })?;
+        };
+        let (result, id) = if let Some(id) = &self.managed_dispatch {
+            self.store.managed_turn(id, apply)?
+        } else {
+            self.store.change(apply)?
+        };
         *bound = id;
         Ok(result)
     }
 
     pub fn tool(&self, name: &str, input: &Value) -> Result<Value, String> {
-        let command = Command::tool(name, input)?;
-        if matches!(command, Command::Get) {
+        let mut command = Command::tool(name, input)?;
+        if self.managed_dispatch.is_some() {
+            command = managed::model_command(command)?;
+        } else if matches!(command, Command::Get) {
             return self.store.command(command);
         }
         self.change(|state| {
@@ -546,6 +610,9 @@ impl TaskTurn {
         body: &str,
         legacy: bool,
     ) -> Result<(String, Uuid), String> {
+        if self.managed_dispatch.is_some() {
+            return Err(managed::REQUIRED.into());
+        }
         self.change(|state| {
             state.tasks.draft(patch, body, legacy)?;
             let plan = state.tasks.plan.as_ref().ok_or("Draft missing")?;
@@ -597,6 +664,11 @@ impl TaskTurn {
         summary: Option<&TurnSummary>,
         elapsed_ms: u64,
     ) -> Result<(), String> {
+        if let Some(dispatch) = &self.managed_dispatch {
+            return self
+                .store
+                .finish_managed_turn(dispatch, summary, elapsed_ms);
+        }
         let bound = *self.bound.lock().map_err(|_| "Task turn poisoned")?;
         if self.ticket.is_none()
             && (bound.is_none() || (!self.active && self.started_with == bound.map(|(id, _)| id)))

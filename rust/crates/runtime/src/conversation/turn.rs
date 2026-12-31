@@ -195,7 +195,8 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         let reminder = if self.session.persistence_path().is_some() {
             let store = self.session.task_store().map_err(RuntimeError::new)?;
             let (turn, reminder) =
-                crate::session_tasks::TaskTurn::begin(store, ticket).map_err(RuntimeError::new)?;
+                crate::session_tasks::TaskTurn::begin_with_prompt(store, ticket, &label)
+                    .map_err(RuntimeError::new)?;
             self.task_turn = Some(turn);
             reminder
         } else {

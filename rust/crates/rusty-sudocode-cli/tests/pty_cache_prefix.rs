@@ -3,6 +3,8 @@
 #[path = "support/acp_pty.rs"]
 mod acp_pty;
 mod common;
+#[path = "support/acp_host_managed_goal.rs"]
+mod host_managed_goal;
 #[path = "support/https_gateway.rs"]
 mod https_gateway;
 #[path = "support/request_evidence.rs"]

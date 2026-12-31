@@ -81,6 +81,7 @@ struct Operation {
     expected_native_revision: u64,
     spec: Option<TaskSpec>,
     accept: Option<bool>,
+    proposal_id: Option<Uuid>,
     execution: Option<Execution>,
 }
 
@@ -206,6 +207,7 @@ impl Operation {
                 .as_ref()
                 .is_some_and(|e| !e.valid() || e.writer_epoch > self.writer_epoch)
             || self.accept.is_some() != (self.action == Action::ResolveProposal)
+            || self.proposal_id.is_some() != self.accept.is_some()
             || (self.action != Action::Bind
                 && self.spec.is_some() != (self.action == Action::Replace))
         {
@@ -219,6 +221,7 @@ impl Journal {
     pub(super) fn validate(&self, state: &State) -> Result<(), String> {
         if !self.binding.valid()
             || self.writer_epoch == 0
+            || !matches!(self.owner, ExecutionOwner::NativeWriter { .. })
             || self.native_revision == 0
             || state.tasks.plan.is_some()
             || state.claim.is_some()
@@ -232,6 +235,11 @@ impl Journal {
                     || d.after_revision
                         .is_some_and(|r| r > self.native_revision || r < d.before_revision)
                     || d.status.terminal() != d.after_revision.is_some()
+                    || d.status.terminal() != d.attempts.is_some()
+                    || d.goal_id.is_some() != d.prompt_sha256.is_some()
+                    || d.goal_id.is_some() != d.not_after_ms.is_some()
+                    || (d.goal_id.is_none()
+                        && (d.status != Phase::Cancelled || d.attempts != Some(0)))
                     || (!d.status.terminal() && (d.acknowledged || d.goal_id != state.goal_id()))
             })
             || self
@@ -259,13 +267,41 @@ impl Journal {
     }
 
     fn pending(&self) -> Option<&Dispatch> {
-        self.dispatches.values().find(|d| !d.acknowledged)
+        self.dispatches
+            .values()
+            .filter(|d| !d.acknowledged)
+            .min_by_key(|d| d.status.terminal())
     }
 
     fn view(&self, state: &State, dispatch: Option<&Dispatch>) -> Value {
         json!({"native_revision": self.native_revision, "writer_epoch": self.writer_epoch,
             "sealed": self.sealed, "goal": state.tasks.goal, "task": state.tasks.spec(),
             "proposal_id":state.tasks.proposed, "proposed":state.tasks.proposal(), "dispatch":dispatch})
+    }
+
+    fn used_prompt(&self, execution: &Execution) -> bool {
+        self.dispatches.values().any(|d| {
+            d.execution.run_id == execution.run_id && d.execution.prompt_seq == execution.prompt_seq
+        })
+    }
+
+    // Retried controls with new operation IDs cannot spend the bytes
+    // reserved for stopping, finalizing and acknowledging the current turn.
+    fn control_limit(&self, op: &Operation) -> usize {
+        match op
+            .execution
+            .as_ref()
+            .and_then(|e| self.dispatches.get(&e.dispatch_id))
+        {
+            Some(d)
+                if op.action == Action::CancelDispatch
+                    && matches!(d.status, Phase::Claimed | Phase::Running) =>
+            {
+                MAX_BYTES
+            }
+            Some(d) if op.action == Action::AckReceipt && !d.acknowledged => MAX_BYTES,
+            _ => WORK_LIMIT,
+        }
     }
 
     fn control_dispatch(&mut self, e: &Execution, action: Action) -> Result<Value, String> {
@@ -285,7 +321,7 @@ impl Journal {
             }
             return Ok(json!(d));
         }
-        if action != Action::CancelDispatch || self.sealed {
+        if action != Action::CancelDispatch || self.sealed || self.used_prompt(e) {
             return Err(CONFLICT.into());
         }
         // Cancellation won the race. This dispatch can never be claimed,
@@ -345,7 +381,17 @@ impl Journal {
                     state.apply(Command::Set(Status::Paused, None))?;
                 }
             }
-            Action::Pause => state.apply(Command::Set(Status::Paused, None))?,
+            Action::Pause => {
+                if state
+                    .tasks
+                    .goal
+                    .as_ref()
+                    .is_some_and(|g| g.status == Status::Complete)
+                {
+                    return Err(CONFLICT.into());
+                }
+                state.apply(Command::Set(Status::Paused, Some("host_paused".into())))?;
+            }
             Action::Achieve => state.apply(Command::Set(Status::Complete, None))?,
             Action::Resume | Action::Reopen => {
                 let was_complete = state
@@ -360,6 +406,9 @@ impl Journal {
                 state.apply(Command::Set(Status::Paused, None))?;
             }
             Action::ResolveProposal => {
+                if state.tasks.proposed != op.proposal_id {
+                    return Err(CONFLICT.into());
+                }
                 state.apply(if op.accept == Some(true) {
                     Command::Accept
                 } else {
@@ -410,8 +459,7 @@ impl TaskStore {
     // silently turn a previously consumed dispatch into another reservation.
     fn managed_edit<T>(
         &self,
-        limit: usize,
-        f: impl FnOnce(&mut State) -> Result<T, String>,
+        f: impl FnOnce(&mut State) -> Result<(T, usize), String>,
     ) -> Result<(T, State), String> {
         enabled()?;
         let guard = self.writer.write()?;
@@ -427,7 +475,7 @@ impl TaskStore {
             return Err(LOST.into());
         }
         let mut state = State::decode(bytes.as_deref(), &self.reader.sid).map_err(|_| LOST)?;
-        let value = f(&mut state)?;
+        let (value, limit) = f(&mut state)?;
         let journal = state.managed.as_ref().ok_or(REQUIRED)?;
         journal.validate(&state)?;
         let updated = self.commit(&state, &guard, &version, bytes.as_deref(), limit)?;
@@ -441,12 +489,7 @@ impl TaskStore {
         let mut canonical = request.clone();
         canonical.sort_all_objects();
         let digest = prompt_digest(&canonical.to_string());
-        let limit = if op.receipt_action() {
-            MAX_BYTES
-        } else {
-            WORK_LIMIT
-        };
-        let (reply, _) = self.managed_edit(limit, |state| {
+        let (reply, _) = self.managed_edit(|state| {
             let mut journal = if let Some(existing) = state.managed.take() {
                 if existing.binding != op.binding {
                     return Err(REQUIRED.into());
@@ -467,6 +510,7 @@ impl TaskStore {
                     dispatches: BTreeMap::new(),
                 }
             };
+            let limit = journal.control_limit(&op);
             // Check replay before the current revision: a successful operation
             // may already have changed the revision, writer or goal.
             let result = if let Some(receipt) = journal.operations.get(&op.id) {
@@ -488,7 +532,7 @@ impl TaskStore {
                 result
             };
             state.managed = Some(journal);
-            Ok(result)
+            Ok((result, limit))
         })?;
         Ok(reply)
     }
@@ -546,7 +590,7 @@ impl TaskStore {
         {
             return Err(INVALID.into());
         }
-        self.managed_edit(WORK_LIMIT, |state| {
+        self.managed_edit(|state| {
             let journal = state.managed.as_mut().ok_or(REQUIRED)?;
             journal.check_writer(self, claim.writer_epoch)?;
             if journal.binding != claim.binding
@@ -558,18 +602,13 @@ impl TaskStore {
                 || journal.native_revision != claim.expected_native_revision
                 || journal.pending().is_some()
                 || state.tasks.proposed.is_some()
-                || !state
-                    .tasks
-                    .goal
-                    .as_ref()
-                    .is_some_and(|g| g.id == claim.goal_id && g.status == Status::Paused)
+                || !state.tasks.goal.as_ref().is_some_and(|g| {
+                    g.id == claim.goal_id && g.status == Status::Paused && g.reason.is_none()
+                })
                 || journal
                     .dispatches
                     .contains_key(&claim.execution.dispatch_id)
-                || journal.dispatches.values().any(|d| {
-                    d.execution.run_id == claim.execution.run_id
-                        && d.execution.prompt_seq == claim.execution.prompt_seq
-                })
+                || journal.used_prompt(&claim.execution)
             {
                 return Err(CONFLICT.into());
             }
@@ -588,13 +627,13 @@ impl TaskStore {
                     turn_result: None,
                 },
             );
-            Ok(())
+            Ok(((), WORK_LIMIT))
         })?;
         Ok(())
     }
 
     pub(super) fn start_managed(&self, prompt: &str) -> Result<(State, String), String> {
-        let (dispatch, state) = self.managed_edit(WORK_LIMIT, |state| {
+        let (dispatch, state) = self.managed_edit(|state| {
             let journal = state.managed.as_mut().ok_or(REQUIRED)?;
             journal.check_writer(self, journal.writer_epoch)?;
             let d = journal
@@ -611,7 +650,7 @@ impl TaskStore {
             }
             d.status = Phase::Running;
             state.tasks.apply(Command::Set(Status::Active, None))?;
-            Ok(d.execution.dispatch_id.clone())
+            Ok((d.execution.dispatch_id.clone(), WORK_LIMIT))
         })?;
         Ok((state, dispatch))
     }
@@ -621,14 +660,14 @@ impl TaskStore {
         dispatch: &str,
         f: impl FnOnce(&mut State) -> Result<T, String>,
     ) -> Result<T, String> {
-        let (result, _) = self.managed_edit(WORK_LIMIT, |state| {
+        let (result, _) = self.managed_edit(|state| {
             let journal = state.managed.as_ref().ok_or(REQUIRED)?;
             let d = journal.dispatches.get(dispatch).ok_or(REQUIRED)?;
             journal.check_writer(self, d.execution.writer_epoch)?;
             if d.status != Phase::Running || d.turn_result.is_some() {
                 return Err(REQUIRED.into());
             }
-            f(state)
+            Ok((f(state)?, WORK_LIMIT))
         })?;
         Ok(result)
     }
@@ -639,7 +678,7 @@ impl TaskStore {
         summary: Option<&TurnSummary>,
         elapsed_ms: u64,
     ) -> Result<(), String> {
-        self.managed_edit(MAX_BYTES, |state| {
+        self.managed_edit(|state| {
             let journal = state.managed.as_mut().ok_or(REQUIRED)?;
             journal.check_writer(self, journal.writer_epoch)?;
             let d = journal.dispatches.get_mut(dispatch).ok_or(REQUIRED)?;
@@ -662,7 +701,7 @@ impl TaskStore {
                     .saturating_add(u64::from(summary.turn_usage.total_tokens()));
                 usage.elapsed_ms = usage.elapsed_ms.saturating_add(elapsed_ms);
             }
-            Ok(())
+            Ok(((), MAX_BYTES))
         })?;
         Ok(())
     }
@@ -680,7 +719,7 @@ impl TaskStore {
             "failed" => Phase::Failed,
             _ => return Err(INVALID.into()),
         };
-        let ((), state) = self.managed_edit(MAX_BYTES, |state| {
+        let ((), state) = self.managed_edit(|state| {
             let journal = state.managed.as_mut().ok_or(REQUIRED)?;
             journal.check_writer(self, claim.writer_epoch)?;
             let d = journal
@@ -706,7 +745,12 @@ impl TaskStore {
                 if d.status != status || d.attempts != Some(attempts) {
                     return Err(CONFLICT.into());
                 }
-                return Ok(());
+                return Ok(((), MAX_BYTES));
+            }
+            if status != Phase::Completed && state.tasks.proposed.is_some() {
+                // A proposal reported before a failed or cancelled operation
+                // must not become a candidate for host approval.
+                state.tasks.apply(Command::Reject)?;
             }
             if status == Phase::Completed && d.turn_result != Some(Phase::Completed) {
                 return Err(CONFLICT.into());
@@ -724,7 +768,7 @@ impl TaskStore {
             d.attempts = Some(attempts);
             journal.native_revision = journal.native_revision.checked_add(1).ok_or(CONFLICT)?;
             d.after_revision = Some(journal.native_revision);
-            Ok(())
+            Ok(((), MAX_BYTES))
         })?;
         let journal = state.managed.as_ref().ok_or(LOST)?;
         Ok(journal.view(&state, journal.dispatches.get(&claim.execution.dispatch_id)))
@@ -736,9 +780,18 @@ pub(super) fn model_command(command: Command) -> Result<Command, String> {
         Command::Set(Status::Complete, _) => {
             Ok(Command::Set(Status::Paused, Some("awaiting_review".into())))
         }
-        Command::Set(Status::Paused | Status::Blocked, _) | Command::Propose(_) | Command::Get => {
-            Ok(command)
+        Command::Set(Status::Paused, reason) => {
+            // The host distinguishes ordinary, quiescent turns from an
+            // explicit pause. A model cannot claim the review marker itself.
+            if matches!(reason.as_deref(), Some("awaiting_review" | "host_paused")) {
+                return Err(INVALID.into());
+            }
+            Ok(Command::Set(
+                Status::Paused,
+                Some(reason.unwrap_or_else(|| "model_paused".into())),
+            ))
         }
+        Command::Set(Status::Blocked, _) | Command::Propose(_) | Command::Get => Ok(command),
         _ => Err(REQUIRED.into()),
     }
 }

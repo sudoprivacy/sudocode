@@ -596,7 +596,7 @@ impl TaskTurn {
             return self.store.command(command);
         }
         self.change(|state| {
-            if !matches!(command, Command::Create(_)) && !state.tasks.ready() {
+            if !matches!(command, Command::Create(_) | Command::Get) && !state.tasks.ready() {
                 return Err("Only the user can resume a paused or pending goal".into());
             }
             state.apply(command)?;

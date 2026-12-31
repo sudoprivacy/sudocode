@@ -493,7 +493,11 @@ impl HttpTransport {
         request_id: &str,
         trace_id: Option<&str>,
     ) -> Result<reqwest::Response, ApiError> {
-        if let Some(nexus) = &self.nexus {
+        if runtime::managed_dispatch::enabled() {
+            runtime::managed_dispatch::send_model(url, headers, body)
+                .await
+                .map_err(ApiError::Configuration)
+        } else if let Some(nexus) = &self.nexus {
             nexus.send(url, headers, body, request_id).await
         } else {
             let session = headers

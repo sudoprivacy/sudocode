@@ -10,6 +10,16 @@ import sys
 import tempfile
 
 
+def indexed_output(home, head):
+    """The newest default run for this head, found the way the runner finds it."""
+    references = (home / ".nexus/local-acceptance/results" / head).glob("external-*.json")
+    output = Path(sorted(json.loads(path.read_text())["directory"] for path in references)[-1])
+    # Native fixtures add up to 161 characters below this directory, or 177 in
+    # start-pr, and MSVC's linker cannot open a path over 259 characters.
+    assert len(str(output.relative_to(home.resolve()))) <= 48, output
+    return output
+
+
 def verify_carryover(directory, source, environment):
     fixture = directory / "carryover"
     fixture.mkdir()
@@ -85,8 +95,7 @@ def verify_carryover(directory, source, environment):
     def check(policy="main"):
         text = run(sys.executable, helper, "check", "--base", "main", "--policy-ref", policy, "--publish")
         head = run("git", "rev-parse", "HEAD")
-        results = sorted((home / ".nexus/local-acceptance/results" / head).iterdir())
-        return text, json.loads((results[-1] / "receipt.json").read_text())
+        return text, json.loads((indexed_output(home, head) / "receipt.json").read_text())
 
     def events():
         path = fixture / "events.log"
@@ -561,8 +570,7 @@ def verify_bounded_note(directory, source, environment):
     old = legacy(attestation, "legacy")
     write_note(merged, {"version": 1, "attestations": {"fixture": old}})
     run(sys.executable, helper, "verify", "--head", merged, "--base", "main", "--policy-ref", "main")
-    outputs = sorted((history["home"] / ".nexus/local-acceptance/results" / merged).iterdir())
-    output = outputs[-1]
+    output = indexed_output(history["home"], merged)
     (output / "receipt.json").write_bytes(base64.b64decode(old["payload"]))
     (output / "envelope.json").write_bytes(canonical(old))
     (output / "envelopes.json").unlink()

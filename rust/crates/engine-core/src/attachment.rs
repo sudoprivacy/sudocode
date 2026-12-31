@@ -378,6 +378,9 @@ impl EngineDelegate for DeferredDelegate {
         self.get()
             .map_or_else(|_| self.abort.clone(), |delegate| delegate.abort_signal())
     }
+    fn managed_goal(&self) -> Option<Arc<crate::ManagedGoal>> {
+        self.get().ok()?.managed_goal()
+    }
     fn background_tasks(&self) -> Option<runtime::background_tasks::BackgroundTasks> {
         self.get().ok()?.background_tasks()
     }

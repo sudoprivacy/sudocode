@@ -44,6 +44,7 @@ REVIEWED_VERIFIER_LAYOUTS = {
     "c406c993a86ccf4e9e84b37733836593c12089d0e89584c3d33c18aaff294cee",
     "153985d8725e35ae5abb9b09fe776671d7f337f8bb6a265337bc4810cd3e3232",
     "15f0a040b7d5ec3a0815ddb3909896112a3b0c16389dd5b2a8f36b4b2ad2b525",
+    "c98e3a86b6acf876737523c4b6fd1052a135b757a52faa4945392dbd44462968",
 }
 
 
@@ -563,7 +564,7 @@ POLICY_FIXTURE_INPUTS = {
     ".github/scripts/local_acceptance.py": [
         "100644",
         "blob",
-        "62ceba2e215d90cf6d6568e040eea9a88cd9ef4e"
+        "f449b6c122364fa544ca856ce68cb1edeb754859"
     ],
     ".github/scripts/nexus_pin_workflow_e2e.py": [
         "100644",
@@ -573,7 +574,7 @@ POLICY_FIXTURE_INPUTS = {
     ".github/workflows/rust-ci.yml": [
         "100644",
         "blob",
-        "7673835b1b5a04e542046c1eb54d3093b9600a9e"
+        "0d532931de3513f4c8a3693194833bd25e4b54d3"
     ],
     ".github/workflows/model-compat.yml": [
         "100644",

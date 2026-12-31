@@ -15,7 +15,7 @@ use std::path::Path;
 use engine_core::AuthMode;
 use runtime::{ConfigLoader, PermissionMode, ResolvedPermissionMode};
 
-pub const DEFAULT_MODEL: &str = "claude-opus-5";
+pub const DEFAULT_MODEL: &str = "claude-opus-5-6";
 
 /// #148: Model provenance for `scode status` JSON/text output. Records where
 /// the resolved model string came from so consumers don't have to re-read argv

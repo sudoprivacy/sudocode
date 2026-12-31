@@ -50,7 +50,7 @@ see [`auto`](#auto) above.
 
 | Alias | Resolves to | Provider |
 |---|---|---|
-| `opus` | The compiled-in default (`claude-opus-5`) | Anthropic |
+| `opus` | The compiled-in default (`claude-opus-5-6`) | Anthropic |
 | `sonnet` | `claude-sonnet-4-6` | Anthropic |
 | `haiku` | `claude-haiku-4-5` | Anthropic |
 | `grok` | `grok-3` | xAI |

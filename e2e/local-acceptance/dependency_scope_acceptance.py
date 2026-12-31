@@ -244,6 +244,10 @@ def workflow_scope(output, environment):
     for name in journeys:
         assert [line for line in step(name) if line.startswith("        if:")] == [
             "        if: needs.one-nexus-vfs-pin.outputs.a2a_required == 'true'"], name
+    # The two-hour comparisons run in their own workflow, not per queue entry.
+    comparisons = (SOURCE / ".github/workflows/managed-performance.yml").read_text(encoding="utf-8")
+    assert "NEXUS_A2A_NATIVE_BENCHMARK_DIR" not in workflow
+    assert "          NEXUS_A2A_NATIVE_BENCHMARK_DIR: " in comparisons and "schedule:" in comparisons
     mailbox_upload = "Retain mailbox fault inventory and exact case results"
     syscall_upload = "Retain native syscall fault evidence"
     order = [lines.index(step(name)[0]) for name in [*journeys, mailbox_upload, syscall_upload]]

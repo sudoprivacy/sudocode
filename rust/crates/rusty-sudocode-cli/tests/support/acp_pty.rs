@@ -60,6 +60,24 @@ impl Host {
         extra_env: &[(&str, &str)],
         capabilities: &Value,
     ) -> (Self, Value) {
+        let mut host = Self::spawn(env, allow_tools, extra_env);
+        let init = host.request(
+            "initialize",
+            &json!({"protocolVersion":1,"clientCapabilities":capabilities}),
+        );
+        assert_eq!(init["_meta"]["sudocode"]["inputDelivery"]["version"], 1);
+        assert_eq!(init["_meta"]["sudocode"]["runtimeStatus"]["version"], 1);
+        assert_eq!(
+            init["_meta"]["sudocode"]["tasks"]["version"].as_u64(),
+            capabilities["_meta"]["sudocode"]["tasks"]["version"]
+                .as_u64()
+                .filter(|v| *v == 1),
+        );
+        assert_eq!(init["_meta"]["sudocode"]["attention"]["version"], 1);
+        (host, init)
+    }
+
+    pub(crate) fn spawn(env: &TestEnv, allow_tools: bool, extra_env: &[(&str, &str)]) -> Self {
         let args: &[&str] = if allow_tools {
             &["--dangerously-skip-permissions", "acp"]
         } else {
@@ -78,7 +96,7 @@ impl Host {
         let mut terminal = env.spawn_protocol_with_env(args, &variables);
         terminal.resize(40, 4096).unwrap();
         terminal.set_default_timeout(common::LIVE_TURN_BUDGET);
-        let mut host = Self {
+        Self {
             terminal,
             session: String::new(),
             id: 0,
@@ -86,21 +104,7 @@ impl Host {
             trace,
             responses: std::collections::VecDeque::new(),
             incoming: Vec::new(),
-        };
-        let init = host.request(
-            "initialize",
-            &json!({"protocolVersion":1,"clientCapabilities":capabilities}),
-        );
-        assert_eq!(init["_meta"]["sudocode"]["inputDelivery"]["version"], 1);
-        assert_eq!(init["_meta"]["sudocode"]["runtimeStatus"]["version"], 1);
-        assert_eq!(
-            init["_meta"]["sudocode"]["tasks"]["version"].as_u64(),
-            capabilities["_meta"]["sudocode"]["tasks"]["version"]
-                .as_u64()
-                .filter(|v| *v == 1),
-        );
-        assert_eq!(init["_meta"]["sudocode"]["attention"]["version"], 1);
-        (host, init)
+        }
     }
 
     pub(crate) fn request(&mut self, method: &str, params: &Value) -> Value {

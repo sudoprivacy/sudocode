@@ -207,6 +207,81 @@ fn blocked_kernel_consumer_renews_ownership_past_the_lease() {
 }
 
 #[test]
+fn frozen_legacy_pair_maps_real_native_and_pull_progress_without_replaying_a_retry() {
+    use a2a::migration::{FrozenStream, Positions};
+    use runtime::agent_operation_context;
+    use runtime::send_outbox::SendOutbox;
+
+    let kernel = mounted_kernel();
+    kernel
+        .bring_up_services(vec![a2a::service_decl(true)])
+        .unwrap();
+    let a = agent_operation_context("owner", "root", "sender");
+    let b = agent_operation_context("owner", "root", "receiver");
+    a2a::ensure_conversation(kernel.as_ref(), &a, "sender", "receiver").unwrap();
+    let outboxes = tempfile::tempdir().unwrap();
+    let open = |name: &str| {
+        mailbox(&kernel, name)
+            .with_authenticated_senders(true)
+            .with_outbox(SendOutbox::new(outboxes.path().join(name)))
+    };
+    let sender = open("sender");
+    let receiver = open("receiver");
+    let path = sender.transcript_path("receiver");
+    let mut first = note("already consumed");
+    first.send_id = Some("same".into());
+    first.timestamp = 123;
+    sender.send(first.clone()).unwrap();
+    let boundary = kernel.stream_tail(&path).unwrap();
+    assert!(boundary > 1, "exercise a byte-addressed stream");
+
+    // Let the actual native receiver write its position and recent send IDs.
+    let native = Receiver::start(open("receiver"), |_| true);
+    native.wait_for(|offered| offered == ["already consumed"]);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while receiver.read_position("sender").unwrap() != Some(boundary as u64) {
+        assert!(Instant::now() < deadline, "native position did not advance");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(native.stop(), ["already consumed"]);
+
+    let mut reply = first.clone();
+    std::mem::swap(&mut reply.from, &mut reply.to);
+    reply.body = "reply with the same ID".into();
+    receiver.send(reply.clone()).unwrap();
+    let pulled = sender.read_unread("receiver").unwrap().unwrap();
+    assert_eq!(pulled.messages(), &[reply]);
+    pulled.acknowledge().unwrap();
+    let second = kernel.stream_tail(&path).unwrap();
+    sender.send(first.clone()).unwrap();
+    sender.send(note("still pending")).unwrap();
+    let tail = kernel.stream_tail(&path).unwrap();
+    assert!(tail > second);
+    let (raw, end) = receiver.poll_conversation("sender", 0, 0).unwrap();
+    assert_eq!(raw.len(), 3);
+    assert_eq!(raw[0], first);
+    assert_eq!(raw[1], first);
+    assert_eq!(raw[2].body, "still pending");
+    assert_eq!(end, tail as u64);
+    assert!(FrozenStream::capture(&kernel, [&a, &b], second).is_err());
+    let snapshot = FrozenStream::capture(&kernel, [&a, &b], tail).unwrap();
+    let left = sender.read_position("receiver").unwrap();
+    let right = receiver.read_position("sender").unwrap();
+    assert_eq!(left, Some(second as u64));
+    assert_eq!(right, Some(boundary as u64));
+    assert_eq!(kernel.stream_tail(&path).unwrap(), tail);
+    drop((sender, receiver, kernel));
+    let import = snapshot.prepare().unwrap();
+    assert_eq!(
+        import.positions(),
+        Positions {
+            frames: 3,
+            next: [2, 1]
+        }
+    );
+}
+
+#[test]
 fn legacy_record_identity_uses_committed_kernel_positions() {
     let kernel = Arc::new(Kernel::new());
     kernel.vfs_router_arc().add_mount(

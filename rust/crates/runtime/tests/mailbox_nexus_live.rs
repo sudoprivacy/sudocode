@@ -996,8 +996,20 @@ fn live_migrated_peer_receipt() {
     // Hand over these same credentials and this same transcript to the
     // native worker and back, across one refusal and one interrupted offer.
     peer_handover::exercise(&send, env, &receiving);
+    // Reconnect after the receiver has committed. The sender cannot change
+    // the payload under that key or spend a second position on replay.
+    let again = dial_bundle(&endpoint, &legacy_bundle);
+    let mut changed = valid;
+    changed.body = "different".into();
+    let update = changed.to_bytes();
+    let error = again.write_stream_once(&path, &update, id, "").unwrap_err();
+    assert!(matches!(error, ConditionalContentError::Failed(_)));
+    assert!(error.to_string().contains("reused with different data"));
+    let replay = again.write_stream_once(&path, &corrected, id, "").unwrap();
+    assert_eq!(replay, 0);
+    assert_eq!(again.stat(&path, "").unwrap().size, 1);
     check_contact(1);
-    println!("VFS_PEER_APPEND_OK refused=3 replay_appends=0 position=1");
+    println!("VFS_PEER_APPEND_OK refused=3 replay_appends=0 position=1 post_commit_conflicts=1");
     let register = runtime::mailbox::InboxConvention::new("").reader_path(&b, &a, &b);
     let inspect = peer();
     for path in [&register, &format!("{register}.seen")] {

@@ -1,5 +1,7 @@
 //! Exercise `WebSearch` through the CLI, model tool loop, HTTP request, and PTY output.
 mod common;
+#[path = "support/wire_requests.rs"]
+mod wire_requests;
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -617,6 +619,165 @@ fn ask_for_page(env: &TestEnv, cli: &mut pty_expect::PtySession, id: &str, call:
         "read one page in the active session",
     );
     env.captured_message_bodies().pop().unwrap()
+}
+
+fn explore(id: &str, prompt: &str) -> Value {
+    json!({"id":id,"name":"agent_spawn","input":{"agent":"Explore","description":"Check a page",
+        "prompt":prompt,"run_in_background":false}})
+}
+
+#[test]
+fn child_search_respects_host_summary_only_mode() {
+    let env = TestEnv::new_mock("child-summary");
+    let (url, server) = search_server(
+        200,
+        json!({"results":[{"title":"Rust","url":"https://rust-lang.org/","score":1,
+            "content":"summary","raw_content":"private page"}]}),
+    );
+    let mut cli = env.spawn_with_env(
+        &[
+            "--allowedTools",
+            "agent_spawn,WebSearch",
+            "--permission-mode",
+            "read-only",
+        ],
+        &[
+            ("SUDOCODE_TAVILY_API_KEY", "bocha-fixture-key"),
+            ("SUDOCODE_TAVILY_API_URL", &url),
+            ("SUDOCODE_WEB_SEARCH_PROVIDER", "tavily"),
+        ],
+    );
+    let search = explore("summary", "PARITY_SCENARIO:web_search_roundtrip Find pages");
+    common::run_turn(
+        &mut cli,
+        &env.tool_batch_prompt(&json!([search])),
+        env.timeout(),
+        "summary-only child",
+    );
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+    server.join().unwrap();
+    let reply = env
+        .captured_message_bodies()
+        .into_iter()
+        .find(|body| {
+            body.contains("toolu_web_search")
+                && body.contains("summary")
+                && body.contains("snippet")
+        })
+        .expect("child sent its search result");
+    let result = search_tool_result(&reply, "toolu_web_search");
+    let hit = &result["results"][1]["content"][0];
+    assert_eq!(hit["snippet"], "summary");
+    assert!(hit.get("bodyRef").is_none());
+    assert!(!result.to_string().contains("private page"));
+    let request: Value = serde_json::from_str(&reply).unwrap();
+    assert!(!request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool["name"] == "read_tool_output" || tool["name"] == "WebFetch"));
+}
+
+#[test]
+fn subagent_search_pages_are_private_and_webfetch_denial_is_inherited() {
+    let env = TestEnv::new_mock("child-search");
+    std::fs::write(
+        env.config_home().join("settings.json"),
+        r#"{"permissions":{"deny":["PowerShell"]}}"#,
+    )
+    .unwrap();
+    let (url, server) = search_server(
+        200,
+        json!({"results":[{"title":"Rust","url":"https://rust-lang.org/","score":1,
+            "content":"summary","raw_content":"needle in child page"}]}),
+    );
+    let mut cli = env.spawn_with_env(
+        &["--permission-mode", "danger-full-access"],
+        &[
+            ("SUDOCODE_DENIED_TOOLS", " WebFetch, WebFetch "),
+            ("SUDOCODE_TAVILY_API_KEY", "bocha-fixture-key"),
+            ("SUDOCODE_TAVILY_API_URL", &url),
+            ("SUDOCODE_WEB_SEARCH_PROVIDER", "tavily"),
+        ],
+    );
+    let search = explore(
+        "research",
+        "PARITY_SCENARIO:web_search_roundtrip Find pages",
+    );
+    common::run_turn(
+        &mut cli,
+        &env.tool_batch_prompt(&json!([search])),
+        env.timeout(),
+        "child searches and reads its own page",
+    );
+    server.join().unwrap();
+    let reply = env
+        .captured_message_bodies()
+        .into_iter()
+        .find(|body| body.contains("page-window"))
+        .expect("child sent its page read result");
+    let results = search_tool_result(&reply, "toolu_web_search");
+    let id = results["results"][1]["content"][0]["bodyRef"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        search_tool_result(&reply, "page-window")["content"],
+        "needle in child page"
+    );
+
+    // Force calls even though the provider must not see WebFetch in either catalog.
+    let trap = TcpListener::bind("127.0.0.1:0").unwrap();
+    trap.set_nonblocking(true).unwrap();
+    let target = format!("http://{}/page", trap.local_addr().unwrap());
+    let probe = |who: &str| {
+        json!([
+            {"id":format!("{who}-read"),"name":"read_tool_output","input":{"id":id}},
+            {"id":format!("{who}-fetch"),"name":"WebFetch","input":{"url":target,"prompt":"Read page"}}
+        ])
+    };
+    let mut calls = probe("parent");
+    let sibling = explore("sibling", &env.tool_batch_prompt(&probe("sibling")));
+    calls.as_array_mut().unwrap().push(sibling);
+    common::run_turn(
+        &mut cli,
+        &env.tool_batch_prompt(&calls),
+        env.timeout(),
+        "parent and sibling cannot read the child page or fetch the URL",
+    );
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+    assert_eq!(
+        trap.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let mut responses = std::collections::BTreeMap::new();
+    for body in env.captured_message_bodies() {
+        let request: Value = serde_json::from_str(&body).unwrap();
+        let tools = request["tools"].as_array().unwrap();
+        for name in ["WebSearch", "read_tool_output"] {
+            assert!(tools.iter().any(|tool| tool["name"] == name), "{name}");
+        }
+        for denied in ["WebFetch", "PowerShell"] {
+            assert!(!tools.iter().any(|tool| tool["name"] == denied));
+            assert!(!request["system"].to_string().contains(denied));
+        }
+        for block in wire_requests::request_tool_blocks(&request) {
+            if let Some(id) = block["tool_use_id"].as_str() {
+                responses.insert(id.to_owned(), block);
+            }
+        }
+    }
+    for who in ["parent", "sibling"] {
+        let read = &responses[&format!("{who}-read")];
+        assert_eq!(read["is_error"], true, "{read}");
+        assert!(read["content"]
+            .as_str()
+            .unwrap()
+            .contains("unavailable in this session"));
+        let fetch = &responses[&format!("{who}-fetch")];
+        assert_eq!(fetch["is_error"], true, "{fetch}");
+    }
 }
 
 #[test]

@@ -736,6 +736,7 @@ mod peer_handover;
 #[test]
 #[ignore = "requires a fresh auth-on WAL founder and two distinct test identities"]
 fn live_migrated_peer_receipt() {
+    use kernel::kernel::conditional_content::ConditionalContentError;
     use runtime::mailbox::{CommitOutcome, CommitRefusalReason};
     let endpoint = std::env::var("NEXUS_A2A_TEST_ENDPOINT").unwrap();
     let source = std::env::var("NEXUS_A2A_TEST_CERT_DIR").unwrap();
@@ -899,9 +900,8 @@ fn live_migrated_peer_receipt() {
         .unwrap();
     assert_eq!(end.start(), 3);
     assert!(end.frames().is_empty());
-    // Leave one incompatible legacy contact in the same inbox. A partial
-    // scan must distinguish it from an empty head. It must never reach the
-    // consuming callback, obtain a commit proof, or block the healthy pair.
+    // An older sender shares the same receiver. Neither a rejected control
+    // nor a malformed request may obstruct a later ordinary message.
     let legacy_bundle = std::env::var("NEXUS_A2A_STREAM_LEGACY_BUNDLE").unwrap();
     let legacy_agent = runtime::nexus_mailbox::AgentCredential::load(&legacy_bundle)
         .unwrap()
@@ -932,20 +932,35 @@ fn live_migrated_peer_receipt() {
     let error = old.send(incompatible.clone()).unwrap_err();
     assert!(error.contains("requires an idempotent append"), "{error}");
     assert!(queue.list().unwrap().is_empty());
-    // A direct client can still supply a storage key for incompatible
-    // content. Preserve the independent reader-side refusal at offset 0.
+    // Exercise the RPC directly, without SudoCode's preflight. A storage
+    // key alone must not get control frames past the service.
     let path = mb.transcript_path(&legacy_agent);
     let bytes = incompatible.to_bytes();
     let id = incompatible.send_id.as_deref().unwrap().as_bytes();
-    assert_eq!(legacy.write_stream_once(&path, &bytes, id, "").unwrap(), 0);
-    let check_contact = || {
+    let reject = |data: &[u8], key: &[u8], reason: &str| {
+        let error = legacy.write_stream_once(&path, data, key, "").unwrap_err();
+        assert!(matches!(error, ConditionalContentError::Failed(_)));
+        assert!(error.to_string().contains(reason), "{error}");
+        assert_eq!(legacy.stat(&path, "").unwrap().size, 0);
+    };
+    reject(&bytes, id, "expected an ordinary peer message");
+    let mut valid = incompatible.clone();
+    valid.kind = "message".into();
+    valid.body = "shutdown_request".into();
+    let mut wrong = valid.clone();
+    wrong.to.clone_from(&a);
+    reject(&wrong.to_bytes(), id, "peer identities do not match");
+    let corrected = valid.to_bytes();
+    reject(&corrected, b"changed", "peer send ID differs");
+    let check_contact = |expected: u64| {
         let receiver = receiving().try_receive().unwrap().unwrap();
         assert!(receiver
             .list_conversations()
             .unwrap()
             .contains(&legacy_agent));
-        assert!(receiver.inspect_unread(&legacy_agent).unwrap().is_none());
-        assert!(receiver.unread_frames(&legacy_agent).is_err());
+        let page = receiver.unread_frames(&legacy_agent).unwrap();
+        assert_eq!(page.start(), expected);
+        assert!(page.frames().is_empty());
         assert_eq!(
             receiver.commit_through(&legacy_agent, 0, 1).unwrap(),
             CommitOutcome::Refused(CommitRefusalReason::PositionMoved)
@@ -958,12 +973,31 @@ fn live_migrated_peer_receipt() {
             .frames()
             .is_empty());
     };
-    check_contact();
+    check_contact(0);
+    for _ in 0..2 {
+        let sent = legacy.write_stream_once(&path, &corrected, id, "").unwrap();
+        assert_eq!(sent, 0);
+    }
+    assert_eq!(legacy.stat(&path, "").unwrap().size, 1);
+    let receiver = receiving().try_receive().unwrap().unwrap();
+    let page = receiver.unread_frames(&legacy_agent).unwrap();
+    assert_eq!(page.start(), 0);
+    assert_eq!(page.frames().len(), 1);
+    let records = page.frames()[0].records();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].envelope(), &valid);
+    assert_eq!(
+        receiver.commit_through(&legacy_agent, 0, 1).unwrap(),
+        CommitOutcome::Committed
+    );
+    drop(receiver);
+    check_contact(1);
 
     // Hand over these same credentials and this same transcript to the
     // native worker and back, across one refusal and one interrupted offer.
     peer_handover::exercise(&send, env, &receiving);
-    check_contact();
+    check_contact(1);
+    println!("VFS_PEER_APPEND_OK refused=3 replay_appends=0 position=1");
     let register = runtime::mailbox::InboxConvention::new("").reader_path(&b, &a, &b);
     let inspect = peer();
     for path in [&register, &format!("{register}.seen")] {

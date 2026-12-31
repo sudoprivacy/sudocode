@@ -560,6 +560,7 @@ impl From<ToolSpec> for ToolDefinition {
 
 #[derive(Clone)]
 pub struct GlobalToolRegistry {
+    denials: runtime::ToolDenials,
     plugin_tools: Vec<PluginTool>,
     runtime_tools: Vec<RuntimeToolDefinition>,
     enforcer: Option<PermissionEnforcer>,
@@ -599,6 +600,7 @@ impl GlobalToolRegistry {
     #[must_use]
     pub fn builtin() -> Self {
         Self {
+            denials: runtime::ToolDenials::default(),
             plugin_tools: Vec::new(),
             runtime_tools: Vec::new(),
             enforcer: None,
@@ -615,6 +617,17 @@ impl GlobalToolRegistry {
     pub fn with_fs(mut self, fs: Arc<dyn FsBackend>) -> Self {
         self.fs = fs;
         self
+    }
+
+    #[must_use]
+    pub fn with_denials(mut self, denials: runtime::ToolDenials) -> Self {
+        self.denials = denials;
+        self
+    }
+
+    #[must_use]
+    pub fn is_denied(&self, name: &str) -> bool {
+        self.denials.excludes(name)
     }
 
     /// The same filesystem used by tool writes and their approval reads.
@@ -643,6 +656,7 @@ impl GlobalToolRegistry {
         }
 
         Ok(Self {
+            denials: runtime::ToolDenials::default(),
             plugin_tools,
             runtime_tools: Vec::new(),
             enforcer: None,
@@ -788,7 +802,11 @@ impl GlobalToolRegistry {
                 input_schema: tool.definition().input_schema.clone(),
                 defer_loading: false,
             });
-        builtin.chain(runtime).chain(plugin).collect()
+        builtin
+            .chain(runtime)
+            .chain(plugin)
+            .filter(|tool| !self.is_denied(&tool.name))
+            .collect()
     }
 
     pub fn permission_specs(
@@ -875,7 +893,7 @@ impl GlobalToolRegistry {
         let mut definitions = self.definitions(allowed_tools);
         // A restricted host may allow TodoWrite without allowing ToolSearch.
         // No search can ever reveal the selected schemas in that session.
-        if Self::can_defer(allowed_tools) && discovered_tools.is_none_or(BTreeSet::is_empty) {
+        if self.can_defer(allowed_tools) && discovered_tools.is_none_or(BTreeSet::is_empty) {
             for definition in &mut definitions {
                 definition.defer_loading = !is_core_tool(&definition.name);
             }
@@ -883,8 +901,9 @@ impl GlobalToolRegistry {
         definitions
     }
 
-    fn can_defer(allowed_tools: Option<&BTreeSet<String>>) -> bool {
-        allowed_tools.is_none_or(|names| names.contains("ToolSearch"))
+    fn can_defer(&self, allowed_tools: Option<&BTreeSet<String>>) -> bool {
+        !self.is_denied("ToolSearch")
+            && allowed_tools.is_none_or(|names| names.contains("ToolSearch"))
     }
 
     /// Return `(name, description)` pairs for all deferred tools — the data
@@ -916,7 +935,11 @@ impl GlobalToolRegistry {
                     tool.definition().description.clone().unwrap_or_default(),
                 )
             });
-        builtin.chain(runtime).chain(plugin).collect()
+        builtin
+            .chain(runtime)
+            .chain(plugin)
+            .filter(|(name, _)| !self.is_denied(name))
+            .collect()
     }
 
     /// Format the `<available-deferred-tools>` XML block for system prompt
@@ -932,7 +955,7 @@ impl GlobalToolRegistry {
         &self,
         allowed_tools: Option<&BTreeSet<String>>,
     ) -> String {
-        if !Self::can_defer(allowed_tools) {
+        if !self.can_defer(allowed_tools) {
             return String::new();
         }
         let mut listing = self.deferred_tool_listing();
@@ -964,23 +987,15 @@ impl GlobalToolRegistry {
     ) -> ToolSearchOutput {
         let query = query.trim().to_string();
         let normalized_query = normalize_tool_search_query(&query);
-        let matches = search_tool_specs(&query, max_results.max(1), &self.searchable_tool_specs());
-
+        let specs = self.searchable_tool_specs();
         ToolSearchOutput {
-            matches,
+            matches: search_tool_specs(&query, max_results.max(1), &specs),
             query,
             normalized_query,
-            total_deferred_tools: deferred_tool_specs().len()
-                + self
-                    .runtime_tools
-                    .iter()
-                    .filter(|t| !is_core_tool(&t.name))
-                    .count()
-                + self
-                    .plugin_tools
-                    .iter()
-                    .filter(|t| !is_core_tool(t.definition().name.as_str()))
-                    .count(),
+            total_deferred_tools: specs
+                .iter()
+                .filter(|spec| !is_core_tool(&spec.name))
+                .count(),
             pending_mcp_servers,
             mcp_degraded,
         }
@@ -1055,7 +1070,11 @@ impl GlobalToolRegistry {
             name: tool.definition().name.clone(),
             description: tool.definition().description.clone().unwrap_or_default(),
         });
-        builtin.chain(runtime).chain(plugin).collect()
+        builtin
+            .chain(runtime)
+            .chain(plugin)
+            .filter(|tool| !self.is_denied(&tool.name))
+            .collect()
     }
 }
 
@@ -1972,7 +1991,7 @@ fn execute_tool_with_enforcer(
             let input = normalize_pid_fork_input(input);
             from_value::<AgentInput>(&input).and_then(|input| run_agent(input, ctx, fs))
         }
-        "ToolSearch" => from_value::<ToolSearchInput>(input).and_then(run_tool_search),
+        "ToolSearch" => call.run_tool_search(),
         "Sleep" => from_value::<SleepInput>(input).and_then(|input| run_sleep(input, abort_signal)),
         "Config" => from_value::<ConfigInput>(input).and_then(run_config),
         "get_goal" | "create_goal" | "update_goal" => {
@@ -3847,10 +3866,6 @@ fn run_agent(
     to_pretty_json(execute_agent(input, ctx, fs)?)
 }
 
-fn run_tool_search(input: ToolSearchInput) -> Result<String, String> {
-    to_pretty_json(execute_tool_search(input))
-}
-
 fn run_sleep(input: SleepInput, abort_signal: Option<&HookAbortSignal>) -> Result<String, String> {
     to_pretty_json(execute_sleep(input, abort_signal)?)
 }
@@ -4486,6 +4501,7 @@ struct AgentJob {
     /// it; when the parent mode is unknown (no dispatch context, e.g. a test
     /// harness), this defaults to the conservative [`PermissionMode::WorkspaceWrite`].
     permission_mode: PermissionMode,
+    denials: runtime::ToolDenials,
     permission_sink: Option<runtime::PermissionPromptSink>,
 }
 
@@ -5755,7 +5771,9 @@ fn prepare_agent_job(
         .unwrap_or_else(|| slugify_agent_name(&input.description));
     let created_at = iso8601_now();
     let system_prompt = build_agent_system_prompt(&normalized_subagent_type, fs.as_ref())?;
-    let allowed_tools = allowed_tools_for_subagent(&normalized_subagent_type);
+    let denials = ctx.map_or_default(|c| c.denials.clone());
+    let mut allowed_tools = allowed_tools_for_subagent(&normalized_subagent_type);
+    allowed_tools.retain(|name| !denials.excludes(name));
 
     // Fork subagent: wrap the caller's directive with the non-negotiable
     // rules boilerplate so the child's first turn sees them exactly the
@@ -5870,6 +5888,7 @@ fn prepare_agent_job(
         workspace: WorkspaceRootHandoff::capture(),
         subagent,
         permission_mode,
+        denials,
         permission_sink: subagent_permission_sink(ctx, manifest.identity(background)),
     };
     job.register_started()?;
@@ -6421,7 +6440,8 @@ fn run_agent_summarizer(job: &AgentJob, final_text: &str) -> Result<String, Stri
             .clone()
             .with_conversation_session(&session.session_id),
     );
-    let permission_policy = agent_permission_policy(job.permission_mode);
+    let permission_policy =
+        agent_permission_policy(job.permission_mode).with_denials(job.denials.clone());
     let tool_executor = SubagentToolExecutor::new(empty_tools);
     let mut system_prompt = SystemPrompt::default();
     system_prompt.append_dynamic_section(String::from(
@@ -6596,7 +6616,8 @@ fn build_agent_runtime(
             .clone()
             .with_conversation_session(&session.session_id),
     );
-    let permission_policy = agent_permission_policy(job.permission_mode);
+    let permission_policy =
+        agent_permission_policy(job.permission_mode).with_denials(job.denials.clone());
     // ConversationRuntime authorizes every child call against the inherited
     // policy before dispatch, including the parent's one-call approval. A
     // second mode-only check here would discard that approval and deny shell
@@ -8434,11 +8455,6 @@ fn final_assistant_text(summary: &runtime::TurnSummary) -> String {
         })
 }
 
-#[allow(clippy::needless_pass_by_value)]
-fn execute_tool_search(input: ToolSearchInput) -> ToolSearchOutput {
-    GlobalToolRegistry::builtin().search(&input.query, input.max_results.unwrap_or(5), None, None)
-}
-
 /// Tools always visible in the API `tools` array — the LLM sees their
 /// full schema on every turn. Everything else is "deferred": listed by
 /// name in `<available-deferred-tools>` and discovered via `ToolSearch`.
@@ -8503,13 +8519,6 @@ pub fn is_core_tool(name: &str) -> bool {
     // Otherwise `Agent` is advertised as deferred even though it dispatches to
     // core `agent_spawn`.
     CORE_TOOLS.contains(&canonicalize_tool_name(name).as_str())
-}
-
-fn deferred_tool_specs() -> Vec<ToolSpec> {
-    mvp_tool_specs()
-        .into_iter()
-        .filter(|spec| !is_core_tool(spec.name))
-        .collect()
 }
 
 fn select_tool_specs(
@@ -14741,6 +14750,13 @@ struct ToolInvocation<'a> {
     fs: &'a Arc<dyn FsBackend>,
 }
 impl ToolInvocation<'_> {
+    fn run_tool_search(&self) -> Result<String, String> {
+        let input = from_value::<ToolSearchInput>(self.input)?;
+        let registry = GlobalToolRegistry::builtin()
+            .with_denials(self.ctx.map_or_default(|c| c.denials.clone()));
+        to_pretty_json(registry.search(&input.query, input.max_results.unwrap_or(5), None, None))
+    }
+
     fn background_tasks(&self) -> Option<runtime::background_tasks::BackgroundTasks> {
         self.ctx.and_then(|ctx| {
             ctx.background_tasks

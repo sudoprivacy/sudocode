@@ -1530,7 +1530,10 @@ fn print_system_prompt(
     // Result errors propagate, so a broken plugin install fails this preview
     // exactly as it fails a live session.
     let outcome = plugin_load_outcome_for_cwd(cwd)?;
-    prompt.extend_dynamic_sections(cwd_prompt_sections(cwd, Some(&outcome)));
+    let settings = ConfigLoader::default_for(cwd).load()?;
+    let denials = runtime::ToolDenials::from_config(settings.permission_rules());
+    let agents = runtime::agent_types::render_agent_types_for(cwd, &denials);
+    prompt.extend_dynamic_sections(cwd_prompt_sections(cwd, Some(&outcome), agents));
     let message = prompt.render();
     match output_format {
         CliOutputFormat::Text => println!("{message}"),

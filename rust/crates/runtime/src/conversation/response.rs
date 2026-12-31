@@ -36,6 +36,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             tool_use_id: None,
             external_a2a: None,
             parent_permission_mode: Some(self.permission_policy.active_mode()),
+            denials: self.permission_policy.denials().clone(),
             permission_sink: prompter
                 .as_deref()
                 .and_then(PermissionPrompter::delegation_sink),

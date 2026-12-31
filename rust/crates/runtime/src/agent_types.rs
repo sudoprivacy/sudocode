@@ -289,10 +289,15 @@ pub struct AgentTypeListing {
 /// `*` — the inherited general-purpose pool. See the module docs.
 const INHERITED_POOL: &str = "*";
 
-fn render_pool(pool: AgentToolPool) -> String {
+fn render_pool(pool: AgentToolPool, denials: &crate::ToolDenials) -> String {
     match pool {
         AgentToolPool::GeneralPurpose => INHERITED_POOL.to_string(),
-        AgentToolPool::Only(tools) => tools.join(", "),
+        AgentToolPool::Only(tools) => tools
+            .iter()
+            .copied()
+            .filter(|name| !denials.excludes(name))
+            .collect::<Vec<_>>()
+            .join(", "),
     }
 }
 
@@ -307,13 +312,17 @@ fn render_pool(pool: AgentToolPool) -> String {
 /// applies for resolution.
 #[must_use]
 pub fn available_agent_types(cwd: &Path) -> Vec<AgentTypeListing> {
+    available_agent_types_for(cwd, &crate::ToolDenials::default())
+}
+
+fn available_agent_types_for(cwd: &Path, denials: &crate::ToolDenials) -> Vec<AgentTypeListing> {
     let mut listings: Vec<AgentTypeListing> = BUILTIN_AGENT_TYPES
         .iter()
         .filter(|a| a.listed)
         .map(|a| AgentTypeListing {
             name: a.name.to_string(),
             when_to_use: a.when_to_use.to_string(),
-            tools: render_pool(a.tools),
+            tools: render_pool(a.tools, denials),
         })
         .collect();
 
@@ -331,7 +340,12 @@ pub fn available_agent_types(cwd: &Path) -> Vec<AgentTypeListing> {
             // `tools: '*'`) and `None` both mean "inherit" — the same three-way
             // split `builtin_allowed_tools`'s caller applies.
             let tools = match def.tools.as_deref() {
-                Some(list) if !list.is_empty() => list.join(", "),
+                Some(list) if !list.is_empty() => list
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|name| !denials.excludes(name))
+                    .collect::<Vec<_>>()
+                    .join(", "),
                 _ => INHERITED_POOL.to_string(),
             };
             listings.push(AgentTypeListing {
@@ -365,7 +379,12 @@ pub const AGENT_TYPES_SECTION_TAG: &str = "available-agent-types";
 /// `agent_spawn` always needs to know what to pass.
 #[must_use]
 pub fn render_agent_types_prompt_section(cwd: &Path) -> String {
-    let listings = available_agent_types(cwd);
+    render_agent_types_for(cwd, &crate::ToolDenials::default())
+}
+
+#[must_use]
+pub fn render_agent_types_for(cwd: &Path, denials: &crate::ToolDenials) -> String {
+    let listings = available_agent_types_for(cwd, denials);
     let mut lines = vec![
         format!("<{AGENT_TYPES_SECTION_TAG}>"),
         "Agent types available to `agent_spawn`, passed as its `agent` argument. `Tools: *` means \

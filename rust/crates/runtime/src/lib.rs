@@ -228,7 +228,7 @@ pub use permissions::{
     PermissionPromptDecision, PermissionPromptOrigin, PermissionPromptSink, PermissionPrompter,
     PermissionRequest, PromptQueue, PromptReply, PromptText, QuestionField, QuestionKind,
     QuestionOption, QuestionPresentation, QuestionPromptAnswer, QuestionPromptRequest,
-    QuestionPrompter,
+    QuestionPrompter, ToolDenials,
 };
 pub use plugin_lifecycle::{
     DegradedMode, DiscoveryResult, PluginHealthcheck, PluginLifecycle, PluginLifecycleEvent,

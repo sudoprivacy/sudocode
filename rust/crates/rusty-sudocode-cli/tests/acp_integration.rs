@@ -10219,7 +10219,10 @@ async fn direct_a2a_send_reaches_the_peer_without_a_model_turn() {
         .await;
     assert_eq!(
         init["result"]["_meta"]["sudocode"]["directA2a"],
-        json!({ "version": 1, "errorOutcomes": 1, "hostAudit": 1, "delivery": 1, "nodeBinding": 1 }),
+        json!({
+            "version": 1, "errorOutcomes": 1, "hostAudit": 1, "delivery": 1,
+            "nodeBinding": 1, "addressing": 2
+        }),
         "initialize advertises the direct A2A requests and their typed outcomes: {init}"
     );
     assert_eq!(
@@ -10414,6 +10417,16 @@ async fn direct_a2a_refusals_send_nothing() {
         (
             "a sender override",
             send(&sid, json!({ "sender": "someone-else" })),
+            "invalid_params",
+        ),
+        (
+            "a peer address cannot select every recipient",
+            send(&sid, json!({ "to": "peer:*" })),
+            "invalid_params",
+        ),
+        (
+            "a nested peer selector is not an agent name",
+            send(&sid, json!({ "to": "peer:peer:other" })),
             "invalid_params",
         ),
         (

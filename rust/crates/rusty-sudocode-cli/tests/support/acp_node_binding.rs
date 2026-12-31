@@ -446,6 +446,28 @@ async fn live_streams_acp_pending_offer_and_handoff() {
     if actor.endpoint != peer.endpoint {
         crash_before_commit(&mut client, &workspace, &actor, &peer).await;
     } else {
+        let sid = super::open_direct_session(&mut client, &workspace.root).await;
+        set_session_mode(&mut client, &sid, "workspace-write").await;
+        let body = format!("BOUND-PEER-{sid}");
+        let (_, result) = client
+            .send_request(
+                "_sudocode/a2a/send",
+                json!({"sessionId":sid,"to":format!("peer:{}",peer.name),"message":body,"summary":"scoped"}),
+            )
+            .await;
+        assert_eq!(result["result"]["isError"], false, "{result}");
+        let audit =
+            super::assert_direct_host_audit(&result, &sid, &actor.name, Path::new(""), "send");
+        assert_eq!(audit["requestedInputSha256"], audit["effectiveInputSha256"]);
+        let frames = observer.read_conversation(&actor.name).unwrap();
+        let sent = frames.last().unwrap();
+        assert_eq!(sent.from, actor.name);
+        assert_eq!(sent.to, peer.name);
+        assert_eq!(sent.body, body);
+        assert!(sent.send_id.is_some());
+        actor.mailbox().send(sent.clone()).unwrap();
+        assert_eq!(observer.read_conversation(&actor.name).unwrap(), frames);
+        eprintln!("VFS_BOUND_PEER_OK registered=1 replay_appends=0");
         client.shutdown().await;
     }
     assert!(model

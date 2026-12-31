@@ -43,6 +43,7 @@ jobs:
               "engine-host/src/session_engine.rs", "runtime/src/session.rs", "rusty-sudocode-cli/src/input_queue.rs",
               "engine-host/tests/send_message_routing.rs",
               "engine-core/src/input_queue.rs", "tools/src/lib.rs", "tools/tests/agent_list_discovery.rs",
+              "runtime/src/external_a2a.rs", "rusty-sudocode-cli/tests/support/acp_direct_fences.rs",
               "engine-host/src/peer.rs", "runtime/src/config_schema.rs", "runtime/src/experiments.rs",
               "runtime/src/agent_mailbox.rs", "runtime/src/fs_backend.rs", "runtime/src/hooks.rs", "runtime/src/mailbox.rs", "runtime/src/nexus_mailbox.rs",
               "runtime/tests/receiver_single_lease.rs", "runtime/tests/mailbox_append_reconcile.rs",
@@ -464,6 +465,9 @@ jobs:
           grep -F 'test direct_a2a_refusals_send_nothing ... ok' "$RUNNER_TEMP/a2a-direct.log"
           grep -F 'test direct_a2a_send_reaches_the_peer_without_a_model_turn ... ok' "$RUNNER_TEMP/a2a-direct.log"
           grep -F 'test direct_a2a_preserves_explicit_delivery_without_model_inference ... ok' "$RUNNER_TEMP/a2a-direct.log"
+          cargo test --locked -p rusty-sudocode-cli --test acp_integration -- direct_a2a_rechecks_the_peer_after_permission direct_a2a_checks_hook_rewrites_at_the_bound_executor --test-threads=1 | tee "$RUNNER_TEMP/a2a-peer-target.log"
+          grep -F 'test acp_direct_fences::direct_a2a_rechecks_the_peer_after_permission ... ok' "$RUNNER_TEMP/a2a-peer-target.log"
+          grep -F 'test acp_direct_fences::direct_a2a_checks_hook_rewrites_at_the_bound_executor ... ok' "$RUNNER_TEMP/a2a-peer-target.log"
           cargo test --locked -p rusty-sudocode-cli --test acp_integration -- acp_peer_offer acp_peer_inventory acp_peer_window --test-threads=1
       - name: Exercise shared receipt ownership and private subagent sessions
         if: ${{ !cancelled() && steps.client.outcome == 'success' }}
@@ -479,6 +483,7 @@ jobs:
           cargo test --locked -p tools --test agent_list_discovery --test subagent_multi_turn_loop --test cohost_agent_store -- --test-threads=1 | tee "$RUNNER_TEMP/a2a-tools.log"
           grep -F 'test broadcast_reports_partial_progress_without_resending ... ok' "$RUNNER_TEMP/a2a-tools.log"
           grep -F 'test send_schema_and_admission_agree_before_any_append ... ok' "$RUNNER_TEMP/a2a-tools.log"
+          grep -F 'test explicit_peer_never_redirects_to_a_live_task_with_the_same_id ... ok' "$RUNNER_TEMP/a2a-tools.log"
           cargo test --locked -p engine-host --test send_message_routing -- --test-threads=1 | tee "$RUNNER_TEMP/a2a-routing.log"
           grep -F 'test a_plain_text_send_without_a_summary_is_refused_and_writes_nothing ... ok' "$RUNNER_TEMP/a2a-routing.log"
           grep -F 'test control_fields_and_sender_overrides_never_provision_a_peer ... ok' "$RUNNER_TEMP/a2a-routing.log"
@@ -698,6 +703,7 @@ jobs:
           grep -F 'VFS_IDLE_SCAN_OK contacts=130 scoped_heads=0 native_heads=0 appended_heads=1' "$log"
           grep -F 'VFS_NATIVE_WATCH_OK idle=130 workers=0 gap=1 independent=1 replay=0' "$log"
           grep -Ex 'VFS_MIXED_HANDOFF_OK nodes=1 position=2 owners=1 stale=2 winner=(legacy|stream) guarded=2 unkeyed=3 queued=0[[:space:]]*' "$log"
+          grep -F 'VFS_BOUND_PEER_OK registered=1 replay_appends=0' "$log"
           grep -F 'VFS_STREAM_PASSIVE_HINT_OK' "$log"
           sha256sum rust/Cargo.toml rust/Cargo.lock ../nexus-vfs/Cargo.lock
           git -C ../nexus-vfs diff --exit-code

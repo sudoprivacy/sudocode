@@ -2303,7 +2303,7 @@ fn initialize_meta(subagent_events: Option<u64>) -> Map<String, serde_json::Valu
         "directA2a".to_string(),
         json!({
             "version": 1, "errorOutcomes": 1, "hostAudit": 1, "delivery": 1,
-            "nodeBinding": 1,
+            "nodeBinding": 1, "addressing": 2,
         }),
     );
     // `session/new` accepts `_meta.sudocode.forkFrom` (see

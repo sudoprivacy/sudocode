@@ -538,6 +538,32 @@ outcome, described below.
   `_meta.sudocode.directA2a.audit` across reconnects and tool adapters.
   [Queued outcomes](usage.md) travel with a subsequent send result.
 
+The capability `directA2a.addressing == 2` identifies the compact directory
+and the explicit peer selector together. The method family and audit hashes
+remain version 1. An absent addressing field makes no promise about row
+shape or peer selection. Neither `peerInput` nor `nodeBinding` identifies
+this contract.
+
+For ordinary messages, copy the directory name into `to`. A controller
+authorized to contact only a particular peer must require addressing 2
+and use `"to": "peer:alice"` for the exact registered name `alice`.
+Check the actor and recipient against the controller's own authorization.
+A task ID may also occur in the directory. A row and its `active` bit
+cannot prove peer identity. Without the capability, refuse this operation
+before submitting it. Never retry with the prefix removed.
+
+The executor checks the sender's peer index after hooks and permission
+handling. An offline peer can receive. A missing entry, self, wildcard or
+nested selector fails. This route never uses a task mailbox, even if a task
+appears while approval is pending. The prefix stays in the audited input
+and is absent from the envelope, index and conversation ID. Hooks can
+rewrite ordinary text. They cannot add, remove or redirect an explicit
+peer requirement. A controller requiring unchanged content must still
+compare requested and effective input hashes. The index check selects a
+mailbox by name. It cannot establish enrollment, prevent a later identity
+transfer, or prove delivery. A tool error after submission keeps the
+ordinary uncertain-outcome rules.
+
 An owned client can request a Node binding when the host advertises
 `directA2a.nodeBinding == 1` and `hostAudit == 1`. On `session/new` or
 `session/load`, set `_meta.sudocode.nodeBinding` to `{"version":1}`.

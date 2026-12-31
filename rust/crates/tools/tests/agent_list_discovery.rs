@@ -222,6 +222,64 @@ fn broadcast_reports_partial_progress_without_resending() {
 }
 
 #[test]
+fn explicit_peer_never_redirects_to_a_live_task_with_the_same_id() {
+    let _guard = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = temp_root("peer-selector");
+    let task_root = root.join("task");
+    let peer_root = root.join("peers");
+    let store = root.join("agent-store");
+    std::fs::create_dir_all(&store).unwrap();
+    std::env::set_var("SUDOCODE_AGENT_STORE", &store);
+    let signal = runtime::HookAbortSignal::default();
+    tools::register_agent_runtime("worker", signal.clone(), task_root.display().to_string())
+        .unwrap();
+    let task = Mailbox::workspace_local(&task_root, "worker".into());
+    let peer = Mailbox::workspace_local(&peer_root, "worker".into());
+    let me = Arc::new(Mailbox::workspace_local(&peer_root, "me".into()));
+    let _scope = MailboxScope::enter(Arc::clone(&me));
+    me.ensure_presence().unwrap();
+    let send = |to: &str, body: &str| {
+        tools::execute_tool("send", &json!({"to":to,"message":body,"summary":"scope"}))
+    };
+
+    // A real task can receive an ordinary send. Its ID and the sender's
+    // own directory entry must never satisfy an explicit peer requirement.
+    send("worker", "task only").unwrap();
+    for to in [
+        "peer:worker",
+        "peer:me",
+        "peer:",
+        "peer:*",
+        "peer:peer:worker",
+        "peer:../worker",
+    ] {
+        assert!(send(to, "forbidden").is_err(), "{to}");
+    }
+    assert!(!me.has_recipient("worker").unwrap());
+    assert!(!std::path::Path::new(&me.transcript_path("worker")).exists());
+
+    // This peer is offline. Its exact name also matches the live local task.
+    peer.ensure_presence().unwrap();
+    let error = send("worker", "ambiguous").unwrap_err();
+    assert!(error.contains("ambiguous agent address"), "{error}");
+    let raw = send("peer:worker", "peer only").unwrap();
+    let receipt: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(receipt["routing"]["target"], "@worker");
+    for (inbox, body) in [(&peer, "peer only"), (&task, "task only")] {
+        let (messages, _) = inbox.poll_conversation("me", 0, 0).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].to, "worker");
+        assert_eq!(messages[0].body, body);
+    }
+    assert!(!signal.is_aborted());
+    tools::unregister_agent_abort_signal("worker");
+    std::env::remove_var("SUDOCODE_AGENT_STORE");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn copied_addresses_preserve_same_name_peers_and_tasks_and_fail_closed() {
     let _guard = ENV_LOCK
         .lock()

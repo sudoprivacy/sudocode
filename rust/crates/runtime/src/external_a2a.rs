@@ -22,6 +22,13 @@ pub struct ExternalA2aIdentity {
     pub binding: MailboxBinding,
     pub tool: String,
     pub requested_input_sha256: String,
+    /// Preserve a caller's exact destination through hooks and permission resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_peer: Option<String>,
+}
+
+fn required_peer(input: &serde_json::Value) -> Option<&str> {
+    crate::mailbox::explicit_peer(input.get("to")?.as_str()?)
 }
 
 #[derive(Debug, Clone)]
@@ -40,15 +47,14 @@ impl ExternalA2aCall {
         if !matches!(tool, "send" | "agent_list") {
             return Err("external A2A only admits send and agent_list".to_string());
         }
+        let input = serde_json::from_str(input).map_err(|error| error.to_string())?;
         Ok(Self::restore(ExternalA2aIdentity {
             command_id: format!("external-a2a-{}", uuid::Uuid::new_v4()),
             session_id: session_id.to_string(),
             binding,
             tool: tool.to_string(),
-            requested_input_sha256: input_digest(
-                tool,
-                &serde_json::from_str(input).map_err(|error| error.to_string())?,
-            )?,
+            requested_input_sha256: input_digest(tool, &input)?,
+            required_peer: required_peer(&input).map(str::to_owned),
         }))
     }
 
@@ -78,6 +84,9 @@ impl ExternalA2aCall {
         }
         if tool != self.identity.tool {
             return Err("external A2A hooks cannot change the tool".to_string());
+        }
+        if self.identity.required_peer.as_deref() != required_peer(input) {
+            return Err("external A2A hooks cannot change the required peer".to_string());
         }
         let fields = input
             .as_object()

@@ -115,6 +115,13 @@ fn strip_windows_verbatim_prefix(path: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// A controller can require an existing peer, even if a local task has
+/// the same address. The selector is never part of the stored name.
+#[must_use]
+pub fn explicit_peer(to: &str) -> Option<&str> {
+    to.strip_prefix("peer:")
+}
+
 /// Check an exact routing key before addressing one mailbox. The sender
 /// handles the broadcast selector separately.
 ///

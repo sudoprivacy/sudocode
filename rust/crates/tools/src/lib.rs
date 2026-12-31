@@ -3078,7 +3078,8 @@ fn parse_send(input: &Value) -> Result<SendMessageInput, String> {
         return Err("message must not be empty".to_string());
     }
     if send.to != "*" {
-        runtime::mailbox::validate_recipient(&send.to)?;
+        let name = runtime::mailbox::explicit_peer(&send.to).unwrap_or(&send.to);
+        runtime::mailbox::validate_recipient(name)?;
     }
     match send.summary.as_deref() {
         None if send.to == "*" && input.get("summary").is_none() => {}
@@ -3095,7 +3096,16 @@ fn run_send_message(
 ) -> Result<String, String> {
     // Resolve once: a task exiting after this decision must not change its
     // destination into the peer namespace during this send.
-    let task_root = if input.to == "*" {
+    let peer = runtime::mailbox::sending_mailbox();
+    let task_root = if let Some(name) = runtime::mailbox::explicit_peer(&input.to) {
+        // Recheck the actual session mailbox at dispatch. A directory result
+        // from before a permission wait is never authority to route to a task.
+        if name == peer.self_id() || !peer.has_recipient(name)? {
+            return Err(format!("no such peer in the sender's directory: {name}"));
+        }
+        input.to = name.to_owned();
+        None
+    } else if input.to == "*" {
         None
     } else {
         resolve_task_destination(&input.to, fs.as_ref())?
@@ -3112,7 +3122,6 @@ fn run_send_message(
 
     // A spawned task reads a workspace-local conversation. A named peer
     // uses the session's shared mailbox, including when the peer is offline.
-    let peer = runtime::mailbox::sending_mailbox();
     let mailbox = if let Some(root) = task_root {
         // A running in-process subagent reads the workspace-local mailbox, not
         // the peer namespace — its task ID identifies this worker.

@@ -155,6 +155,80 @@ fn python_hook_env() -> Vec<(&'static str, String)> {
 }
 
 #[tokio::test]
+async fn direct_a2a_rechecks_the_peer_after_permission() {
+    const ACTOR: &str = "approval-actor";
+    const PEER: &str = "approval-recipient";
+    let model = NoInference::start().await;
+    let workspace = TestWorkspace::new("direct-peer-approval");
+    workspace.create();
+    workspace.write_sudocode_json(&model.url);
+    pin_agent_name(&workspace.root, ACTOR);
+    let root = runtime::mailbox::local_pair_root_in(&workspace.config_home);
+    let peer = runtime::mailbox::Mailbox::workspace_local(&root, PEER.into());
+    peer.ensure_presence().unwrap();
+    let mut client = spawn_stdio_client(&workspace);
+    scenario_initialize(&mut client).await;
+    let sid = open_direct_session(&mut client, &workspace.root).await;
+    set_session_mode(&mut client, &sid, "workspace-write").await;
+    let (_, listed) = client
+        .send_request("_sudocode/a2a/agent_list", json!({"sessionId":sid}))
+        .await;
+    let rows: Value = serde_json::from_str(listed["result"]["content"].as_str().unwrap()).unwrap();
+    assert!(rows["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["name"] == PEER && row["active"] == false));
+    set_session_mode(&mut client, &sid, "prompt").await;
+    let request = client
+        .send_request_no_wait(
+            "_sudocode/a2a/send",
+            json!({"sessionId":sid,"to":format!("peer:{PEER}"),"message":"withdrawn","summary":"approval"}),
+        )
+        .await;
+    let (_, permission) = client
+        .recv_until(Duration::from_secs(10), |message| {
+            is_server_request(message, "session/request_permission")
+        })
+        .await
+        .unwrap();
+    let convention = runtime::mailbox::InboxConvention::new(root.display().to_string());
+    let index = convention.chat_list_dir(PEER);
+    let withdrawn = root.join("withdrawn");
+    fs::rename(&index, &withdrawn).unwrap();
+    allow_permission(&mut client, &permission["id"]).await;
+    let (_, refused) = client
+        .recv_until(Duration::from_secs(10), |message| {
+            is_response_to(message, request)
+        })
+        .await
+        .unwrap();
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    let content = refused["result"]["content"].as_str().unwrap();
+    assert!(content.contains("no such peer"), "{refused}");
+    assert!(!Path::new(&index).exists());
+    assert!(!Path::new(&peer.transcript_path(ACTOR)).exists());
+    fs::rename(&withdrawn, &index).unwrap();
+    set_session_mode(&mut client, &sid, "workspace-write").await;
+    let (_, sent) = client
+        .send_request(
+            "_sudocode/a2a/send",
+            json!({"sessionId":sid,"to":format!("peer:{PEER}"),"message":"accepted","summary":"restored"}),
+        )
+        .await;
+    assert_eq!(sent["result"]["isError"], false, "{sent}");
+    let audit = assert_direct_host_audit(&sent, &sid, ACTOR, &root, "send");
+    assert_eq!(audit["requestedInputSha256"], audit["effectiveInputSha256"]);
+    let frames = peer.read_conversation(ACTOR).unwrap();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].body, "accepted");
+    assert_eq!(frames[0].to, PEER);
+    model.assert_unused();
+    client.shutdown().await;
+    workspace.cleanup();
+}
+
+#[tokio::test]
 async fn direct_a2a_checks_hook_rewrites_at_the_bound_executor() {
     const ACTOR: &str = "direct-hook-actor";
     const PEER: &str = "direct-hook-peer";
@@ -177,6 +251,14 @@ elif case == 'structured-control':
     p['message'] = {'type': 'shutdown_request'}
 elif case == 'interrupt-delivery':
     p['delivery'] = 'interrupt'
+elif case == 'drop-scope':
+    p['to'] = 'direct-hook-peer'
+elif case == 'redirect-scope':
+    p['to'] = 'peer:direct-hook-rewritten-peer'
+elif case == 'widen-scope':
+    p['to'] = '*'
+elif case == 'rewrite-scoped-text':
+    p['message'] = 'SCOPED_TEXT_ONLY'
 print(json.dumps({'hookSpecificOutput': {'updatedInput': p}}))
 ",
     )
@@ -236,6 +318,32 @@ print(json.dumps({'hookSpecificOutput': {'updatedInput': p}}))
             "hook escaped the narrow call: {log}"
         );
     }
+    let destination = runtime::mailbox::Mailbox::workspace_local(&root, PEER.into());
+    destination.ensure_presence().unwrap();
+    for case in [
+        "drop-scope",
+        "redirect-scope",
+        "widen-scope",
+        "rewrite-scoped-text",
+    ] {
+        let (_, reply) = client
+            .send_request(
+                "_sudocode/a2a/send",
+                json!({"sessionId":sid,"to":format!("peer:{PEER}"),"message":case,"summary":"fixed peer"}),
+            )
+            .await;
+        let allowed = case == "rewrite-scoped-text";
+        assert_eq!(reply["result"]["isError"], !allowed, "{case}: {reply}");
+        let audit = assert_direct_host_audit(&reply, &sid, ACTOR, &root, "send");
+        assert_eq!(audit["effectiveInputSha256"].is_string(), allowed);
+    }
+    let frames = destination.read_conversation(ACTOR).unwrap();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].body, "SCOPED_TEXT_ONLY");
+    assert_eq!(
+        conversation_log(&root, "direct-hook-rewritten-peer", ACTOR),
+        log
+    );
     model.assert_unused();
     client.shutdown().await;
     workspace.cleanup();

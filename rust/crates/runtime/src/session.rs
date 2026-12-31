@@ -207,14 +207,40 @@ impl fmt::Debug for SessionPersistence {
 
 /// A search page belongs to the session that fetched it. Unlike offloaded
 /// tool outputs, these optional attachments are never inherited by forks.
-#[derive(Clone, Debug)]
-pub struct SearchPages {
-    binding: SessionPersistence,
-    dir: PathBuf,
+#[derive(Clone)]
+pub struct SearchPages(SearchStore);
+
+#[derive(Clone)]
+enum SearchStore {
+    Transcript {
+        binding: SessionPersistence,
+        dir: PathBuf,
+    },
+    Child(Arc<std::sync::Mutex<ChildPages>>),
+}
+
+#[derive(Default)]
+struct ChildPages {
+    bytes: u64,
+    bodies: BTreeMap<String, Vec<u8>>,
+}
+
+impl fmt::Debug for SearchPages {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        // Never print page contents in dispatch diagnostics.
+        f.debug_struct("SearchPages").finish_non_exhaustive()
+    }
 }
 
 impl SearchPages {
     const PREFIX: &'static str = "webpage:";
+
+    /// A disposable worker has no live transcript writer. Keep its attachments
+    /// only for that worker's tool loop, outside the shared project directory.
+    #[must_use]
+    pub fn for_subagent() -> Self {
+        Self(SearchStore::Child(Arc::default()))
+    }
 
     #[must_use]
     pub fn is_reference(id: &str) -> bool {
@@ -224,11 +250,23 @@ impl SearchPages {
     /// Return only a generated reference and whether the stored page was cut.
     /// A missing body, full quota, or storage failure leaves the snippet usable.
     pub fn store<'a>(&self, bodies: impl Iterator<Item = &'a str>) -> Vec<Option<(String, bool)>> {
-        const PAGE_BYTES: usize = 128 * 1024;
-        const SEARCH_BYTES: usize = 2 * 1024 * 1024;
         const SESSION_BYTES: u64 = 16 * 1024 * 1024;
 
-        let Ok(state) = self.binding.writer.lock() else {
+        let (binding, dir) = match &self.0 {
+            SearchStore::Child(pages) => {
+                let Ok(mut pages) = pages.lock() else {
+                    return Vec::new();
+                };
+                let remaining = SESSION_BYTES.saturating_sub(pages.bytes);
+                return Self::store_bounded(bodies, remaining, None, |key, bytes| {
+                    pages.bytes += bytes.len() as u64;
+                    pages.bodies.insert(key.to_owned(), bytes.to_vec());
+                    true
+                });
+            }
+            SearchStore::Transcript { binding, dir } => (binding, dir),
+        };
+        let Ok(state) = binding.writer.lock() else {
             return Vec::new();
         };
         let SessionWriterState::Active(writer) = &*state else {
@@ -238,9 +276,8 @@ impl SearchPages {
         let Ok(_guard) = writer.write() else {
             return Vec::new();
         };
-        let fs = &self.binding.fs;
-        let dir = self.dir.to_string_lossy();
-        if fs.create_dir_all(&dir).is_err() {
+        let fs = &binding.fs;
+        if fs.create_dir_all(&dir.to_string_lossy()).is_err() {
             return Vec::new();
         }
         // Each stream writer has its own mutex. Share a lease on the page
@@ -248,23 +285,37 @@ impl SearchPages {
         let lease = if fs.fenced_locks() {
             None
         } else {
-            let Ok(Some(lock)) =
-                fs.try_lock(&self.dir.join(".quota.lock").to_string_lossy(), 30_000)
+            let Ok(Some(lock)) = fs.try_lock(&dir.join(".quota.lock").to_string_lossy(), 30_000)
             else {
                 return Vec::new();
             };
             Some(lock)
         };
-        let Ok(entries) = fs.readdir(&dir) else {
+        let Ok(entries) = fs.readdir(&dir.to_string_lossy()) else {
             return Vec::new();
         };
         let mut remaining = SESSION_BYTES;
         for entry in entries {
-            let Ok(meta) = fs.stat(&self.dir.join(entry.name).to_string_lossy()) else {
+            let Ok(meta) = fs.stat(&dir.join(entry.name).to_string_lossy()) else {
                 return Vec::new();
             };
             remaining = remaining.saturating_sub(meta.len);
         }
+        Self::store_bounded(bodies, remaining, lease.as_deref(), |key, bytes| {
+            fs.write_atomic(&dir.join(key).to_string_lossy(), bytes)
+                .is_ok()
+        })
+    }
+
+    fn store_bounded<'a>(
+        bodies: impl Iterator<Item = &'a str>,
+        remaining: u64,
+        lease: Option<&dyn crate::fs_backend::FsLock>,
+        mut save: impl FnMut(&str, &[u8]) -> bool,
+    ) -> Vec<Option<(String, bool)>> {
+        const PAGE_BYTES: usize = 128 * 1024;
+        const SEARCH_BYTES: usize = 2 * 1024 * 1024;
+
         let mut budget = SEARCH_BYTES.min(usize::try_from(remaining).unwrap_or_default());
         bodies
             .map(|body| {
@@ -275,22 +326,15 @@ impl SearchPages {
                 if end == 0 {
                     return None;
                 }
-                if lease
-                    .as_ref()
-                    .is_some_and(|lock| !matches!(lock.renew(), Ok(true)))
-                {
+                if lease.is_some_and(|lock| !matches!(lock.renew(), Ok(true))) {
                     budget = 0;
                     return None;
                 }
                 let key = uuid::Uuid::new_v4().simple().to_string();
                 // A lost remote reply may still mean the write committed.
                 budget -= end;
-                fs.write_atomic(
-                    &self.dir.join(&key).to_string_lossy(),
-                    &body.as_bytes()[..end],
-                )
-                .ok()?;
-                Some((format!("{}{key}", Self::PREFIX), end < body.len()))
+                save(&key, &body.as_bytes()[..end])
+                    .then(|| (format!("{}{key}", Self::PREFIX), end < body.len()))
             })
             .collect()
     }
@@ -302,10 +346,12 @@ impl SearchPages {
         if key.len() != 32 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
-        self.binding
-            .fs
-            .read(&self.dir.join(key).to_string_lossy())
-            .ok()
+        match &self.0 {
+            SearchStore::Child(pages) => pages.lock().ok()?.bodies.get(key).cloned(),
+            SearchStore::Transcript { binding, dir } => {
+                binding.fs.read(&dir.join(key).to_string_lossy()).ok()
+            }
+        }
     }
 }
 
@@ -1308,10 +1354,10 @@ impl Session {
     }
 
     pub(crate) fn search_pages(&self) -> Option<SearchPages> {
-        Some(SearchPages {
+        Some(SearchPages(SearchStore::Transcript {
             binding: self.persistence.clone()?,
             dir: Self::search_pages_dir_for(self.persistence_path()?, &self.session_id)?,
-        })
+        }))
     }
 
     /// Publish a fork after its inherited full tool outputs are available.

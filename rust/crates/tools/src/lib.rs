@@ -5053,7 +5053,8 @@ fn search_guidance(hits: &[SearchHit], filtered_out: bool) -> &'static str {
         concat!(
             "Check which parts of the request these results support. For hits with a bodyRef, ",
             "verify key details with read_tool_output(id=bodyRef, pattern=<regex>) or read by ",
-            "byte offset. If important gaps remain, target them with a different query. ",
+            "byte offset. References are private to this session. Share evidence with source URLs. ",
+            "If important gaps remain, target them with a different query. ",
             "Include a Sources section in the final answer."
         )
     } else {
@@ -8139,6 +8140,9 @@ async fn stream_with_provider(
 
 struct SubagentToolExecutor {
     allowed_tools: BTreeSet<String>,
+    // One store per worker, even for a fork. Its lifetime spans tool calls,
+    // not the parent conversation or the saved debug transcript.
+    search_pages: Option<runtime::SearchPages>,
     enforcer: Option<PermissionEnforcer>,
     /// The sub-agent's abort signal, handed over by
     /// `ConversationRuntime::with_hook_abort_signal`. Tools that honour one
@@ -8155,6 +8159,9 @@ struct SubagentToolExecutor {
 impl SubagentToolExecutor {
     fn new(allowed_tools: BTreeSet<String>) -> Self {
         Self {
+            search_pages: (allowed_tools.contains("WebSearch")
+                && allowed_tools.contains("read_tool_output"))
+            .then(runtime::SearchPages::for_subagent),
             allowed_tools,
             fs: runtime::host_fs_arc().clone(),
             mailbox: runtime::mailbox::sending_mailbox(),
@@ -8178,6 +8185,11 @@ impl SubagentToolExecutor {
 }
 
 impl ToolExecutor for SubagentToolExecutor {
+    fn is_tool_enabled(&self, name: &str) -> bool {
+        self.allowed_tools.contains(name)
+            || self.allowed_tools.contains(&canonicalize_tool_name(name))
+    }
+
     async fn execute(&self, tool_name: &str, input: &str) -> Result<String, ToolError> {
         self.execute_with_context(tool_name, input, &ToolDispatchContext::default())
             .await
@@ -8195,11 +8207,7 @@ impl ToolExecutor for SubagentToolExecutor {
             .map(runtime::background_tasks::BackgroundTasks::begin_operation)
             .transpose()
             .map_err(ToolError::new)?;
-        if !self.allowed_tools.contains(tool_name)
-            && !self
-                .allowed_tools
-                .contains(&canonicalize_tool_name(tool_name))
-        {
+        if !self.is_tool_enabled(tool_name) {
             return Err(ToolError::new(format!(
                 "tool `{tool_name}` is not enabled for this sub-agent"
             )));
@@ -8221,7 +8229,8 @@ impl ToolExecutor for SubagentToolExecutor {
         let enforcer = self.enforcer.clone();
         let abort = self.abort_signal.clone();
         let fs = Arc::clone(&self.fs);
-        let ctx = ctx.clone();
+        let mut ctx = ctx.clone();
+        ctx.search_pages.clone_from(&self.search_pages);
         let workspace = WorkspaceRootHandoff::capture();
         let mailbox = Arc::clone(&self.mailbox);
         // Like the parent executor, keep blocking tools off the async polling

@@ -415,7 +415,7 @@ async fn live_streams_acp_pending_offer_and_handoff() {
     actor.assert_handoff(&peer, 2);
     // Keep the winner of the final stream claim through the passive wait.
     // A fallback poll, timeout or transport error must not pass as a hint.
-    let owner = actor.mixed_handoff(&peer, 2);
+    let owner = actor.mixed_handoff(&peer, 2, &workspace.root);
     let contacts = owner.list_conversations().unwrap();
     assert!(contacts.contains(&peer.name));
     assert!(owner.unread_frames(&peer.name).unwrap().frames().is_empty());

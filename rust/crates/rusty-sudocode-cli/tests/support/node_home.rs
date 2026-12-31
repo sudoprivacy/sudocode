@@ -191,14 +191,20 @@ impl StreamActor {
 
     // Exercise both lock protocols on one identity. A legacy claimant must
     // never open the transcript while it owns the seat on a converted store.
-    pub fn mixed_handoff(&self, peer: &Self, expected: u64) -> runtime::mailbox::MailboxReceiver {
+    pub fn mixed_handoff(
+        &self,
+        peer: &Self,
+        expected: u64,
+        workspace: &Path,
+    ) -> runtime::mailbox::MailboxReceiver {
         use runtime::mailbox::{CommitOutcome, CommitRefusalReason, Mailbox};
         use std::sync::{Arc, Barrier};
 
         let remote = self.via(peer).dial();
         let legacy = Mailbox::over_nexus_mtls(Arc::clone(&remote), self.name.clone(), "", "root");
-        let scratch = tempfile::tempdir().unwrap();
-        let outbox = runtime::send_outbox::SendOutbox::new(scratch.path());
+        let scratch = workspace.join("legacy-outbox");
+        std::fs::create_dir(&scratch).unwrap();
+        let outbox = runtime::send_outbox::SendOutbox::new(scratch);
         let legacy = Arc::new(legacy.with_outbox(outbox.clone()));
         let streams = Arc::new(self.mailbox());
 

@@ -1028,6 +1028,96 @@ fn migrated(client: Arc<NexusVfsClient>, actor: &str, auth: &str) -> Mailbox {
     Mailbox::over_migrated_nexus(Arc::new(backend), actor.to_owned())
 }
 
+fn check_outbox_order(endpoint: &str, template: &MailboxEnvelope) {
+    use runtime::send_outbox::{SendOutbox, SendOutcome, MAX_ATTEMPTS};
+    let scratch = tempfile::tempdir().unwrap();
+    let queue = || SendOutbox::new(scratch.path());
+    let online = || migrated(dial(endpoint), &template.from, "").with_outbox(queue());
+    let mut message = template.clone();
+    message.to = format!("order-{}", fresh());
+    let path = online().transcript_path(&message.to);
+
+    // An unconfirmed pre-upgrade append cannot be retried on this protocol.
+    // Reconstruct its old record without an order field.
+    message.send_id = Some("older".into());
+    queue().queue(&message).unwrap();
+    let old = scratch.path().join("older.json");
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&old).unwrap()).unwrap();
+    record.as_object_mut().unwrap().remove("queue_order");
+    std::fs::write(&old, serde_json::to_vec(&record).unwrap()).unwrap();
+
+    // Force a tie in both clocks and put the IDs in reverse lexical order.
+    let offline = Mailbox::migrated_nexus_resolving(template.from.clone(), || {
+        Err("credential unavailable".into())
+    })
+    .with_outbox(queue());
+    for id in ["z-first", "a-second"] {
+        message.send_id = Some(id.into());
+        message.body = id.into();
+        let error = offline.send(message.clone()).unwrap_err();
+        assert!(error.contains("queued as send"), "{error}");
+        let file = scratch.path().join(format!("{id}.json"));
+        let mut item: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        item["first_attempt_secs"] = record["first_attempt_secs"].clone();
+        std::fs::write(file, serde_json::to_vec(&item).unwrap()).unwrap();
+    }
+    drop(offline);
+    message.send_id = None;
+    message.body = "third".into();
+    let error = online().send(message.clone()).unwrap_err();
+    assert!(error.contains("delivery pending"), "{error}");
+    let pending = queue().list().unwrap();
+    assert_eq!(pending.len(), 4);
+    assert_eq!(pending[0].send_id(), "older");
+    assert_eq!(pending[1].send_id(), "z-first");
+    assert_eq!(pending[2].send_id(), "a-second");
+    assert!(pending[1..].iter().all(|entry| entry.attempts == 0));
+    let client = dial(endpoint);
+    assert_eq!(client.stat(&path, "").unwrap().size, 0);
+    let mut independent = message;
+    independent.to = format!("independent-{}", fresh());
+    let other = online().transcript_path(&independent.to);
+    online().send(independent).unwrap();
+    assert_eq!(client.stat(&other, "").unwrap().size, 1);
+    assert_eq!(queue().list().unwrap(), pending);
+
+    // Let normal expiry settle only the ambiguous predecessor. The other
+    // three messages must now reach the raw stream in local enqueue order.
+    record["attempts"] = MAX_ATTEMPTS.into();
+    std::fs::write(&old, serde_json::to_vec(&record).unwrap()).unwrap();
+    online().retry_outbox(None).unwrap();
+    online().retry_outbox(None).unwrap();
+    assert!(queue().list().unwrap().is_empty());
+    let reports = queue().take_settled();
+    assert_eq!(reports.len(), 4);
+    for report in reports {
+        if report.send_id == "older" {
+            assert_eq!(report.outcome, SendOutcome::Unknown);
+        } else {
+            assert_eq!(report.outcome, SendOutcome::Delivered);
+            assert_eq!(report.attempts, 1);
+        }
+    }
+    let mut offset = 0;
+    for body in ["z-first", "a-second", "third"] {
+        let read = client.stream_read_at(&path, offset, false, 0, "").unwrap();
+        let frame = MailboxEnvelope::from_bytes(&read.data).unwrap();
+        assert_eq!(frame.body, body);
+        if body == "third" {
+            let id = frame.send_id.unwrap();
+            assert!(id.starts_with(&format!("nxw1-{offset:016x}-")), "{id}");
+        } else {
+            assert_eq!(frame.send_id.as_deref(), Some(body));
+        }
+        assert_eq!(read.next_offset, offset + 1);
+        offset = read.next_offset;
+    }
+    assert_eq!(client.stat(&path, "").unwrap().size, offset);
+    println!("VFS_OUTBOX_ORDER_OK held=3 independent=1 ordered=3 duplicate=0 unknown=1");
+}
+
 fn check_keyed_reconnect(endpoint: &str, client: &Arc<NexusVfsClient>, auth: &str) {
     let dir = std::env::var("NEXUS_A2A_TEST_CERT_DIR").unwrap();
     let agent = runtime::nexus_mailbox::AgentCredential::load(&dir)
@@ -1048,6 +1138,7 @@ fn check_keyed_reconnect(endpoint: &str, client: &Arc<NexusVfsClient>, auth: &st
         color: None,
         request_id: None,
     };
+    check_outbox_order(endpoint, &first);
     sender.send(first.clone()).unwrap();
     // Ignore success, reconnect with the same certificate and submit the
     // exact request again. Raw stream reads bypass all receiver deduplication.

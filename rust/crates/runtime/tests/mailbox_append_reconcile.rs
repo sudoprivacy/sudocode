@@ -1350,6 +1350,56 @@ fn the_retrier_backs_off_a_send_that_keeps_failing() {
 }
 
 #[test]
+fn a_fresh_framed_send_waits_for_a_failed_retry_even_after_reopening() {
+    let (alice, bob, faulty) = pair();
+    faulty.set(Fault::NotCommitted);
+    alice.send(message("first", 200)).unwrap_err();
+    drop(alice);
+    let reopened = Mailbox::new(
+        faulty.clone(),
+        "alice".into(),
+        InboxConvention::new("/workspace/mail"),
+    )
+    .with_outbox(faulty.outbox("alice"));
+    let error = reopened.send(message("second", 100)).unwrap_err();
+    assert!(error.contains("delivery pending"), "{error}");
+    // First submission and its retry. No submission for the follower.
+    assert_eq!(faulty.ordinary_appends.load(Ordering::SeqCst), 2);
+    let pending = faulty.outbox("alice").list().unwrap();
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[0].envelope.body, "first");
+    assert_eq!(pending[1].attempts, 0);
+    faulty.set(Fault::None);
+    reopened.retry_outbox(None).unwrap();
+    reopened.retry_outbox(None).unwrap();
+    assert_eq!(bodies(&bob), ["first", "second"]);
+    assert!(faulty.outbox("alice").list().unwrap().is_empty());
+}
+
+#[test]
+fn a_keyed_retry_with_an_unknown_result_keeps_its_place_and_its_ticket() {
+    let (alice, bob, faulty) = pair();
+    faulty.keyed.store(true, Ordering::SeqCst);
+    faulty.set(Fault::CommitThenTimeOut);
+    alice.send(message("earlier", 200)).unwrap_err();
+    let queue = faulty.outbox("alice");
+    let head = queue.list().unwrap().remove(0);
+    faulty.set(Fault::TimeOut);
+    let error = alice.send(message("later", 100)).unwrap_err();
+    assert!(error.contains("delivery pending"), "{error}");
+    let pending = queue.list().unwrap();
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[0].stream_once, head.stream_once);
+    assert_eq!(pending[0].attempts, 2);
+    assert_eq!(pending[1].attempts, 0);
+    assert_eq!(pending[1].envelope.body, "later");
+    assert_eq!(bodies(&bob), ["earlier"]);
+    let calls = faulty.submitted.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], calls[1]);
+}
+
+#[test]
 fn a_later_backoff_does_not_stall_an_eligible_head() {
     let (alice, bob, faulty) = pair();
     let outbox = faulty.outbox("alice");

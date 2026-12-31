@@ -1669,8 +1669,9 @@ impl Mailbox {
 
         if framed {
             // Older sends to this peer still queued after an outage go first.
-            if let Err(error) = self.retry_outbox(Some(&envelope.to)) {
-                tracing::warn!(%path, %error, "mailbox retry of queued sends failed");
+            self.retry_outbox(Some(&envelope.to))?;
+            if self.outbox.defer_legacy(&envelope)? {
+                return Err(Self::waiting_for_peer(&envelope));
             }
             // The concurrent receiver can pass our frame while append is
             // awaiting its reply. Capture a lower bound on this same backend
@@ -1803,21 +1804,21 @@ impl Mailbox {
         fresh: bool,
     ) -> Result<(), String> {
         self.retry_outbox(Some(&envelope.to))?;
-        match self.prepare_stream(backend, appender, path, &envelope.to, fresh) {
+        let tail = match self.prepare_stream(backend, appender, path, &envelope.to, fresh) {
             Err(error) if error.refused => return Err(error.message),
             Err(error) => return Err(self.queue_stream(&envelope, error.message, fresh)),
-            Ok(Some(tail)) => StreamRequest::issue(&mut envelope, tail)?,
-            Ok(None) => {}
-        }
-        let request = StreamRequest::new(path, &envelope)?;
-        let id = envelope.send_id.as_deref().unwrap_or_default();
+            Ok(tail) => tail,
+        };
         // A crash between transmission and reply must leave the exact bytes
         // and the issued ticket recoverable, even on the very first attempt.
         let _pass = self
             .outbox_pass
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.outbox.enqueue(&envelope, Some(request.clone()), 1)?;
+        let Some(request) = self.outbox.begin_stream(&mut envelope, path, tail)? else {
+            return Err(Self::waiting_for_peer(&envelope));
+        };
+        let id = envelope.send_id.as_deref().unwrap_or_default();
         let result = match request.submit(appender, &envelope) {
             Ok(_) => Ok(()),
             Err(ConditionalContentError::Unknown(reason)) => {
@@ -1885,6 +1886,14 @@ impl Mailbox {
             .and_then(|r| if fresh { r.reserve(envelope) } else { Ok(r) });
         let queued = request.and_then(|r| self.outbox.enqueue(envelope, Some(r), 0));
         Self::queued_message(envelope, message, queued)
+    }
+
+    fn waiting_for_peer(envelope: &MailboxEnvelope) -> String {
+        let id = envelope.send_id.as_deref().unwrap_or_default();
+        format!(
+            "delivery pending: queued as send {id} for automatic retry in order to {}. Do not resend it yourself.",
+            envelope.to
+        )
     }
 
     fn queued_message(

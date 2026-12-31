@@ -705,6 +705,7 @@ jobs:
           grep -Ex 'VFS_MIXED_HANDOFF_OK nodes=1 position=2 owners=1 stale=2 winner=(legacy|stream) guarded=2 unkeyed=3 queued=0[[:space:]]*' "$log"
           grep -F 'VFS_BOUND_PEER_OK registered=1 replay_appends=0' "$log"
           grep -F 'VFS_PEER_APPEND_OK refused=3 replay_appends=0 position=1 post_commit_conflicts=1' "$log"
+          grep -F 'VFS_OUTBOX_ORDER_OK held=3 independent=1 ordered=3 duplicate=0 unknown=1' "$log"
           grep -F 'VFS_STREAM_PASSIVE_HINT_OK' "$log"
           sha256sum rust/Cargo.toml rust/Cargo.lock ../nexus-vfs/Cargo.lock
           git -C ../nexus-vfs diff --exit-code

@@ -101,6 +101,8 @@ struct Record {
     unresolved: Option<MailboxEnvelope>,
     attempts: u32,
     first_attempt_secs: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    queue_order: Option<u64>,
 }
 
 impl TryFrom<Record> for QueuedSend {
@@ -130,6 +132,7 @@ impl TryFrom<Record> for QueuedSend {
             stream_once: record.stream_once,
             attempts: record.attempts,
             first_attempt_secs: record.first_attempt_secs,
+            queue_order: record.queue_order,
         })
     }
 }
@@ -143,6 +146,7 @@ impl From<QueuedSend> for Record {
             stream_once: send.stream_once,
             attempts: send.attempts,
             first_attempt_secs: send.first_attempt_secs,
+            queue_order: send.queue_order,
         }
     }
 }
@@ -154,11 +158,12 @@ pub struct QueuedSend {
     pub envelope: MailboxEnvelope,
     pub stream_once: Option<StreamRequest>,
     /// Appends made for this send so far, the original included.
-    /// Zero means the backend has not resolved. An explicit stream binding
-    /// can already have an immutable request at this point.
+    /// Zero means no submission yet, including sends behind a stalled peer.
     pub attempts: u32,
-    /// When the original append was made, in Unix seconds.
+    /// When the send started, in Unix seconds. Used only for retry timing.
     pub first_attempt_secs: u64,
+    /// Local order among pending records. Absent on pre-upgrade records.
+    pub queue_order: Option<u64>,
 }
 
 impl QueuedSend {
@@ -173,9 +178,19 @@ impl QueuedSend {
 
     fn same_request(&self, other: &Self) -> bool {
         self.first_attempt_secs == other.first_attempt_secs
+            && self.queue_order == other.queue_order
             && self.envelope == other.envelope
             && self.stream_once == other.stream_once
             && (self.attempts == 0) == (other.attempts == 0)
+    }
+
+    fn sort_key(&self) -> (Option<u64>, u64, u64, &str) {
+        (
+            self.queue_order,
+            self.first_attempt_secs,
+            self.envelope.timestamp,
+            self.send_id(),
+        )
     }
 
     fn expired_outcome(&self) -> SendOutcome {
@@ -378,9 +393,59 @@ impl SendOutbox {
         stream_once: Option<StreamRequest>,
         attempts: u32,
     ) -> Result<(), String> {
+        validate_id(envelope)?;
+        let _guard = self.lock_queue()?;
+        self.insert(&self.pending()?, envelope, stream_once, attempts)
+    }
+
+    /// Check the legacy fast path without creating a queue on an idle host.
+    pub(crate) fn defer_legacy(&self, envelope: &MailboxEnvelope) -> Result<bool, String> {
+        if !self.dir.try_exists().map_err(|e| e.to_string())? {
+            return Ok(false);
+        }
+        let _guard = self.lock_queue()?;
+        let pending = self.pending()?;
+        if !pending.iter().any(|p| p.envelope.to == envelope.to) {
+            return Ok(false);
+        }
+        self.insert(&pending, envelope, None, 0)?;
+        Ok(true)
+    }
+
+    /// Admit the first RPC only if no earlier send to this peer remains.
+    /// A waiting send reserves its nonce and samples the tail again at the
+    /// head, so time spent waiting cannot age an unused wire ticket.
+    pub(crate) fn begin_stream(
+        &self,
+        envelope: &mut MailboxEnvelope,
+        path: &str,
+        tail: Option<u64>,
+    ) -> Result<Option<StreamRequest>, String> {
+        let _guard = self.lock_queue()?;
+        let pending = self.pending()?;
+        let wait = pending.iter().any(|p| p.envelope.to == envelope.to);
+        if let Some(offset) = tail.filter(|_| !wait) {
+            StreamRequest::issue(envelope, offset)?;
+        }
+        let mut request = StreamRequest::new(path, envelope)?;
+        if wait && tail.is_some() {
+            request = request.reserve(envelope)?;
+        }
+        self.insert(&pending, envelope, Some(request.clone()), u32::from(!wait))?;
+        Ok((!wait).then_some(request))
+    }
+
+    // Called with the same lock that protects the pending snapshot. The
+    // order only needs to outlive outstanding work, never a drained queue.
+    fn insert(
+        &self,
+        pending: &[QueuedSend],
+        envelope: &MailboxEnvelope,
+        stream_once: Option<StreamRequest>,
+        attempts: u32,
+    ) -> Result<(), String> {
         let send_id = validate_id(envelope)?;
         let path = self.entry_path(send_id);
-        let _guard = self.lock_queue()?;
         if self
             .settled_path(send_id)
             .try_exists()
@@ -397,13 +462,20 @@ impl SendOutbox {
             }
             return Ok(());
         }
-        let queued = json_files(&self.dir)?.len();
+        let queued = pending.len();
         if queued >= MAX_QUEUED {
             return Err(format!(
                 "the outbox at {} already holds {queued} unsent messages, its limit",
                 self.dir.display()
             ));
         }
+        let order = pending
+            .iter()
+            .filter_map(|entry| entry.queue_order)
+            .max()
+            .unwrap_or_default()
+            .checked_add(1)
+            .ok_or("outbox sequence exhausted")?;
         write_json(
             &path,
             &QueuedSend {
@@ -411,6 +483,7 @@ impl SendOutbox {
                 stream_once,
                 attempts,
                 first_attempt_secs: crate::agent_mailbox::now_secs(),
+                queue_order: Some(order),
             },
         )
     }
@@ -429,11 +502,21 @@ impl SendOutbox {
     }
 
     /// Every queued send, oldest first. A missing outbox is an empty one, so
-    /// asking costs one directory read when nothing is queued.
+    /// an idle local mailbox never creates queue files just to check.
     ///
     /// # Errors
-    /// The outbox exists but cannot be listed.
+    /// The outbox cannot be locked or a pending record cannot be identified.
     pub fn list(&self) -> Result<Vec<QueuedSend>, String> {
+        if !self.dir.try_exists().map_err(|e| e.to_string())? {
+            return Ok(Vec::new());
+        }
+        let _guard = self.lock_queue()?;
+        self.pending()
+    }
+
+    // Take one consistent view across sessions. A partial directory scan
+    // must never admit a follower while its predecessor is being replaced.
+    fn pending(&self) -> Result<Vec<QueuedSend>, String> {
         let mut queued = Vec::new();
         for path in json_files(&self.dir)? {
             match read_json::<QueueFile>(&path) {
@@ -442,20 +525,16 @@ impl SendOutbox {
                 }
                 Ok(QueueFile::Settled(report)) if self.entry_path(&report.send_id) == path => {}
                 Ok(_) => {
-                    tracing::warn!(path = %path.display(), "queued send filename and id differ; skipped")
+                    return Err(format!(
+                        "queued send filename and id differ: {}",
+                        path.display()
+                    ))
                 }
-                Err(error) => {
-                    tracing::warn!(path = %path.display(), %error, "queued send unreadable; skipped");
-                }
+                Err(error) => return Err(format!("read queued send {}: {error}", path.display())),
             }
         }
-        queued.sort_by(|a, b| {
-            (a.first_attempt_secs, a.envelope.timestamp, a.send_id()).cmp(&(
-                b.first_attempt_secs,
-                b.envelope.timestamp,
-                b.send_id(),
-            ))
-        });
+        // Retain the old tie-break only within the unnumbered legacy prefix.
+        queued.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
         Ok(queued)
     }
 

@@ -3910,6 +3910,9 @@ pub(crate) async fn run_acp_on_transport(
                                 !native_control && !managed && engine_host::vault_available(),
                             ),
                         };
+                    if let Some(cron) = meta.get_mut("sudocode").and_then(|fields| fields.get_mut("sessionCron")) {
+                        cron["projection"] = json!(1);
+                    }
                     // Hosted sessions have no client of their own to own peer
                     // input; their host already routes it.
                     let input = peer_offers.input.get().expect("initialized above");

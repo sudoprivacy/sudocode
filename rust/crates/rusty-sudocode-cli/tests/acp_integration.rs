@@ -11862,6 +11862,10 @@ async fn acp_cron_registered_delivery_uses_a_scoped_native_turn() {
         init["result"]["_meta"]["sudocode"]["sessionCron"]["version"], 1,
         "{init}"
     );
+    assert_eq!(
+        init["result"]["_meta"]["sudocode"]["sessionCron"]["projection"], 1,
+        "{init}"
+    );
     let (_, global) = client.send_request("_sudocode/cron/list", json!({})).await;
     assert!(global["error"].is_object(), "{global}");
     let (_, new) = client
@@ -11878,6 +11882,17 @@ async fn acp_cron_registered_delivery_uses_a_scoped_native_turn() {
     let (_, saved) = client.send_request(method, args.clone()).await;
     let id = &saved["result"]["snapshot"]["crons"][0]["cron_id"];
     assert!(id.is_string(), "{saved}");
+    assert_eq!(&saved["result"]["createdCronId"], id);
+    let create = args.clone();
+    let (_, replay) = client.send_request(method, create.clone()).await;
+    assert_eq!(&replay["result"]["createdCronId"], id);
+    assert_eq!(
+        replay["result"]["snapshot"]["crons"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     args["operation"] =
         json!({"op":"trigger","cron_id":id,"request_id":"5fb01032-2bb8-463d-bcaa-e17795210966"});
     let (_, fired) = client.send_request(method, args.clone()).await;
@@ -11888,6 +11903,23 @@ async fn acp_cron_registered_delivery_uses_a_scoped_native_turn() {
         dedup["result"]["snapshot"]["crons"][0]["run_count"], 1,
         "{dedup}"
     );
+    assert_eq!(
+        dedup["result"]["snapshot"]["crons"][0]["schedule_state"],
+        "active"
+    );
+    assert!(dedup["result"].get("createdCronId").is_none());
+    args["operation"] = json!({"op":"pause_all"});
+    let (_, paused) = client.send_request(method, args.clone()).await;
+    assert_eq!(
+        paused["result"]["snapshot"]["crons"][0]["schedule_state"],
+        "paused"
+    );
+    args["operation"] = json!({"op":"remove", "cron_id":id});
+    let (_, removed) = client.send_request(method, args.clone()).await;
+    assert_eq!(removed["result"]["snapshot"]["crons"], json!([]));
+    let (_, retired) = client.send_request(method, create).await;
+    assert_eq!(retired["result"]["snapshot"]["crons"], json!([]));
+    assert!(retired["result"].get("createdCronId").is_none());
     let requests = server.captured_requests().await;
     assert_eq!(requests.len(), 1, "a replay must not call the model");
     assert_eq!(requests[0].scenario, "single_turn_text");

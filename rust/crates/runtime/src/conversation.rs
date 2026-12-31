@@ -985,6 +985,11 @@ pub trait ToolExecutor: Send {
         true
     }
 
+    /// Whether this tool is explicitly denied by session/profile denylist.
+    fn is_tool_disallowed(&self, _tool_name: &str) -> bool {
+        false
+    }
+
     /// The mailbox actually installed in this executor. A direct A2A call
     /// requires this binding instead of resolving an unscoped disk default.
     fn external_a2a_binding(&self) -> Option<crate::external_a2a::MailboxBinding> {

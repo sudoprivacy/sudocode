@@ -55,6 +55,7 @@ pub struct CliToolExecutor {
     pub(crate) managed_mcp: runtime::managed_tools::Slot,
     runtime_observation: Option<Arc<dyn runtime::runtime_status::RuntimeObservationHost>>,
     allowed_tools: Option<AllowedToolSet>,
+    disallowed_tools: Option<AllowedToolSet>,
     tool_registry: GlobalToolRegistry,
     mcp_state: Option<Arc<Mutex<RuntimeMcpState>>>,
     // Borrow the prompter only to create an owned reply future. The input
@@ -95,15 +96,32 @@ impl CliToolExecutor {
         Ok(())
     }
 
+    fn is_tool_in_allowlist(&self, name: &str) -> bool {
+        let canonical = tools::canonicalize_tool_name(name);
+        !self
+            .allowed_tools
+            .as_ref()
+            .is_some_and(|allowed| !allowed.contains(name) && !allowed.contains(&canonical))
+    }
+
     fn check_allowed_tool(&self, name: &str) -> Result<(), ToolError> {
-        if self.allowed_tools.as_ref().is_some_and(|allowed| {
-            !allowed.contains(name) && !allowed.contains(&tools::canonicalize_tool_name(name))
-        }) {
+        if self.is_tool_disallowed(name) {
+            return Err(ToolError::new(format!(
+                "tool `{name}` is disabled by this session's disallowedTools setting"
+            )));
+        }
+        if !self.is_tool_in_allowlist(name) {
             return Err(ToolError::new(format!(
                 "tool `{name}` is not enabled by the current --allowedTools setting"
             )));
         }
         Ok(())
+    }
+
+    #[must_use]
+    pub fn with_disallowed_tools(mut self, disallowed_tools: Option<AllowedToolSet>) -> Self {
+        self.disallowed_tools = disallowed_tools;
+        self
     }
 
     #[must_use]
@@ -116,6 +134,7 @@ impl CliToolExecutor {
             managed_mcp: runtime::managed_tools::Slot::default(),
             runtime_observation: None,
             allowed_tools,
+            disallowed_tools: None,
             tool_registry,
             mcp_state,
             host_services: None,
@@ -295,6 +314,17 @@ fn parse_tool_call_input(input: &str) -> Result<serde_json::Value, ToolError> {
 }
 
 impl ToolExecutor for CliToolExecutor {
+    fn is_tool_disallowed(&self, name: &str) -> bool {
+        let canonical = tools::canonicalize_tool_name(name);
+        self.disallowed_tools.as_ref().is_some_and(|denied| {
+            denied.contains(name)
+                || denied.contains(&canonical)
+                || denied
+                    .iter()
+                    .any(|entry| tools::canonicalize_tool_name(entry) == canonical)
+        })
+    }
+
     fn is_tool_enabled(&self, name: &str) -> bool {
         self.check_allowed_tool(name).is_ok()
     }

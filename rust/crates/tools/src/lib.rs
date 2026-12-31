@@ -887,6 +887,22 @@ impl GlobalToolRegistry {
         allowed_tools.is_none_or(|names| names.contains("ToolSearch"))
     }
 
+    /// Return every built-in, runtime (MCP), and plugin tool name currently registered.
+    #[must_use]
+    pub fn registered_tool_names(&self) -> BTreeSet<String> {
+        let mut names: BTreeSet<String> = mvp_tool_specs()
+            .into_iter()
+            .map(|spec| spec.name.to_string())
+            .collect();
+        names.extend(self.runtime_tools.iter().map(|tool| tool.name.clone()));
+        names.extend(
+            self.plugin_tools
+                .iter()
+                .map(|tool| tool.definition().name.clone()),
+        );
+        names
+    }
+
     /// Return `(name, description)` pairs for all deferred tools — the data
     /// that populates the `<available-deferred-tools>` system prompt section.
     /// MCP and plugin tools are included alongside builtins.

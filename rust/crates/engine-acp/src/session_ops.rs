@@ -383,11 +383,13 @@ pub(crate) fn build_new_session(
     mcp_servers: &BTreeMap<String, runtime::ScopedMcpServerConfig>,
     prompt_overrides: runtime::SystemPromptOverrides,
     memory: runtime::memory::MemoryMode,
+    disallowed_tools: Option<engine_host::config::AllowedToolSet>,
+    reasoning_effort: Option<String>,
 ) -> Result<(Arc<SessionEngine>, PathBuf), crate::AcpError> {
     let cwd = canonical_session_cwd(cwd).map_err(crate::AcpError::invalid_params)?;
     let system_prompt = build_acp_system_prompt(&cwd, &prompt_overrides, memory)
         .map_err(crate::AcpError::internal)?;
-    let engine = SessionEngine::build(
+    let engine = SessionEngine::build_with_denylist(
         &cwd,
         mcp_servers,
         prompt_overrides,
@@ -396,8 +398,9 @@ pub(crate) fn build_new_session(
         &config.model,
         config.model_flag_raw.as_deref(),
         config.allowed_tools.clone(),
+        disallowed_tools,
         config.permission_mode_override,
-        config.reasoning_effort.clone(),
+        reasoning_effort.or_else(|| config.reasoning_effort.clone()),
         config.auth_mode,
     )
     .map_err(crate::AcpError::internal)?;
@@ -438,6 +441,7 @@ fn load_failure_attributes(
 
 /// Open a persisted session (`session/load`). The caller has entered the cwd
 /// lease + scope.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn open_loaded_session(
     config: &SdkAcpConfig,
     registry: &SessionRegistry,
@@ -446,14 +450,23 @@ pub(crate) fn open_loaded_session(
     mcp_servers: BTreeMap<String, runtime::ScopedMcpServerConfig>,
     prompt_overrides: runtime::SystemPromptOverrides,
     memory: runtime::memory::MemoryMode,
+    disallowed_tools: Option<engine_host::config::AllowedToolSet>,
+    reasoning_effort: Option<String>,
 ) -> Result<(Arc<SessionEngine>, PathBuf), crate::AcpError> {
     let cwd = canonical_session_cwd(cwd).map_err(crate::AcpError::invalid_params)?;
+    let effective_reasoning_effort = reasoning_effort.or_else(|| config.reasoning_effort.clone());
     if let Some(engine) = registry.engine(session_id) {
         if registry.cwd(session_id).as_ref() != Some(&cwd) {
             return Err(crate::AcpError::invalid_params("session cwd mismatch"));
         }
         engine
-            .reconfigure(mcp_servers, prompt_overrides, memory)
+            .reconfigure_with_options(
+                mcp_servers,
+                prompt_overrides,
+                memory,
+                disallowed_tools,
+                effective_reasoning_effort,
+            )
             .map_err(crate::AcpError::internal)?;
         return Ok((engine, cwd));
     }
@@ -472,7 +485,7 @@ pub(crate) fn open_loaded_session(
     registry.attach_completion_writer(&session, &cwd)?;
     let system_prompt = build_acp_system_prompt(&cwd, &prompt_overrides, memory)
         .map_err(crate::AcpError::internal)?;
-    let engine = SessionEngine::open_persisted(
+    let engine = SessionEngine::open_persisted_with_denylist(
         &cwd,
         handle,
         session,
@@ -483,8 +496,9 @@ pub(crate) fn open_loaded_session(
         &config.model,
         config.model_flag_raw.as_deref(),
         config.allowed_tools.clone(),
+        disallowed_tools,
         config.permission_mode_override,
-        config.reasoning_effort.clone(),
+        effective_reasoning_effort,
         config.auth_mode,
     )
     .map_err(crate::AcpError::internal)?;
@@ -493,6 +507,7 @@ pub(crate) fn open_loaded_session(
 
 /// Fork a session (`session/new { _meta.sudocode.forkFrom }`). Reads the source
 /// transcript, re-homes it under `cwd`, persists the fork, and opens it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn open_forked_session(
     config: &SdkAcpConfig,
     source: &SessionForkSource,
@@ -501,6 +516,8 @@ pub(crate) fn open_forked_session(
     mcp_servers: &BTreeMap<String, runtime::ScopedMcpServerConfig>,
     prompt_overrides: runtime::SystemPromptOverrides,
     memory: runtime::memory::MemoryMode,
+    disallowed_tools: Option<engine_host::config::AllowedToolSet>,
+    reasoning_effort: Option<String>,
 ) -> Result<(Arc<SessionEngine>, PathBuf), crate::AcpError> {
     let cwd = canonical_session_cwd(cwd).map_err(crate::AcpError::invalid_params)?;
     let parent = resolve_fork_source(source, registry)?;
@@ -519,7 +536,7 @@ pub(crate) fn open_forked_session(
         .map_err(|error| crate::AcpError::internal(format!("failed to persist fork: {error}")))?;
     let system_prompt = build_acp_system_prompt(&cwd, &prompt_overrides, memory)
         .map_err(crate::AcpError::internal)?;
-    let engine = SessionEngine::open_persisted(
+    let engine = SessionEngine::open_persisted_with_denylist(
         &cwd,
         handle,
         forked,
@@ -530,8 +547,9 @@ pub(crate) fn open_forked_session(
         &config.model,
         config.model_flag_raw.as_deref(),
         config.allowed_tools.clone(),
+        disallowed_tools,
         config.permission_mode_override,
-        config.reasoning_effort.clone(),
+        reasoning_effort.or_else(|| config.reasoning_effort.clone()),
         config.auth_mode,
     )
     .map_err(crate::AcpError::internal)?;

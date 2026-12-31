@@ -1017,6 +1017,52 @@ Rules:
 - The `initialize` response advertises `_meta.sudocode.sessionMemory: true`
   so clients can feature-detect.
 
+### Per-session reasoning effort and tool denylist (`_meta.sudocode.*`)
+
+`session/new` (including `forkFrom`) and `session/load` accept two optional
+session-scoped keys under `_meta.sudocode`:
+
+```json
+{
+  "cwd": "/work/tenant-a",
+  "mcpServers": [],
+  "_meta": {
+    "sudocode": {
+      "reasoningEffort": "low",
+      "disallowedTools": ["Bash", "WebFetch"]
+    }
+  }
+}
+```
+
+| Key | Effect |
+|---|---|
+| `reasoningEffort` | Overrides the session's reasoning effort level. Must be `"low"`, `"medium"`, or `"high"` (case-sensitive after trimming). When omitted, inherits the CLI `--reasoning-effort` flag or workspace settings. |
+| `disallowedTools` | Denies the named tools for this session. Must be a non-empty array of non-empty strings (matched across canonical names and Claude Code aliases such as `Bash` / `bash`). Disallowed tools are omitted from outgoing model tool definitions and `<available-deferred-tools>`, and any direct or model-issued call is refused **before** `session/request_permission` without modifying `--allowedTools`. |
+
+Rules:
+
+- **Strict validation (`-32602`).** Invalid values are rejected with JSON-RPC
+  `invalid_params` (`-32602`) rather than silently ignored or defaulted:
+  - `reasoningEffort`: non-strings (including explicit `null`), empty/whitespace
+    strings, or values outside `"low" | "medium" | "high"` (such as `"auto"`,
+    `"xhigh"`, `"max"`, or `"HIGH"`).
+  - `disallowedTools`: non-arrays (including explicit `null` or a bare string),
+    an empty array `[]`, or any element that is not a string or is empty after
+    trimming.
+- **Capability flags.** Standard `scode acp` sessions advertise
+  `initialize.result._meta.sudocode.sessionReasoningEffort: true` and
+  `initialize.result._meta.sudocode.sessionDisallowedTools: true`. Hosted and
+  native-control sessions advertise `false` (or omit these flags under
+  `nativeTerminalControl`) and reject non-absent `reasoningEffort` /
+  `disallowedTools` with `-32602`.
+- **Lifetime and non-persistence.** Both values stay bound to the live session
+  across `session/setModel` and runtime rebuilds (such as compaction or `/auth`),
+  and are **not** persisted to the durable transcript. Omitting `reasoningEffort`
+  on `session/load` falls back to the CLI/workspace default; omitting
+  `disallowedTools` on `session/load` clears the session denylist (`None`).
+  Clients resuming a session must pass them again on `session/load` if desired.
+
 ### Model turn usage
 
 The prompt response reports provider token usage when available. Input, output,

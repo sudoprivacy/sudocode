@@ -45,6 +45,8 @@ enum ResponseKind {
     ChatTotalOnly,
     ResponsesDoneKeepAlive,
     NativeHeartbeat,
+    NativeThinkingDrop,
+    NativeThinkingEof,
     ChatHeartbeat,
     ChatAnnotations,
     ResponsesHeartbeat,
@@ -1875,7 +1877,7 @@ fn liveness_response(
         // then a final answer, after the first request's real tool execution.
         return false;
     }
-    if write_overload_fixture(socket, kind, index) {
+    if write_retry_fixture(socket, kind, index) {
         return true;
     }
     let tool_turn = matches!(
@@ -1965,7 +1967,7 @@ fn liveness_response(
     true
 }
 
-fn write_overload_fixture(socket: &mut TcpStream, kind: ResponseKind, index: usize) -> bool {
+fn write_retry_fixture(socket: &mut TcpStream, kind: ResponseKind, index: usize) -> bool {
     let (headers, body) = match (kind, index) {
         (
             ResponseKind::HeartbeatAfterOverload | ResponseKind::NativeHeartbeatEofAfterOverload,
@@ -1978,12 +1980,25 @@ fn write_overload_fixture(socket: &mut TcpStream, kind: ResponseKind, index: usi
             "200 OK\r\nContent-Type: text/event-stream",
             ": heartbeat\n\n",
         ),
+        // No signature, answer text, tool call or message_stop has arrived.
+        (ResponseKind::NativeThinkingDrop | ResponseKind::NativeThinkingEof, 0) => (
+            "200 OK\r\nContent-Type: text/event-stream",
+            concat!(
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"live\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"sonnet\",\"content\":[],\"usage\":{\"input_tokens\":12,\"output_tokens\":0}}}\n\n",
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Unfinished reasoning\"}}\n\n",
+            ),
+        ),
         _ => return false,
+    };
+    let length = if matches!(kind, ResponseKind::NativeThinkingDrop) {
+        body.len() + 1 // Truncate HTTP as well as the model stream.
+    } else {
+        body.len()
     };
     let _ = write!(
         socket,
-        "HTTP/1.1 {headers}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
+        "HTTP/1.1 {headers}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
     );
     true
 }
@@ -2084,6 +2099,8 @@ fn check_liveness_with_provider(
         || matches!(
             kind,
             ResponseKind::NativeHeartbeat
+                | ResponseKind::NativeThinkingDrop
+                | ResponseKind::NativeThinkingEof
                 | ResponseKind::ChatHeartbeat
                 | ResponseKind::ChatAnnotations
                 | ResponseKind::ResponsesHeartbeat
@@ -2250,6 +2267,12 @@ fn heartbeat_only_streams_replay_before_the_first_provider_event() {
     ] {
         check_liveness(kind, "2", 2, true);
     }
+}
+
+#[test]
+fn interrupted_thinking_retries_the_unanswered_prompt() {
+    check_liveness(ResponseKind::NativeThinkingDrop, "2", 2, true);
+    check_liveness(ResponseKind::NativeThinkingEof, "2", 2, true);
 }
 
 #[test]
@@ -3064,6 +3087,8 @@ impl ResponseKind {
         matches!(
             self,
             ResponseKind::NativeHeartbeat
+                | ResponseKind::NativeThinkingDrop
+                | ResponseKind::NativeThinkingEof
                 | ResponseKind::ChatHeartbeat
                 | ResponseKind::ChatAnnotations
                 | ResponseKind::ResponsesHeartbeat
@@ -3294,6 +3319,21 @@ impl ResponseCheck<'_> {
         let env = self.env;
         let screen = self.screen;
         let log_path = self.log_path;
+        if matches!(
+            kind,
+            ResponseKind::NativeThinkingDrop | ResponseKind::NativeThinkingEof
+        ) {
+            assert!(
+                common::screen_contains(screen, "continuing (1/3)"),
+                "{screen}"
+            );
+            let (path, _) = capture_session_paths(env);
+            let session = runtime::Session::load_from_path(path).unwrap();
+            assert_eq!(session.messages().len(), 2, "one prompt and one answer");
+            let usage = runtime::UsageTracker::from_session(&session).cumulative_usage();
+            assert_eq!(usage.input_tokens, 24, "preserve both usage receipts");
+            assert_eq!(usage.output_tokens, 8);
+        }
         if is_tool {
             assert_eq!(
                 std::fs::read_to_string(env.workspace_root().join("once.txt")).unwrap(),

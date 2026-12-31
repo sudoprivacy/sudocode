@@ -109,16 +109,21 @@ impl HostContext {
         // afterwards would leave the kernel's view of who is writing and the
         // prompt's claim about who this is free to disagree.
         let agent_name = agent_name_under(&cwd);
-        if joins_automatically(&agent_name, &cwd) {
+        let managed = runtime::managed_dispatch::enabled();
+        if !managed && joins_automatically(&agent_name, &cwd) {
             crate::peer::allow_join(&agent_name);
         }
         let (fs, kernel) = crate::local_kernel::boot_session_host(&cwd, &extra_roots, &agent_name)?;
-        let runtime_observation = match crate::peer::attach(&agent_name) {
-            crate::peer::Peer::Disk(_) => Some(Arc::new(
-                crate::local_runtime::LocalRuntimeHost::new(kernel, &agent_name)?,
-            )
-                as Arc<dyn runtime::runtime_status::RuntimeObservationHost>),
-            crate::peer::Peer::Node(node) => Some(node.observation_host(kernel)),
+        let runtime_observation = if managed {
+            None
+        } else {
+            match crate::peer::attach(&agent_name) {
+                crate::peer::Peer::Disk(_) => Some(Arc::new(
+                    crate::local_runtime::LocalRuntimeHost::new(kernel, &agent_name)?,
+                )
+                    as Arc<dyn runtime::runtime_status::RuntimeObservationHost>),
+                crate::peer::Peer::Node(node) => Some(node.observation_host(kernel)),
+            }
         };
         Ok(Self {
             runtime_observation,
@@ -548,6 +553,9 @@ impl Drop for BuiltRuntime {
 pub fn plugin_load_outcome_for_cwd(
     cwd: &Path,
 ) -> Result<PluginLoadOutcome, Box<dyn std::error::Error>> {
+    if runtime::managed_dispatch::enabled() {
+        return Ok(PluginLoadOutcome::default());
+    }
     let loader = ConfigLoader::default_for(cwd);
     let runtime_config = loader.load()?;
     let plugin_manager = build_plugin_manager(cwd, &loader, &runtime_config);
@@ -565,6 +573,23 @@ pub fn build_runtime_plugin_state_with_loader(
     // below is one consumer). First call wins; ACP session rebuilds
     // against the same config are no-ops.
     runtime::experiments::init_config_flags(runtime_config.experiments().clone());
+    if runtime::managed_dispatch::enabled() {
+        if !session_mcp.is_empty() {
+            return Err("managed goal cannot use MCP".into());
+        }
+        // Do not even instantiate plugins, command hooks, or MCP transports
+        // in a worker whose only tool authority is its dispatch.
+        return Ok(RuntimePluginState {
+            feature_config: runtime_config
+                .feature_config()
+                .clone()
+                .with_hooks(runtime::RuntimeHookConfig::default()),
+            tool_registry: GlobalToolRegistry::builtin(),
+            plugin_registry: PluginRegistry::default(),
+            plugin_load_outcome: PluginLoadOutcome::default(),
+            mcp_state: None,
+        });
+    }
     let plugin_manager = build_plugin_manager(cwd, loader, runtime_config);
     let plugin_registry_report = plugin_manager.plugin_registry_report()?;
     let plugin_load_outcome = plugin_registry_report.load_outcome();
@@ -698,6 +723,10 @@ fn runtime_prompt_snapshot(
     plugin_load_outcome: &PluginLoadOutcome,
     peer: Option<&crate::peer::Peer>,
 ) -> runtime::SessionPromptSnapshot {
+    if runtime::managed_dispatch::enabled() {
+        // A private host workspace has no user skills or peer catalog.
+        return desired;
+    }
     let system_prompt = if let Some(snapshot) = session.prompt_snapshot().filter(|snapshot| {
         snapshot.compatible_with(
             &desired.prompt,
@@ -761,7 +790,7 @@ fn configure_response_archive(
 ) -> EngineApiClient {
     // A restored model may replay protected tool results even if the new
     // prompt has no managed services. History never restores dispatch rights.
-    if session.restricted_history() {
+    if runtime::managed_dispatch::enabled() || session.restricted_history() {
         if let Some(tracer) = client.session_tracer() {
             tracer.restrict_content();
         }
@@ -794,6 +823,22 @@ fn extend_session_tools(
     session_mcp: &std::collections::BTreeMap<String, runtime::ScopedMcpServerConfig>,
     peer: Option<&crate::peer::Peer>,
 ) {
+    if runtime::managed_dispatch::enabled() {
+        config.allowed_tools = Some(
+            runtime::managed_dispatch::TOOLS
+                .iter()
+                .copied()
+                .filter(|name| {
+                    config
+                        .allowed_tools
+                        .as_ref()
+                        .is_none_or(|allowed| allowed.contains(*name))
+                })
+                .map(str::to_owned)
+                .collect(),
+        );
+        return;
+    }
     // per-session injected MCP tools bypass the global --allowed-tools gate:
     // they are explicitly requested for this session and their names are only
     // known at runtime, so add their qualified names to the allow-list when
@@ -896,7 +941,7 @@ pub(crate) fn build_runtime_with_plugin_state(
     // Select one peer namespace. A configured but unavailable node keeps a
     // mailbox that reports its errors on A2A IO; it is never an empty scope
     // that could make tools deliver to disk. Cohost injects its own mailbox.
-    let peer = if host.mailbox.is_some() {
+    let peer = if runtime::managed_dispatch::enabled() || host.mailbox.is_some() {
         None
     } else {
         Some(crate::peer::attach(&host.resolved_agent_name()))

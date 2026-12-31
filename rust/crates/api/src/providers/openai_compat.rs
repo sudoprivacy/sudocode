@@ -503,6 +503,22 @@ impl MessageStream {
             }
 
             if self.done {
+                // Ordinary chat may synthesize MessageStop at EOF. A managed
+                // turn uses it to settle a dispatch, so every part of the
+                // provider's terminal sequence must precede that event.
+                if let (MessageStreamParser::Chat(parser), MessageStreamState::Chat(state)) =
+                    (&self.parser, &self.state)
+                {
+                    if state.managed
+                        && (!parser.done || state.stop_reason.is_none() || state.usage.is_none())
+                    {
+                        return Err(ApiError::incomplete_stream(
+                            "OpenAI-compatible",
+                            &state.model,
+                            "managed stream requires finish_reason, usage and [DONE]",
+                        ));
+                    }
+                }
                 self.pending.extend(self.state.finish()?);
                 self.record_usage_once();
                 if let Some(event) = self.pending.pop_front() {
@@ -826,6 +842,7 @@ fn whole_completion_as_chunk(body: &str) -> Option<ChatCompletionChunk> {
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug)]
 struct ChatStreamState {
+    managed: bool,
     model: String,
     message_id: Option<String>,
     response_model: Option<String>,
@@ -844,6 +861,7 @@ struct ChatStreamState {
 impl ChatStreamState {
     fn new(model: String) -> Self {
         Self {
+            managed: runtime::managed_dispatch::enabled(),
             inline_reasoning: InlineReasoning::for_model(&model),
             model,
             message_id: None,
@@ -860,7 +878,35 @@ impl ChatStreamState {
         }
     }
 
+    fn check_managed_chunk(&self, chunk: &ChatCompletionChunk) -> Result<(), ApiError> {
+        let reason = chunk
+            .choices
+            .first()
+            .and_then(|c| c.finish_reason.as_deref());
+        if self.usage.is_some()
+            || chunk.choices.len() > 1
+            || (self.stop_reason.is_some() && !chunk.choices.is_empty())
+            || (chunk.usage.is_some() && self.stop_reason.is_none() && reason.is_none())
+            || reason.is_some_and(|v| {
+                !matches!(
+                    v,
+                    "stop" | "length" | "tool_calls" | "content_filter" | "function_call"
+                )
+            })
+        {
+            return Err(ApiError::incomplete_stream(
+                "OpenAI-compatible",
+                &self.model,
+                "invalid managed stream terminal sequence",
+            ));
+        }
+        Ok(())
+    }
+
     fn ingest_chunk(&mut self, chunk: ChatCompletionChunk) -> Result<Vec<StreamEvent>, ApiError> {
+        if self.managed {
+            self.check_managed_chunk(&chunk)?;
+        }
         let mut events = Vec::new();
         if self.message_id.is_none() && !chunk.id.is_empty() {
             self.message_id = Some(chunk.id.clone());
@@ -2699,6 +2745,23 @@ fn parse_sse_frame(frame: &str, provider: &str, model: &str) -> Result<ChatSseFr
     // HTTP error status. Surface the error message directly rather than letting
     // ChatCompletionChunk deserialization fail with a cryptic 'missing field' error.
     if let Ok(raw) = serde_json::from_str::<serde_json::Value>(&payload) {
+        // The compatibility decoder defaults missing counters to zero. Check
+        // presence before normalization so explicit zero remains distinguishable.
+        if !raw["usage"].is_null() && runtime::managed_dispatch::enabled() {
+            let usage = &raw["usage"];
+            let valid = usage["prompt_tokens"]
+                .as_u64()
+                .zip(usage["completion_tokens"].as_u64())
+                .and_then(|(input, output)| input.checked_add(output))
+                .is_some_and(|sum| Some(sum) == usage["total_tokens"].as_u64());
+            if !valid {
+                return Err(ApiError::incomplete_stream(
+                    provider,
+                    model,
+                    "incomplete managed usage",
+                ));
+            }
+        }
         if let Some(err_obj) = raw.get("error") {
             let msg = err_obj
                 .get("message")

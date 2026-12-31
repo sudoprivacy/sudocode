@@ -1333,6 +1333,10 @@ def run(name, root, output, base, execute):
             if request != workspace_preparation_identity(root, output, base):
                 raise RuntimeError("Workspace lint source changed during preparation")
             return {"identity": request, "commands": results, "scope": scope}
+        # The first PowerShell start on a fresh hosted Windows runner took 15-31 s
+        # under load, later ones under 1 s. Spend it here, not on a test's deadline.
+        for shell in windows_native_shells():
+            command(str(shell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Milliseconds 1")
         tests = scope["tests"]
         if tests is not None:
             arguments = ["--locked", *native_cli_test_package_args(root, base), "--features", "engine-acp/mailbox"]

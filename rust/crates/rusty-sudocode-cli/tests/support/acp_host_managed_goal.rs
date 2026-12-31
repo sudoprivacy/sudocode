@@ -3,6 +3,7 @@
 use super::{acp_pty::Host, fixture, Capture, TestEnv, WAIT};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const FLAG: &str = "SUDOCODE_EXPERIMENT_HOST_MANAGED_GOAL";
@@ -52,6 +53,10 @@ fn observe(host: &mut Host) -> Value {
 
 fn bound(env: &TestEnv, capture: &Capture) -> Host {
     let _ = fixture(env, capture);
+    bind(env)
+}
+
+fn bind(env: &TestEnv) -> Host {
     let mut host = connect(env);
     host.session = host.request("session/new", &workspace(env))["sessionId"]
         .as_str()
@@ -395,4 +400,82 @@ fn disconnected_in_flight_claim_cannot_be_reissued() {
     assert_eq!(frozen["dispatch"]["status"], "running");
     assert!(frozen["dispatch"]["attempts"].is_null());
     assert_eq!(capture.bodies().len(), 1);
+}
+
+/// A clean HTTP EOF can still be an incomplete model stream. Omit one
+/// part at a time so the same positive case exercises the actual decoder.
+pub(super) fn chat_response(request: &Value) -> String {
+    let scenario = request["messages"].to_string();
+    let mut body = String::new();
+    let mut send = |choices: Value, usage: Value| {
+        let frame = json!({"id":"host-reply","model":"managed-chat-fixture","choices":choices,"usage":usage});
+        write!(body, "data: {frame}\n\n").unwrap();
+    };
+    send(
+        json!([{"index":0,"delta":{"role":"assistant","content":"partial answer"}}]),
+        Value::Null,
+    );
+    if scenario.contains("TEXT_ONLY") {
+        return body;
+    }
+    if !scenario.contains("NO_REASON") {
+        send(
+            json!([{"index":0,"delta":{},"finish_reason":"stop"}]),
+            Value::Null,
+        );
+    }
+    if !scenario.contains("NO_USAGE") {
+        let mut usage = json!({"prompt_tokens":4,"completion_tokens":2,"total_tokens":6,"prompt_tokens_details":{"cached_tokens":0}});
+        if scenario.contains("PARTIAL_USAGE") {
+            usage.as_object_mut().unwrap().remove("completion_tokens");
+        }
+        send(json!([]), usage);
+    }
+    if !scenario.contains("NO_DONE") {
+        body.push_str("data: [DONE]\n\n");
+    }
+    body
+}
+
+#[test]
+fn managed_chat_needs_a_real_stop_usage_and_stream_terminator() {
+    for case in [
+        "COMPLETE",
+        "TEXT_ONLY",
+        "NO_REASON",
+        "NO_USAGE",
+        "PARTIAL_USAGE",
+        "NO_DONE",
+    ] {
+        let env = TestEnv::new_mock("managed-chat");
+        let capture = Capture::new();
+        let _ = fixture(&env, &capture);
+        let path = env.config_home().join("sudocode.json");
+        let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        config["auth_modes"]["api-key"]["openai"] =
+            json!({"baseUrl":format!("{}/v1",capture.url),"apiKey":"test-pty-key"});
+        config["models"]["claude-sonnet"]["providers"]["api-key"] =
+            json!({"provider":"openai","api":"openai-completions","model":"managed-chat-fixture"});
+        std::fs::write(path, config.to_string()).unwrap();
+        let mut host = bind(&env);
+        let mut request = prompt(&mut host, &capture, 1, case);
+        request["_meta"]["sudocode"]["hostManagedGoal"]["egress_url"] =
+            json!(format!("{}/v1/chat/completions", capture.url));
+        let reply = host.response(PROMPT, &request);
+        let snapshot = observe(&mut host);
+        let dispatch = &snapshot["dispatch"];
+        assert_eq!(capture.bodies().len(), 1, "{case}: {reply}");
+        if case == "COMPLETE" {
+            assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+            assert_eq!(dispatch["status"], "completed");
+            assert_eq!(dispatch["attempts"], 1);
+        } else {
+            assert!(reply["error"].is_object(), "{case}: {reply}");
+            assert_eq!(dispatch["status"], "running", "{case}: {snapshot}");
+            assert!(dispatch["attempts"].is_null());
+            rejected(&mut host, PROMPT, &request);
+            assert_eq!(capture.bodies().len(), 1);
+        }
+        host.close();
+    }
 }

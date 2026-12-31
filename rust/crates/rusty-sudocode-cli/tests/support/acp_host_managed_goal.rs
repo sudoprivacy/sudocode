@@ -21,10 +21,10 @@ fn workspace(env: &TestEnv) -> Value {
 }
 
 fn connect(env: &TestEnv) -> Host {
-    connect_with(env, capabilities())
+    connect_with(env, &capabilities())
 }
 
-fn connect_with(env: &TestEnv, offered: Value) -> Host {
+fn connect_with(env: &TestEnv, offered: &Value) -> Host {
     let mut host = Host::spawn(env, false, &[(FLAG, "1")]);
     let init = host.request(
         "initialize",
@@ -242,7 +242,7 @@ fn cancellation_before_delivery_and_receipts_survive_rebinding() {
     let mut offered = capabilities();
     offered["_meta"]["sudocode"]["ownerBrowser"] =
         json!({"version":1, "port":8844, "sessionId":"unrelated"});
-    let mut resumed = connect_with(&env, offered);
+    let mut resumed = connect_with(&env, &offered);
     let mut load = workspace(&env);
     load["sessionId"] = json!(sid);
     resumed.request("session/load", &load);

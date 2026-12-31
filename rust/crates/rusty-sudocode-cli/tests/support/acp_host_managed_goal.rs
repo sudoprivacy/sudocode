@@ -308,7 +308,7 @@ fn cold_load_rejects_corrupt_goal_even_when_the_json_still_parses() {
         rejected(&mut connect(&env), "session/load", &load);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
     }
-    assert!(capture.bodies().is_empty());
+    assert_eq!(capture.bodies().len(), 0);
 }
 
 #[test]
@@ -335,7 +335,7 @@ fn a_restored_snapshot_cannot_satisfy_the_hosts_newer_revision() {
     takeover["writer_epoch"] = json!(2);
     rejected(&mut restored, GOAL, &takeover);
     assert_eq!(std::fs::read(path).unwrap(), saved);
-    assert!(capture.bodies().is_empty());
+    assert_eq!(capture.bodies().len(), 0);
 }
 
 #[test]
@@ -355,7 +355,7 @@ fn a_second_process_cannot_take_over_a_live_writer() {
     );
     let request = prompt(&mut writer, &capture, 1, "Only once.");
     rejected(&mut peer, PROMPT, &request);
-    assert!(capture.bodies().is_empty());
+    assert_eq!(capture.bodies().len(), 0);
     assert_eq!(writer.request(PROMPT, &request)["stopReason"], "end_turn");
     peer.session.clone_from(&writer.session);
     writer.close();

@@ -252,7 +252,9 @@ impl StreamActor {
         let log = legacy.transcript_path(&peer.name);
         for error in [
             remote.write(&log, message.to_bytes(), "").unwrap_err(),
-            remote.stream_write(&log, message.to_bytes(), "").unwrap_err(),
+            remote
+                .stream_write(&log, message.to_bytes(), "")
+                .unwrap_err(),
         ] {
             assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
             assert!(error.to_string().contains("requires an idempotent append"));

@@ -42,8 +42,8 @@ pub struct ManagedRuntimeContext {
     /// on its own kernel; an out-of-process agent can only take it under its
     /// own credential, on the daemon that stores the session.
     pub(crate) session_locks: SessionLocks,
-    /// The owning host's optional exact-instance observation capability.
-    /// It never supplies a second backend, store or model route.
+    /// The registry's exact-instance binding or a read-only directory on the
+    /// authenticated mailbox connection. Neither supplies a second backend.
     pub(crate) runtime_observation:
         Option<Arc<dyn runtime::runtime_status::RuntimeObservationHost>>,
     /// The first lease release that did not succeed, for the host's teardown
@@ -191,7 +191,7 @@ impl ManagedRuntimeContext {
             return Err("managed peer streams require authenticated senders".into());
         }
         let backend = Arc::new(NexusVfsFsBackend::for_managed_workspace(
-            client,
+            Arc::clone(&client),
             desc,
             workspace_root,
             peer_storage,
@@ -221,7 +221,11 @@ impl ManagedRuntimeContext {
                 .with_authenticated_senders(authenticated_senders),
             PeerStorage::VfsStreamV1 => Mailbox::over_migrated_nexus(backend, desc.name.clone()),
         };
-        Ok(Self::assemble(desc, fs, shell_root, mailbox, session_locks))
+        let mut context = Self::assemble(desc, fs, shell_root, mailbox, session_locks);
+        if authenticated_senders {
+            context.runtime_observation = Some(Arc::new(crate::peer::RemotePresence(client)));
+        }
+        Ok(context)
     }
 
     fn assemble(

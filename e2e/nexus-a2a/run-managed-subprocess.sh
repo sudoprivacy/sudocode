@@ -129,6 +129,7 @@ echo 'MANAGED REMOTE CONTEXT E2E OK'
 
 echo "== a managed scode child: private bootstrap, then ACP on the daemon =="
 NEXUS_A2A_TEST_ENDPOINT="$ENDPOINT" NEXUS_A2A_TEST_CERT_DIR="$SESSION_BUNDLE" \
+  NEXUS_A2A_MANAGED_STREAM_PEER="$STREAM_PEER" \
   cargo_in_workspace test "${MANIFEST[@]}" --locked -q -p rusty-sudocode-cli --test acp_managed_child \
   a_managed_child_serves_its_sessions_on_its_daemon \
   -- --ignored --exact --nocapture | tee "$AUTHON_DATA_DIR/managed-child.log"

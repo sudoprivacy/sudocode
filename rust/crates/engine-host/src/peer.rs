@@ -24,6 +24,7 @@ use runtime::FsBackend;
 use runtime::HookAbortSignal;
 
 mod runtime_observation;
+pub(crate) use runtime_observation::RemotePresence;
 
 /// Blocking-tail wait per receive iteration on the node.
 const INBOX_WAIT_MS: u64 = 500;

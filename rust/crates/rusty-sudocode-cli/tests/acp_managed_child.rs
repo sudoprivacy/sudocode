@@ -291,6 +291,30 @@ impl Served {
         self.wait_for(id, |message| message["id"] == id)
     }
 
+    fn direct(&mut self, tool: &str, params: &Value, decision: &str) -> Value {
+        self.send(&json!({
+            "jsonrpc":"2.0", "id":decision, "method":format!("_sudocode/a2a/{tool}"),
+            "params":params
+        }));
+        let request = self.wait_for(tool, |msg| {
+            msg["method"] == "session/request_permission" || msg["id"] == decision
+        });
+        assert_eq!(request["method"], "session/request_permission", "{request}");
+        assert_eq!(request["params"]["sessionId"], params["sessionId"]);
+        assert_eq!(request["params"]["toolCall"]["title"], tool);
+        self.send(&json!({
+            "jsonrpc":"2.0", "id":request["id"],
+            "result":{"outcome":{"outcome":"selected","optionId":decision}}
+        }));
+        let response = self.response(decision);
+        assert_eq!(
+            response["result"]["isError"],
+            decision == "reject_once",
+            "{response}"
+        );
+        response["result"]["content"].clone()
+    }
+
     fn wait_for(&mut self, label: &str, matches: impl Fn(&Value) -> bool) -> Value {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
@@ -331,6 +355,47 @@ fn write_config(dir: &Path, base_url: &str) {
             "providers": {"api-key": {"provider": "anthropic", "model": "claude-sonnet-4-6"}}}}
     });
     std::fs::write(dir.join("sudocode.json"), config.to_string()).unwrap();
+}
+
+/// Keep the address on disk while only the peer changes its live registration.
+/// Neither a directory scan nor a constant offline result can pass both reads.
+fn check_managed_directory(
+    child: &mut Served,
+    sid: &str,
+    actor: &str,
+    peer: &node_home::StreamActor,
+) {
+    let params = json!({"sessionId":sid});
+    let denied = child.direct("agent_list", &params, "reject_once");
+    assert!(denied.as_str().unwrap().contains("reject_once"));
+    let client = peer.dial();
+    let call = |method: &str, input: Value| {
+        let payload = serde_json::to_vec(&input).unwrap();
+        let reply = client.call(method, &payload, "").unwrap();
+        let envelope: Value = serde_json::from_slice(&reply).unwrap();
+        envelope["result"].clone()
+    };
+    let instance = call(
+        "agent_runtime_register_v1",
+        json!({
+            "name":peer.name,
+            "connection_id":"7371e288-6aec-49c7-bd15-18365277fd6a",
+            "registration_id":"03b8dc06-925c-4a02-a1b7-3106b2fd3dd5"
+        }),
+    );
+    assert!(instance.is_object());
+    let mut check = |active: bool| {
+        let content = child.direct("agent_list", &params, "allow_once");
+        let result: Value = serde_json::from_str(content.as_str().unwrap()).unwrap();
+        let rows = result["agents"].as_array().unwrap();
+        assert!(rows.iter().all(|row| row["name"] != actor));
+        let row = rows.iter().find(|row| row["name"] == peer.name).unwrap();
+        assert_eq!(row["active"], active, "{result}");
+    };
+    check(true);
+    let removed = call("agent_runtime_unregister_v1", json!({"instance":instance}));
+    assert_eq!(removed, true);
+    check(false);
 }
 
 #[test]
@@ -430,6 +495,24 @@ fn a_managed_child_serves_its_sessions_on_its_daemon() {
             .unwrap(),
         "the child's transcript lives on the daemon"
     );
+    let peer = node_home::StreamActor::fixture("NEXUS_A2A_MANAGED_STREAM_PEER");
+    let fs = NexusVfsFsBackend::from_arc_mtls(peer.dial(), String::new(), "root");
+    let recipient = runtime::mailbox::Mailbox::daemon_absolute(Arc::new(fs), peer.name.clone())
+        .with_authenticated_senders(true);
+    recipient.ensure_presence().unwrap();
+    check_managed_directory(&mut served, &session_id, &agent, &peer);
+    let body = "managed child directory to exact peer";
+    let send = json!({
+        "sessionId":session_id, "to":format!("peer:{}", peer.name),
+        "message":body, "summary":"managed presence"
+    });
+    served.direct("send", &send, "allow_once");
+    let received = recipient.read_conversation(&agent).unwrap();
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].from, agent);
+    assert_eq!(received[0].to, peer.name);
+    assert_eq!(received[0].body, body);
+    eprintln!("MANAGED_DIRECTORY_OK legacy denied=1 online=1 offline=1 exact_send=1");
     assert!(
         !shell.join(".scode").exists() && !home.path().join(".scode").exists(),
         "nothing is stored on the child's local disk"
@@ -549,7 +632,9 @@ fn a_managed_child_commits_only_its_provisioned_peer_stream() {
     };
     pending();
     let (journey, frame) = stream_child(&actor, &[STREAM_EXPERIMENT]);
-    let (first, _home, _) = open_stream_session(journey, &frame);
+    let (mut first, _home, sid) = open_stream_session(journey, &frame);
+    check_managed_directory(&mut first, &sid, &actor.name, &peer);
+    eprintln!("MANAGED_DIRECTORY_OK stream denied=1 online=1 offline=1");
     assert!(first.close().success());
     pending();
     drop(owner);

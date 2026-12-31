@@ -263,8 +263,32 @@ impl RuntimeObservationHost for NodeRuntimeHost {
         // A directory read may be the first operation after the node bundle
         // arrives. Resolve the same binding as send and preserve its error
         // while pending. Only teardown must avoid opening a connection.
-        let client = self.binding.runtime_client(true)?;
+        RemotePresence(self.binding.runtime_client(true)?).online_agents()
+    }
+}
+
+/// Read names in the credential's zone without claiming a runtime instance.
+/// A managed child has a mailbox connection, not the host's registry binding.
+pub(crate) struct RemotePresence(pub(crate) Arc<nexus_vfs_client::NexusVfsClient>);
+
+impl std::fmt::Debug for RemotePresence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RemotePresence")
+    }
+}
+
+impl RuntimeObservationHost for RemotePresence {
+    fn bind(&self, _source: RuntimeStatusSource) -> Option<Box<dyn Send>> {
+        None
+    }
+
+    fn instance(&self) -> Option<RuntimeInstanceId> {
+        None
+    }
+
+    fn online_agents(&self) -> Result<OnlineAgents, String> {
         // RustService responses are raw JSON, unlike the generic result envelope.
+        let client = &self.0;
         let payload = client
             .call_with_deadline(
                 // Older nodes reject this field. Never retry as partial presence.

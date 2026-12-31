@@ -47,6 +47,7 @@ jobs:
               "engine-core/src/input_queue.rs", "tools/src/lib.rs", "tools/tests/agent_list_discovery.rs",
               "runtime/src/external_a2a.rs", "rusty-sudocode-cli/tests/support/acp_direct_fences.rs",
               "engine-host/src/peer.rs", "runtime/src/config_schema.rs", "runtime/src/experiments.rs",
+              "engine-host/src/peer/runtime_observation.rs",
               "runtime/src/agent_mailbox.rs", "runtime/src/fs_backend.rs", "runtime/src/hooks.rs", "runtime/src/mailbox.rs", "runtime/src/nexus_mailbox.rs",
               "runtime/tests/receiver_single_lease.rs", "runtime/tests/mailbox_append_reconcile.rs",
               "runtime/src/cursor_fence.rs", "runtime/tests/cursor_fence.rs",
@@ -714,6 +715,8 @@ jobs:
           grep -F 'VFS_ADMISSION_OK contacts=130 held=128 deferred=2 scoped=1' "$log"
           grep -F 'VFS_NATIVE_ADMISSION_OK held=128 fifo=2 replay=1 cancelled=1 poll_failed=0' "$log"
           grep -F 'MANAGED_PEER_BEFORE_UPGRADE_OK writable=1 receiver=unknown' "$log"
+          grep -F 'MANAGED_DIRECTORY_OK legacy denied=1 online=1 offline=1 exact_send=1' "$log"
+          grep -F 'MANAGED_DIRECTORY_OK stream denied=1 online=1 offline=1' "$log"
           grep -F 'MANAGED_PEER_STREAM_OK scoped_refusals=2 disabled=1 offline=1 position=1' "$log"
           grep -F 'MANAGED PEER STREAM E2E OK' "$log"
           grep -F 'VFS_IDLE_SCAN_OK contacts=130 scoped_heads=0 native_heads=0 appended_heads=1' "$log"

@@ -57,6 +57,66 @@ fn pending_workspace_on_node(
 }
 
 #[tokio::test]
+async fn setup_and_first_acp_receiver_agree_on_peer_stream_settings() {
+    let model = MockAnthropicService::spawn().await.unwrap();
+    let (workspace, _) = pending_workspace(&model.base_url(), "stream-settings-agent");
+    node_home::provision_streams(&workspace.home);
+    node_home::enable_streams(&workspace.root);
+    let services = workspace.root.join("unexpected-services");
+    fs::write(
+        workspace.config_home.join("runtime-profile.json"),
+        r#"{"schemaVersion":1,"mode":"shared"}"#,
+    )
+    .unwrap();
+    let record = workspace.home.join(".nexus/run/node.json");
+    let original = fs::read(&record).unwrap();
+    let flag = node_home::STREAM_EXPERIMENT.0;
+    for disable in [false, true] {
+        let binary = Path::new(env!("CARGO_BIN_EXE_scode"));
+        let mut check = super::isolated_command(&workspace, binary);
+        check.args(["setup", "--check", "--output-format", "json"]);
+        // Launch outside the opted-in project. Startup preparation cannot
+        // pin the launcher directory's defaults for the first ACP session.
+        let mut acp = super::base_command(&workspace);
+        acp.current_dir(&workspace.home).arg("acp");
+        for cmd in [&mut check, &mut acp] {
+            cmd.env("SCODE_SERVICE_ROOT", &services).env_remove(flag);
+            if disable {
+                cmd.env(flag, "0");
+            }
+        }
+        let result = check.output().await.unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        let expected = if disable {
+            assert!(!result.status.success());
+            assert!(stderr.contains("experimental.vfsPeerStreams"), "{stderr}");
+            "experimental.vfsPeerStreams"
+        } else {
+            assert!(result.status.success(), "{stderr}");
+            let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+            assert_eq!(report["agent"]["name"], "stream-settings-agent");
+            assert_eq!(report["agent"]["credential"], "missing");
+            "ask the node owner to mint"
+        };
+        let mut client = super::stdio_client(acp);
+        let sid = open_pending_node_session(&mut client, &workspace).await;
+        set_session_mode(&mut client, &sid, "workspace-write").await;
+        expect_tool_error(
+            &mut client,
+            "_sudocode/a2a/agent_list",
+            json!({"sessionId":sid}),
+            expected,
+        )
+        .await;
+        client.shutdown().await;
+        assert_eq!(fs::read(&record).unwrap(), original);
+        assert!(!services.exists());
+        node_home::assert_no_disk_mailboxes_below(&workspace.root);
+    }
+    workspace.cleanup();
+}
+
+#[tokio::test]
 async fn a_configured_agent_loads_without_a_bundle_and_resolves_it_in_the_same_process() {
     const AGENT: &str = "pending-node-actor";
     let server = MockAnthropicService::spawn()
@@ -755,6 +815,7 @@ async fn live_streams_host_consumption() {
             .map_or(actor.endpoint.as_str(), |(_, h)| h);
         let (workspace, agents) = pending_workspace_on_node(&model.base_url(), &actor.name, host);
         node_home::provision_streams(&workspace.home);
+        node_home::enable_streams(&workspace.root);
         publish_pending_node_bundle(&agents, &actor.name, &actor.bundle);
         let config = json!({
             "actor": actor.name, "workspace": workspace.root,
@@ -783,13 +844,14 @@ async fn live_streams_host_consumption() {
     let status = super::isolated_command(&left, Path::new("node"))
         .arg(script)
         .arg(&pair)
-        .env(flag, value)
+        .env_remove(flag)
         .status()
         .await
         .unwrap();
     assert!(status.success(), "SDK host pair exited with {status}");
     codex.assert_handoff(&claude, 2);
     claude.assert_handoff(&codex, 2);
+    eprintln!("VFS_STREAM_SETTINGS_HOSTS_OK codex=2 claude=2");
     // CI can join the same real streams with two stock native hosts. A
     // second handoff must observe exactly two new frames and no unread tail.
     if let Some(config) = std::env::var_os("SCODE_NATIVE_PAIR_CONFIG") {

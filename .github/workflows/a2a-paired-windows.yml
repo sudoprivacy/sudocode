@@ -42,6 +42,8 @@ jobs:
               "engine-core/tests/prompt_waits_for_binding.rs", "engine-events/src/lib.rs",
               "engine-host/src/session_engine.rs", "runtime/src/session.rs", "rusty-sudocode-cli/src/input_queue.rs",
               "engine-host/tests/send_message_routing.rs",
+              "engine-host/src/runtime_build.rs", "rusty-sudocode-cli/src/cli/setup.rs",
+              "rusty-sudocode-cli/tests/pty_node_record.rs",
               "engine-core/src/input_queue.rs", "tools/src/lib.rs", "tools/tests/agent_list_discovery.rs",
               "runtime/src/external_a2a.rs", "rusty-sudocode-cli/tests/support/acp_direct_fences.rs",
               "engine-host/src/peer.rs", "runtime/src/config_schema.rs", "runtime/src/experiments.rs",
@@ -456,6 +458,8 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked -p engine-acp --features mailbox --lib
+          cargo test --locked -p runtime --test experiments_config_install --test experiments_flags -- --test-threads=1
+          cargo test --locked -p engine-host --test cli_host_filesystem -- --exact additional_directories_widen_what_a_session_reaches a_malformed_additional_directories_fails_the_boot --test-threads=1
           cargo test --locked -p engine-host --test cohost_peer_stream -- --test-threads=1
           cargo test --locked -p engine-acp --features mailbox --test cohost_mock_llm --test session_mailbox --test session_mailbox_live --no-run
           cargo test --locked -p rusty-sudocode-cli --test pty_a2a_overlay --test pty_node_record -- --test-threads=1

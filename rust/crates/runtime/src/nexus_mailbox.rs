@@ -12,11 +12,18 @@ use std::sync::Arc;
 pub use a2a::PeerStorage;
 use nexus_vfs_client::NexusVfsClient;
 
+use crate::experiments::{self, Experiment};
+
 /// A host declaration selects storage only when this client also opted in.
 pub(crate) fn check_peer_storage(storage: PeerStorage) -> Result<(), String> {
-    if !storage.is_legacy()
-        && !crate::experiments::is_enabled(crate::experiments::Experiment::VfsPeerStreams)
-    {
+    if storage.is_legacy() {
+        return Ok(());
+    }
+    require_stream_opt_in(experiments::is_enabled(Experiment::VfsPeerStreams))
+}
+
+fn require_stream_opt_in(enabled: bool) -> Result<(), String> {
+    if !enabled {
         return Err("requires experimental.vfsPeerStreams for VFS peer storage".into());
     }
     Ok(())
@@ -120,7 +127,7 @@ pub fn missing_credential(agent: &str, bundle: &Path) -> String {
 
 /// The fields of the node record `scode` reads. The record also names the
 /// node's deployment role and zone, which are the node owner's concern.
-#[derive(Debug, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Deserialize)]
 pub struct NodeRecord {
     version: u32,
     #[serde(default)]
@@ -151,9 +158,10 @@ impl NodeRecord {
         let record: Self = serde_json::from_str(&raw)
             .map_err(|e| format!("parse node record {}: {e}", path.display()))?;
         match (record.version, record.peer_storage) {
-            (NODE_RECORD_VERSION, PeerStorage::Legacy)
-            | (STREAM_RECORD_VERSION, PeerStorage::VfsStreamV1) => {
-                check_peer_storage(record.peer_storage)
+            (NODE_RECORD_VERSION, PeerStorage::Legacy) => {}
+            (STREAM_RECORD_VERSION, PeerStorage::VfsStreamV1) => {
+                experiments::is_enabled_at_startup(Experiment::VfsPeerStreams)
+                    .and_then(require_stream_opt_in)
                     .map_err(|error| format!("node record {} {error}", path.display()))?;
             }
             _ => {

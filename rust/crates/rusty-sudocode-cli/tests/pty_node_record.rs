@@ -113,6 +113,17 @@ fn unusable_node_configuration_leaves_the_session_usable_and_a2a_explicitly_unav
     }
 }
 
+#[test]
+fn first_interactive_receiver_honors_peer_stream_settings() {
+    let env = TestEnv::new("node-stream-settings");
+    node_home::pin_agent_name(env.workspace_root(), SESSION_AGENT);
+    node_home::enable_streams(env.workspace_root());
+    let home = home_with_record(&env, &record("127.0.0.1:1", &empty_agents_dir(&env)));
+    node_home::provision_streams(&home);
+    let missing = "ask the node owner to mint";
+    ordinary_task_with_unavailable_a2a(&env, &home, "stream settings", missing);
+}
+
 fn ordinary_task_with_unavailable_a2a(env: &TestEnv, home: &Path, label: &str, expected: &str) {
     let home = home.to_string_lossy();
     let services = env.workspace_root().join("unexpected-services");

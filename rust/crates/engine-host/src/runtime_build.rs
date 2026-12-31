@@ -102,8 +102,11 @@ impl HostContext {
         // Windows machine with a second drive -- the cwd drive root is mounted
         // automatically, other drives are not). Both are per-machine and merge
         // into one mount list.
-        let mut extra_roots = additional_directories(&cwd)?;
-        extra_roots.extend(mount_roots(&cwd)?);
+        let settings = ConfigLoader::default_for(&cwd)
+            .load()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        let mut extra_roots = string_list_config(&settings, "additionalDirectories")?;
+        extra_roots.extend(string_list_config(&settings, "mountRoots")?);
         // The name has to be known before the kernel is built: it is the
         // identity every syscall from this session carries, and resolving it
         // afterwards would leave the kernel's view of who is writing and the
@@ -113,6 +116,9 @@ impl HostContext {
             crate::peer::allow_join(&agent_name);
         }
         let (fs, kernel) = crate::local_kernel::boot_session_host(&cwd, &extra_roots, &agent_name)?;
+        // The first attachment already selects storage for the receiver and
+        // its background retries. Runtime assembly happens after this point.
+        runtime::experiments::init_config_flags(settings.experiments().clone());
         let runtime_observation = match crate::peer::attach(&agent_name) {
             crate::peer::Peer::Disk(_) => Some(Arc::new(
                 crate::local_runtime::LocalRuntimeHost::new(kernel, &agent_name)?,
@@ -201,26 +207,7 @@ fn cohost_shell_root(agent_name: &str) -> PathBuf {
         .join("shell")
 }
 
-/// Directories a session may reach beyond the cwd's drive root, from the
-/// `additionalDirectories` configuration key. See [`string_list_config`] for
-/// the parse contract.
-#[inline]
-fn additional_directories(root: &Path) -> io::Result<Vec<PathBuf>> {
-    string_list_config(root, "additionalDirectories")
-}
-
-/// Filesystem roots to mount beyond the cwd's own drive root, from the
-/// `mountRoots` configuration key. Per-machine: the cwd drive root is mounted
-/// automatically, so this exists for the Windows case of a second drive
-/// (`D:\`) a session also needs. Empty on the common single-root setup and on
-/// unix, where the one `/` root already covers everything.
-#[inline]
-fn mount_roots(root: &Path) -> io::Result<Vec<PathBuf>> {
-    string_list_config(root, "mountRoots")
-}
-
-/// Parse a configuration key whose value is a list of paths, shared by
-/// [`additional_directories`] and [`mount_roots`].
+/// Parse either list of paths from the session's merged settings.
 ///
 /// A malformed value is an error rather than an empty list: these keys exist to
 /// widen what a session can reach, so silently ignoring one would present the
@@ -229,10 +216,7 @@ fn mount_roots(root: &Path) -> io::Result<Vec<PathBuf>> {
 /// absent is a legitimate empty list; only a present-but-wrong-shape value is
 /// the error.
 #[inline]
-fn string_list_config(root: &Path, key: &str) -> io::Result<Vec<PathBuf>> {
-    let config = ConfigLoader::default_for(root)
-        .load()
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+fn string_list_config(config: &runtime::RuntimeConfig, key: &str) -> io::Result<Vec<PathBuf>> {
     let Some(value) = config.get(key).cloned() else {
         return Ok(Vec::new());
     };

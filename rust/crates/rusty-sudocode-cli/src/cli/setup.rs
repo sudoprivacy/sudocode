@@ -103,9 +103,8 @@ fn workspace() -> Result<PathBuf> {
 /// The actual credential state of `agent` on the configured node, with the
 /// recovery text a missing credential carries.
 fn agent_status(record: &NodeRecord, agent: &str) -> Value {
-    match Config::from_node_record(agent) {
-        Ok(Some(_)) => json!({"name": agent, "credential": "ready"}),
-        Ok(None) => json!({"name": agent, "credential": "unavailable"}),
+    match Config::from_record(record.clone(), agent) {
+        Ok(_) => json!({"name": agent, "credential": "ready"}),
         Err(error) if error.contains(runtime::nexus_mailbox::JOINING_CAUSE) => {
             json!({"name": agent, "credential": "joining", "detail": error})
         }

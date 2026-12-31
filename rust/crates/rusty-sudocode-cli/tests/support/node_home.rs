@@ -86,6 +86,15 @@ impl NodeHome {
 
 pub const STREAM_EXPERIMENT: (&str, &str) = ("SUDOCODE_EXPERIMENT_VFS_PEER_STREAMS", "1");
 
+/// Opt the client in through settings independently of the owner's record.
+pub fn enable_streams(workspace: &Path) {
+    let path = workspace.join(".nexus/sudocode/settings.json");
+    let mut settings: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    settings["experimental"]["vfsPeerStreams"] = serde_json::json!(true);
+    std::fs::write(path, settings.to_string()).unwrap();
+}
+
 /// Mark only a disposable home whose identities were minted for a fresh pair.
 pub fn provision_streams(home: &Path) {
     let path = home.join(".nexus/run/node.json");

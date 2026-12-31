@@ -118,19 +118,38 @@ pub fn init_config_flags(flags: BTreeMap<String, bool>) -> bool {
 /// module docs.
 #[must_use]
 pub fn is_enabled(experiment: Experiment) -> bool {
+    resolved(experiment).unwrap_or(false)
+}
+
+/// Box inspection can precede the first session (or run without one).
+/// Do not install the launcher's settings as an ACP session's snapshot.
+pub(crate) fn is_enabled_at_startup(experiment: Experiment) -> Result<bool, String> {
+    if let Some(enabled) = resolved(experiment) {
+        return Ok(enabled);
+    }
+    let root = crate::workspace_root::current_workspace_root().map_err(|e| e.to_string())?;
+    let config = crate::ConfigLoader::default_for(root)
+        .load()
+        .map_err(|e| e.to_string())?;
+    Ok(configured(experiment, config.experiments()))
+}
+
+fn configured(experiment: Experiment, flags: &BTreeMap<String, bool>) -> bool {
+    flags.get(experiment.key()).copied().unwrap_or(false)
+}
+
+/// Only a missing snapshot and no environment override leave a flag unresolved.
+fn resolved(experiment: Experiment) -> Option<bool> {
     if let Some(var) = experiment.legacy_env() {
         if let Some(enabled) = env_flag(var) {
-            return enabled;
+            return Some(enabled);
         }
     }
     let generic = format!("SUDOCODE_EXPERIMENT_{}", experiment.env_suffix());
     if let Some(enabled) = env_flag(&generic) {
-        return enabled;
+        return Some(enabled);
     }
-    CONFIG_FLAGS
-        .get()
-        .and_then(|flags| flags.get(experiment.key()).copied())
-        .unwrap_or(false)
+    CONFIG_FLAGS.get().map(|flags| configured(experiment, flags))
 }
 
 /// Parse an env var as a tri-state flag: `Some(true)` for truthy,

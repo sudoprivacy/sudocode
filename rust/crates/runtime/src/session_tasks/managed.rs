@@ -132,6 +132,7 @@ struct Receipt {
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Journal {
+    checksum: String,
     binding: Binding,
     owner: ExecutionOwner,
     writer_epoch: u64,
@@ -425,6 +426,21 @@ impl Journal {
     }
 }
 
+impl State {
+    // The in-memory cursor fences changes while a writer is live. Check the
+    // entire persisted snapshot once on cold open as well, including the
+    // objective, progress and receipts. A valid older snapshot still needs
+    // the host's independent revision and outstanding dispatch checks.
+    fn refresh_managed_checksum(&mut self) -> Result<bool, String> {
+        let previous = std::mem::take(&mut self.managed.as_mut().ok_or(LOST)?.checksum);
+        let mut hash = Sha256::new();
+        serde_json::to_writer(&mut hash, &*self).map_err(|_| LOST)?;
+        let checksum = &mut self.managed.as_mut().ok_or(LOST)?.checksum;
+        *checksum = format!("{:x}", hash.finalize());
+        Ok(previous == *checksum)
+    }
+}
+
 impl TaskStore {
     /// Only the server's session/new path may open absent storage. A fresh
     /// client connection to a previous transcript is always a reload.
@@ -443,8 +459,8 @@ impl TaskStore {
                 return Err(CONFLICT.into());
             }
         } else {
-            let state = State::decode(bytes.as_deref(), &self.reader.sid).map_err(|_| LOST)?;
-            if state.managed.is_none() {
+            let mut state = State::decode(bytes.as_deref(), &self.reader.sid).map_err(|_| LOST)?;
+            if !state.refresh_managed_checksum()? {
                 return Err(LOST.into());
             }
         }
@@ -478,6 +494,7 @@ impl TaskStore {
         let (value, limit) = f(&mut state)?;
         let journal = state.managed.as_ref().ok_or(REQUIRED)?;
         journal.validate(&state)?;
+        state.refresh_managed_checksum()?;
         let updated = self.commit(&state, &guard, &version, bytes.as_deref(), limit)?;
         *cursor = Some(Sha256::digest(updated).into());
         Ok((value, state))
@@ -501,6 +518,7 @@ impl TaskStore {
                 }
                 state.version = 2;
                 Journal {
+                    checksum: String::new(),
                     binding: op.binding.clone(),
                     owner: self.writer.execution_owner()?,
                     writer_epoch: op.writer_epoch,
@@ -522,6 +540,9 @@ impl TaskStore {
                 let key = op.id.clone();
                 let mut result = journal.operate(state, self, op)?;
                 result["operation_id"] = json!(key);
+                // Receipt values are the only free-form maps in the snapshot.
+                // Persist one order regardless of serde_json feature selection.
+                result.sort_all_objects();
                 journal.operations.insert(
                     key,
                     Receipt {

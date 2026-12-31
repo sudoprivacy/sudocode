@@ -268,18 +268,104 @@ fn cancellation_before_delivery_and_receipts_survive_rebinding() {
     assert!(observe(&mut resumed)["dispatch"].is_null());
     assert_eq!(capture.bodies().len(), 1);
 
-    let root = env.workspace_root().canonicalize().unwrap();
-    let sessions = root
-        .join(".scode/sessions")
-        .join(runtime::session_control::workspace_fingerprint(&root));
-    let transcript = runtime::session_control::session_transcript_path(&sessions, &resumed.session);
-    std::fs::remove_file(transcript.with_extension("tasks.json")).unwrap();
+    let path = task_path(&env, &resumed);
+    std::fs::remove_file(&path).unwrap();
     let query = json!({"sessionId":resumed.session,"binding":binding()});
     rejected(&mut resumed, TASKS, &query);
     rejected(&mut resumed, GOAL, &rebind);
     drop(resumed);
     let mut lost = connect(&env);
     rejected(&mut lost, "session/load", &load);
+    assert!(!path.exists());
+    assert_eq!(capture.bodies().len(), 1);
+}
+
+fn task_path(env: &TestEnv, host: &Host) -> std::path::PathBuf {
+    let root = env.workspace_root().canonicalize().unwrap();
+    let sessions = root
+        .join(".scode/sessions")
+        .join(runtime::session_control::workspace_fingerprint(&root));
+    runtime::session_control::session_transcript_path(&sessions, &host.session)
+        .with_extension("tasks.json")
+}
+
+#[test]
+fn cold_load_rejects_corrupt_goal_even_when_the_json_still_parses() {
+    let env = TestEnv::new_mock("host-goal-corrupt");
+    let capture = Capture::new();
+    let mut host = bound(&env, &capture);
+    let path = task_path(&env, &host);
+    let mut load = workspace(&env);
+    load["sessionId"] = json!(host.session);
+    host.close();
+    drop(host);
+
+    let saved = std::fs::read_to_string(&path).unwrap();
+    let altered = saved.replacen("HOST_OBJECTIVE", "HOST_OBJECTIVF", 1);
+    assert_ne!(saved, altered);
+    for bytes in ["{", &altered] {
+        std::fs::write(&path, bytes).unwrap();
+        rejected(&mut connect(&env), "session/load", &load);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
+    }
+    assert!(capture.bodies().is_empty());
+}
+
+#[test]
+fn a_restored_snapshot_cannot_satisfy_the_hosts_newer_revision() {
+    let env = TestEnv::new_mock("host-goal-rollback");
+    let capture = Capture::new();
+    let mut host = bound(&env, &capture);
+    let path = task_path(&env, &host);
+    let mut load = workspace(&env);
+    load["sessionId"] = json!(host.session);
+    let saved = std::fs::read(&path).unwrap();
+    let pause = action(&host, "pause", "paused", 1);
+    assert_eq!(host.request(GOAL, &pause)["snapshot"]["native_revision"], 2);
+    std::fs::write(&path, &saved).unwrap();
+    let query = json!({"sessionId":host.session,"binding":binding()});
+    rejected(&mut host, TASKS, &query);
+    drop(host);
+
+    let mut restored = connect(&env);
+    restored.request("session/load", &load);
+    restored.session = load["sessionId"].as_str().unwrap().into();
+    assert_eq!(observe(&mut restored)["native_revision"], 1);
+    let mut takeover = action(&restored, "bind", "reopen", 2);
+    takeover["writer_epoch"] = json!(2);
+    rejected(&mut restored, GOAL, &takeover);
+    assert_eq!(std::fs::read(path).unwrap(), saved);
+    assert!(capture.bodies().is_empty());
+}
+
+#[test]
+fn a_second_process_cannot_take_over_a_live_writer() {
+    let env = TestEnv::new_mock("host-goal-writers");
+    let capture = Capture::new();
+    let mut writer = bound(&env, &capture);
+    let mut load = workspace(&env);
+    load["sessionId"] = json!(writer.session);
+    let mut peer = connect(&env);
+    let blocked = peer.response("session/load", &load);
+    assert!(
+        blocked["error"]["data"]
+            .as_str()
+            .is_some_and(|s| s.contains("session_writer_busy")),
+        "{blocked}"
+    );
+    let request = prompt(&mut writer, &capture, 1, "Only once.");
+    rejected(&mut peer, PROMPT, &request);
+    assert!(capture.bodies().is_empty());
+    assert_eq!(writer.request(PROMPT, &request)["stopReason"], "end_turn");
+    peer.session.clone_from(&writer.session);
+    writer.close();
+    drop(writer);
+
+    peer.request("session/load", &load);
+    let mut takeover = action(&peer, "bind", "reopen", 2);
+    takeover["writer_epoch"] = json!(2);
+    assert_eq!(peer.request(GOAL, &takeover)["snapshot"]["writer_epoch"], 2);
+    rejected(&mut peer, PROMPT, &request);
     assert_eq!(capture.bodies().len(), 1);
 }
 

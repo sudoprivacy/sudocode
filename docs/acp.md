@@ -1786,6 +1786,10 @@ relay cannot serve as this boundary.
    rolled-back or unreadable binding requires reconciliation. Never replace
    it with a fresh session. The host must retain the last acknowledged
    revision and all outstanding dispatches independently of this storage.
+   Private v2 snapshots carry a checksum in the same atomic write. Reload
+   rejects damaged or unchecked experimental snapshots. The checksum detects
+   accidental corruption. It cannot authenticate the writer or detect an
+   intact older copy. Ordinary v1 sessions keep their existing format.
 3. Mutate through `_sudocode/session/goal`. A first bind takes this shape.
 
 ```json

@@ -629,6 +629,7 @@ jobs:
           grep -F 'VFS_CROSS_NODE_HANDOFF_OK position=1' "$log"
           grep -F 'VFS_CROSS_NODE_HANDOFF_OK position=2' "$log"
           grep -F 'VFS_CROSS_NODE_HANDOFF_OK position=3' "$log"
+          grep -F 'VFS_MIXED_HANDOFF_OK nodes=2 position=2 owners=1 stale=2 winner=' "$log"
           grep -F 'VFS_CRASH_BEFORE_COMMIT_OK position=5' "$log"
           grep -F 'VFS_RENEWED_EXCLUSIVE position=3' "$log"
           grep -F 'VFS_CROSS_NODE_HANDOFF_OK position=5' "$log"
@@ -696,6 +697,7 @@ jobs:
           grep -F 'MANAGED PEER STREAM E2E OK' "$log"
           grep -F 'VFS_IDLE_SCAN_OK contacts=130 scoped_heads=0 native_heads=0 appended_heads=1' "$log"
           grep -F 'VFS_NATIVE_WATCH_OK idle=130 workers=0 gap=1 independent=1 replay=0' "$log"
+          grep -F 'VFS_MIXED_HANDOFF_OK nodes=1 position=2 owners=1 stale=2 winner=' "$log"
           grep -F 'VFS_STREAM_PASSIVE_HINT_OK' "$log"
           sha256sum rust/Cargo.toml rust/Cargo.lock ../nexus-vfs/Cargo.lock
           git -C ../nexus-vfs diff --exit-code

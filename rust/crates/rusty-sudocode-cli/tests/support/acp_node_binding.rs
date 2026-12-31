@@ -413,10 +413,9 @@ async fn live_streams_acp_pending_offer_and_handoff() {
     let (_, closed) = client.send_request("session/close", directory).await;
     assert!(closed.get("error").is_none(), "{closed}");
     actor.assert_handoff(&peer, 2);
-    // Exercise the same passive wait after the real host releases the seat.
+    // Keep the winner of the final stream claim through the passive wait.
     // A fallback poll, timeout or transport error must not pass as a hint.
-    let mailbox = std::sync::Arc::new(actor.mailbox());
-    let owner = mailbox.try_receive().unwrap().unwrap();
+    let owner = actor.mixed_handoff(&peer, 2);
     let contacts = owner.list_conversations().unwrap();
     assert!(contacts.contains(&peer.name));
     assert!(owner.unread_frames(&peer.name).unwrap().frames().is_empty());
@@ -530,11 +529,7 @@ async fn crash_before_commit(
     assert!(!id.is_empty());
 
     // Reuse the identity on the other node, while the child is still alive.
-    let remote = node_home::StreamActor {
-        name: actor.name.clone(),
-        bundle: actor.bundle.clone(),
-        endpoint: peer.endpoint.clone(),
-    };
+    let remote = actor.via(peer);
     let mailbox = std::sync::Arc::new(remote.mailbox());
     assert!(mailbox.try_receive().unwrap().is_none());
     let Transport::Stdio { child, .. } = &mut client.transport else {

@@ -164,6 +164,14 @@ impl StreamActor {
         )
     }
 
+    pub fn via(&self, node: &Self) -> Self {
+        Self {
+            name: self.name.clone(),
+            endpoint: node.endpoint.clone(),
+            bundle: self.bundle.clone(),
+        }
+    }
+
     pub fn assert_handoff(&self, peer: &Self, expected: u64) {
         let owner = self.claim_at(&peer.name, expected);
         if self.endpoint == peer.endpoint {
@@ -171,11 +179,7 @@ impl StreamActor {
         }
         // Keep the same client identity across both nodes. An independent
         // receiver there must be excluded until the first one releases.
-        let other = Self {
-            name: self.name.clone(),
-            endpoint: peer.endpoint.clone(),
-            bundle: self.bundle.clone(),
-        };
+        let other = self.via(peer);
         assert!(std::sync::Arc::new(other.mailbox())
             .try_receive()
             .unwrap()
@@ -183,6 +187,57 @@ impl StreamActor {
         drop(owner);
         drop(other.claim_at(&peer.name, expected));
         eprintln!("VFS_CROSS_NODE_HANDOFF_OK position={expected}");
+    }
+
+    // Exercise both lock protocols on one identity. A legacy claimant must
+    // never open the transcript while it owns the seat on a converted store.
+    pub fn mixed_handoff(&self, peer: &Self, expected: u64) -> runtime::mailbox::MailboxReceiver {
+        use runtime::mailbox::{CommitOutcome, CommitRefusalReason, Mailbox};
+        use std::sync::{Arc, Barrier};
+
+        let remote = self.via(peer).dial();
+        let legacy = Mailbox::over_nexus_mtls(Arc::clone(&remote), self.name.clone(), "", "root");
+        let legacy = Arc::new(legacy);
+        let streams = Arc::new(self.mailbox());
+
+        // Hold both results until the two calls finish. Dropping the winner
+        // on its worker would allow a second, sequential grant.
+        let start = Barrier::new(2);
+        let (old, new) = std::thread::scope(|scope| {
+            let old = scope.spawn(|| {
+                start.wait();
+                legacy.try_receive().unwrap()
+            });
+            start.wait();
+            let new = streams.try_receive().unwrap();
+            (old.join().unwrap(), new)
+        });
+        assert_ne!(old.is_some(), new.is_some(), "expected exactly one owner");
+        let winner = if old.is_some() { "legacy" } else { "stream" };
+        drop((old, new));
+
+        // Pin the original Lock wire address independently of both clients.
+        // Save its grant to deliver a late renewal and release after handoff.
+        let path = format!("/agents/{}/receiver.lock", self.name);
+        let grant = remote.lock(&path, "", 30_000, "").unwrap().unwrap();
+        assert!(streams.try_receive().unwrap().is_none());
+        assert!(remote.unlock(&path, &grant, "").unwrap());
+
+        let owner = self.claim_at(&peer.name, expected);
+        assert!(remote.lock(&path, &grant, 30_000, "").unwrap().is_none());
+        assert!(!remote.unlock(&path, &grant, "").unwrap());
+        assert!(legacy.try_receive().unwrap().is_none());
+        assert_eq!(
+            legacy.commit_through(&peer.name, 0, 1).unwrap(),
+            CommitOutcome::Refused(CommitRefusalReason::LeaseLost)
+        );
+        assert_eq!(legacy.read_position(&peer.name).unwrap(), None);
+        assert_eq!(owner.unread_frames(&peer.name).unwrap().start(), expected);
+        let nodes = if self.endpoint == peer.endpoint { 1 } else { 2 };
+        eprintln!(
+            "VFS_MIXED_HANDOFF_OK nodes={nodes} position={expected} owners=1 stale=2 winner={winner}"
+        );
+        owner
     }
 
     fn claim_at(&self, peer: &str, expected: u64) -> runtime::mailbox::MailboxReceiver {

@@ -18,7 +18,7 @@ use engine_events::{
 
 use crate::cli::format::{
     format_auto_compaction_notice, format_compaction_notice, format_tool_result_for_view,
-    ToolResultView,
+    receipt::Exploration, ToolResultView,
 };
 use crate::render::styled_text::StyledText;
 use crate::render::{
@@ -85,6 +85,7 @@ pub(crate) struct EngineEventRenderer {
     /// — the result payload does not echo command/path/strings. Shared type
     /// with session replay ([`crate::cli::format::ToolInputRegistry`]).
     tool_inputs: crate::cli::format::ToolInputRegistry,
+    exploration: Exploration,
     /// Whether the latest progress summary occupies the live status row.
     activity_visible: bool,
     /// Final progress and TurnComplete can carry the same run's report.
@@ -99,6 +100,7 @@ enum OutputBlock {
     Reasoning,
     Activity,
     Tool,
+    Exploration,
     Notice,
 }
 
@@ -124,6 +126,7 @@ impl EngineEventRenderer {
             thinking_active: false,
             thinking_printed: false,
             tool_inputs: crate::cli::format::ToolInputRegistry::default(),
+            exploration: Exploration::default(),
             activity_visible: false,
             compaction_runs: HashSet::new(),
         }
@@ -149,8 +152,23 @@ impl EngineEventRenderer {
         }
     }
 
+    fn finish_exploration(&mut self) {
+        if self.block == Some(OutputBlock::Exploration) {
+            if let Some(summary) = self.exploration.finish() {
+                self.write_history(HistoryPart::Stream {
+                    text: format!("{summary}\n"),
+                    starts_block: false,
+                });
+            }
+            self.block = None;
+        }
+    }
+
     #[inline]
     fn start_block(&mut self, block: OutputBlock) -> bool {
+        if block != OutputBlock::Exploration {
+            self.finish_exploration();
+        }
         let starts_block =
             self.block != Some(block) || matches!(block, OutputBlock::Tool | OutputBlock::Notice);
         if starts_block {
@@ -225,6 +243,7 @@ impl EngineEventRenderer {
 
     fn finish_turn(&mut self) {
         self.finish_response();
+        self.finish_exploration();
         self.write_history(HistoryPart::Finish);
     }
 
@@ -421,6 +440,15 @@ impl EngineEventRenderer {
     }
 
     fn render_event(&mut self, event: EngineEvent) -> RenderOutcome {
+        if matches!(
+            &event,
+            EngineEvent::QuestionRequest { .. }
+                | EngineEvent::PermissionRequest { .. }
+                | EngineEvent::TextDelta { .. }
+                | EngineEvent::ThinkingDelta { .. }
+        ) {
+            self.finish_exploration();
+        }
         match event {
             EngineEvent::ResponseBlockStarted { thinking } => {
                 if thinking {
@@ -521,10 +549,12 @@ impl EngineEventRenderer {
                     self.resume_spinner();
                     return RenderOutcome::Continue;
                 }
-                self.write_block(
-                    &format_tool_result_for_view(&name, &input, &output, is_error, self.tool_result_view),
-                    OutputBlock::Tool,
-                );
+                let receipt = format_tool_result_for_view(&name, &input, &output, is_error, self.tool_result_view);
+                let block = if let Some(step) = receipt.exploration {
+                    self.exploration.record(step);
+                    OutputBlock::Exploration
+                } else { OutputBlock::Tool };
+                self.write_block(&receipt.text, block);
                 self.resume_spinner();
                 RenderOutcome::Continue
             }
@@ -609,7 +639,9 @@ impl EngineEventRenderer {
             }
             EngineEvent::MessageComplete => {
                 self.finish_response();
-                self.block = None;
+                if self.block != Some(OutputBlock::Exploration) {
+                    self.block = None;
+                }
                 RenderOutcome::Continue
             }
             EngineEvent::PermissionRequest { id, request } => RenderOutcome::NeedPermission { id, request },

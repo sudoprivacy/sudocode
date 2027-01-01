@@ -4788,10 +4788,7 @@ impl LiveCli {
         if session.messages().is_empty() {
             return String::new();
         }
-        render_engine::replay(
-            session.messages(),
-            cli::format::ToolResultView::WithTodoPanel,
-        )
+        render_engine::replay(session.messages(), cli::format::ToolResultView::Interactive)
     }
 
     /// Build the status line for a freshly resumed session: the same B2 line the
@@ -4868,7 +4865,7 @@ impl LiveCli {
         // never committed to durable scrollback, so `Running` cannot outlive
         // the call regardless of whether a `ui` overlay is present.
         let tool_result_view = if ui.is_some() {
-            cli::format::ToolResultView::WithTodoPanel
+            cli::format::ToolResultView::Interactive
         } else {
             cli::format::ToolResultView::Standalone
         };

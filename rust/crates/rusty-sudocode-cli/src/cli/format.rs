@@ -6,6 +6,7 @@ mod plan;
 pub(crate) use plan::replay as replay_plan_document;
 mod question;
 pub(crate) mod reasoning;
+pub(crate) mod receipt;
 pub(crate) mod todo;
 use crate::render::TextRole;
 pub(crate) use a2a::agent_row;
@@ -613,19 +614,18 @@ impl ToolKind {
 }
 
 pub(crate) fn describe_tool_progress(name: &str, input: &str) -> String {
-    let parsed: serde_json::Value =
-        serde_json::from_str(input).unwrap_or(serde_json::Value::String(input.to_string()));
+    let parsed: serde_json::Value = serde_json::from_str(input)
+        .unwrap_or_else(|_| serde_json::Value::String(input.to_string()));
     match ToolKind::from_name(name) {
         Some(ToolKind::Bash | ToolKind::PowerShell) => {
-            let command = parsed
-                .get("command")
-                .and_then(|value| value.as_str())
-                .unwrap_or_default();
-            if command.is_empty() {
-                "running shell command".to_string()
-            } else {
-                format!("command {}", truncate_for_summary(command.trim(), 100))
-            }
+            let Some(command) = text(&parsed, "command") else {
+                return "running shell command".into();
+            };
+            let source = truncate_for_summary(command.trim(), 100);
+            text(&parsed, "description").map_or_else(
+                || format!("command {source}"),
+                |purpose| format!("{} · {source}", truncate_for_summary(purpose.trim(), 80)),
+            )
         }
         Some(ToolKind::Send) => format!(
             "sending to {}",
@@ -682,7 +682,14 @@ pub(crate) fn describe_tool_progress(name: &str, input: &str) -> String {
 pub(crate) fn tool_call_start_content(name: &str, input: &str) -> ToolCardContent {
     let in_val: serde_json::Value =
         serde_json::from_str(input).unwrap_or(serde_json::Value::String(input.to_string()));
-    tool_card_content(name, &in_val, None, ToolStatus::Running, 0)
+    tool_card_content(
+        name,
+        &in_val,
+        None,
+        ToolStatus::Running,
+        0,
+        ToolResultView::Interactive,
+    )
 }
 
 /// The single source of truth for a tool card's semantic content, shared by the
@@ -703,10 +710,11 @@ pub(crate) fn tool_card_content(
     output: Option<&serde_json::Value>,
     status: ToolStatus,
     width: usize,
+    view: ToolResultView,
 ) -> ToolCardContent {
     match ToolKind::from_name(name) {
-        Some(ToolKind::Bash) => shell_card("Bash", input, output),
-        Some(ToolKind::PowerShell) => shell_card("PowerShell", input, output),
+        Some(ToolKind::Bash) => shell_card("Bash", input, output, view, width),
+        Some(ToolKind::PowerShell) => shell_card("PowerShell", input, output, view, width),
         Some(ToolKind::Send) => {
             let mut content = a2a::send_card(input, output, status);
             content.wrap_header = true;
@@ -715,10 +723,13 @@ pub(crate) fn tool_card_content(
         Some(ToolKind::AgentList) => a2a::agent_list_card(input, output, status),
         Some(ToolKind::WritePlan) => plan::card(output, status),
         Some(ToolKind::AskUserQuestion) => question::card(input, output),
-        Some(ToolKind::AgentSpawn | ToolKind::PidFork) => agent::spawn_card(name, input, output),
-        Some(ToolKind::PidOutput | ToolKind::PidStatus | ToolKind::PidKill) => {
-            agent::pid_card(name, input, output)
+        Some(ToolKind::AgentSpawn | ToolKind::PidFork) => {
+            agent::spawn_card(name, input, output, view)
         }
+        Some(ToolKind::PidOutput | ToolKind::PidStatus | ToolKind::PidKill) => {
+            agent::pid_card(name, input, output, view)
+        }
+        Some(ToolKind::Read) if view == ToolResultView::Interactive => read_summary(input, output),
         Some(ToolKind::Read) => read_card(input, output, status),
         Some(ToolKind::Write) => write_card(input, output, status),
         Some(ToolKind::Edit) => edit_card(input, output, status),
@@ -764,8 +775,7 @@ pub(crate) fn split_hook_feedback(output: &str) -> (&str, Option<&str>) {
 }
 
 /// Execution status of a tool call. Single source of truth for the
-/// success/error/running color semantics: it drives the left-frame color in
-/// [`render_tool_card`] and nothing else encodes "did this tool succeed."
+/// success/error/running semantics shared by live frames and history marks.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ToolStatus {
     /// Requested, waiting for hooks, approval or an execution slot.
@@ -782,9 +792,8 @@ pub(crate) enum ToolStatus {
 
 /// The *semantic* content of a tool card, free of any frame, prefix, or
 /// status decoration. Per-tool extractors (`bash_card`, `read_card`, …)
-/// produce this; [`render_tool_card`] is the single place that adds the
-/// status-colored L-frame. New tools only supply a header (and optional
-/// body) and inherit the unified look automatically.
+/// produce this. Pending and standalone cards use a frame. The interactive
+/// history renderer also has access to on-demand inspection.
 #[derive(Debug)]
 pub(crate) struct ToolCardContent {
     /// Unabridged identity; layout fits it to the terminal at paint time.
@@ -794,8 +803,7 @@ pub(crate) struct ToolCardContent {
     /// Optional multi-line body, already styled/highlighted, with **no**
     /// leading prefix — `render_tool_card` owns the frame.
     pub body: Option<String>,
-    /// Highlighted Bash input, retained separately from the result (including
-    /// errors). Show it when the one-line header cannot contain the command.
+    /// Highlighted script kept separate from the output and error body.
     command: Option<String>,
 }
 
@@ -902,11 +910,11 @@ pub(crate) fn render_tool_card_with_width(
     )
 }
 
-/// Whether a persistent todo panel owns the complete list in this presentation.
+/// Only interactive views have a persistent todo panel and a tool inspector.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ToolResultView {
     Standalone,
-    WithTodoPanel,
+    Interactive,
 }
 
 pub(crate) fn format_tool_result_for_view(
@@ -915,20 +923,31 @@ pub(crate) fn format_tool_result_for_view(
     output: &str,
     is_error: bool,
     view: ToolResultView,
-) -> String {
-    if view == ToolResultView::WithTodoPanel {
+) -> receipt::Receipt {
+    if view == ToolResultView::Interactive {
         if let Some(result) = todo::from_tool_result(name, output, is_error) {
-            return result.receipt();
+            return receipt::Receipt::standalone(result.receipt());
         }
     }
-    format_tool_result(name, input, output, is_error)
+    tool_result(name, input, output, is_error, view)
 }
 
 fn format_hook_feedback(feedback: &str) -> String {
     format!("{}{feedback}{RESET}", theme().fg_seq(TextRole::Notice))
 }
 
-pub(crate) fn format_tool_result(name: &str, input: &str, output: &str, is_error: bool) -> String {
+#[cfg(test)]
+fn format_tool_result(name: &str, input: &str, output: &str, is_error: bool) -> String {
+    tool_result(name, input, output, is_error, ToolResultView::Standalone).text
+}
+
+fn tool_result(
+    name: &str,
+    input: &str,
+    output: &str,
+    is_error: bool,
+    view: ToolResultView,
+) -> receipt::Receipt {
     let (payload, hook_feedback) = split_hook_feedback(output);
     let status = if is_error {
         ToolStatus::Error
@@ -944,19 +963,31 @@ pub(crate) fn format_tool_result(name: &str, input: &str, output: &str, is_error
     let in_val: serde_json::Value = serde_json::from_str(input).unwrap_or(serde_json::Value::Null);
     let out_val: serde_json::Value =
         serde_json::from_str(payload).unwrap_or(serde_json::Value::String(payload.to_string()));
-    let status = if ToolKind::from_name(name) == Some(ToolKind::WritePlan) && !is_error {
+    let kind = ToolKind::from_name(name);
+    let status = if kind == Some(ToolKind::WritePlan) && !is_error {
         plan::status(&out_val, status)
     } else {
         status
     };
     // One width for the body's layout and the frame around it.
     let term_width = crate::render::query_terminal_width();
-    let mut content = tool_card_content(name, &in_val, Some(&out_val), status, term_width);
-    if is_error {
+    let mut content = tool_card_content(name, &in_val, Some(&out_val), status, term_width, view);
+    if is_error
+        && !(view == ToolResultView::Interactive
+            && matches!(
+                ToolKind::from_name(name),
+                Some(ToolKind::Bash | ToolKind::PowerShell)
+            )
+            && out_val.get("stdout").is_some())
+    {
         // The extractor's success body (if any) is meaningless on failure;
         // replace it with the raw error text so the identity + error read
         // cleanly.
-        let summary = truncate_for_summary(output.trim(), 160);
+        let summary = if view == ToolResultView::Interactive {
+            truncate_output_for_display(output.trim(), 8, 1200)
+        } else {
+            truncate_for_summary(output.trim(), 160)
+        };
         content.body = if summary.is_empty() {
             None
         } else {
@@ -971,7 +1002,21 @@ pub(crate) fn format_tool_result(name: &str, input: &str, output: &str, is_error
             None => feedback_body,
         });
     }
-    render_tool_card_with_width(&content, status, term_width, false)
+    if view == ToolResultView::Interactive {
+        receipt::render(
+            kind,
+            &content,
+            &in_val,
+            &out_val,
+            status,
+            term_width,
+            hook_feedback.is_some(),
+        )
+    } else {
+        receipt::Receipt::standalone(render_tool_card_with_width(
+            &content, status, term_width, false,
+        ))
+    }
 }
 
 /// Read a string field that may live in the tool's `input` (arguments) or its
@@ -1057,6 +1102,8 @@ pub(crate) fn shell_card(
     label: &str,
     input: &serde_json::Value,
     output: Option<&serde_json::Value>,
+    view: ToolResultView,
+    width: usize,
 ) -> ToolCardContent {
     use std::fmt::Write as _;
 
@@ -1065,7 +1112,11 @@ pub(crate) fn shell_card(
     } else {
         "bash"
     };
-    let (mut header, highlighted) = command_identity(label, language, input, output.is_some());
+    let (mut header, highlighted) = if view == ToolResultView::Interactive && output.is_some() {
+        receipt::command(label, language, input, width)
+    } else {
+        command_identity(label, language, input, output.is_some())
+    };
 
     let Some(output) = output else {
         // Staging: no result yet — identity only.
@@ -1095,7 +1146,21 @@ pub(crate) fn shell_card(
         .and_then(|v| v.as_str())
         .unwrap_or_default();
 
-    let mut content = stdout_stderr_card(header, stdout_text, stderr_text, status.is_some());
+    let mut content = stdout_stderr_card(
+        header,
+        stdout_text,
+        stderr_text,
+        status.is_some(),
+        view,
+        width,
+    );
+    if view == ToolResultView::Interactive
+        && output
+            .as_str()
+            .is_some_and(|s| s.starts_with("<persisted-output "))
+    {
+        let _ = write!(content.header, " {DIM}· saved output · Ctrl+O{RESET}");
+    }
     content.command = highlighted;
     content
 }
@@ -1177,29 +1242,51 @@ fn command_body_preamble(highlighted: &str, term_width: usize) -> String {
 /// can be laid out at the current terminal width, even for failed calls.
 /// Returns a [`ToolCardContent`]; the L-frame prefix is applied later by
 /// [`render_tool_card`].
-fn stdout_stderr_card(header: String, stdout: &str, stderr: &str, failed: bool) -> ToolCardContent {
+fn stdout_stderr_card(
+    header: String,
+    stdout: &str,
+    stderr: &str,
+    failed: bool,
+    view: ToolResultView,
+    term_width: usize,
+) -> ToolCardContent {
     use std::fmt::Write as _;
 
-    let all_output: Vec<&str> = if failed {
-        stderr.lines().chain(stdout.lines()).collect()
+    let (first, second) = if failed {
+        (stderr, stdout)
     } else {
-        stdout.lines().chain(stderr.lines()).collect()
+        (stdout, stderr)
     };
-
-    if all_output.is_empty() {
+    let mut lines = first.lines().chain(second.lines());
+    let mut visible = lines
+        .by_ref()
+        .take(TOOL_OUTPUT_DISPLAY_MAX_LINES)
+        .collect::<Vec<_>>();
+    let total = visible.len() + lines.count();
+    if total == 0 {
         return ToolCardContent::header_only(header);
     }
-
-    let term_width = crossterm::terminal::size().map_or(80, |(cols, _)| cols as usize);
-    // 4 = frame + space prefix applied by render_tool_card, plus safety margin
-    // to avoid wrapping.
-    let max_content_width = term_width.saturating_sub(6);
-
-    let preview_count = TOOL_OUTPUT_DISPLAY_MAX_LINES;
+    let max_content_width = term_width.saturating_sub(6).max(1);
+    let compact = view == ToolResultView::Interactive;
+    // Patches need their hunk context. Keep blank lines inside short logs.
+    let limit = if !compact || super::unified_diff::contains_patch(&visible) {
+        TOOL_OUTPUT_DISPLAY_MAX_LINES
+    } else if failed {
+        8
+    } else {
+        3
+    };
+    let preview_count = visible
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .nth(limit)
+        .map_or(visible.len(), |(index, _)| index)
+        .min(limit + 2);
+    visible.truncate(preview_count);
     let mut body = String::new();
 
-    let visible = &all_output[..all_output.len().min(preview_count)];
-    let highlighted = super::unified_diff::highlight(visible);
+    let highlighted = super::unified_diff::highlight(&visible);
     for (i, line) in highlighted.iter().enumerate() {
         let truncated = truncate_to_width(line, max_content_width);
         if i > 0 {
@@ -1208,17 +1295,61 @@ fn stdout_stderr_card(header: String, stdout: &str, stderr: &str, failed: bool) 
         body.push_str(&truncated);
     }
 
-    if all_output.len() > preview_count {
-        let remaining = all_output.len() - preview_count;
+    if total > preview_count {
+        let remaining = total - preview_count;
         let line_or_lines = if remaining == 1 { "line" } else { "lines" };
-        write!(
-            &mut body,
-            "\n{DIM}… +{remaining} more {line_or_lines} · full output preserved in session{RESET}"
-        )
-        .expect("write to string");
+        let hint = if compact {
+            "Ctrl+O details"
+        } else {
+            "full output preserved in session"
+        };
+        let _ = write!(
+            body,
+            "\n{DIM}… +{remaining} more {line_or_lines} · {hint}{RESET}"
+        );
     }
 
     ToolCardContent::new(header, body)
+}
+
+fn read_path(input: &serde_json::Value, output: &serde_json::Value) -> String {
+    let path = extract_tool_path(input);
+    if path == "?" {
+        extract_tool_path(output.get("file").unwrap_or(output))
+    } else {
+        path
+    }
+}
+
+fn read_summary(input: &serde_json::Value, output: Option<&serde_json::Value>) -> ToolCardContent {
+    let output = output.unwrap_or(&serde_json::Value::Null);
+    let file = output.get("file").unwrap_or(output);
+    let mut header = format!("{} {}", tool_label("Read"), read_path(input, output));
+    let count = |key: &str, legacy: &str| {
+        file.get(key)
+            .or_else(|| file.get(legacy))
+            .and_then(serde_json::Value::as_u64)
+    };
+    let total = count("totalLines", "total_lines");
+    match (
+        count("startLine", "start_line"),
+        count("numLines", "num_lines"),
+        total,
+    ) {
+        (Some(start), Some(n), total) if n > 0 && (start != 1 || Some(n) != total) => {
+            let _ = write!(
+                header,
+                " {DIM}· lines {start}–{}{RESET}",
+                start.saturating_add(n - 1)
+            );
+        }
+        (_, _, Some(total)) => {
+            let _ = write!(header, " {DIM}({total} lines){RESET}");
+        }
+        _ => {}
+    }
+    header.push_str(&identity_annotation(input));
+    ToolCardContent::header_only(header)
 }
 
 pub(crate) fn read_card(
@@ -1226,36 +1357,17 @@ pub(crate) fn read_card(
     output: Option<&serde_json::Value>,
     _status: ToolStatus,
 ) -> ToolCardContent {
-    let path = extract_tool_path(input);
+    let header = read_summary(input, output).header;
     let Some(output) = output else {
-        // Staging: identity only.
-        let mut header = format!("{} {path}", tool_label("Read"));
-        header.push_str(&identity_annotation(input));
         return ToolCardContent::header_only(header);
     };
-    let file = output.get("file").unwrap_or(output);
-    // Path is authoritative in `input`; fall back to the result envelope.
-    let path = if path == "?" {
-        extract_tool_path(file)
-    } else {
-        path
-    };
-    let content = file
+    let path = read_path(input, output);
+    let content = output
+        .get("file")
+        .unwrap_or(output)
         .get("content")
-        .and_then(|value| value.as_str())
+        .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
-    // runtime `TextFilePayload` serializes as camelCase via `#[serde(rename
-    // = "totalLines")]`. Snake_case kept as a defensive fallback in case the
-    // wire format is normalized later.
-    let total_lines = file
-        .get("totalLines")
-        .or_else(|| file.get("total_lines"))
-        .and_then(serde_json::Value::as_u64);
-    let mut header = format!("{} {path}", tool_label("Read"));
-    if let Some(total) = total_lines {
-        let _ = write!(header, " {DIM}({total} lines){RESET}");
-    }
-    header.push_str(&identity_annotation(input));
     if content.is_empty() {
         return ToolCardContent::header_only(header);
     }
@@ -1553,6 +1665,14 @@ pub(crate) fn edit_card(
         "Edited"
     };
     let mut header = format!("📝 {} {path}{suffix}", tool_label(verb));
+    if status == ToolStatus::Ok && occurrences == 1 && old_value != new_value {
+        let _ = write!(
+            header,
+            " {DIM}· +{} −{}{RESET}",
+            new_value.lines().count(),
+            old_value.lines().count()
+        );
+    }
     header.push_str(&identity_annotation(input));
     match preview {
         Some(preview) => ToolCardContent::new(header, preview),
@@ -1792,6 +1912,11 @@ fn search_identity(label: &str, input: &serde_json::Value) -> String {
                 std::fmt::Write::write_fmt(&mut header, format_args!(" {DIM}in {scope}{RESET}"));
         }
     }
+    for key in ["glob", "type"] {
+        if let Some(filter) = text(input, key) {
+            let _ = write!(header, " {DIM}· {key} {filter}{RESET}");
+        }
+    }
     header.push_str(&identity_annotation(input));
     header
 }
@@ -1803,14 +1928,9 @@ pub(crate) fn glob_card(
 ) -> ToolCardContent {
     let mut header = search_identity("Glob", input);
     if let Some(output) = output {
-        let num_files = output
-            .get("numFiles")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
-        let _ = std::fmt::Write::write_fmt(
-            &mut header,
-            format_args!(" {DIM}→ {num_files} files{RESET}"),
-        );
+        if let Some(count) = output["numFiles"].as_u64() {
+            let _ = write!(header, " {DIM}→ {count} files{RESET}");
+        }
     }
     ToolCardContent::header_only(header)
 }
@@ -1822,18 +1942,13 @@ pub(crate) fn grep_card(
 ) -> ToolCardContent {
     let mut header = search_identity("Grep", input);
     if let Some(output) = output {
-        let num_matches = output
-            .get("numMatches")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
-        let num_files = output
-            .get("numFiles")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
-        let _ = std::fmt::Write::write_fmt(
-            &mut header,
-            format_args!(" {DIM}→ {num_matches} matches across {num_files} files{RESET}"),
-        );
+        if let Some(files) = output["numFiles"].as_u64() {
+            let _ = write!(header, " {DIM}→ ");
+            if let Some(matches) = output["numMatches"].as_u64() {
+                let _ = write!(header, "{matches} matches across ");
+            }
+            let _ = write!(header, "{files} files{RESET}");
+        }
     }
     ToolCardContent::header_only(header)
 }
@@ -4007,7 +4122,14 @@ mod tests {
             "old_string": "line one\nline two\nline three",
             "new_string": "new one\nnew two",
         });
-        let content = tool_card_content("edit_file", &input, None, ToolStatus::Running, 0);
+        let content = tool_card_content(
+            "edit_file",
+            &input,
+            None,
+            ToolStatus::Running,
+            0,
+            ToolResultView::Interactive,
+        );
         let plain = strip_ansi(&render_tool_card(&content, ToolStatus::Running));
         assert!(plain.contains("Editing src/main.rs"), "{plain}");
         assert!(plain.contains("1 -line one"), "{plain}");
@@ -4022,7 +4144,13 @@ mod tests {
         // The optional `description` (bash schema supports it) renders as a
         // ` · ...` suffix — LLM-authored transparency next to the real command.
         let input = serde_json::json!({ "command": "ls -la", "description": "list files" });
-        let plain = ok_card_plain(&shell_card("Bash", &input, None));
+        let plain = ok_card_plain(&shell_card(
+            "Bash",
+            &input,
+            None,
+            ToolResultView::Standalone,
+            80,
+        ));
         assert!(plain.contains("Bash(ls -la)"), "{plain}");
         assert!(plain.contains("· list files"), "{plain}");
     }
@@ -4034,7 +4162,13 @@ mod tests {
         // transparency: the exact command run is never hidden.
         let input = serde_json::json!({ "command": "cd foo\ngit status" });
         let output = serde_json::json!({ "stdout": "On branch main", "stderr": "" });
-        let plain = ok_card_plain(&shell_card("Bash", &input, Some(&output)));
+        let plain = ok_card_plain(&shell_card(
+            "Bash",
+            &input,
+            Some(&output),
+            ToolResultView::Standalone,
+            80,
+        ));
         assert!(plain.contains("$ cd foo"), "{plain}");
         assert!(plain.contains("$ git status"), "{plain}");
         assert!(plain.contains("On branch main"), "{plain}");
@@ -4051,7 +4185,13 @@ mod tests {
         // is just the output — no redundant `$ ` echo.
         let input = serde_json::json!({ "command": "ls -la" });
         let output = serde_json::json!({ "stdout": "file.txt", "stderr": "" });
-        let plain = ok_card_plain(&shell_card("Bash", &input, Some(&output)));
+        let plain = ok_card_plain(&shell_card(
+            "Bash",
+            &input,
+            Some(&output),
+            ToolResultView::Standalone,
+            80,
+        ));
         assert!(plain.contains("Bash(ls -la)"), "{plain}");
         assert!(
             !plain.contains("$ ls -la"),

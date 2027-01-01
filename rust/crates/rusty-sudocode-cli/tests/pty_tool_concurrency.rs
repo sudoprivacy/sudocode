@@ -358,6 +358,95 @@ fn writer_barrier_waits_for_all_reads_and_next_read_sees_write() {
 }
 
 #[test]
+fn five_live_rows_follow_real_parallel_readers_across_a_writer() {
+    let env = TestEnv::new_mock("parallel-five-rows");
+    for name in [
+        "one.fifo",
+        "two.fifo",
+        "gate.fifo",
+        "three.fifo",
+        "four.fifo",
+    ] {
+        fifo(&env, name);
+    }
+    let sess = start_with_env(
+        &env,
+        &[
+            bash("one", &fifo_read("one.fifo")),
+            bash("two", &fifo_read("two.fifo")),
+            bash("write", "head -n 1 gate.fifo > written.txt"),
+            bash("three", &fifo_read("three.fifo")),
+            bash("four", &fifo_read("four.fifo")),
+        ],
+        "10",
+        &[("NO_COLOR", "1")],
+    );
+    let unopened = |name: &str| {
+        assert_eq!(
+            try_writer(env.workspace_root(), name)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ENXIO),
+            "{name} crossed a barrier"
+        );
+    };
+    // Both readers must open before either gets data. A sequential executor
+    // cannot pass this handshake, even if it paints two running rows early.
+    let first = writer(&env, "one.fifo", &sess);
+    let second = writer(&env, "two.fifo", &sess);
+    common::expect_screen(
+        &sess,
+        |s| {
+            s.contains("2 running · 3 queued")
+                && s.contains(concat!(
+                    "● Bash(head -n 1 one.fifo)\n",
+                    "● Bash(head -n 1 two.fifo)\n",
+                    "○ Bash(head -n 1 gate.fifo > written.txt)\n",
+                    "○ Bash(head -n 1 three.fifo)\n",
+                    "○ Bash(head -n 1 four.fifo)"
+                ))
+                && !s.lines().any(|line| line.trim() == "╎")
+        },
+        common::DEFAULT_TIMEOUT,
+        "two active and three queued rows without relying on color",
+    );
+    unopened("gate.fifo");
+    release(second, "SECOND_OUT_FIRST");
+    common::expect_screen(
+        &sess,
+        |s| s.contains("SECOND_OUT_FIRST") && s.contains("1 running · 3 queued"),
+        common::DEFAULT_TIMEOUT,
+        "finished sibling moves to history while the other still blocks the writer",
+    );
+    unopened("gate.fifo");
+    release(first, "FIRST_DONE");
+    let gate = writer(&env, "gate.fifo", &sess);
+    common::expect_screen(
+        &sess,
+        |s| {
+            s.contains("● Bash(head -n 1 gate.fifo > written.txt)")
+                && s.contains("1 running · 2 queued")
+        },
+        common::DEFAULT_TIMEOUT,
+        "writer runs alone",
+    );
+    unopened("three.fifo");
+    unopened("four.fifo");
+    release(gate, "WRITTEN");
+    let third = writer(&env, "three.fifo", &sess);
+    let fourth = writer(&env, "four.fifo", &sess);
+    assert_eq!(
+        std::fs::read_to_string(env.workspace_root().join("written.txt")).unwrap(),
+        "WRITTEN\n"
+    );
+    release(third, "THIRD_DONE");
+    release(fourth, "FOURTH_DONE");
+    done(&sess);
+    assert_result_order(&env, &["one", "two", "write", "three", "four"]);
+    finish(sess);
+}
+
+#[test]
 fn concurrency_limit_is_enforced_before_tool_started() {
     let env = TestEnv::new_mock("parallel-limit");
     fifo(&env, "one.fifo");
@@ -379,18 +468,21 @@ fn concurrency_limit_is_enforced_before_tool_started() {
     );
     common::expect_screen(
         &sess,
-        |s| s.lines().filter(|r| r.starts_with("╭─ Bash(")).count() == 2,
+        |s| {
+            s.contains("● Bash(head -n 1 one.fifo)\n○ Bash(head -n 1 two.fifo)")
+                && s.contains("1 running · 1 queued")
+        },
         common::DEFAULT_TIMEOUT,
-        "both pending cards painted",
+        "cap keeps the second row visibly queued",
     );
-    // The first border is running; the second must retain its queued color.
+    // The first marker is running; the second must retain its queued color.
     sess.render(|screen| {
         let raw = screen.raw();
         let rows: Vec<_> = raw.rows(0, raw.size().1).collect();
         let colors: Vec<_> = rows
             .iter()
             .enumerate()
-            .filter(|(_, r)| r.starts_with("╭─ Bash("))
+            .filter(|(_, r)| r.starts_with("● Bash(") || r.starts_with("○ Bash("))
             .map(|(i, _)| {
                 format!(
                     "{:?}",
@@ -1370,7 +1462,11 @@ fn mutating_or_unknown_command_flags_keep_the_writer_barrier() {
         let read = writer(&env, "read.fifo", &sess);
         common::expect_screen(
             &sess,
-            |s| s.lines().filter(|row| row.starts_with("╭─ Bash(")).count() == 2,
+            |s| {
+                s.contains("● Bash(head -n 1 read.fifo)")
+                    && s.contains("○ Bash(")
+                    && s.contains("1 running · 1 queued")
+            },
             common::DEFAULT_TIMEOUT,
             "both calls admitted to renderer",
         );

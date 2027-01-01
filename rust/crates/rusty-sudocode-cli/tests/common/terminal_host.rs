@@ -66,10 +66,10 @@ impl ControlObservation {
                     );
                 }
             }
-            let reads = controller.wait_closed();
+            let traffic = controller.wait_closed();
             assert!(
-                reads.receive_only > 0,
-                "missing receive-only live read: {reads:?}"
+                traffic.receive_only > 0,
+                "missing receive-only live read: {traffic:?}"
             );
             assert!(
                 counts
@@ -82,7 +82,7 @@ impl ControlObservation {
             json!({
                 "status": "passed", "notifications": counts,
                 "live_reads": {
-                    "calls": reads.calls, "receive_only": reads.receive_only, "empty": reads.empty
+                    "calls": traffic.calls, "receive_only": traffic.receive_only, "empty": traffic.empty
                 }
             })
         });

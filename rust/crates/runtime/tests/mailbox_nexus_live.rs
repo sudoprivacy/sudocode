@@ -1118,6 +1118,53 @@ fn check_outbox_order(endpoint: &str, template: &MailboxEnvelope) {
     println!("VFS_OUTBOX_ORDER_OK held=3 independent=1 ordered=3 duplicate=0 unknown=1");
 }
 
+fn check_pinned_retry(client: &Arc<NexusVfsClient>, template: &MailboxEnvelope) {
+    use runtime::fs_backend::NexusVfsFsBackend;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // After the offline send, permit exactly one resolution. Both writes
+    // must reach the real WAL before a subsequent reconnect is possible.
+    let scratch = tempfile::tempdir().unwrap();
+    let queue = runtime::send_outbox::SendOutbox::new(scratch.path());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&calls);
+    let backend = Arc::new(NexusVfsFsBackend::from_arc_mtls(
+        Arc::clone(client),
+        String::new(),
+        "root",
+    ));
+    let sender = Mailbox::migrated_nexus_resolving(template.from.clone(), move || {
+        let attempt = count.fetch_add(1, Ordering::SeqCst);
+        match attempt {
+            0 => Err("credential pending".into()),
+            1 => Ok(Arc::clone(&backend)),
+            _ => Err("unexpected extra resolution".into()),
+        }
+    })
+    .with_outbox(queue.clone());
+    let mut next = template.clone();
+    next.to = format!("pinned-{}", fresh());
+    next.send_id = None;
+    let path = sender.transcript_path(&next.to);
+    let error = sender.send(next.clone()).unwrap_err();
+    assert!(error.contains("queued as send"), "{error}");
+    assert_eq!(queue.list().unwrap().len(), 1);
+    next.body = "second".into();
+    sender.send(next).unwrap();
+    assert!(queue.list().unwrap().is_empty());
+    sender.retry_outbox(None).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    for (offset, body) in [(0, "first"), (1, "second")] {
+        let read = client.stream_read_at(&path, offset, false, 0, "").unwrap();
+        let frame = MailboxEnvelope::from_bytes(&read.data).unwrap();
+        assert_eq!(frame.body, body);
+        let id = frame.send_id.unwrap();
+        assert!(id.starts_with(&format!("nxw1-{offset:016x}-")), "{id}");
+    }
+    assert_eq!(client.stat(&path, "").unwrap().size, 2);
+    println!("VFS_PINNED_RETRY_OK offline=1 ready=1 ordered=2 pending=0");
+}
+
 fn check_keyed_reconnect(endpoint: &str, client: &Arc<NexusVfsClient>, auth: &str) {
     let dir = std::env::var("NEXUS_A2A_TEST_CERT_DIR").unwrap();
     let agent = runtime::nexus_mailbox::AgentCredential::load(&dir)
@@ -1139,6 +1186,7 @@ fn check_keyed_reconnect(endpoint: &str, client: &Arc<NexusVfsClient>, auth: &st
         request_id: None,
     };
     check_outbox_order(endpoint, &first);
+    check_pinned_retry(client, &first);
     sender.send(first.clone()).unwrap();
     // Ignore success, reconnect with the same certificate and submit the
     // exact request again. Raw stream reads bypass all receiver deduplication.

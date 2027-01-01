@@ -459,6 +459,7 @@ jobs:
           set -euo pipefail
           cargo test --locked --no-fail-fast -p runtime --test receiver_single_lease --test mailbox_delivery --test mailbox_append_reconcile --test send_outbox | tee "$RUNNER_TEMP/peer-delivery.log"
           grep -F 'test frozen_legacy_pair_maps_real_native_and_pull_progress_without_replaying_a_retry ... ok' "$RUNNER_TEMP/peer-delivery.log"
+          grep -F 'test reconnect_checks_both_contacts_without_retaining_the_previous_backend ... ok' "$RUNNER_TEMP/peer-delivery.log"
           cargo test --locked --no-fail-fast -p runtime --test cursor_fence --test cursor_fence_processes --test receiver_retry_diagnostics -- --test-threads=1 | tee "$RUNNER_TEMP/legacy-progress.log"
           grep -F 'test invalid_legacy_positions_refuse_read_and_claim_without_overwrite ... ok' "$RUNNER_TEMP/legacy-progress.log"
           grep -F 'test disk_reader_recognizes_existing_legacy_delivery_history ... ok' "$RUNNER_TEMP/legacy-progress.log"
@@ -729,6 +730,7 @@ jobs:
           grep -F 'VFS_BOUND_PEER_OK registered=1 replay_appends=0' "$log"
           grep -F 'VFS_PEER_APPEND_OK refused=3 replay_appends=0 position=1 post_commit_conflicts=1' "$log"
           grep -F 'VFS_OUTBOX_ORDER_OK held=3 independent=1 ordered=3 duplicate=0 unknown=1' "$log"
+          grep -F 'VFS_PINNED_RETRY_OK offline=1 ready=1 ordered=2 pending=0' "$log"
           grep -F 'VFS_STREAM_PASSIVE_HINT_OK' "$log"
           sha256sum rust/Cargo.toml rust/Cargo.lock ../nexus-vfs/Cargo.lock
           git -C ../nexus-vfs diff --exit-code

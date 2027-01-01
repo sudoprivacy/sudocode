@@ -15,7 +15,8 @@
 // receiver observation and tracing path, never directly on terminal streams.
 #![deny(clippy::print_stderr, clippy::print_stdout)]
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 
 use crate::agent_mailbox::MailboxEnvelope;
 use crate::fs_backend::{
@@ -887,15 +888,10 @@ pub struct Mailbox {
     backend: MailboxBackend,
     self_id: String,
     convention: InboxConvention,
-    /// Recipients whose inbox this mailbox has already created.
-    ///
-    /// Creation is idempotent, so this is a cost decision rather than a
-    /// correctness one: it keeps the steady state at one round trip per send
-    /// instead of two. Safe to remember in a way the framing decision is NOT —
-    /// a stream that exists stays a stream, and an agent inbox is a durable
-    /// identity nothing deletes, whereas `is_append_stream` changes its answer
-    /// the moment a stream is created.
-    provisioned: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Remember successful contact provisioning only on the connection
+    /// that performed it. A reconnect must check both links again without
+    /// keeping the old backend or its credentials alive.
+    provisioned: std::sync::Mutex<HashMap<String, Weak<dyn FsBackend>>>,
     /// Whether every writer this mailbox reads was authenticated by its
     /// transport, so a frame's `from` is the writer's identity rather than its
     /// claim. Set by the constructor that knows: never by a sender.
@@ -928,7 +924,7 @@ impl Mailbox {
             ),
             self_id,
             convention,
-            provisioned: std::sync::Mutex::new(std::collections::HashSet::new()),
+            provisioned: std::sync::Mutex::new(HashMap::new()),
             authenticated_senders: false,
             outbox_pass: std::sync::Mutex::new(()),
             outbox_retry_interval: OUTBOX_RETRY_INTERVAL,
@@ -1117,21 +1113,26 @@ impl Mailbox {
     /// read    -> StreamNotFound            the recipient can never see it
     /// ensure  -> entry_type immutable      and can never repair its own inbox
     /// ```
-    fn ensure_provisioned(&self, backend: &dyn FsBackend, recipient: &str) -> Result<(), Unsent> {
+    fn ensure_provisioned(
+        &self,
+        backend: &Arc<dyn FsBackend>,
+        recipient: &str,
+    ) -> Result<(), Unsent> {
+        let binding = Arc::downgrade(backend);
         {
             let seen = self
                 .provisioned
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if seen.contains(recipient) {
+            if seen.get(recipient).is_some_and(|old| old.ptr_eq(&binding)) {
                 return Ok(());
             }
         }
-        self.build_conversation(backend, recipient)?;
+        self.build_conversation(backend.as_ref(), recipient)?;
         self.provisioned
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(recipient.to_string());
+            .insert(recipient.to_string(), binding);
         Ok(())
     }
 
@@ -1640,36 +1641,29 @@ impl Mailbox {
         }
         let path = self.transcript_path(&envelope.to);
 
-        // Pin the backend for provisioning, classification and writing.
-        // Never choose a different protocol based on an RPC error.
-        let (backend, streams) = match self.backend.for_send() {
+        // One resolution covers older queued messages, this append and
+        // error handling. A separate retry pass obtains its own binding.
+        let binding = match self.backend.for_send() {
             Ok(backend) => backend,
             Err(error) => return Err(self.persist_unsent(&envelope, error, 0, !existing_send_id)),
         };
+        let (backend, streams) = &binding;
         let writer = self.peer_writer(backend.as_ref(), streams.as_deref(), &envelope);
-        if let Some(appender) = writer {
-            return self.send_once(
-                backend.as_ref(),
-                appender,
-                &path,
-                envelope,
-                !existing_send_id,
-            );
-        }
-        let prepared = self.prepare(backend.as_ref(), &envelope.to, &path);
-
-        // Provision on BOTH branches. It used to happen only on the framed one,
-        // so over a host FS the conversation was never indexed: the recipient
-        // had nothing to discover and heard nothing, while every send reported
-        // success.
-        let framed = match prepared {
-            Ok(framed) => framed,
-            Err(unsent) => return Err(self.queue_unsent(&envelope, unsent)),
+        // A keyed writer provisions and samples its tail after draining
+        // predecessors. Legacy stores must first distinguish streams from files.
+        let framed = match writer {
+            Some(_) => true,
+            None => self
+                .prepare(backend, &envelope.to, &path)
+                .map_err(|error| self.queue_unsent(backend.as_ref(), &envelope, error))?,
         };
 
         if framed {
             // Older sends to this peer still queued after an outage go first.
-            self.retry_outbox(Some(&envelope.to))?;
+            self.retry_queued(Some(&binding), |entry| entry.envelope.to == envelope.to)?;
+            if let Some(appender) = writer {
+                return self.send_once(backend, appender, &path, envelope, !existing_send_id);
+            }
             if self.outbox.defer_legacy(&envelope)? {
                 return Err(Self::waiting_for_peer(&envelope));
             }
@@ -1702,6 +1696,7 @@ impl Mailbox {
                     Err(format!("mailbox send to {path}: {error}"))
                 }
                 Err(error) if append_wrote_nothing(&error) => Err(self.queue_unsent(
+                    backend.as_ref(),
                     &envelope,
                     Unsent::io(format_args!("append to {path}"), &error),
                 )),
@@ -1773,7 +1768,7 @@ impl Mailbox {
 
     fn prepare_stream(
         &self,
-        backend: &dyn FsBackend,
+        backend: &Arc<dyn FsBackend>,
         appender: &dyn StreamAppender,
         path: &str,
         to: &str,
@@ -1786,7 +1781,7 @@ impl Mailbox {
                 .map(Some)
                 .map_err(|error| Unsent::io(format_args!("observe {path}"), &error));
         }
-        if !Self::classify(backend, path)? {
+        if !Self::classify(backend.as_ref(), path)? {
             return Err(Unsent {
                 message: format!("expected a durable stream at {path}"),
                 refused: true,
@@ -1797,13 +1792,12 @@ impl Mailbox {
 
     fn send_once(
         &self,
-        backend: &dyn FsBackend,
+        backend: &Arc<dyn FsBackend>,
         appender: &dyn StreamAppender,
         path: &str,
         mut envelope: MailboxEnvelope,
         fresh: bool,
     ) -> Result<(), String> {
-        self.retry_outbox(Some(&envelope.to))?;
         let tail = match self.prepare_stream(backend, appender, path, &envelope.to, fresh) {
             Err(error) if error.refused => return Err(error.message),
             Err(error) => return Err(self.queue_stream(&envelope, error.message, fresh)),
@@ -1839,9 +1833,9 @@ impl Mailbox {
 
     /// Provision the conversation with `to` and say whether its transcript at
     /// `path` is framed: everything a send does before its append.
-    fn prepare(&self, backend: &dyn FsBackend, to: &str, path: &str) -> Result<bool, Unsent> {
+    fn prepare(&self, backend: &Arc<dyn FsBackend>, to: &str, path: &str) -> Result<bool, Unsent> {
         self.ensure_provisioned(backend, to)?;
-        Self::classify(backend, path)
+        Self::classify(backend.as_ref(), path)
     }
 
     /// What `send` reports for a send that stopped before its append, or whose
@@ -1852,13 +1846,13 @@ impl Mailbox {
     /// where the backend frames its logs: there a failure is a replica or a
     /// link catching up, while a plain file's failure is the disk's answer and
     /// is reported as it is. A refusal is never queued.
-    fn queue_unsent(&self, envelope: &MailboxEnvelope, unsent: Unsent) -> String {
-        let retried = !unsent.refused
-            && self
-                .backend
-                .resolve()
-                .map_or(true, |backend| backend.frames_append_logs());
-        if !retried {
+    fn queue_unsent(
+        &self,
+        backend: &dyn FsBackend,
+        envelope: &MailboxEnvelope,
+        unsent: Unsent,
+    ) -> String {
+        if unsent.refused || !backend.frames_append_logs() {
             return unsent.message;
         }
         self.persist_unsent(envelope, unsent.message, 1, false)
@@ -2045,14 +2039,14 @@ impl Mailbox {
     /// The outbox cannot be listed, the backend cannot be resolved, or a
     /// queued send's record cannot be updated.
     pub fn retry_outbox(&self, only_to: Option<&str>) -> Result<(), String> {
-        self.retry_queued(|entry| only_to.is_none_or(|to| entry.envelope.to == to))
+        self.retry_queued(None, |e| only_to.is_none_or(|to| e.envelope.to == to))
     }
 
     /// Retry the queued sends whose back-off has run out
     /// ([`crate::send_outbox::QueuedSend::due`]).
     fn retry_due(&self) -> Result<(), String> {
         let now = crate::agent_mailbox::now_secs();
-        self.retry_queued(|entry| entry.due(now, self.outbox_retry_interval))
+        self.retry_queued(None, |entry| entry.due(now, self.outbox_retry_interval))
     }
 
     /// Retry the queued sends `pick` takes, oldest first. A send it leaves
@@ -2068,6 +2062,7 @@ impl Mailbox {
     /// own timeout.
     fn retry_queued(
         &self,
+        pinned: Option<&SendBinding>,
         pick: impl Fn(&crate::send_outbox::QueuedSend) -> bool,
     ) -> Result<(), String> {
         use crate::send_outbox::{QueuedSend, SendOutcome};
@@ -2094,7 +2089,10 @@ impl Mailbox {
         if queued.is_empty() {
             return Ok(());
         }
-        let (backend, streams) = self.backend.for_send()?;
+        let (backend, streams) = match pinned {
+            Some(binding) => binding.clone(),
+            None => self.backend.for_send()?,
+        };
         // A later entry's backoff cannot stall an earlier eligible head.
         let mut stalled: Vec<String> = Vec::new();
         for mut entry in queued {
@@ -2132,7 +2130,7 @@ impl Mailbox {
                 };
                 let prepared = match (writer, &request) {
                     (Some(appender), Some(request)) => self.prepare_stream(
-                        backend.as_ref(),
+                        &backend,
                         appender,
                         &path,
                         &entry.envelope.to,
@@ -2166,10 +2164,7 @@ impl Mailbox {
             // No attempt before the stream exists. Never write a raw frame
             // to a byte-addressed transcript.
             if !(first_submission && replay.is_some())
-                && !matches!(
-                    self.prepare(backend.as_ref(), &envelope.to, &path),
-                    Ok(true)
-                )
+                && !matches!(self.prepare(&backend, &envelope.to, &path), Ok(true))
             {
                 if entry.past_limits(now) {
                     self.outbox.expire(&entry)?;

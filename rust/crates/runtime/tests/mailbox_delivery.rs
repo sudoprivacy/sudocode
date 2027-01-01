@@ -47,15 +47,16 @@ fn mounted_kernel() -> Arc<Kernel> {
     kernel
 }
 
+fn connection(kernel: &Arc<Kernel>, name: &str) -> Arc<dyn FsBackend> {
+    Arc::new(KernelFsBackend::for_agent_descriptor(
+        Arc::clone(kernel),
+        &planted(name),
+        "/",
+    ))
+}
+
 fn mailbox(kernel: &Arc<Kernel>, name: &str) -> Mailbox {
-    Mailbox::daemon_absolute(
-        Arc::new(KernelFsBackend::for_agent_descriptor(
-            Arc::clone(kernel),
-            &planted(name),
-            "/",
-        )),
-        name.into(),
-    )
+    Mailbox::daemon_absolute(connection(kernel, name), name.into())
 }
 
 fn note(body: &str) -> runtime::agent_mailbox::MailboxEnvelope {
@@ -395,6 +396,38 @@ fn restore_and_receive(
     assert!(end.frames().is_empty());
     assert_eq!(kernel.stream_tail(&path).unwrap(), 3);
     println!("FROZEN_PAIR_RESTORE_OK mapped=2,1 retried=1 pending=2..3 resumed=1 committed=3");
+}
+
+#[test]
+fn reconnect_checks_both_contacts_without_retaining_the_previous_backend() {
+    // Two isolated mounts make any reliance on the old contact links visible.
+    // No pending request or consumer position moves between the stores.
+    let first = mounted_kernel();
+    let second = mounted_kernel();
+    let initial = connection(&first, "sender");
+    let old = Arc::downgrade(&initial);
+    let active = Arc::new(Mutex::new(initial));
+    let source = Arc::clone(&active);
+    let scratch = tempfile::tempdir().unwrap();
+    let queue = runtime::send_outbox::SendOutbox::new(scratch.path());
+    let sender = Mailbox::daemon_resolving("sender".into(), move || {
+        Ok(Arc::clone(&source.lock().unwrap()))
+    })
+    .with_outbox(queue.clone());
+    sender.send(note("before")).unwrap();
+    *active.lock().unwrap() = connection(&second, "sender");
+    assert!(old.upgrade().is_none());
+    sender.send(note("after")).unwrap();
+    assert!(queue.list().unwrap().is_empty());
+    for (kernel, body) in [(&first, "before"), (&second, "after")] {
+        let receiver = mailbox(kernel, "receiver");
+        let writer = mailbox(kernel, "sender");
+        assert_eq!(writer.list_conversations().unwrap(), ["receiver"]);
+        assert_eq!(receiver.list_conversations().unwrap(), ["sender"]);
+        let messages = receiver.read_conversation("sender").unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].body, body);
+    }
 }
 
 #[test]

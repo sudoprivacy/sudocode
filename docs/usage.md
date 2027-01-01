@@ -749,8 +749,9 @@ calls were folded.
 
 A single call keeps its open frame with a dashed `╎` tail when it fits.
 The running marker or frame pulses amber and stays steady with 16 colors or
-`NO_COLOR`. Completed cards close with `╰─` in scrollback.
-Completed results appear immediately, even while another call is still running.
+`NO_COLOR`. When a call finishes, its live row disappears and its result
+appears immediately in [tool history](#tool-history), even while another
+call is still running.
 Captured stdout/stderr belongs to that Bash invocation; a concurrently spawned
 sibling cannot keep its output pipes open after the command exits.
 Cancellation or a broken provider stream stops unfinished calls and preserves

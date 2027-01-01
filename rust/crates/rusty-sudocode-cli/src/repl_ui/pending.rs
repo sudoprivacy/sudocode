@@ -1,9 +1,7 @@
 //! Live tool and message rows. History owns the full result cards.
 
-use std::fmt::Write as _;
-
 use super::{queued_message, PendingItem};
-use crate::cli::format::{pending_tool_row, render_tool_card_with_width, ToolStatus};
+use crate::cli::format::{pending_tool_row, plural, render_tool_card_with_width, ToolStatus};
 use crate::render::{
     activity::ToolActivity, text_layout::truncate_to_width, theme, ColorSupport, DIM, RESET,
 };
@@ -53,12 +51,7 @@ impl<'a> PendingView<'a> {
             if !summary.is_empty() {
                 summary.push_str(" · ");
             }
-            let noun = if self.messages == 1 {
-                "message"
-            } else {
-                "messages"
-            };
-            let _ = write!(summary, "{} {noun}", self.messages);
+            summary.push_str(&plural(self.messages, "message"));
         }
         summary
     }

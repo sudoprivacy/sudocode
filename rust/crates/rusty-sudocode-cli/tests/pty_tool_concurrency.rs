@@ -414,7 +414,11 @@ fn five_live_rows_follow_real_parallel_readers_across_a_writer() {
     release(second, "SECOND_OUT_FIRST");
     common::expect_screen(
         &sess,
-        |s| s.contains("SECOND_OUT_FIRST") && s.contains("1 running · 3 queued"),
+        |s| {
+            s.contains("✓ Bash(head -n 1 two.fifo)")
+                && s.contains("SECOND_OUT_FIRST")
+                && s.contains("1 running · 3 queued")
+        },
         common::DEFAULT_TIMEOUT,
         "finished sibling moves to history while the other still blocks the writer",
     );
@@ -438,6 +442,17 @@ fn five_live_rows_follow_real_parallel_readers_across_a_writer() {
     assert_eq!(
         std::fs::read_to_string(env.workspace_root().join("written.txt")).unwrap(),
         "WRITTEN\n"
+    );
+    common::expect_screen(
+        &sess,
+        |s| {
+            s.contains("✓ Bash(head -n 1 gate.fifo > written.txt)")
+                && s.contains("● Bash(head -n 1 three.fifo)")
+                && s.contains("● Bash(head -n 1 four.fifo)")
+                && !s.contains("● Bash(head -n 1 gate.fifo")
+        },
+        common::DEFAULT_TIMEOUT,
+        "the queued writer has moved to history and both following readers are live",
     );
     release(third, "THIRD_DONE");
     release(fourth, "FOURTH_DONE");

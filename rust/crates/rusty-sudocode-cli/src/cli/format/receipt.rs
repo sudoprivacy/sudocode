@@ -126,12 +126,7 @@ pub(super) fn render(
     };
     let frame = format!("{RESET}{}", theme().fg_seq(role));
     let cols = left_frame::body_width(width);
-    let label = content
-        .header
-        .strip_prefix("📝 ")
-        .or_else(|| content.header.strip_prefix("✏️ "))
-        .unwrap_or(&content.header);
-    let mut header = label.replace(['\n', '\r', '\t'], " ");
+    let mut header = content.row_header().into_owned();
     if !shell
         && output
             .as_str()

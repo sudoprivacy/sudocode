@@ -792,8 +792,8 @@ pub(crate) enum ToolStatus {
 
 /// The *semantic* content of a tool card, free of any frame, prefix, or
 /// status decoration. Per-tool extractors (`bash_card`, `read_card`, …)
-/// produce this. Pending and standalone cards use a frame. The interactive
-/// history renderer also has access to on-demand inspection.
+/// produce this. Live rows and interactive history share the same identity
+/// and standalone cards retain a full frame.
 #[derive(Debug)]
 pub(crate) struct ToolCardContent {
     /// Unabridged identity; layout fits it to the terminal at paint time.
@@ -808,6 +808,17 @@ pub(crate) struct ToolCardContent {
 }
 
 impl ToolCardContent {
+    /// Status occupies the first column in both the live list and history.
+    /// A second file-operation icon would shift the name as the call finishes.
+    fn row_header(&self) -> std::borrow::Cow<'_, str> {
+        let label = self
+            .header
+            .strip_prefix("📝 ")
+            .or_else(|| self.header.strip_prefix("✏️ "))
+            .unwrap_or(&self.header);
+        crate::render::left_frame::single_line_header(label)
+    }
+
     fn header_only(header: String) -> Self {
         Self {
             header,
@@ -869,16 +880,16 @@ pub(crate) fn pending_tool_row(
         "○"
     };
     let color = ansi_fg(tool_status_color(status, is_pulse_low));
-    let title = crate::render::left_frame::single_line_header(&content.header);
+    let title = content.row_header();
     let row = format!("{RESET}{color}{marker}{RESET} {title}");
     format!("{}{RESET}", truncate_to_width(&row, width))
 }
 
-/// A single pending call or a finished result uses an L-frame whose color carries
+/// A single pending call or a standalone result uses a frame whose color carries
 /// the status. `╭─ header` / `│ body…` / `╰─`, colored amber (running),
 /// syntax-theme green (ok), or red (error). A call that is still queued or
 /// running has not finished, so its frame stays open with a `╎` tail and closes
-/// when the result is committed. All frame strokes use regular weight without
+/// for standalone results. All frame strokes use regular weight without
 /// dimming so the corners align with the vertical border.
 ///
 /// Deliberately never draws a right border: tool output carries ANSI, tabs,

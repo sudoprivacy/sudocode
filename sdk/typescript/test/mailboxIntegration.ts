@@ -149,7 +149,11 @@ async function main(): Promise<void> {
         if (loseReply) { loseReply = false; socket.terminate(); return; }
         result = { queuedSubmission: submission };
       } else throw new Error(`Unexpected native method ${call.method}`);
-      if (call.method === incomplete && result.nextCursor === null) delete result.nextCursor;
+      if (call.method === incomplete) {
+        assert.ok(result && typeof result === 'object' && 'nextCursor' in result);
+        const { nextCursor, ...page } = result;
+        if (nextCursor === null) result = page;
+      }
       socket.send(JSON.stringify({ jsonrpc: '2.0', id: call.id, result }));
     } catch (error) { nativeFailure = error; socket.terminate(); }
   }));

@@ -231,7 +231,7 @@ fn interaction_setting_respects_workspace_and_environment_precedence() {
         ],
         false,
     );
-    assert!(env.captured_message_bodies().is_empty());
+    assert_eq!(env.captured_message_bodies(), Vec::<String>::new());
 }
 
 #[test]
@@ -1165,13 +1165,20 @@ fn long_review_preview_stays_on_one_line_and_leaves_with_its_request() {
     assert_eq!(terminal.expect_eof().unwrap(), 0);
 }
 
-fn expect_blocking_resume_refused(env: &TestEnv) {
+fn expect_blocking_resume_refused(env: &TestEnv, journal: &std::path::Path) {
+    let original = std::fs::read(journal).unwrap();
+    let requests = env.captured_message_bodies();
+    let initial = requests.last().unwrap();
+    assert_eq!(initial.matches("Do not ask again in chat").count(), 2);
+    assert!(!initial.contains("Alt+Q"));
     let mut disabled = env.spawn_with_env(
         &["--permission-mode", "workspace-write", "--resume"],
         &[("SUDOCODE_NONBLOCKING_INTERACTIONS", "0")],
     );
     disabled.expect("Resolve outstanding interactions").unwrap();
     assert_ne!(disabled.expect_eof().unwrap(), 0);
+    assert_eq!(std::fs::read(journal).unwrap(), original);
+    assert_eq!(env.captured_message_bodies(), requests);
 }
 
 #[test]
@@ -1181,20 +1188,13 @@ fn resumed_reviews_share_one_preview_and_only_explicit_plan_approval_unlocks_wri
     let effect = env.workspace_root().join("audit.txt");
     let flags = [("SUDOCODE_PLAN_FILE", plan.to_str().unwrap())];
     publish_terminal_reviews(&env, &flags);
-    let requests = env.captured_message_bodies();
-    let initial = requests.last().unwrap();
-    assert_eq!(initial.matches("Do not ask again in chat").count(), 2);
-    assert!(!initial.contains("Alt+Q"));
     let journals = interaction_journals(&env);
     assert_eq!(journals.len(), 1);
+    expect_blocking_resume_refused(&env, &journals[0]);
     let journal =
         || serde_json::from_slice::<Value>(&std::fs::read(&journals[0]).unwrap()).unwrap();
     let original = journal();
     assert_eq!(original["records"].as_array().unwrap().len(), 2);
-
-    expect_blocking_resume_refused(&env);
-    assert_eq!(journal(), original);
-    assert_eq!(env.captured_message_bodies().len(), requests.len());
 
     let mut terminal = env.spawn_with_env_at_size(
         &["--permission-mode", "workspace-write", "--resume"],

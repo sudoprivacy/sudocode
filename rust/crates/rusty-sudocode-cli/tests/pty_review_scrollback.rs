@@ -36,15 +36,7 @@ fn real_terminal_long_reviews_preserve_scrollback_and_reading_position() {
             format!("Exercise review with supplied tool input. Call {} with exactly this JSON input: {}. Wait for the user's decision. If a plan is rejected, leave it saved without calling write_plan again. After review completes respond with exactly Review finished.",
                 call["name"].as_str().unwrap(), call["input"])
         };
-        let log_root = std::env::var_os("SCODE_TERMINAL_LOG_DIR")
-            .map_or_else(
-                || env.workspace_root().join("terminal-logs"),
-                std::path::PathBuf::from,
-            )
-            .join(format!(
-                "review-{kind}{}",
-                if no_color { "-no-color" } else { "" }
-            ));
+        let log_root = review_log_root(&env, kind, no_color);
         let auth = if env.is_live() {
             std::env::var("SCODE_LIVE_AUTH_MODE").unwrap_or_else(|_| "proxy".into())
         } else {
@@ -113,6 +105,15 @@ fn real_terminal_long_reviews_preserve_scrollback_and_reading_position() {
             }
         }
     }
+}
+
+fn review_log_root(env: &TestEnv, kind: &str, no_color: bool) -> std::path::PathBuf {
+    let root = std::env::var_os("SCODE_TERMINAL_LOG_DIR").map_or_else(
+        || env.workspace_root().join("terminal-logs"),
+        std::path::PathBuf::from,
+    );
+    let suffix = if no_color { "-no-color" } else { "" };
+    root.join(format!("review-{kind}{suffix}"))
 }
 
 fn seed_review_history(env: &TestEnv, saved_path: &std::path::Path) {

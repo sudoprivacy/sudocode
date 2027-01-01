@@ -429,6 +429,9 @@ jobs:
           PY
           sha256sum rust/Cargo.toml rust/Cargo.lock rust/crates/service-host/runtime-artifacts.json ../nexus-vfs/Cargo.lock
           (cd rust && cargo tree --locked -i oid-registry)
+      - name: Run workspace Clippy against the paired VFS revision
+        working-directory: scode/rust
+        run: python ../.github/scripts/ci_clippy.py
       - name: Exercise the regular cold fetch and cached daemon lookup
         id: daemon
         working-directory: scode

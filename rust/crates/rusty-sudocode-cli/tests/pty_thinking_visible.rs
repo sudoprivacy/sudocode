@@ -110,7 +110,10 @@ fn unfinished_thinking_previews_before_the_signature_and_commits_once() {
         let batch = serde_json::json!([{
             "id": "read", "name": "Read", "input": {"file_path": path},
             "stream_wait_for": gate, "stream_pause_at": "thinking_delta",
-            "stream_thinking": [{"thinking": text, "signature": "fixture-signature"}]
+            "stream_thinking": [
+                {"thinking": text, "signature": "fixture-signature"},
+                {"thinking": "Next separate summary", "signature": "fixture-next"}
+            ]
         }]);
         let prompt = env.prompt(
             &format!("Read the sample. TOOL_BATCH:{batch}"),
@@ -157,13 +160,39 @@ fn unfinished_thinking_previews_before_the_signature_and_commits_once() {
             env.timeout(),
             "draft after handoff",
         );
-        let screen = session.render(common::screen_contents);
-        assert!(
-            shown_once(&screen),
-            "history owns each reasoning line once: {screen}"
+        // Neither signed block carries a separator. The terminal must keep
+        // them distinct without inserting characters into the saved blocks.
+        let both_blocks = |screen: &str| {
+            shown_once(screen)
+                && screen
+                    .lines()
+                    .filter(|row| row.trim_end() == "✻ Next separate summary")
+                    .count()
+                    == 1
+        };
+        common::expect_screen_settled(
+            &session,
+            both_blocks,
+            env.timeout(),
+            "history owns each signed reasoning block once",
         );
         session.send("\x15/exit\r").unwrap();
         assert_eq!(session.expect_eof().unwrap(), 0);
+
+        let mut resumed = env.spawn_with_env_at_size(
+            &["--permission-mode", "read-only", "--resume"],
+            &[],
+            50,
+            120,
+        );
+        common::expect_screen_settled(
+            &resumed,
+            both_blocks,
+            env.timeout(),
+            "replay preserves the same reasoning boundaries",
+        );
+        resumed.send("/exit\r").unwrap();
+        assert_eq!(resumed.expect_eof().unwrap(), 0);
     }
 }
 

@@ -1,5 +1,7 @@
 //! Real-provider compaction acceptance and cache-usage observations.
 mod common;
+#[path = "support/peer_description_discovery.rs"]
+mod peer_description_discovery;
 
 use std::time::Duration;
 
@@ -137,8 +139,7 @@ fn verify_live_peer_discovery(env: &TestEnv, description: &Value) {
         .iter()
         .find(|row| row["name"] == "peercompass-author")
         .expect("the author remains discoverable after exit");
-    assert_eq!(author["description"], description["description"]);
-    assert_eq!(author["description_updated_at"], description["updated_at"]);
+    peer_description_discovery::assert_views(env, "peercompass-observer", author, description);
 }
 
 fn live_history(env: &TestEnv) -> std::path::PathBuf {

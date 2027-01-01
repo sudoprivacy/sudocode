@@ -7,6 +7,8 @@ mod common;
 mod host_managed_goal;
 #[path = "support/https_gateway.rs"]
 mod https_gateway;
+#[path = "support/peer_description_discovery.rs"]
+mod peer_description_discovery;
 #[path = "support/request_evidence.rs"]
 mod request_evidence;
 
@@ -1555,7 +1557,10 @@ fn assert_peer_compaction_prefix(ordinary: &Value, compact: &Value) {
 fn assert_peer_description_discovery(env: &TestEnv, capture: &Capture, description: &Value) {
     // A new peer, driven through its real model/tool loop, reads the same namespace.
     peer_description_settings(env, "description-observer");
-    let mut observer = env.spawn(&["--permission-mode", "read-only"]);
+    let mut observer = env.spawn_with_env(
+        &["--permission-mode", "read-only"],
+        &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")],
+    );
     observer.resize(60, 160).unwrap();
     common::expect_input_line_cleared(&observer, WAIT, "description observer ready");
     turn(&mut observer, "LIST_PEER_DESCRIPTIONS");
@@ -1590,8 +1595,7 @@ fn assert_peer_description_discovery(env: &TestEnv, capture: &Capture, descripti
         .iter()
         .find(|row| row["name"] == "description-author")
         .unwrap();
-    assert_eq!(author["description"], description["description"]);
-    assert_eq!(author["description_updated_at"], description["updated_at"]);
+    peer_description_discovery::assert_views(env, "description-observer", author, description);
     assert_eq!(
         author["active"], false,
         "description freshness does not assert runtime liveness"
@@ -1601,12 +1605,37 @@ fn assert_peer_description_discovery(env: &TestEnv, capture: &Capture, descripti
         .any(|row| row["name"] == "empty-peer" && row.get("description").is_none()));
     common::expect_screen_settled(
         &observer,
+        |screen| screen.contains("AgentList") && screen.contains("Investigating peer discovery"),
+        WAIT,
+        "the model-facing card shows the discovered description",
+    );
+    let before = common::turn_status_marker(&observer);
+    let requests = capture.bodies().len();
+    observer.send("\x1b[D").unwrap();
+    common::expect_screen(
+        &observer,
+        |screen| screen.contains("No subagents in this session"),
+        WAIT,
+        "subagents tab",
+    );
+    observer.send("\x1b[C").unwrap();
+    common::expect_screen_settled(
+        &observer,
         |screen| {
-            screen.contains("Investigating peer discovery") && screen.contains("updated just now")
+            screen.contains("Peers · snapshot")
+                && screen.lines().any(|line| {
+                    line.contains("description-author")
+                        && line.contains("Investigating peer discovery")
+                        && line.contains("updated just now")
+                })
         },
         WAIT,
         "peer description and age are visible",
     );
+    observer.send("\x1b").unwrap();
+    common::expect_input_line_cleared(&observer, WAIT, "return from peer snapshot");
+    assert_eq!(common::turn_status_marker(&observer), before);
+    assert_eq!(capture.bodies().len(), requests);
     exit(&mut observer);
 }
 

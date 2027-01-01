@@ -59,6 +59,8 @@ jobs:
               "rusty-sudocode-cli/tests/pty_a2a_overlay.rs",
               "rusty-sudocode-cli/tests/pty_a2a_health.rs",
               "rusty-sudocode-cli/tests/pty_cache_prefix.rs",
+              "rusty-sudocode-cli/tests/pty_peer_descriptions_live.rs",
+              "rusty-sudocode-cli/tests/support/peer_description_discovery.rs",
               "rusty-sudocode-cli/tests/support/acp_host_managed_goal.rs",
               "rusty-sudocode-cli/tests/acp_integration.rs",
               "engine-host/src/managed_context.rs", "engine-acp/src/managed_child.rs",
@@ -506,6 +508,12 @@ jobs:
           grep -F 'test control_fields_and_sender_overrides_never_provision_a_peer ... ok' "$RUNNER_TEMP/a2a-routing.log"
           grep -F 'test every_spelling_and_shape_reaches_the_same_inbox ... ok' "$RUNNER_TEMP/a2a-routing.log"
           cargo test --locked -p rusty-sudocode-cli --test pty_cache_prefix -- --exact acp_progress_is_private_to_the_session_and_each_child
+          cargo test --locked -p rusty-sudocode-cli --test pty_peer_descriptions_live --no-run
+          cargo test --locked -p rusty-sudocode-cli --test pty_cache_prefix -- --exact peer_descriptions_survive_compaction_restart_and_real_discovery_without_changing_prefix | tee "$RUNNER_TEMP/peer-description.log"
+          grep -F 'test peer_descriptions_survive_compaction_restart_and_real_discovery_without_changing_prefix ... ok' "$RUNNER_TEMP/peer-description.log"
+          cargo test --locked -p rusty-sudocode-cli --test pty_agent_directory -- --test-threads=1 | tee "$RUNNER_TEMP/peer-directory.log"
+          grep -F 'test peer_navigation_uses_empty_input_and_refreshes_without_starting_a_turn ... ok' "$RUNNER_TEMP/peer-directory.log"
+          grep -F 'test discovered_agent_list_address_delivers_to_the_peer ... ok' "$RUNNER_TEMP/peer-directory.log"
           cargo test --locked -p rusty-sudocode-cli --test pty_cache_prefix host_managed_goal:: -- --test-threads=1 | tee "$RUNNER_TEMP/private-goal.log"
           grep -F 'test host_managed_goal::private_goal_connection_never_acquires_peer_authority ... ok' "$RUNNER_TEMP/private-goal.log"
           grep -F 'test host_managed_goal::ordinary_and_private_hosts_cannot_promote_each_other ... ok' "$RUNNER_TEMP/private-goal.log"

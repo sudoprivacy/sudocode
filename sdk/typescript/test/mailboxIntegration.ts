@@ -13,6 +13,7 @@ import { connectScode, type ScodePeerUnread } from '../src/scodeAcp';
 import { openScodeMailbox, mailboxTextBudget, ScodeMailboxError } from '../src/scodeMailbox';
 import { registerScodeMcpTools } from '../src/mcpTools';
 import { connectCodex, type CodexConnectionConfig } from '../src/codexConnection';
+import { journalHash } from '../src/codexJournal';
 import { MAILBOX_DELIVERY_PROVENANCE } from '../src/mailboxPresentation';
 import { openCodexMailboxWake, readCodexMailboxSnapshot, type CodexMailboxHead } from '../src/codexMailboxWake';
 
@@ -85,6 +86,7 @@ async function main(): Promise<void> {
   const calls: Array<{ method: string; params?: any }> = [];
   let loaded = true, status = 'idle', repeatCursor = false, loseReply = false, loseRequest = false;
   let paginated = false, invalidItemPage = false;
+  let incomplete: string | undefined;
   let queue: Array<{ id: string; clientUserMessageId: string }> = [];
   let turns: Array<{ id: string; status: string; items: object[] }> = [];
   const ordinaryInput = '11111111-1111-1111-1111-111111111111';
@@ -147,6 +149,7 @@ async function main(): Promise<void> {
         if (loseReply) { loseReply = false; socket.terminate(); return; }
         result = { queuedSubmission: submission };
       } else throw new Error(`Unexpected native method ${call.method}`);
+      if (call.method === incomplete && result.nextCursor === null) delete result.nextCursor;
       socket.send(JSON.stringify({ jsonrpc: '2.0', id: call.id, result }));
     } catch (error) { nativeFailure = error; socket.terminate(); }
   }));
@@ -481,15 +484,42 @@ async function main(): Promise<void> {
     assert.equal(tooLarge.state, 'blocked'); assert.match(tooLarge.error, /exceeded its qualified budget/);
     assert.equal(nativeCalls().length, 0); assert.equal(rows(path.join(directory, 'wake.jsonl')).length, 0,
       'JSON escaping and provenance are bounded before reserving a submission; no token is cut');
+    // Untagged legacy item views cannot attest automatic consumption.
+    // A manual submission still needs every terminal inventory boundary.
+    await owner.request('set', { qualified: true, heads: [head] });
+    for (const method of ['thread/loaded/list', 'thread/queue/list', 'thread/turns/list']) {
+      incomplete = method;
+      const partial = await owner.request('evaluate');
+      assert.equal(partial.state, 'blocked', method);
+      assert.match(partial.error, /Missing native mailbox .* boundary/);
+      assert.ok(partial.error.includes(method));
+    }
+    incomplete = undefined;
+    const planned = 'scode-wake:actor-one:' + journalHash({conversation:head.conversation,start:head.start,epoch:'none'}) + ':1';
+    queue = [{id:'unaccounted',clientUserMessageId:planned}];
+    const collision = await owner.request('evaluate');
+    assert.equal(collision.state, 'blocked');
+    assert.match(collision.error, /next unreserved wake ID/);
+    queue = [];
+    turns = [makeTurn('unaccounted-running', planned, 'inProgress')];
+    assert.match((await owner.request('evaluate')).error, /next unreserved wake ID/);
+    assert.equal(nativeCalls().length, 0);
+    assert.equal(rows(path.join(directory, 'wake.jsonl')).length, 0);
+    turns = [];
     await owner.request('set', { qualified: true, heads: [head], text: 'stale-body', nextOffer: { heads: [], text: '' } });
     assert.equal((await owner.request('evaluate')).state, 'waiting');
     assert.equal(nativeCalls().length, 0); assert.equal(rows(path.join(directory, 'wake.jsonl')).length, 0,
       'a head retired during native observation consumes no submission');
     await owner.request('set', { qualified: true, heads: [head], text: 'stale-body', nextOffer: { heads: [head], text: deliveryText } });
+    const foreign = {id:'other-writer',clientUserMessageId:'scode-wake:someone-else:' + 'a'.repeat(64) + ':1'};
+    queue = [foreign];
     statusBeforeReply = () => owner.request('status');
     assert.equal((await owner.request('evaluate')).state, 'submitted', 'active thread uses its queue, never steering');
     assert.equal(statusBeforeReply, undefined);
     const firstId = nativeCalls()[0].params.clientUserMessageId;
+    assert.equal(firstId, planned);
+    assert.deepEqual(queue, [foreign, {id:'native-item-1',clientUserMessageId:firstId}],
+      'a foreign wake cannot block our submission or be displaced by it');
     assert.equal((await owner.request('evaluate')).state, 'waiting', 'queue page two blocks duplicate wakes');
     const queued = await owner.request('status');
     assert.equal(queued.detail, 'Mailbox input queued in Codex');
@@ -526,6 +556,7 @@ async function main(): Promise<void> {
     // after a newer human turn completed and the thread returned to idle.
     paginated = true;
     turns.push(makeTurn('historical-input', ordinaryInput, 'inProgress'));
+    turns.push(makeTurn('historical-foreign', foreign.clientUserMessageId, 'inProgress'));
     await owner.request('set', { qualified: true, heads: [{ ...head, start: 100, deliveryId: 'head-two' }] });
     loseRequest = true;
     assert.equal((await owner.request('evaluate')).state, 'submitted'); assert.equal(nativeCalls().length, 5);
@@ -537,6 +568,7 @@ async function main(): Promise<void> {
     assert.equal(nativeCalls().length, 6, 'unresolved submission spends the next number after 60 s idle');
     assert.notEqual(nativeCalls()[5].params.clientUserMessageId, nativeCalls()[4].params.clientUserMessageId);
     assert.ok(nativeCalls()[5].params.clientUserMessageId.endsWith(':2'));
+    console.log('PASS Codex wake ownership: three incomplete inventories and two ID collisions refused, foreign queue and stale turn do not block delivery or recovery');
     await owner.request('set', { qualified: false, heads: [head] });
     assert.equal((await owner.request('evaluate')).state, 'native_unqualified'); assert.equal(nativeCalls().length, 6);
     await owner.close();

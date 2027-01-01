@@ -189,8 +189,9 @@ async function reconcileWakeHistory(turns: TurnHeader[], readInputs: ReadInputs,
         if (!id) continue;
         running.add(id);
         // Native can retain inProgress headers across completed human turns.
-        // Keep their IDs for reconciliation. A wake of any age still blocks.
-        if (index < epochIndex || isWake(id)) blocksRecovery = true;
+        // Keep their IDs for reconciliation. The owner also checks older
+        // inputs against its own journal before starting the recovery timer.
+        if (index < epochIndex) blocksRecovery = true;
       }
     } else if (!remaining || remaining.size || index < checkThrough) {
       for (const {clientId: id, textHash} of await readInputs(entry.id)) {
@@ -233,7 +234,14 @@ function legacyWakeInputs(turns: z.infer<typeof turn>[], replay: z.infer<typeof 
     if (!isDeepStrictEqual(rows, listed.items.filter(row => row.type === 'userMessage'))) {
       throw new Error('Legacy mailbox stored input differs from the native list');
     }
-    if (stored.status === 'completed' && !rows.length) throw new Error('Completed native turn has no readable input');
+    // A completed goal continuation may contain only tool calls. It is
+    // neither a human epoch nor a receipt. Require both full projections
+    // to attest the same nonempty turn before walking past it.
+    if (stored.status === 'completed' && !rows.length && (!stored.items.length
+        || !stored.items.every(row => nonempty.safeParse(row.id).success)
+        || !isDeepStrictEqual(stored.items, listed.items))) {
+      throw new Error('Completed native turn has no verifiable items');
+    }
     inputs.set(stored.id, rows.map(row => {
       if (!nonempty.safeParse(row.id).success || (row.outputDeferred !== undefined && row.outputDeferred !== false)) {
         throw new Error('Legacy mailbox input is missing its item identity or content');
@@ -247,16 +255,16 @@ function legacyWakeInputs(turns: z.infer<typeof turn>[], replay: z.infer<typeof 
 /** Read every page. A malformed, repeated or overlarge cursor walk refuses;
  * it never turns a partial inventory into proof of an empty queue/history. */
 function mailboxInventory(native: CodexConnection) {
-  let explicitEnds = true;
   const pages = async <T>(method: string, params: object, parse: (value: unknown) => { data: T[]; nextCursor?: string | null }): Promise<T[]> => {
     let next: string | undefined;
     const seen = new Set<string>(), values: T[] = [];
     for (let page = 0; page < 10000; page++) {
       const result = parse(await requestCodexMailboxPage(native, method, { limit: 100, ...params, ...(next ? { cursor: next } : {}) }));
       values.push(...result.data);
-      if (result.nextCursor == null) {
-        if (result.nextCursor === undefined) explicitEnds = false;
-        return values;
+      if (result.nextCursor === null) return values;
+      if (result.nextCursor === undefined) {
+        const kind = method === 'thread/queue/list' ? 'queue' : 'page';
+        throw new Error(`Missing native mailbox ${kind} boundary for ${method}`);
       }
       if (seen.has(result.nextCursor)) throw new Error('Native mailbox inventory repeated a cursor');
       seen.add(result.nextCursor); next = result.nextCursor;
@@ -266,11 +274,12 @@ function mailboxInventory(native: CodexConnection) {
   const queue = (threadId: string) => pages('thread/queue/list', { threadId }, value => z.object({
     data: z.array(z.object({ id: nonempty, clientUserMessageId: nonempty })), nextCursor: cursor,
   }).parse(value));
-  return { pages, queue, get explicitEnds() { return explicitEnds; } };
+  return { pages, queue };
 }
 
 export async function readCodexMailboxSnapshot(native: CodexConnection, threadId: string, finishedIds?: FinishedIds,
-  receiptAfter?: ReadonlyMap<string, ReceiptBoundary>): Promise<CodexMailboxSnapshot> {
+  receiptAfter?: ReadonlyMap<string, ReceiptBoundary>,
+  hasRunningWake: (ids: ReadonlySet<string>) => boolean = ids => [...ids].some(isWake)): Promise<CodexMailboxSnapshot> {
   nonempty.parse(threadId);
   const inventory = mailboxInventory(native), { pages } = inventory;
   const loaded = await pages('thread/loaded/list', {}, value => z.object({ data: z.array(nonempty), nextCursor: cursor }).parse(value));
@@ -280,14 +289,14 @@ export async function readCodexMailboxSnapshot(native: CodexConnection, threadId
   const queued = new Set(queue.map(row => row.clientUserMessageId));
   const metadata = await readCodexMailboxThread(native, threadId, false);
   if (metadata.historyMode === 'paginated') {
-    if (!inventory.explicitEnds) throw new Error('Missing native mailbox page boundary');
     const { blocksRecovery, storedInputs, ...history } = await paginatedWakeHistory(pages, threadId, finishedIds, receiptAfter);
     const fresh = await readCodexMailboxThread(native, threadId, false);
     if (fresh.historyMode !== 'paginated') throw new Error('Native mailbox history mode changed during observation');
     return { ...history, loaded: fresh.status.type !== 'notLoaded', idle: fresh.status.type === 'idle',
       activeTurn: metadata.status.type === 'active' && fresh.status.type === 'active' ? history.activeTurn : undefined,
       storedInputs: metadata.ephemeral === false && fresh.ephemeral === false ? storedInputs : undefined,
-      recoveryIdle: metadata.status.type === 'idle' && fresh.status.type === 'idle' && !queue.length && !blocksRecovery,
+      recoveryIdle: metadata.status.type === 'idle' && fresh.status.type === 'idle' && !queue.length
+        && !blocksRecovery && !hasRunningWake(history.running),
       queueEmpty: queue.length === 0, queued };
   }
   const turns = await pages('thread/turns/list', { threadId, sortDirection: 'desc', itemsView: 'full' },
@@ -296,7 +305,6 @@ export async function readCodexMailboxSnapshot(native: CodexConnection, threadId
   if (thread.historyMode !== metadata.historyMode) throw new Error('Native mailbox history mode changed during observation');
   if (thread.historyMode === 'legacy' && metadata.ephemeral === false && thread.ephemeral === false
       && (turns.some(row => row.itemsView === 'full') || thread.turns.some(row => row.itemsView === 'full'))) {
-    if (!inventory.explicitEnds) throw new Error('Missing legacy mailbox page boundary');
     const readInputs = legacyWakeInputs(turns, thread.turns);
     const { blocksRecovery, ...history } = await reconcileWakeHistory(turns, readInputs, finishedIds, receiptAfter);
     return { ...history, loaded: thread.status.type !== 'notLoaded', idle: thread.status.type === 'idle',
@@ -358,6 +366,15 @@ export function openCodexMailboxWake(options: {
   // This index is reconstructed from the existing synced submission budget.
   // It is neither an unread cursor nor authority to commit a frame.
   const submitted = new MailboxSubmissions<Slot>();
+  // Only the binding's synced IDs own a queue or turn hold. The prefix
+  // classifies delivery epochs, but another writer can use it too.
+  function pendingWake(ids: Iterable<string>) {
+    for (const id of ids) {
+      if (!isWake(id)) continue;
+      const [slot] = submitted.matching([id]);
+      if (slot) return slot;
+    }
+  }
   const remember = (row: Slot, previous: Slot[], hash: string) => {
     previous.push(row); slots.set(hash, previous);
     submitted.add([row.clientId], row);
@@ -406,7 +423,7 @@ export function openCodexMailboxWake(options: {
             if (last && last.n < MAX_MAILBOX_SUBMISSIONS) pending.add(last.clientId);
           }
           return pending;
-        }, receiptAfter);
+        }, receiptAfter, ids => !!pendingWake(ids));
         if (closed) return;
         if (!view.loaded) { idleSince = undefined; status = { state: 'waiting' }; return; }
         if (!sameServer()) throw new Error('Native mailbox connection changed during reconciliation');
@@ -429,14 +446,13 @@ export function openCodexMailboxWake(options: {
         else idleSince = undefined;
         const retryable = (slot: Slot) => view.finished.has(slot.clientId)
           || (trigger === 'recovery' && idleSince !== undefined && performance.now() - idleSince >= recoveryMs);
-        const runningWake = [...view.running].some(isWake);
+        const runningWake = pendingWake(view.running);
         const steerTurn = view.queueEmpty && options.commit && view.storedInputs ? view.activeTurn : undefined;
-        const queuedWake = [...view.queued].filter(isWake);
-        if (queuedWake.length || (runningWake && !steerTurn)) {
-          const ids = queuedWake.length ? queuedWake : [...view.running].filter(isWake);
-          const [slot] = submitted.matching(ids);
-          status = { state:'waiting', detail:queuedWake.length ? 'Mailbox input queued in Codex' : 'Mailbox input in active turn',
-            ...(slot && {clientId:slot.clientId, submissions:slot.n, reservedAt:slot.reservedAt}) };
+        const queuedWake = pendingWake(view.queued);
+        const pending = queuedWake ?? (!steerTurn ? runningWake : undefined);
+        if (pending) {
+          status = { state:'waiting', detail:queuedWake ? 'Mailbox input queued in Codex' : 'Mailbox input in active turn',
+            clientId:pending.clientId, submissions:pending.n, reservedAt:pending.reservedAt };
           return;
         }
         // A manual inventory cannot exclude a previous automatic input.
@@ -491,6 +507,9 @@ export function openCodexMailboxWake(options: {
             return latest && !retryable(latest);
           })) continue;
           const row: Slot = { key, n: previous.length + 1, clientId: clientId(key, previous.length + 1) };
+          if (view.queued.has(row.clientId) || view.running.has(row.clientId)) {
+            throw new Error('mailbox_recovery_required: native input already uses the next unreserved wake ID');
+          }
           const automatic = options.commit && view.storedInputs && current.receipts?.length ? current.receipts : undefined;
           submitted.requirePresentation(current.heads, !!automatic, options.manualInbox ?? true);
           const queued = submission(options.threadId, row.clientId, current.text,
@@ -560,8 +579,7 @@ export function openCodexMailboxWake(options: {
           if (thread.status.type === 'notLoaded') throw new Error('Mailbox thread is unloaded');
           const inventory = mailboxInventory(native);
           const queue = await inventory.queue(threadId);
-          if (!inventory.explicitEnds) throw new Error('Missing native mailbox queue boundary');
-          if (submitted.matching(queue.map(row => row.clientUserMessageId).filter(isWake)).size) {
+          if (pendingWake(queue.map(row => row.clientUserMessageId))) {
             throw new Error('mailbox_input_queued: this thread has a pending mailbox input. No manual read or ACK was issued. Let the queued input arrive. If the queue was interrupted, its owner can resume it in Codex.');
           }
         }

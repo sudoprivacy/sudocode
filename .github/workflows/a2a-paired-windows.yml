@@ -293,6 +293,8 @@ jobs:
           grep -F 'ACK_PRESENTATION_RECOVERY_OK immediate=scan late=scan malformed=blocked replay=0' codex-protocol.log
           grep -F 'ACK_REFRESH_OK invalid=8 late-stale=blocked bounded=ok refused=ok unmatched=ok replay=0' codex-protocol.log
           grep -F 'CODEX_WAKE_TIMELINE_OK inflight=waiting queued=1 running=1 exhausted=3 reopened=1' codex-protocol.log
+          grep -F 'PASS Codex wake ownership:' codex-protocol.log
+          grep -F 'PASS Codex legacy continuation:' codex-protocol.log
           grep -F 'PASS Codex receipt downgrade:' codex-protocol.log
           grep -F 'PASS Codex receipt suffix:' codex-protocol.log
           grep -F 'PASS Codex prior batch:' codex-protocol.log

@@ -949,6 +949,35 @@ export async function checkStoredDelivery(directory: string, config: CodexConnec
     assert.equal(submissions.length, afterLegacy);
     await owner.close();
     console.log('PASS complete legacy inputs: two full ordered views, nine refusal controls, queued, reopen, one ACK');
+    // A completed goal turn without user input used to block all future
+    // wakes on a full legacy thread, even with identical stored evidence.
+    const continued = full({id:'continued',status:'completed',items:[{type:'commandExecution',id:'tool-1'}]});
+    turns = [continued, seed]; replay = [seed, continued];
+    owner = await open('legacy-continuation', 'whole');
+    const next = await owner.run();
+    assert.equal(next.state, 'submitted', next.error);
+    const [reservation] = rows(journal);
+    assert.equal(reservation.value.key.epoch, seed.id, 'tool-only completion does not reset the wake budget');
+    assert.equal(reservation.value.delivery.afterTurn, continued.id);
+    const stored = full(terminal(submissions.at(-1)!));
+    const tail = {...continued, id:'continued-again'};
+    const empty = {...tail, items:[]};
+    const anonymous = {...tail, items:[{type:'commandExecution'}]};
+    const changed = {...tail, items:[{type:'commandExecution',id:'tool-2'}]};
+    for (const [listed, saved] of [[empty, empty], [anonymous, anonymous], [tail, changed]]) {
+      turns = [listed, stored, continued, seed];
+      replay = [seed, continued, stored, saved];
+      assert.equal((await owner.run()).state, 'blocked');
+      assert.deepEqual(owner.acks(), []);
+    }
+    turns = [tail, stored, continued, seed];
+    replay = [...turns].reverse();
+    await owner.run();
+    assert.deepEqual(owner.acks(), [['trusted-one']]);
+    assert.equal((await owner.run()).state, 'idle');
+    assert.equal(submissions.length, afterLegacy + 1);
+    await owner.close();
+    console.log('PASS Codex legacy continuation: preserved human epoch, bounded receipt after tool turn, three incomplete views held, one ACK');
     console.log('PASS durable inputs across submission slots, restart and epochs, duplicate and pre-submission rows refused');
     console.log('PASS whole-frame adapter: targeted read, identity changes, escaped overrun, old peer, stable small windows, original owner restart');
     console.log('PASS native receipt fixture: stored full input, restart, lost response, changed epoch, third slot, prefix, forged token and incomplete inputs');

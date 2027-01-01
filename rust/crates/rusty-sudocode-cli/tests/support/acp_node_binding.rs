@@ -547,8 +547,7 @@ async fn check_bound_peer(
         )
         .await;
     assert_eq!(result["result"]["isError"], false, "{result}");
-    let audit =
-        super::assert_direct_host_audit(&result, &sid, &actor.name, Path::new(""), "send");
+    let audit = super::assert_direct_host_audit(&result, &sid, &actor.name, Path::new(""), "send");
     assert_eq!(audit["requestedInputSha256"], audit["effectiveInputSha256"]);
     let frames = observer.read_conversation(&actor.name).unwrap();
     let sent = frames.last().unwrap();
@@ -940,9 +939,7 @@ async fn check_native_pair(
                 let mailbox = std::sync::Arc::new(claude.mailbox());
                 let (owner, busy, elapsed) = receive_after_crash(&mailbox).await;
                 drop(owner);
-                eprintln!(
-                    "VFS_NATIVE_CRASH_RECOVERY exit={code} busy={busy} elapsed={elapsed:?}"
-                );
+                eprintln!("VFS_NATIVE_CRASH_RECOVERY exit={code} busy={busy} elapsed={elapsed:?}");
             }
             claude.assert_handoff(codex, position);
         }

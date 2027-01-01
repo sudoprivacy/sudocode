@@ -959,7 +959,11 @@ fn check_migrated_owner(
     receiving: impl Fn() -> Arc<Mailbox>,
 ) {
     use runtime::mailbox::{CommitOutcome, CommitRefusalReason};
-    assert!(owner.list_conversations().unwrap().iter().any(|peer| peer == a));
+    assert!(owner
+        .list_conversations()
+        .unwrap()
+        .iter()
+        .any(|peer| peer == a));
     let head = |owner: &runtime::mailbox::MailboxReceiver| {
         let page = owner.unread_frames(a).unwrap();
         assert_eq!(page.frames().len(), 1);

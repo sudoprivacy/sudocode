@@ -8,19 +8,19 @@ use runtime::KernelFsBackend;
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
-/// A planted descriptor carrying a resource scope that admits the daemon
-/// mail world — the `/agents` chat-list indexes and the flat
-/// `/conversations` transcript store they point into — the authority a
-/// co-hosted agent actually runs with, so the fail-closed zone contract
-/// admits the kernel round-trips this suite asserts.
-fn planted(name: &str) -> AgentDescriptor {
-    let mut descriptor = AgentDescriptor {
+fn descriptor(name: &str) -> AgentDescriptor {
+    AgentDescriptor {
         pid: format!("pid-{name}"),
         name: name.to_string(),
         owner_id: "owner".to_string(),
         zone_id: "root".to_string(),
         ..AgentDescriptor::default()
-    };
+    }
+}
+
+/// The legacy fixture grants access only to the contact indexes and logs.
+fn planted(name: &str) -> AgentDescriptor {
+    let mut descriptor = descriptor(name);
     descriptor.labels.insert(
         ENV_NEXUS_RESOURCE_SCOPE.to_string(),
         serde_json::json!({
@@ -270,6 +270,8 @@ fn frozen_legacy_pair_maps_real_native_and_pull_progress_without_replaying_a_ret
     assert_eq!(left, Some(second as u64));
     assert_eq!(right, Some(boundary as u64));
     assert_eq!(kernel.stream_tail(&path).unwrap(), tail);
+    #[cfg(a2a_restore)]
+    let pending = receiver.unread_frames("sender").unwrap();
     drop((sender, receiver, kernel));
     let import = snapshot.prepare().unwrap();
     assert_eq!(
@@ -279,6 +281,120 @@ fn frozen_legacy_pair_maps_real_native_and_pull_progress_without_replaying_a_ret
             next: [2, 1]
         }
     );
+    #[cfg(a2a_restore)]
+    {
+        let last = pending.frames().last().unwrap();
+        assert_eq!(last.end(), tail as u64);
+        assert_eq!(last.records().len(), 1);
+        assert_eq!(last.records()[0].envelope(), &raw[2]);
+        restore_and_receive(&import, &last.records()[0]);
+    }
+}
+
+/// Feed the exact capture to an isolated Raft WAL. The first two positions
+/// differ, and each receiver must retire its own echo without showing it.
+#[cfg(a2a_restore)]
+fn restore_and_receive(
+    import: &a2a::migration::Import<'_>,
+    pending: &runtime::mailbox::MailboxRecord,
+) {
+    use kernel::kernel::OperationContext;
+    use runtime::agent_operation_context;
+    use runtime::send_outbox::SendOutbox;
+
+    let root = tempfile::tempdir().unwrap();
+    let manager = nexus_raft::ZoneManager::isolated(root.path().to_str().unwrap()).unwrap();
+    let zone = manager.create_zone("root").unwrap();
+    assert!(zone.wait_for_leader(Duration::from_secs(10)));
+    manager.allow_storage_upgrade();
+    let kernel = Arc::new(Kernel::new());
+    let ops = Arc::new(transport::federation::FederationClient::new(
+        kernel.runtime().handle().clone(),
+        None,
+    ));
+    Arc::new(nexus_raft::distributed_coordinator::RaftDistributedCoordinator::new())
+        .install_with_kernel(
+            manager.clone(),
+            manager.runtime_handle(),
+            "127.0.0.1:0",
+            &kernel,
+            ops,
+        );
+    kernel.vfs_router_arc().add_mount("/", "root", None, false);
+    kernel
+        .bring_up_services(vec![a2a::service_decl(true)])
+        .unwrap();
+    let admin = OperationContext::new("owner", "root", true, None, true);
+    a2a::ensure_durable_conversation(kernel.as_ref(), &admin, "sender", "receiver").unwrap();
+    let a = agent_operation_context("owner", "root", "sender");
+    let b = agent_operation_context("owner", "root", "receiver");
+    let restore = || {
+        let left = a2a::Receiver::claim(&kernel, &a, 60).unwrap().unwrap();
+        let right = a2a::Receiver::claim(&kernel, &b, 60).unwrap().unwrap();
+        let result = import.restore([&left, &right]);
+        assert!(left.release().unwrap());
+        assert!(right.release().unwrap());
+        result
+    };
+    assert_eq!(restore().unwrap(), import.positions());
+    assert_eq!(restore().unwrap(), import.positions());
+
+    let open = |actor: &str| {
+        let desc = descriptor(actor);
+        let backend = KernelFsBackend::for_agent_descriptor(Arc::clone(&kernel), &desc, "/");
+        let storage = a2a::PeerStorage::VfsStreamV1;
+        let streams = Mailbox::for_cohost(Arc::new(backend), actor.into(), true, storage)
+            .unwrap()
+            .with_outbox(SendOutbox::new(root.path().join(actor)));
+        Arc::new(streams)
+    };
+    let sender = open("sender");
+    let path = sender.transcript_path("receiver");
+    sender.send(pending.envelope().clone()).unwrap();
+    assert_eq!(kernel.stream_tail(&path).unwrap(), 3);
+    let from = sender.try_receive().unwrap().unwrap();
+    let sent = from.unread_frames("receiver").unwrap();
+    assert_eq!(sent.start(), 3);
+    assert!(sent.frames().is_empty());
+    drop(from);
+
+    let receive = || open("receiver").try_receive().unwrap().unwrap();
+    let first = receive();
+    assert_eq!(first.list_conversations().unwrap(), ["sender"]);
+    let echo = first.unread_frames("sender").unwrap();
+    assert_eq!(echo.start(), 2);
+    assert!(echo.frames().is_empty());
+    let check = |owner: &runtime::mailbox::MailboxReceiver| {
+        let page = owner.unread_frames("sender").unwrap();
+        assert_eq!(page.frames().len(), 1);
+        let frame = &page.frames()[0];
+        assert_eq!((frame.start(), frame.end()), (2, 3));
+        assert_eq!(frame.records().len(), 1);
+        assert_eq!(frame.records()[0].envelope(), pending.envelope());
+        assert_eq!(frame.records()[0].delivery_id(), pending.delivery_id());
+    };
+    check(&first);
+    drop(first);
+    let resumed = receive();
+    assert_eq!(
+        resumed.commit_through("sender", 2, 3).unwrap(),
+        CommitOutcome::Refused(CommitRefusalReason::PositionMoved)
+    );
+    check(&resumed);
+    assert_eq!(
+        resumed.commit_through("sender", 2, 3).unwrap(),
+        CommitOutcome::Committed
+    );
+    drop(resumed);
+    let Err(kernel::kernel::KernelError::NotCommitted(reason)) = restore() else {
+        panic!("expected a clean refusal of the stale snapshot");
+    };
+    assert!(reason.contains("consumed beyond the snapshot"));
+    let end = receive().unread_frames("sender").unwrap();
+    assert_eq!(end.start(), 3);
+    assert!(end.frames().is_empty());
+    assert_eq!(kernel.stream_tail(&path).unwrap(), 3);
+    println!("FROZEN_PAIR_RESTORE_OK mapped=2,1 retried=1 pending=2..3 resumed=1 committed=3");
 }
 
 #[test]

@@ -755,3 +755,16 @@ jobs:
           grep -F 'COHOST_PEER_STREAM_OK offline=1 replies=1 replay_appends=0 position=2' "$log"
           grep -F 'COHOST PEER STREAM E2E OK' "$log"
           git -C ../nexus-vfs diff --exit-code
+      - name: Restore the same frozen SudoCode pair and consume it through a fresh cohost
+        working-directory: scode/rust
+        run: |
+          set -euo pipefail
+          test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}${NEXUS_A2A_MODEL_LIVE:-}"
+          test_name=frozen_legacy_pair_maps_real_native_and_pull_progress_without_replaying_a_retry
+          log="$RUNNER_TEMP/frozen-pair-restore.log"
+          # Append to the workspace's MSVC flags only for the isolated restore test.
+          SUDOCODE_EXPERIMENT_VFS_PEER_STREAMS=1 \
+            cargo --config 'target.x86_64-pc-windows-msvc.rustflags=["--cfg=a2a_restore"]' \
+            test --locked -p runtime --test mailbox_delivery -- --exact "$test_name" --nocapture 2>&1 | tee "$log"
+          grep -F 'FROZEN_PAIR_RESTORE_OK mapped=2,1 retried=1 pending=2..3 resumed=1 committed=3' "$log"
+          grep -F 'test result: ok. 1 passed; 0 failed' "$log"

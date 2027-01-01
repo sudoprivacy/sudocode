@@ -61,6 +61,7 @@ tower-http = { version = "0.6", features = ["cors"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(a2a_restore)'] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

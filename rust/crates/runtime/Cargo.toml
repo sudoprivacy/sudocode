@@ -77,12 +77,16 @@ tempfile = "3"
 backends = { workspace = true }
 tempfile = "3"
 
+# The opt-in frozen-pair restore test also runs on hosts with protoc.
+# Keep Raft out of ordinary Windows and macOS runtime tests.
+[target.'cfg(any(target_os = "linux", a2a_restore))'.dev-dependencies]
+nexus-raft = { workspace = true }
+transport = { workspace = true }
+
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 backends = { workspace = true, features = ["driver-cas-local"] }
-nexus-raft = { workspace = true }
 tempfile = "3"
 # Exercise the shipped VFS host and its error envelopes over real mTLS gRPC.
-transport = { workspace = true }
 nexus-rebac = { workspace = true }
 tonic-host = { package = "tonic", version = "0.14", default-features = false }
 # In-memory CA/leaf minting for those mTLS transport tests — the same crate,

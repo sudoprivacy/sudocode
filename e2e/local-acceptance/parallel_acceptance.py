@@ -384,8 +384,9 @@ def run_case(output, order):
         with patch.object(Path, "home", return_value=home):
             helper.start_pr(current_retry, api=http_api)
         current_output = Path(current_retry.output)
-        # A 33-character home path leaves this much for MSVC's linker.
-        assert len(str((current_output / "author").relative_to(home.resolve()))) <= 64, current_output
+        # start-pr has the longest default folder; keep it usable from a 33-character home path.
+        nested = Path("h" * 33) / (current_output / "author").relative_to(home.resolve())
+        assert not helper.windows_path_excess(nested, ["native-workspace"]), current_output
         assert json.loads((current_output / "parallel-attempt.json").read_text())["runner_refreshes"] == 0
         assert not (current_output / "author").exists()
         assert before == (helper.sha(author_log.read_bytes()), author_log.stat().st_mtime_ns)

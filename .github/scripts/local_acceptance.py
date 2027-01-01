@@ -636,7 +636,7 @@ except subprocess.TimeoutExpired:
         "e9be3603ef2402aa7ed98b62b2ad7729418d4f8ebacacafc01401e1aa542d825",
         "f9e36f3eec4e5cd782b6672a39badc2f6a42b24b96efa33cd68926779f0e4237",
         "d26949c3cc5dfe2c5832d98b44ffbaf4dfacccbfd3a240f19931c40ae8c38772",
-        "46862bbfef815c5463af0332c65e847adab5e3d51c39ab920ae5641a6aff2a6c",
+        "051c352a596df3134a3d2d084fcb736430ea9ff1e060586b2d9225016083c3f8",
     }
     if source_layout not in reviewed_sources:
         print("LOCAL_ACCEPTANCE_RESOURCE_SOURCE_REFUSED=" + canonical({
@@ -2143,10 +2143,12 @@ def local_proof_directory(directory):
     return directory / "checkpoint"
 
 
-def windows_path_excess(output):
-    """Characters by which a run directory is too long for its native fixtures.
-    They add up to 161 below it, and MSVC's linker cannot open paths over 259."""
-    return max(0, len(str(output)) + 161 - 259)
+def windows_path_excess(output, names):
+    """Characters by which a run directory is too long for these checks. MSVC's
+    linker cannot open a path over 259 characters, and Windows cannot start a
+    program from one. Each depth is the longest such path below the directory."""
+    depths = {"native-workspace": 161, "guard-contract": 185}
+    return max([0, *(len(str(output)) + depths[name] - 259 for name in names if name in depths)])
 
 
 def default_output(prefix=""):
@@ -2793,9 +2795,10 @@ def perform_check(args, attempt):
     output = Path(args.output or default_output()).resolve()
     if output == ROOT or ROOT in output.parents:
         raise RuntimeError("Keep acceptance outputs outside the source checkout")
-    if os.name == "nt" and "native-workspace" in needed and windows_path_excess(output):
-        print(f"LOCAL_ACCEPTANCE_PATH_LENGTH: {output} is {windows_path_excess(output)} characters too long for "
-              "MSVC's linker, so native-workspace can fail with LNK1104. Pass a shorter --output.", flush=True)
+    excess = windows_path_excess(output, needed) if os.name == "nt" else 0
+    if excess:
+        print(f"LOCAL_ACCEPTANCE_PATH_LENGTH: {output} is {excess} characters too long for the selected checks' "
+              "Windows fixtures. They can fail with LNK1104 or a missing file. Pass a shorter --output.", flush=True)
     output.mkdir(parents=True, exist_ok=False)
     attempt.update(head=head, tree=value("rev-parse", f"{head}^{{tree}}"), base=base,
                    branch=git("symbolic-ref", "--quiet", "--short", "HEAD", check=False).stdout.decode().strip() or None,
@@ -3215,6 +3218,19 @@ def deferred_findings():
     return findings
 
 
+def run_folder_findings():
+    """Commands whose default run folder is too long for Windows fixtures here."""
+    if os.name != "nt":
+        return []
+    excess = {"git push": windows_path_excess(default_output(), ["native-workspace"]),
+              "start-pr": windows_path_excess(default_output("parallel-") / "author", ["native-workspace"]),
+              "contract-update": windows_path_excess(default_output(), ["guard-contract"])}
+    over = ", ".join(f"{name} by {count}" for name, count in excess.items() if count)
+    return [("run folder length", not over, "default run folders fit Windows path limits" if not over else
+             f"{Path.home()} makes default run folders too long ({over} characters). start-pr and contract-update "
+             "take a shorter --output; before git push, run `check --publish --remote origin --output SHORT_FOLDER`")]
+
+
 def dispatch_publish(pr, head, policy_ref):
     """Ask the trusted publisher to read the receipt just published for `head`."""
     repository = load_policy(policy_ref)["repository"]
@@ -3299,10 +3315,6 @@ def host_findings(names=None):
                          "authenticated" if status is not None and not isinstance(status, Exception)
                          and not status.returncode else "install the native gh and run `gh auth login`"))
     if os.name == "nt" and native:
-        excess = windows_path_excess(default_output("parallel-") / "author")
-        findings.append(("run folder length", not excess, "default run folders fit MSVC's linker" if not excess else
-                         f"{Path.home()} makes default run folders up to {excess} characters too long for MSVC's "
-                         "linker (LNK1104); pass a shorter --output"))
         pwsh = shutil.which("pwsh.exe")
         findings.append(("PowerShell 7", bool(pwsh), pwsh or "add an existing PowerShell 7 directory to PATH, or "
                          "`winget install --id Microsoft.PowerShell --exact --source winget`"))
@@ -3356,8 +3368,10 @@ def doctor(args):
     findings = host_findings()
     for name, ok, detail in findings:
         print(f"{'ok ' if ok else 'fix'} {name}: {detail}", flush=True)
-    # Background checks are reported, not counted as host readiness.
-    for name, ok, detail in deferred_findings():
+    # Background checks and the home path's length are reported, not counted
+    # as host readiness: the first is not about the host, and a shorter
+    # --output works around the second.
+    for name, ok, detail in [*run_folder_findings(), *deferred_findings()]:
         print(f"{'ok ' if ok else 'see'} {name}: {detail}", flush=True)
     failed = [name for name, ok, _ in findings if not ok]
     if failed:

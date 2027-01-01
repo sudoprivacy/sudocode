@@ -9,6 +9,7 @@ use runtime::mailbox::{local_pair_root_in, Mailbox};
 use serde_json::{json, Value};
 
 const BODY: &str = "hello from the discovered agent address";
+const EARLIER: &str = "Earlier queued send previous to old-peer: delivery unknown";
 
 #[test]
 fn peer_navigation_uses_empty_input_and_refreshes_without_starting_a_turn() {
@@ -93,9 +94,38 @@ fn peer_navigation_uses_empty_input_and_refreshes_without_starting_a_turn() {
     assert_eq!(cli.expect_eof().unwrap(), 0);
 }
 
+// Only the earlier outcome is staged. Discovery, sending, collection and
+// session replay all go through the real CLI on the temporary profile.
+fn stage_previous_outcome(env: &TestEnv) {
+    use runtime::mailbox::InboxConvention;
+    use runtime::send_outbox::{SendOutbox, SendOutcome};
+    let actor = "directory-sender";
+    let path = env.config_home().join("settings.json");
+    let mut settings: Value = if path.exists() {
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()
+    } else {
+        json!({})
+    };
+    settings["agentName"] = json!(actor);
+    std::fs::write(path, settings.to_string()).unwrap();
+    let root = local_pair_root_in(env.config_home());
+    let namespace = InboxConvention::new(root.to_string_lossy().into_owned()).agents_dir();
+    let queue = SendOutbox::in_config_home(env.config_home(), &namespace, actor);
+    let envelope = serde_json::from_value(json!({
+        "from":actor, "to":"old-peer", "send_id":"previous", "body":"old body"
+    }))
+    .unwrap();
+    queue.queue(&envelope).unwrap();
+    let entry = queue.list().unwrap().pop().unwrap();
+    queue.settle(&entry, SendOutcome::Unknown).unwrap();
+}
+
 #[test]
 fn discovered_agent_list_address_delivers_to_the_peer() {
     let env = TestEnv::new("agent-directory-address");
+    if env.is_mock() {
+        stage_previous_outcome(&env);
+    }
     let peer = Mailbox::workspace_local(
         &local_pair_root_in(env.config_home()),
         UNIFIED_SEND_RECIPIENT.into(),
@@ -116,6 +146,7 @@ fn discovered_agent_list_address_delivers_to_the_peer() {
         );
         let result = captured_tool_result(&env, "directory-list");
         let listing: Value = serde_json::from_str(&result).unwrap();
+        assert!(listing.get("earlier_queued_sends").is_none());
         let peer_row = listing["agents"]
             .as_array()
             .unwrap()
@@ -148,7 +179,7 @@ fn discovered_agent_list_address_delivers_to_the_peer() {
             &format!("Discover the reachable Agents using agent_list. Copy the name returned for {UNIFIED_SEND_RECIPIENT} and use send to send it exactly this message: {BODY}. Use summary: directory address roundtrip. Do not use a shell or create files."),
         );
     }
-    assert_cards(&cli, env.timeout());
+    assert_cards(&cli, &env);
     let conversations = peer.list_conversations().unwrap();
     if conversations.is_empty() && env.is_mock() {
         for body in env.captured_message_bodies() {
@@ -180,7 +211,7 @@ fn discovered_agent_list_address_delivers_to_the_peer() {
     );
     resumed.resize(70, 120).unwrap();
     common::expect_input_line_cleared(&resumed, env.timeout(), "restored directory ready");
-    assert_cards(&resumed, env.timeout());
+    assert_cards(&resumed, &env);
     resumed.send("/exit").unwrap();
     common::expect_input_line(&resumed, "/exit", env.timeout(), "resumed exit typed");
     resumed.send("\r").unwrap();
@@ -221,6 +252,9 @@ fn assert_saved_send(env: &TestEnv) -> std::path::PathBuf {
         "retain the full source result"
     );
     if env.is_mock() {
+        let reports = result["earlier_queued_sends"].as_array().unwrap();
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].as_str().unwrap().starts_with(EARLIER));
         assert_eq!(
             raw_result,
             captured_tool_result(env, "directory-send"),
@@ -230,11 +264,11 @@ fn assert_saved_send(env: &TestEnv) -> std::path::PathBuf {
     path
 }
 
-fn assert_cards(cli: &pty_expect::PtySession, timeout: Duration) {
+fn assert_cards(cli: &pty_expect::PtySession, env: &TestEnv) {
     let screen = common::expect_screen_settled(
         cli,
         |screen| screen.contains("AgentList") && screen.contains("Sent to inbox"),
-        timeout,
+        env.timeout(),
         "discovery and delivery cards",
     );
     for expected in [
@@ -259,6 +293,11 @@ fn assert_cards(cli: &pty_expect::PtySession, timeout: Duration) {
         .and_then(|(_, card)| card.split_once("╰─"))
         .expect("the completed send card is framed")
         .0;
+    if env.is_mock() {
+        assert_eq!(screen.matches(EARLIER).count(), 1, "{screen}");
+        assert!(send_card.contains(EARLIER), "{send_card}");
+        assert!(!screen.contains("old body"));
+    }
     assert!(
         !send_card.contains("To: "),
         "recipient must not be repeated in the card: {send_card}"

@@ -197,6 +197,56 @@ fn send_replay_keeps_receipts_addresses_errors_and_bounded_previews() {
 }
 
 #[test]
+fn send_replay_separates_current_and_earlier_outcomes_within_the_display_budget() {
+    let env = TestEnv::new_mock("send-card-outcomes");
+    let mut source = Session::new().with_workspace_root(env.workspace_root());
+    let input = json!({"to":"*", "message":"team update", "summary":"review"});
+    let mut earlier = vec![format!(
+        "Earlier queued send {} to {}: delivery unknown after 2 attempts",
+        "a".repeat(128),
+        "b".repeat(64)
+    )];
+    for index in 1..17 {
+        earlier.push(format!("Earlier queued send prior-{index:02}: delivered"));
+    }
+    add(
+        &mut source,
+        "many",
+        "send",
+        &input,
+        &json!({"success":true,"recipients":["now","also"],"earlier_queued_sends":earlier}),
+        false,
+    );
+    let failure = format!(
+        "Broadcast stopped at peer. Do not repeat the broadcast.\n{}\n\
+         Confirmed appends = [a]\nNot attempted = [c]\n\
+         Earlier queued send old to bob: delivered after retry",
+        "x".repeat(230)
+    );
+    add(&mut source, "partial", "send", &input, &json!(failure), true);
+    replay(&env, &source, "Recorded partial.", &[52, 120], |screen| {
+        for expected in [
+            "Written to 2 inboxes: now, also",
+            "delivery unknown after 2 attempts",
+            "prior-14",
+            "+2 more lines",
+            "full output preserved in session",
+            "Do not repeat the broadcast.",
+            "Confirmed appends = [a]",
+            "Not attempted = [c]",
+            "Earlier queued send old to bob: delivered after retry",
+        ] {
+            assert!(
+                common::screen_contains(screen, expected),
+                "{expected}: {screen}"
+            );
+        }
+        assert!(!screen.contains("prior-15"));
+        assert!(!screen.contains("prior-16"));
+    });
+}
+
+#[test]
 fn send_summary_and_body_keep_independent_preview_limits() {
     let env = TestEnv::new_mock("send-preview-limits");
     let mut source = Session::new().with_workspace_root(env.workspace_root());

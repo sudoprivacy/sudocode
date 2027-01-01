@@ -956,7 +956,12 @@ pub(crate) fn format_tool_result(name: &str, input: &str, output: &str, is_error
         // The extractor's success body (if any) is meaningless on failure;
         // replace it with the raw error text so the identity + error read
         // cleanly.
-        let summary = truncate_for_summary(output.trim(), 160);
+        let summary = if ToolKind::from_name(name) == Some(ToolKind::Send) {
+            // The error can include earlier outcomes and a partial broadcast.
+            a2a::send_result_preview(output.trim())
+        } else {
+            truncate_for_summary(output.trim(), 160)
+        };
         content.body = if summary.is_empty() {
             None
         } else {
@@ -2487,6 +2492,20 @@ pub(crate) fn truncate_output_for_display(
     max_lines: usize,
     max_chars: usize,
 ) -> String {
+    output_preview(
+        content,
+        max_lines,
+        max_chars,
+        TOOL_OUTPUT_DISPLAY_MAX_LINE_CHARS,
+    )
+}
+
+fn output_preview(
+    content: &str,
+    max_lines: usize,
+    max_chars: usize,
+    max_line_chars: usize,
+) -> String {
     let original = content.trim_end_matches('\n');
     if original.is_empty() {
         return String::new();
@@ -2517,13 +2536,10 @@ pub(crate) fn truncate_output_for_display(
             break;
         }
 
-        if line_chars > TOOL_OUTPUT_DISPLAY_MAX_LINE_CHARS {
-            let mut cut = line
-                .chars()
-                .take(TOOL_OUTPUT_DISPLAY_MAX_LINE_CHARS)
-                .collect::<String>();
+        if line_chars > max_line_chars {
+            let mut cut = line.chars().take(max_line_chars).collect::<String>();
             cut.push('…');
-            used_chars += newline_cost + TOOL_OUTPUT_DISPLAY_MAX_LINE_CHARS + 1;
+            used_chars += newline_cost + max_line_chars + 1;
             preview_lines.push(cut);
             continue;
         }

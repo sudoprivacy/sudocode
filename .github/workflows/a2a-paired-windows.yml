@@ -62,6 +62,8 @@ jobs:
               "rusty-sudocode-cli/src/main.rs",
               "rusty-sudocode-cli/tests/pty_a2a_overlay.rs",
               "rusty-sudocode-cli/tests/pty_a2a_health.rs",
+              "rusty-sudocode-cli/src/cli/format.rs", "rusty-sudocode-cli/src/cli/format/a2a.rs",
+              "rusty-sudocode-cli/tests/pty_agent_directory.rs", "rusty-sudocode-cli/tests/pty_a2a_cards.rs",
               "rusty-sudocode-cli/tests/pty_cache_prefix.rs",
               "rusty-sudocode-cli/tests/pty_peer_descriptions_live.rs",
               "rusty-sudocode-cli/tests/support/peer_description_discovery.rs",
@@ -527,6 +529,8 @@ jobs:
           cargo test --locked -p rusty-sudocode-cli --test pty_agent_directory -- --test-threads=1 | tee "$RUNNER_TEMP/peer-directory.log"
           grep -F 'test peer_navigation_uses_empty_input_and_refreshes_without_starting_a_turn ... ok' "$RUNNER_TEMP/peer-directory.log"
           grep -F 'test discovered_agent_list_address_delivers_to_the_peer ... ok' "$RUNNER_TEMP/peer-directory.log"
+          cargo test --locked -p rusty-sudocode-cli --test pty_a2a_cards -- send_ --test-threads=1 | tee "$RUNNER_TEMP/peer-send-cards.log"
+          grep -F 'test send_replay_separates_current_and_earlier_outcomes_within_the_display_budget ... ok' "$RUNNER_TEMP/peer-send-cards.log"
           cargo test --locked -p rusty-sudocode-cli --test pty_cache_prefix host_managed_goal:: -- --test-threads=1 | tee "$RUNNER_TEMP/private-goal.log"
           grep -F 'test host_managed_goal::private_goal_connection_never_acquires_peer_authority ... ok' "$RUNNER_TEMP/private-goal.log"
           grep -F 'test host_managed_goal::ordinary_and_private_hosts_cannot_promote_each_other ... ok' "$RUNNER_TEMP/private-goal.log"

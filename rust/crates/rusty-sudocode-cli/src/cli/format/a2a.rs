@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use super::{
     generic_tool_card, text, tool_label, truncate_for_summary, truncate_output_for_display,
-    ToolCardContent, ToolStatus, TOOL_OUTPUT_DISPLAY_MAX_LINES,
+    ToolCardContent, ToolStatus, TOOL_OUTPUT_DISPLAY_MAX_CHARS, TOOL_OUTPUT_DISPLAY_MAX_LINES,
 };
 
 /// Rows an agent directory card lists before it counts instead.
@@ -24,6 +24,26 @@ pub(crate) fn summary_preview(text: &str) -> String {
 #[inline]
 fn message_preview(text: &str) -> String {
     truncate_output_for_display(text.trim(), 6, 960)
+}
+
+/// The outcome follows the send ID and recipient. Wrap long lines so the
+/// line cap cannot hide it, keeping the usual total display budget.
+pub(super) fn send_result_preview(text: &str) -> String {
+    super::output_preview(
+        text,
+        TOOL_OUTPUT_DISPLAY_MAX_LINES,
+        TOOL_OUTPUT_DISPLAY_MAX_CHARS,
+        TOOL_OUTPUT_DISPLAY_MAX_CHARS,
+    )
+}
+
+fn earlier_sends(reports: &Value) -> Option<String> {
+    let lines = reports
+        .as_array()?
+        .iter()
+        .map(Value::as_str)
+        .collect::<Option<Vec<_>>>()?;
+    Some(send_result_preview(&lines.join("\n")))
 }
 
 /// A successful tool call acknowledges durable inbox writes, not receiver activity.
@@ -136,6 +156,14 @@ pub(super) fn send_card(
                 .and_then(|message| text(message, "request_id"))
         }) {
             body.push(format!("Request: {id}"));
+        }
+        if let Some(reports) = output.get("earlier_queued_sends") {
+            let preview = earlier_sends(reports).unwrap_or_else(|| {
+                "Unrecognized earlier send results · full result preserved in session".into()
+            });
+            if !preview.is_empty() {
+                body.push(preview);
+            }
         }
     }
     ToolCardContent::new(header, body.join("\n"))

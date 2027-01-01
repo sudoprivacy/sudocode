@@ -106,7 +106,10 @@ drain earlier send results.
 When a send is queued, keep its `send_id`. The next ordinary `send` that
 reaches the sender's mailbox reports settled outcomes in
 `earlier_queued_sends` on a JSON receipt or in appended lines on a text
-result. Match the original ID. A missing result does not prove failure.
+result. The terminal shows these earlier outcomes below the current send
+and keeps the full result in session history when the preview overflows.
+Match the original ID. The current send can succeed while a prior delivery
+is still unknown. A missing result does not prove failure.
 There is no read-only result lookup in these two tools. Do not send a
 probe or repeat the original message just to check delivery. A delivery
 receipt cannot establish that the peer woke or replied.

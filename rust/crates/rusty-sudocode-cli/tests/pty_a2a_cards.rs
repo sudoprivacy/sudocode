@@ -223,7 +223,14 @@ fn send_replay_separates_current_and_earlier_outcomes_within_the_display_budget(
          Earlier queued send old to bob: delivered after retry",
         "x".repeat(230)
     );
-    add(&mut source, "partial", "send", &input, &json!(failure), true);
+    add(
+        &mut source,
+        "partial",
+        "send",
+        &input,
+        &json!(failure),
+        true,
+    );
     replay(&env, &source, "Recorded partial.", &[52, 120], |screen| {
         for expected in [
             "Written to 2 inboxes: now, also",

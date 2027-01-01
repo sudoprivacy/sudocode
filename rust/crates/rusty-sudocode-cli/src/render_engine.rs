@@ -335,6 +335,18 @@ impl EngineEventRenderer {
                 s.set_thinking(false);
             }
         }
+        self.finish_thinking_block();
+    }
+
+    // Independently signed summaries can be adjacent, with no trailing
+    // newline. Commit the previous line before the next preview takes over.
+    // The spinner stays in its thinking state across the whole sequence.
+    fn start_thinking_block(&mut self) {
+        self.finish_thinking_block();
+        self.begin_thinking();
+    }
+
+    fn finish_thinking_block(&mut self) {
         if self.thinking_printed {
             self.thinking_printed = false;
             if !self.thinking_pending.is_empty() {
@@ -413,7 +425,7 @@ impl EngineEventRenderer {
         match event {
             EngineEvent::ResponseBlockStarted { thinking } => {
                 if thinking {
-                    self.begin_thinking();
+                    self.start_thinking_block();
                 } else {
                     self.end_thinking();
                 }
@@ -819,9 +831,12 @@ pub(crate) fn replay(messages: &[runtime::ConversationMessage], view: ToolResult
                 let renderer = turn.get_or_insert_with(|| EngineEventRenderer::capturing(view));
                 for block in &message.blocks {
                     let event = match block {
-                        ContentBlock::Thinking { thinking, .. } => EngineEvent::ThinkingDelta {
-                            text: thinking.clone(),
-                        },
+                        ContentBlock::Thinking { thinking, .. } => {
+                            renderer.start_thinking_block();
+                            EngineEvent::ThinkingDelta {
+                                text: thinking.clone(),
+                            }
+                        }
                         ContentBlock::Text { text } => EngineEvent::TextDelta {
                             text: text.clone(),
                             origin: None,

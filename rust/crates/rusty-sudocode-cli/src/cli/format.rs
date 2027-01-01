@@ -1039,6 +1039,18 @@ fn tool_label(name: &str) -> String {
     format!("{}{name}{RESET}", theme().fg_seq(TextRole::Accent))
 }
 
+pub(super) fn shell_status(output: &serde_json::Value) -> Option<runtime::ShellStatus> {
+    text(output, "returnCodeInterpretation")
+        .map(runtime::ShellStatus::from_wire)
+        .or_else(|| {
+            output["exit_code"]
+                .as_i64()
+                .and_then(|code| i32::try_from(code).ok())
+                .filter(|code| *code != 0)
+                .map(runtime::ShellStatus::Exit)
+        })
+}
+
 /// The card for a shell tool (`Bash`, `PowerShell`): the command, what happened
 /// to it, and what it wrote, with the failing stream first when it failed.
 pub(crate) fn shell_card(
@@ -1061,11 +1073,7 @@ pub(crate) fn shell_card(
     };
 
     // Background id / what happened live in `output`.
-    let status = output
-        .get("returnCodeInterpretation")
-        .and_then(|value| value.as_str())
-        .filter(|status| !status.is_empty())
-        .map(runtime::ShellStatus::from_wire);
+    let status = shell_status(output);
     if let Some(task_id) = output
         .get("backgroundTaskId")
         .and_then(|value| value.as_str())

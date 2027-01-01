@@ -613,6 +613,7 @@ shared_with_loop! {
 /// the owner of what was on screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuestionOwner {
+    Inspector,
     Turn,
     Repl,
     Interaction,
@@ -661,6 +662,10 @@ impl UiCommandSender {
     }
     pub fn show_question(&self, question: QuestionPromptView) {
         self.send(UiCommand::ShowQuestion(question, QuestionOwner::Repl));
+    }
+
+    pub fn show_inspector(&self, question: QuestionPromptView) {
+        self.send(UiCommand::ShowQuestion(question, QuestionOwner::Inspector));
     }
 
     /// Show a question the running turn asks.
@@ -1303,6 +1308,7 @@ pub enum InputEvent {
     QuestionSuperseded,
     /// Inspect the frozen review without answering it.
     InspectDocument(String),
+    InspectTools,
     BackgroundTask(engine_events::BackgroundTaskAction),
     /// A prompt-cache TTL chosen in the TTL panel.
     SetCacheTtl {
@@ -1784,6 +1790,13 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     return;
                 }
                 if code == KeyCode::Char('o') && modifiers.contains(KeyModifiers::CONTROL) {
+                    if matches!(current_slot, InputSlot::TextInput)
+                        && tasks_for_events.lock().unwrap_or_else(std::sync::PoisonError::into_inner).focus == TaskFocus::Input {
+                        if kind == KeyEventKind::Press {
+                            let _ = input_tx_for_events.send(InputEvent::InspectTools);
+                        }
+                        return;
+                    }
                     let question = match &current_slot {
                         InputSlot::DialPad(question) => Some(question),
                         InputSlot::FuzzySelect(state) => Some(&state.question),
@@ -1972,7 +1985,9 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                     if !*has_submitted.read() { has_submitted.set(true); }
                                     send_question_answer(&input_tx_for_events, answer, interaction.clone(), current.question.question_id);
                                     if interaction.is_none() {
-                                        input_value.set(String::new());
+                                        if question_owner.get() != QuestionOwner::Inspector {
+                                            input_value.set(String::new());
+                                        }
                                         input_slot.set(InputSlot::TextInput);
                                     }
                                 }
@@ -2169,7 +2184,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     }
                     KeyCode::Char('u') if modifiers.contains(KeyModifiers::CONTROL) => {
                         // TextInput applies this edit before the next queued key.
-                        if !matches!(current_slot, InputSlot::TextInput) {
+                        if !matches!(current_slot, InputSlot::TextInput) && question_owner.get() != QuestionOwner::Inspector {
                             input_value.set(String::new());
                             history_cursor.set(None);
                         }
@@ -2178,7 +2193,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         if !editor_frame.is_current() {
                             interrupt(&input_tx_for_events);
                         }
-                        if !matches!(current_slot, InputSlot::TextInput) {
+                        if !matches!(current_slot, InputSlot::TextInput) && question_owner.get() != QuestionOwner::Inspector {
                             input_value.set(String::new());
                             dialpad_input.set(String::new());
                         }
@@ -2421,7 +2436,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                     question_owner.get()
                                 };
                                 let event = match displaced {
-                                    QuestionOwner::Repl => InputEvent::QuestionSuperseded,
+                                    QuestionOwner::Repl | QuestionOwner::Inspector => InputEvent::QuestionSuperseded,
                                     QuestionOwner::Interaction => InputEvent::DismissInteraction,
                                     QuestionOwner::Turn => unreachable!(),
                                 };
@@ -2467,7 +2482,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                 InputSlot::DialPad(question)
                             };
                             input_slot.set(slot);
-                            if focused_interaction.read().is_none() {
+                            if focused_interaction.read().is_none() && owner != QuestionOwner::Inspector {
                                 input_value.set(String::new());
                             }
                         }
@@ -2484,7 +2499,9 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             };
                             if matches && focused_interaction.read().is_none() && owner.is_none_or(|owner| owner == question_owner.get()) {
                                 input_slot.set(InputSlot::TextInput);
-                                input_value.set(String::new());
+                                if question_owner.get() != QuestionOwner::Inspector {
+                                    input_value.set(String::new());
+                                }
                             }
                         }
                         Ok(UiCommand::SetTip(tip)) => footer_tips.write().set(tip),

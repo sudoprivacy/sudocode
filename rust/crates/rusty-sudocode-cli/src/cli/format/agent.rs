@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 
 use super::{
     identity_annotation, text, tool_label, truncate_output_for_display, value_card,
-    ToolCardContent, TOOL_OUTPUT_DISPLAY_MAX_CHARS, TOOL_OUTPUT_DISPLAY_MAX_LINES,
+    ToolCardContent, ToolResultView, TOOL_OUTPUT_DISPLAY_MAX_CHARS, TOOL_OUTPUT_DISPLAY_MAX_LINES,
 };
 
 /// What one sub-agent or background-task result says about itself.
@@ -64,13 +64,17 @@ impl<'a> AgentState<'a> {
     }
 
     /// The summary, then the result within the display caps.
-    fn body(&self, first_line: String) -> String {
+    fn body(&self, first_line: String, view: ToolResultView) -> String {
         let mut body = first_line;
         if let Some(result) = self.result {
             body.push('\n');
             body.push_str(&truncate_output_for_display(
                 result.trim_end(),
-                TOOL_OUTPUT_DISPLAY_MAX_LINES,
+                if view == ToolResultView::Interactive {
+                    3
+                } else {
+                    TOOL_OUTPUT_DISPLAY_MAX_LINES
+                },
                 TOOL_OUTPUT_DISPLAY_MAX_CHARS,
             ));
         }
@@ -80,7 +84,12 @@ impl<'a> AgentState<'a> {
 
 /// `AgentSpawn · Explore · audit · <description>`, then `Running in
 /// background · pid …` or, for a synchronous run, its outcome and result.
-pub(super) fn spawn_card(name: &str, input: &Value, output: Option<&Value>) -> ToolCardContent {
+pub(super) fn spawn_card(
+    name: &str,
+    input: &Value,
+    output: Option<&Value>,
+    view: ToolResultView,
+) -> ToolCardContent {
     let mut header = tool_label(name);
     // The tool still accepts the legacy `subagent_type` for `agent`.
     let agent = text(input, "agent").or_else(|| text(input, "subagent_type"));
@@ -95,11 +104,16 @@ pub(super) fn spawn_card(name: &str, input: &Value, output: Option<&Value>) -> T
         return value_card(header, output);
     };
     let line = format!("{} · pid {}", state.summary(true), state.pid);
-    ToolCardContent::new(header, state.body(line))
+    ToolCardContent::new(header, state.body(line, view))
 }
 
 /// `PidOutput · <pid>` (or `PidStatus` listing every agent), then the state.
-pub(super) fn pid_card(name: &str, input: &Value, output: Option<&Value>) -> ToolCardContent {
+pub(super) fn pid_card(
+    name: &str,
+    input: &Value,
+    output: Option<&Value>,
+    view: ToolResultView,
+) -> ToolCardContent {
     let mut header = tool_label(name);
     let pid = text(input, "pid").or_else(|| text(input, "task_id"));
     if let Some(pid) = pid {
@@ -126,7 +140,7 @@ pub(super) fn pid_card(name: &str, input: &Value, output: Option<&Value>) -> Too
     if let Some(name) = state.name {
         let _ = write!(line, " · {name}");
     }
-    ToolCardContent::new(header, state.body(line))
+    ToolCardContent::new(header, state.body(line, view))
 }
 
 /// Every agent `pid_status` reported, one row each.

@@ -4,6 +4,12 @@ use std::borrow::Cow;
 
 use crate::render::{diff_colors, theme, ColorSupport, RESET};
 
+pub(crate) fn contains_patch(lines: &[&str]) -> bool {
+    lines.windows(3).any(|rows| {
+        rows[0].starts_with("--- ") && rows[1].starts_with("+++ ") && hunk_counts(rows[2]).is_some()
+    })
+}
+
 /// Only complete file-header pairs followed by a valid hunk activate diff
 /// styles. Count hunk rows so unrelated +/- logs after a patch stay untouched.
 /// Accept a truncated final hunk (e.g. `git diff | head`); work is bounded by

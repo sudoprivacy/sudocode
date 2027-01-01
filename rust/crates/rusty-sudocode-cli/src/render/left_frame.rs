@@ -10,6 +10,14 @@ use super::{
     RESET,
 };
 
+pub(crate) fn single_line_header(header: &str) -> Cow<'_, str> {
+    if header.contains(['\n', '\r', '\t']) {
+        Cow::Owned(header.replace(['\n', '\r', '\t'], " "))
+    } else {
+        Cow::Borrowed(header)
+    }
+}
+
 pub(crate) fn header_width(width: usize) -> usize {
     width.saturating_sub(3)
 }
@@ -40,11 +48,7 @@ pub(crate) fn render<'a>(
 ) -> String {
     // Content may leave bold or dim active; the frame owns its font weight.
     let frame = format!("{RESET}{}", ansi_fg(color));
-    let header = if header.contains(['\n', '\r', '\t']) {
-        Cow::Owned(header.replace(['\n', '\r', '\t'], " "))
-    } else {
-        Cow::Borrowed(header)
-    };
+    let header = single_line_header(header);
     let mut out = format!(
         "{frame}╭─{RESET} {}",
         truncate_to_width(&header, header_width(width))

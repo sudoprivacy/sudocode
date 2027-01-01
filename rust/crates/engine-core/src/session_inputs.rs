@@ -135,6 +135,36 @@ pub(crate) struct InputActionResult {
 }
 
 impl State {
+    fn flush_or_cancel(
+        &mut self,
+        action: &InputAction,
+        inbox: Option<&TurnInputInbox>,
+    ) -> (bool, bool) {
+        let decision = self.queue.escape();
+        let interrupt =
+            matches!(action, InputAction::Escape) && decision == EscapeAction::Interrupt;
+        let flush = decision != EscapeAction::Cancel && !interrupt;
+        let mut cancel = false;
+        if flush {
+            self.queue.resume();
+            if self.queue.can_deliver() {
+                let inputs = self.queue.flush_selected(|item| {
+                    !item.is_command && item.receipt.as_ref().is_none_or(Receipt::can_steer)
+                });
+                self.admit(inputs, inbox);
+            }
+        } else if !matches!(action, InputAction::Flush) {
+            cancel = self.queue.is_running();
+            if cancel {
+                self.queue.cancel_turn();
+                if interrupt {
+                    self.queue.resume();
+                }
+            }
+        }
+        (flush, cancel)
+    }
+
     #[inline]
     fn admit_action(
         &mut self,
@@ -548,29 +578,10 @@ impl SessionInputs {
                 prompt = accepted;
             }
             InputAction::Flush | InputAction::FlushOrCancel | InputAction::Escape => {
-                let decision = state.queue.escape();
-                let interrupt =
-                    matches!(action, InputAction::Escape) && decision == EscapeAction::Interrupt;
-                let flush = decision != EscapeAction::Cancel && !interrupt;
-                receipt["flushed"] = json!(flush);
-                if flush {
-                    state.queue.resume();
-                    if state.queue.can_deliver() {
-                        let inputs = state.queue.flush_selected(|item| {
-                            !item.is_command && item.receipt.as_ref().is_none_or(Receipt::can_steer)
-                        });
-                        state.admit(inputs, inbox);
-                    }
-                } else if !matches!(action, InputAction::Flush) {
-                    cancel = state.queue.is_running();
-                    if cancel {
-                        state.queue.cancel_turn();
-                        if interrupt {
-                            state.queue.resume();
-                        }
-                    }
-                }
-                receipt["cancelled"] = json!(cancel);
+                let (flushed, cancelled) = state.flush_or_cancel(&action, inbox);
+                cancel = cancelled;
+                receipt["flushed"] = json!(flushed);
+                receipt["cancelled"] = json!(cancelled);
             }
             InputAction::Recall | InputAction::RecallText => {
                 receipt["recalled"] = state.recall(matches!(action, InputAction::RecallText));
@@ -890,7 +901,7 @@ impl SessionInputs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine_events::{BackgroundTaskEvent, InputDelivery};
+    use engine_events::{BackgroundTaskEvent, InputDelivery, TokenUsage};
     use runtime::background_tasks::{BackgroundTask, BackgroundTaskKind, BackgroundTaskStatus};
 
     fn finished_shell(id: &str) -> EngineEvent {
@@ -993,8 +1004,8 @@ mod tests {
             } else {
                 EngineEvent::TurnComplete(engine_events::TurnComplete {
                     iterations: 1,
-                    turn_usage: Default::default(),
-                    session_usage: Default::default(),
+                    turn_usage: TokenUsage::default(),
+                    session_usage: TokenUsage::default(),
                     cancelled: false,
                     response_model: None,
                     auto_compaction: None,

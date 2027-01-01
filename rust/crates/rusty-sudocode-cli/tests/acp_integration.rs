@@ -8903,7 +8903,7 @@ async fn acp_peer_receipts_require_the_same_deliveries_after_reopen() {
     assert_eq!(valid["result"]["commits"][0]["status"], "committed");
     assert_eq!(valid["result"]["unread"], 0);
     assert!(reader.read_position(PEER).unwrap().unwrap() > 0);
-    assert!(server.captured_requests().await.is_empty());
+    assert_eq!(server.captured_requests().await.len(), 0);
     client.shutdown().await;
     workspace.cleanup();
 }
@@ -9111,7 +9111,7 @@ async fn acp_peer_offers_exclude_standby_until_receiver_exit() {
     let (_, repeated) = standby.send_request(METHOD, commit).await;
     assert_eq!(repeated["result"]["commits"], json!([]));
     assert_eq!(repeated["result"]["unread"], 0);
-    assert!(server.captured_requests().await.is_empty());
+    assert_eq!(server.captured_requests().await.len(), 0);
     standby.shutdown().await;
     workspace.cleanup();
 }
@@ -9161,7 +9161,7 @@ async fn acp_peer_offers_wake_on_a_new_head_at_the_same_count() {
             .await
             .expect("another unread head must wake the same session");
     }
-    assert!(server.captured_requests().await.is_empty());
+    assert_eq!(server.captured_requests().await.len(), 0);
     client.shutdown().await;
     workspace.cleanup();
 }
@@ -9260,7 +9260,7 @@ async fn check_websocket_receiver_release(close_frame: bool) {
         .await;
     assert!(closed.get("error").is_none(), "{closed}");
     assert!(mailbox.try_receive().unwrap().is_some());
-    assert!(server.captured_requests().await.is_empty());
+    assert_eq!(server.captured_requests().await.len(), 0);
     client.shutdown().await;
     workspace.cleanup();
 }
@@ -9324,7 +9324,7 @@ async fn acp_peer_offers_handoff_across_protocols() {
     let (_, restored) = pull.send_request(METHOD, params(&replacement)).await;
     assert_eq!(&restored["result"]["frames"][0]["deliveryIds"][0], delivery);
     assert_eq!(reader.read_position(PEER).unwrap().unwrap_or(0), 0);
-    assert!(server.captured_requests().await.is_empty());
+    assert_eq!(server.captured_requests().await.len(), 0);
     pull.shutdown().await;
     workspace.cleanup();
 }
@@ -9810,7 +9810,7 @@ async fn acp_peer_window_preserves_order_without_blocking_another_conversation()
     assert!(initial.get("nextConversation").is_none());
     let text = initial["text"].as_str().unwrap();
     assert!(!text.contains("held suffix"));
-    assert!(offer_tokens(text, "ack").is_empty());
+    assert_eq!(offer_tokens(text, "ack").len(), 0);
     let after = offer_tokens(text, "next").pop().expect("continuation");
 
     send(SECOND, "whole independent input");
@@ -9872,6 +9872,7 @@ async fn acp_peer_window_preserves_order_without_blocking_another_conversation()
 
 #[tokio::test]
 async fn acp_peer_offers_read_a_large_frame_in_windows() {
+    use sha2::{Digest, Sha256};
     const AGENT: &str = "acp-window-receiver";
     const PEER: &str = "acp-window-peer";
     let server = MockAnthropicService::spawn().await.expect("model fixture");
@@ -9909,22 +9910,14 @@ async fn acp_peer_offers_read_a_large_frame_in_windows() {
     let digest = result["frames"][0]["fragment"]["sha256"].clone();
     for window in 0..count {
         let text = result["text"].as_str().unwrap().to_string();
-        assert!(
-            json_text_len(&text) <= max_bytes,
-            "window {window} within budget"
-        );
-        let frame = &result["frames"][0];
-        assert!(frame.get("ackToken").is_none() && frame.get("body").is_none());
-        let part = &frame["fragment"];
-        assert_eq!(part["offset"], assembled.len());
-        assert_eq!(part["sha256"], digest);
-        let start = usize::try_from(part["start"].as_u64().unwrap()).unwrap();
-        let bytes = usize::try_from(part["bytes"].as_u64().unwrap()).unwrap();
-        assembled.push_str(&text[start..start + bytes]);
-        let kind = if window + 1 == count { "ack" } else { "next" };
-        assert_eq!(
-            offer_tokens(&text, kind),
-            vec![part["token"].as_str().unwrap()]
+        check_offer_fragment(
+            &result,
+            &text,
+            &digest,
+            &mut assembled,
+            window,
+            count,
+            max_bytes,
         );
         seen.push_str(&text);
         if window + 1 == count {
@@ -9964,7 +9957,6 @@ async fn acp_peer_offers_read_a_large_frame_in_windows() {
     let acks = offer_tokens(result["text"].as_str().unwrap(), "ack");
     assert_eq!(acks.len(), 1);
     assert!(seen.contains("line 0 ") && seen.contains("line 399 "));
-    use sha2::{Digest, Sha256};
     assert_eq!(result["frames"][0]["bytes"], assembled.len());
     assert_eq!(
         digest,
@@ -9984,6 +9976,34 @@ async fn acp_peer_offers_read_a_large_frame_in_windows() {
     assert_eq!(acked["result"]["unread"], 0);
     client.shutdown().await;
     workspace.cleanup();
+}
+
+fn check_offer_fragment(
+    result: &Value,
+    text: &str,
+    digest: &Value,
+    assembled: &mut String,
+    window: u64,
+    count: u64,
+    max_bytes: u64,
+) {
+    assert!(
+        json_text_len(text) <= max_bytes,
+        "window {window} within budget"
+    );
+    let frame = &result["frames"][0];
+    assert!(frame.get("ackToken").is_none() && frame.get("body").is_none());
+    let part = &frame["fragment"];
+    assert_eq!(part["offset"], assembled.len());
+    assert_eq!(&part["sha256"], digest);
+    let start = usize::try_from(part["start"].as_u64().unwrap()).unwrap();
+    let bytes = usize::try_from(part["bytes"].as_u64().unwrap()).unwrap();
+    assembled.push_str(&text[start..start + bytes]);
+    let kind = if window + 1 == count { "ack" } else { "next" };
+    assert_eq!(
+        offer_tokens(text, kind),
+        vec![part["token"].as_str().unwrap()]
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -10217,22 +10237,7 @@ async fn direct_a2a_send_reaches_the_peer_without_a_model_turn() {
     let (_, init) = client
         .send_request("initialize", json!({ "protocolVersion": 1 }))
         .await;
-    assert_eq!(
-        init["result"]["_meta"]["sudocode"]["directA2a"],
-        json!({
-            "version": 1, "errorOutcomes": 1, "hostAudit": 1, "delivery": 1,
-            "nodeBinding": 1, "addressing": 2
-        }),
-        "initialize advertises the direct A2A requests and their typed outcomes: {init}"
-    );
-    assert_eq!(
-        init["result"]["_meta"]["sudocode"]["directA2a"]["errorOutcomes"],
-        1
-    );
-    assert_eq!(
-        init["result"]["_meta"]["sudocode"]["directA2a"]["hostAudit"],
-        1
-    );
+    check_direct_capabilities(&init);
     let sid = open_direct_session(&mut client, &workspace.root).await;
     set_session_mode(&mut client, &sid, "workspace-write").await;
 
@@ -10268,17 +10273,7 @@ async fn direct_a2a_send_reaches_the_peer_without_a_model_turn() {
     let (_, listed) = client
         .send_request("_sudocode/a2a/agent_list", json!({ "sessionId": sid }))
         .await;
-    assert_eq!(
-        listed["result"]["isError"], false,
-        "agent_list ran: {listed}"
-    );
-    let rows: Value =
-        serde_json::from_str(listed["result"]["content"].as_str().unwrap_or_default())
-            .unwrap_or_else(|e| panic!("agent_list returns the tool's JSON ({e}): {listed}"));
-    assert!(
-        rows["agents"].is_array() && rows.as_object().unwrap().len() == 1,
-        "agent_list returns the tool's own rows: {rows}"
-    );
+    check_direct_directory(&listed);
     for field in [
         json!({"activeOnly":true}),
         json!({"activeOnly":false}),
@@ -10326,6 +10321,39 @@ async fn direct_a2a_send_reaches_the_peer_without_a_model_turn() {
 
     client.shutdown().await;
     workspace.cleanup();
+}
+
+fn check_direct_capabilities(init: &Value) {
+    assert_eq!(
+        init["result"]["_meta"]["sudocode"]["directA2a"],
+        json!({
+            "version": 1, "errorOutcomes": 1, "hostAudit": 1, "delivery": 1,
+            "nodeBinding": 1, "addressing": 2
+        }),
+        "initialize advertises the direct A2A requests and their typed outcomes: {init}"
+    );
+    assert_eq!(
+        init["result"]["_meta"]["sudocode"]["directA2a"]["errorOutcomes"],
+        1
+    );
+    assert_eq!(
+        init["result"]["_meta"]["sudocode"]["directA2a"]["hostAudit"],
+        1
+    );
+}
+
+fn check_direct_directory(listed: &Value) {
+    assert_eq!(
+        listed["result"]["isError"], false,
+        "agent_list ran: {listed}"
+    );
+    let rows: Value =
+        serde_json::from_str(listed["result"]["content"].as_str().unwrap_or_default())
+            .unwrap_or_else(|e| panic!("agent_list returns the tool's JSON ({e}): {listed}"));
+    assert!(
+        rows["agents"].is_array() && rows.as_object().unwrap().len() == 1,
+        "agent_list returns the tool's own rows: {rows}"
+    );
 }
 
 #[tokio::test]

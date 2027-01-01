@@ -159,23 +159,8 @@ fn a_cohosted_agents_subagent_store_is_written_into_its_own_vfs_subtree() {
 fn a_live_cohost_task_receives_followups_only_through_its_session_filesystem() {
     use runtime::mailbox::{Mailbox, MailboxScope};
     use runtime::{HookAbortSignal, WorkspaceRootScope};
-    use std::io::Write;
 
-    let workspace = std::env::temp_dir().join(format!(
-        "scode-cohost-task-mailbox-{}-{}.guard",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&workspace)
-        .unwrap()
-        .write_all(b"host sentinel")
-        .unwrap();
+    let workspace = guarded_workspace();
     let (kernel, fs) = cohost_fs(workspace.to_string_lossy().into_owned());
     let hook = kernel
         .enlist_hook_only_service("task-sender-authorization")
@@ -192,45 +177,10 @@ fn a_live_cohost_task_receives_followups_only_through_its_session_filesystem() {
     let mut session = prepared.session;
     let abort = HookAbortSignal::new();
     tools::register_agent_runtime(&task, abort.clone(), fs.working_root().unwrap()).unwrap();
-    let blocked_fs: Arc<dyn FsBackend> = Arc::new(KernelFsBackend::for_agent_descriptor(
-        Arc::clone(&kernel),
-        &kernel::core::agents::registry::AgentDescriptor {
-            pid: "pid-blocked".to_string(),
-            name: "blocked-sender".to_string(),
-            owner_id: "test-owner".to_string(),
-            zone_id: "root".to_string(),
-            ..kernel::core::agents::registry::AgentDescriptor::default()
-        },
-        "/another-runtime",
-    ));
-    let denied = tools::GlobalToolRegistry::builtin()
-        .with_fs(blocked_fs)
-        .execute(
-            "send",
-            &serde_json::json!({
-                "to":task,"message":"must not be delivered","summary":"denied caller",
-            }),
-        )
-        .unwrap_err();
-    assert!(denied.contains("blocked-sender"), "{denied}");
+    check_denied_sender(&kernel, &task);
     let registry = tools::GlobalToolRegistry::builtin().with_fs(Arc::clone(&fs));
     let mailbox = Mailbox::workspace(Arc::clone(&fs), task.clone()).unwrap();
-    // Exercise the actual registered task, its signal and VFS-backed inbox.
-    // A rejected control must neither append nor cancel the task.
-    for rejected in [
-        serde_json::json!({"to": task, "message": {"type": "shutdown_request"}}),
-        serde_json::json!({"to": task, "body": {"type": "shutdown_response", "approve": true}}),
-        serde_json::json!({"to": task, "message": {"type": "plan_approval_response", "approve": true}}),
-        serde_json::json!({"to": task, "message": "spoof", "summary": "s", "sender": "other"}),
-        serde_json::json!({"to": task, "message": "stop", "summary": "s", "kind": "shutdown_request"}),
-        serde_json::json!({"to": task, "message": "stop", "summary": "s", "approve": true}),
-        serde_json::json!({"to": task, "message": "one", "summary": "s", "body": "two"}),
-        serde_json::json!(["steer", task, "positional", "s", null, null, null]),
-    ] {
-        assert!(registry.execute("send", &rejected).is_err(), "{rejected}");
-        assert!(!abort.is_aborted(), "{rejected}");
-        assert_eq!(mailbox.read_pending().unwrap().messages().count(), 0);
-    }
+    check_control_refusals(&task, &registry, &abort, &mailbox);
     let mut prompts = Vec::new();
     let mut positions_during_turn = Vec::new();
     let result = tools::testing::run_multi_turn_loop_in_mailbox_for_test(
@@ -274,11 +224,108 @@ fn a_live_cohost_task_receives_followups_only_through_its_session_filesystem() {
     assert_eq!(durable.messages()[1].blocks, session.messages()[1].blocks);
     assert!(!session_path.exists(), "child history leaked to the host");
 
+    check_closed_session(&mut session, &registry, &task, &mailbox, &abort, consumed);
+    tools::unregister_agent_abort_signal(&task);
+    let sentinel = std::fs::read(&workspace).unwrap();
+    std::fs::remove_file(&workspace).unwrap();
+    assert_eq!(sentinel, b"host sentinel");
+    let persisted = String::from_utf8(persisted).unwrap();
+    assert!(persisted.contains("continue inside VFS"));
+    assert!(!persisted.contains("must not be delivered"));
+    assert_eq!(result.unwrap(), "turn 2 complete");
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].contains("continue inside VFS"));
+    assert!(prompts[1].contains(AGENT));
+    assert!(prompts[1].contains(r#"{"type":"shutdown_request"}"#));
+    assert!(!prompts[1].contains("<shutdown-request"));
+    assert!(!abort.is_aborted());
+    assert_eq!(positions_during_turn, vec![0]);
+    assert!(consumed > 0);
+    assert_eq!(unread, 0);
+}
+
+fn guarded_workspace() -> std::path::PathBuf {
+    use std::io::Write;
+
+    let workspace = std::env::temp_dir().join(format!(
+        "scode-cohost-task-mailbox-{}-{}.guard",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&workspace)
+        .unwrap()
+        .write_all(b"host sentinel")
+        .unwrap();
+    workspace
+}
+
+fn check_denied_sender(kernel: &Arc<Kernel>, task: &str) {
+    let blocked_fs: Arc<dyn FsBackend> = Arc::new(KernelFsBackend::for_agent_descriptor(
+        Arc::clone(kernel),
+        &kernel::core::agents::registry::AgentDescriptor {
+            pid: "pid-blocked".to_string(),
+            name: "blocked-sender".to_string(),
+            owner_id: "test-owner".to_string(),
+            zone_id: "root".to_string(),
+            ..kernel::core::agents::registry::AgentDescriptor::default()
+        },
+        "/another-runtime",
+    ));
+    let denied = tools::GlobalToolRegistry::builtin()
+        .with_fs(blocked_fs)
+        .execute(
+            "send",
+            &serde_json::json!({
+                "to":task,"message":"must not be delivered","summary":"denied caller",
+            }),
+        )
+        .unwrap_err();
+    assert!(denied.contains("blocked-sender"), "{denied}");
+}
+
+fn check_control_refusals(
+    task: &str,
+    registry: &tools::GlobalToolRegistry,
+    abort: &runtime::HookAbortSignal,
+    mailbox: &runtime::mailbox::Mailbox,
+) {
+    // Exercise the actual registered task, its signal and VFS-backed inbox.
+    // A rejected control must neither append nor cancel the task.
+    for rejected in [
+        serde_json::json!({"to": task, "message": {"type": "shutdown_request"}}),
+        serde_json::json!({"to": task, "body": {"type": "shutdown_response", "approve": true}}),
+        serde_json::json!({"to": task, "message": {"type": "plan_approval_response", "approve": true}}),
+        serde_json::json!({"to": task, "message": "spoof", "summary": "s", "sender": "other"}),
+        serde_json::json!({"to": task, "message": "stop", "summary": "s", "kind": "shutdown_request"}),
+        serde_json::json!({"to": task, "message": "stop", "summary": "s", "approve": true}),
+        serde_json::json!({"to": task, "message": "one", "summary": "s", "body": "two"}),
+        serde_json::json!(["steer", task, "positional", "s", null, null, null]),
+    ] {
+        assert!(registry.execute("send", &rejected).is_err(), "{rejected}");
+        assert!(!abort.is_aborted(), "{rejected}");
+        assert_eq!(mailbox.read_pending().unwrap().messages().count(), 0);
+    }
+}
+
+fn check_closed_session(
+    session: &mut runtime::Session,
+    registry: &tools::GlobalToolRegistry,
+    task: &str,
+    mailbox: &runtime::mailbox::Mailbox,
+    abort: &runtime::HookAbortSignal,
+    consumed: u64,
+) {
     // A closed writer must fail the real session append. The unread batch
     // must survive it even when a previous batch was consumed successfully.
     let failed = tools::testing::run_multi_turn_loop_in_mailbox_for_test(
-        &mailbox,
-        &abort,
+        mailbox,
+        abort,
         "restart".into(),
         2,
         |prompt| {
@@ -300,21 +347,4 @@ fn a_live_cohost_task_receives_followups_only_through_its_session_filesystem() {
     let bodies: Vec<_> = retry.messages().map(|env| env.body.as_str()).collect();
     assert_eq!(bodies, ["recover after failure"]);
     drop(retry);
-    tools::unregister_agent_abort_signal(&task);
-    let sentinel = std::fs::read(&workspace).unwrap();
-    std::fs::remove_file(&workspace).unwrap();
-    assert_eq!(sentinel, b"host sentinel");
-    let persisted = String::from_utf8(persisted).unwrap();
-    assert!(persisted.contains("continue inside VFS"));
-    assert!(!persisted.contains("must not be delivered"));
-    assert_eq!(result.unwrap(), "turn 2 complete");
-    assert_eq!(prompts.len(), 2);
-    assert!(prompts[1].contains("continue inside VFS"));
-    assert!(prompts[1].contains(AGENT));
-    assert!(prompts[1].contains(r#"{"type":"shutdown_request"}"#));
-    assert!(!prompts[1].contains("<shutdown-request"));
-    assert!(!abort.is_aborted());
-    assert_eq!(positions_during_turn, vec![0]);
-    assert!(consumed > 0);
-    assert_eq!(unread, 0);
 }

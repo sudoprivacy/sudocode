@@ -106,6 +106,7 @@ pub fn provision_streams(home: &Path) {
     std::fs::write(path, record.to_string()).unwrap();
 }
 
+#[must_use]
 pub fn peer_envelope(from: &str, to: &str, body: &str) -> runtime::agent_mailbox::MailboxEnvelope {
     runtime::agent_mailbox::MailboxEnvelope {
         send_id: None,
@@ -129,6 +130,7 @@ pub struct StreamActor {
 }
 
 impl StreamActor {
+    #[must_use]
     pub fn fixture(variable: &str) -> Self {
         let bundle = std::env::var(variable).expect("minted stream fixture");
         Self {
@@ -140,6 +142,7 @@ impl StreamActor {
         }
     }
 
+    #[must_use]
     pub fn peer_fixture(variable: &str) -> Self {
         let mut peer = Self::fixture(variable);
         if let Ok(other) = std::env::var("NEXUS_A2A_TEST_PEER_ENDPOINT") {
@@ -149,6 +152,7 @@ impl StreamActor {
         peer
     }
 
+    #[must_use]
     pub fn dial(&self) -> std::sync::Arc<nexus_vfs_client::NexusVfsClient> {
         let credential =
             runtime::nexus_mailbox::AgentCredential::load(&self.bundle.to_string_lossy()).unwrap();
@@ -161,6 +165,7 @@ impl StreamActor {
         .unwrap()
     }
 
+    #[must_use]
     pub fn mailbox(&self) -> runtime::mailbox::Mailbox {
         let backend = runtime::fs_backend::NexusVfsFsBackend::from_arc_mtls(
             self.dial(),
@@ -173,6 +178,7 @@ impl StreamActor {
         )
     }
 
+    #[must_use]
     pub fn via(&self, node: &Self) -> Self {
         Self {
             name: self.name.clone(),
@@ -200,6 +206,7 @@ impl StreamActor {
 
     // Exercise both lock protocols on one identity. A legacy claimant must
     // never open the transcript while it owns the seat on a converted store.
+    #[must_use]
     pub fn mixed_handoff(
         &self,
         peer: &Self,
@@ -255,7 +262,7 @@ impl StreamActor {
         // authorize a read from offset zero or a separate register commit.
         let old = legacy.try_receive().unwrap().expect("released receiver");
         assert!(streams.try_receive().unwrap().is_none());
-        let read = old.unread_frames(&peer.name).err().expect("legacy replay");
+        let read = old.unread_frames(&peer.name).expect_err("legacy replay");
         let write = old.commit_through(&peer.name, 0, 1).unwrap_err();
         for error in [read, write] {
             assert!(error.contains("legacy reader requires"), "{error}");
@@ -276,7 +283,7 @@ impl StreamActor {
         }
         let error = legacy.send(message).unwrap_err();
         assert!(error.contains("requires an idempotent append"), "{error}");
-        assert!(outbox.list().unwrap().is_empty());
+        assert_eq!(outbox.list().unwrap().len(), 0);
         assert_eq!(remote.stat(&log, "").unwrap().size, expected);
         drop(old);
         let owner = self.claim_at(&peer.name, expected);

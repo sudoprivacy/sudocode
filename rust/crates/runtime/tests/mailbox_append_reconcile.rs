@@ -469,7 +469,7 @@ fn invalid_participants_cannot_create_indexes_or_enter_the_offline_queue() {
         assert!(offline.send(envelope).is_err());
     }
     assert!(!root.try_exists().unwrap());
-    assert!(SendOutbox::new(queue).list().unwrap().is_empty());
+    assert_eq!(SendOutbox::new(queue).list().unwrap().len(), 0);
 }
 
 #[test]
@@ -526,7 +526,7 @@ fn lost_keyed_reply_reopens_with_exact_bytes_without_scanning_or_downgrading() {
     assert_eq!(calls[0].id, b"stable-id");
     assert_eq!(calls[0].path, restored.transcript_path("bob"));
     assert_eq!(faulty.tail_reads.load(Ordering::SeqCst), 0);
-    assert!(outbox.list().unwrap().is_empty());
+    assert_eq!(outbox.list().unwrap().len(), 0);
     assert_eq!(
         restored.take_settled_outcomes()[0].outcome,
         SendOutcome::Delivered
@@ -559,7 +559,7 @@ fn stale_retry_cannot_revive_or_supersede_a_settled_stream_request() {
         .with_outbox(faulty.outbox("alice"));
         faulty.set(Fault::None);
         next.retry_outbox(None).unwrap();
-        assert!(queue.list().unwrap().is_empty());
+        assert_eq!(queue.list().unwrap().len(), 0);
         let late = if expired {
             ConditionalContentError::Failed(kernel::kernel::KernelError::StreamReceiptExpired)
         } else {
@@ -567,14 +567,14 @@ fn stale_retry_cannot_revive_or_supersede_a_settled_stream_request() {
         };
         finish.send(late).unwrap();
         slow.join().unwrap().unwrap();
-        assert!(queue.list().unwrap().is_empty());
+        assert_eq!(queue.list().unwrap().len(), 0);
         let reports = next.take_settled_outcomes();
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].send_id, original.send_id());
         assert_eq!(reports[0].outcome, SendOutcome::Delivered);
         next.retry_outbox(None).unwrap();
         assert_eq!(faulty.submitted.lock().unwrap().len(), 3);
-        assert!(queue.take_settled().is_empty());
+        assert_eq!(queue.take_settled().len(), 0);
         assert_eq!(bodies(&bob), ["once"]);
 
         // Reusing the local name for different input cannot give the earlier
@@ -587,7 +587,7 @@ fn stale_retry_cannot_revive_or_supersede_a_settled_stream_request() {
         assert!(!queue.bump(&original, original.first_attempt_secs).unwrap());
         queue.settle(&original, SendOutcome::Unknown).unwrap();
         assert_eq!(queue.list().unwrap(), saved);
-        assert!(queue.take_settled().is_empty());
+        assert_eq!(queue.take_settled().len(), 0);
     }
 }
 
@@ -612,14 +612,14 @@ fn a_terminal_report_left_in_place_is_recovered_once_without_another_append() {
         InboxConvention::new("/workspace/mail"),
     )
     .with_outbox(faulty.outbox("alice"));
-    assert!(queue.list().unwrap().is_empty());
+    assert_eq!(queue.list().unwrap().len(), 0);
     assert!(!queue.bump(&pending, pending.first_attempt_secs).unwrap());
     reopened.retry_outbox(None).unwrap();
     let reports = reopened.take_settled_outcomes();
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0].outcome, SendOutcome::Delivered);
     assert_eq!(reports[0].send_id, pending.send_id());
-    assert!(queue.take_settled().is_empty());
+    assert_eq!(queue.take_settled().len(), 0);
     assert_eq!(faulty.submitted.lock().unwrap().len(), 2);
     assert_eq!(bodies(&bob), ["interrupted"]);
 }
@@ -649,7 +649,7 @@ fn keyed_preparation_failure_keeps_protocol_and_refusal_never_falls_back() {
         .unwrap();
     changed.body = "different bytes".to_string();
     assert!(alice.send(changed).unwrap_err().contains("payload changed"));
-    assert!(faulty.outbox("alice").list().unwrap().is_empty());
+    assert_eq!(faulty.outbox("alice").list().unwrap().len(), 0);
     assert_eq!(faulty.ordinary_appends.load(Ordering::SeqCst), 0);
     assert_eq!(faulty.tail_reads.load(Ordering::SeqCst), 0);
 }
@@ -674,11 +674,11 @@ fn unresolved_send_binds_before_the_first_submission_and_reopens_keyed() {
     assert_eq!(bound[0].attempts, 1);
     assert_eq!(bound[0].send_id(), pending[0].send_id());
     assert_eq!(faulty.submitted.lock().unwrap().len(), 1);
-    assert!(bodies(&bob).is_empty());
+    assert_eq!(bodies(&bob).len(), 0);
     faulty.set(Fault::None);
     ready.retry_outbox(None).unwrap();
     assert_eq!(bodies(&bob), ["no backend yet"]);
-    assert!(faulty.outbox("alice").list().unwrap().is_empty());
+    assert_eq!(faulty.outbox("alice").list().unwrap().len(), 0);
     assert_eq!(faulty.submitted.lock().unwrap().len(), 2);
     assert_eq!(faulty.ordinary_appends.load(Ordering::SeqCst), 0);
 }
@@ -697,7 +697,7 @@ fn old_pending_requests_do_not_change_protocol_on_upgrade() {
     assert_eq!(faulty.outbox("alice").list().unwrap(), saved);
     assert!(faulty.submitted.lock().unwrap().is_empty());
     assert_eq!(faulty.ordinary_appends.load(Ordering::SeqCst), 1);
-    assert!(bodies(&bob).is_empty());
+    assert_eq!(bodies(&bob).len(), 0);
 }
 
 #[test]
@@ -711,7 +711,7 @@ fn a_keyed_send_cannot_cross_the_wire_if_the_outbox_cannot_store_it() {
     assert_eq!(std::fs::read(blocked).unwrap(), b"retained");
     assert!(faulty.submitted.lock().unwrap().is_empty());
     assert_eq!(faulty.ordinary_appends.load(Ordering::SeqCst), 0);
-    assert!(bodies(&bob).is_empty());
+    assert_eq!(bodies(&bob).len(), 0);
 }
 
 #[test]
@@ -750,10 +750,10 @@ fn retired_receipts_stop_immediately_even_after_reopening_a_lost_reply() {
         } else {
             assert!(error.contains("receipt expired"), "{error}");
             assert_eq!(calls.len(), 1);
-            assert!(reports.is_empty());
-            assert!(bodies(&bob).is_empty());
+            assert_eq!(reports.len(), 0);
+            assert_eq!(bodies(&bob).len(), 0);
         }
-        assert!(faulty.outbox("alice").list().unwrap().is_empty());
+        assert_eq!(faulty.outbox("alice").list().unwrap().len(), 0);
         assert_eq!(faulty.ordinary_appends.load(Ordering::SeqCst), 0);
     }
 }
@@ -784,7 +784,7 @@ fn offline_reservation_binds_once_and_never_samples_a_new_tail_after_handoff() {
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0], calls[1]);
     assert_eq!(calls[0].id, issued.as_bytes());
-    assert!(outbox.list().unwrap().is_empty());
+    assert_eq!(outbox.list().unwrap().len(), 0);
     assert_eq!(bodies(&bob), ["offline"]);
 }
 
@@ -794,7 +794,7 @@ fn keyed_unknown_expires_without_instructing_a_fresh_resend() {
     faulty.keyed.store(true, Ordering::SeqCst);
     faulty.set(Fault::Refuse);
     alice.send(message("unsupported", 100)).unwrap_err();
-    assert!(faulty.outbox("alice").list().unwrap().is_empty());
+    assert_eq!(faulty.outbox("alice").list().unwrap().len(), 0);
     assert_eq!(faulty.ordinary_appends.load(Ordering::SeqCst), 0);
     faulty.submitted.lock().unwrap().clear();
     faulty.set(Fault::TimeOut);
@@ -816,7 +816,7 @@ fn keyed_unknown_expires_without_instructing_a_fresh_resend() {
     assert_eq!(results[0].outcome, SendOutcome::Unknown);
     assert!(!results[0].to_string().contains("resend if still needed"));
     assert_eq!(faulty.submitted.lock().unwrap().len(), 1);
-    assert!(bodies(&bob).is_empty());
+    assert_eq!(bodies(&bob).len(), 0);
 }
 
 #[test]
@@ -842,7 +842,7 @@ fn a_reader_passing_the_committed_frame_does_not_hide_it_from_the_sender() {
     alice.send(message("seen before reply", 0)).unwrap();
     assert_eq!(bodies(&bob), ["seen before reply"]);
     assert!(alice.read_position("bob").unwrap().unwrap() > 0);
-    assert!(faulty.outbox("alice").list().unwrap().is_empty());
+    assert_eq!(faulty.outbox("alice").list().unwrap().len(), 0);
 }
 
 #[test]
@@ -859,7 +859,7 @@ fn a_queued_retry_finds_the_original_commit_behind_the_reader() {
     alice.retry_outbox(None).unwrap();
     assert_eq!(faulty.ordinary_appends.load(Ordering::SeqCst), 1);
     assert_eq!(bodies(&bob), ["already there"]);
-    assert!(faulty.outbox("alice").list().unwrap().is_empty());
+    assert_eq!(faulty.outbox("alice").list().unwrap().len(), 0);
     let settled = alice.take_settled_outcomes();
     assert_eq!(settled.len(), 1);
     assert_eq!(settled[0].outcome, SendOutcome::Delivered);
@@ -933,7 +933,7 @@ fn a_retransmission_of_a_committed_send_is_delivered() {
             "{error}"
         );
     }
-    assert!(faulty.outbox("alice").list().unwrap().is_empty());
+    assert_eq!(faulty.outbox("alice").list().unwrap().len(), 0);
     assert_eq!(bodies(&bob), ["once only"]);
 }
 
@@ -949,7 +949,7 @@ fn a_queued_id_collision_is_neither_delivered_nor_appended_again() {
     alice.retry_outbox(None).unwrap();
     assert_eq!(faulty.ordinary_appends.load(Ordering::SeqCst), 1);
     assert_eq!(bodies(&bob), ["original"]);
-    assert!(faulty.outbox("alice").list().unwrap().is_empty());
+    assert_eq!(faulty.outbox("alice").list().unwrap().len(), 0);
     let settled = alice.take_settled_outcomes();
     assert_eq!(settled.len(), 1);
     assert_eq!(settled[0].outcome, SendOutcome::Unknown);
@@ -1373,7 +1373,7 @@ fn a_fresh_framed_send_waits_for_a_failed_retry_even_after_reopening() {
     reopened.retry_outbox(None).unwrap();
     reopened.retry_outbox(None).unwrap();
     assert_eq!(bodies(&bob), ["first", "second"]);
-    assert!(faulty.outbox("alice").list().unwrap().is_empty());
+    assert_eq!(faulty.outbox("alice").list().unwrap().len(), 0);
 }
 
 #[test]

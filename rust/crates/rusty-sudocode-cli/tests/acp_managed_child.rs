@@ -495,24 +495,7 @@ fn a_managed_child_serves_its_sessions_on_its_daemon() {
             .unwrap(),
         "the child's transcript lives on the daemon"
     );
-    let peer = node_home::StreamActor::fixture("NEXUS_A2A_MANAGED_STREAM_PEER");
-    let fs = NexusVfsFsBackend::from_arc_mtls(peer.dial(), String::new(), "root");
-    let recipient = runtime::mailbox::Mailbox::daemon_absolute(Arc::new(fs), peer.name.clone())
-        .with_authenticated_senders(true);
-    recipient.ensure_presence().unwrap();
-    check_managed_directory(&mut served, &session_id, &agent, &peer);
-    let body = "managed child directory to exact peer";
-    let send = json!({
-        "sessionId":session_id, "to":format!("peer:{}", peer.name),
-        "message":body, "summary":"managed presence"
-    });
-    served.direct("send", &send, "allow_once");
-    let received = recipient.read_conversation(&agent).unwrap();
-    assert_eq!(received.len(), 1);
-    assert_eq!(received[0].from, agent);
-    assert_eq!(received[0].to, peer.name);
-    assert_eq!(received[0].body, body);
-    eprintln!("MANAGED_DIRECTORY_OK legacy denied=1 online=1 offline=1 exact_send=1");
+    send_from_managed_child(&mut served, &session_id, &agent);
     assert!(
         !shell.join(".scode").exists() && !home.path().join(".scode").exists(),
         "nothing is stored on the child's local disk"
@@ -522,6 +505,27 @@ fn a_managed_child_serves_its_sessions_on_its_daemon() {
         status.success(),
         "a host-closed child with confirmed cleanup exits cleanly: {status}"
     );
+}
+
+fn send_from_managed_child(served: &mut Served, session_id: &str, agent: &str) {
+    let peer = node_home::StreamActor::fixture("NEXUS_A2A_MANAGED_STREAM_PEER");
+    let fs = NexusVfsFsBackend::from_arc_mtls(peer.dial(), String::new(), "root");
+    let recipient = runtime::mailbox::Mailbox::daemon_absolute(Arc::new(fs), peer.name.clone())
+        .with_authenticated_senders(true);
+    recipient.ensure_presence().unwrap();
+    check_managed_directory(served, session_id, agent, &peer);
+    let body = "managed child directory to exact peer";
+    let send = json!({
+        "sessionId":session_id, "to":format!("peer:{}", peer.name),
+        "message":body, "summary":"managed presence"
+    });
+    served.direct("send", &send, "allow_once");
+    let received = recipient.read_conversation(agent).unwrap();
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].from, agent);
+    assert_eq!(received[0].to, peer.name);
+    assert_eq!(received[0].body, body);
+    eprintln!("MANAGED_DIRECTORY_OK legacy denied=1 online=1 offline=1 exact_send=1");
 }
 
 #[test]
@@ -676,7 +680,7 @@ fn a_managed_child_commits_only_its_provisioned_peer_stream() {
     assert_eq!(received.len(), 1);
     assert_eq!(received[0].send_id, frame.send_id);
     let replies = peer_mail.read_conversation(&actor.name).unwrap();
-    assert!(replies.is_empty());
+    assert_eq!(replies.len(), 0);
     eprintln!("MANAGED_PEER_STREAM_OK scoped_refusals=2 disabled=1 offline=1 position=1");
 }
 

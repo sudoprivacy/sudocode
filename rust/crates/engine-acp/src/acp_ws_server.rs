@@ -77,7 +77,7 @@ async fn handle_ws(socket: WebSocket, state: AppState) {
                             return Some((Ok(text.to_string()), (stream, ended)));
                         }
                         Ok(Message::Close(_)) => break,
-                        Ok(_) => continue,
+                        Ok(_) => {}
                         Err(error) => {
                             eprintln!("[acp-ws] read error: {error}");
                             break;

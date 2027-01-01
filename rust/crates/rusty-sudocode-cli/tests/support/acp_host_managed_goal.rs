@@ -179,7 +179,7 @@ fn private_goal_connection_never_acquires_peer_authority() {
         assert_eq!(reply["error"]["data"], denied, "{method}: {reply}");
     }
     host.close();
-    assert!(capture.bodies().is_empty());
+    assert_eq!(capture.bodies().len(), 0);
 }
 
 #[test]

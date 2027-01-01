@@ -2146,6 +2146,7 @@ pub fn list_agent_snapshots_from_store_with(
     scan_agent_snapshots(fs, scope)
 }
 
+#[derive(Clone, Copy)]
 enum SnapshotScope {
     Running,
     All,

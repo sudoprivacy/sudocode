@@ -498,7 +498,7 @@ fn reconnect_checks_both_contacts_without_retaining_the_previous_backend() {
     *active.lock().unwrap() = connection(&second, "sender");
     assert!(old.upgrade().is_none());
     sender.send(note("after")).unwrap();
-    assert!(queue.list().unwrap().is_empty());
+    assert_eq!(queue.list().unwrap().len(), 0);
     for (kernel, body) in [(&first, "before"), (&second, "after")] {
         let receiver = mailbox(kernel, "receiver");
         let writer = mailbox(kernel, "sender");

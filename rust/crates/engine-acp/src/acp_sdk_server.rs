@@ -1696,10 +1696,10 @@ impl OfferReceiver {
         stop: &HookAbortSignal,
     ) -> Result<runtime::mailbox::MailboxWait, String> {
         let Some(route) = self.select(registry, agent, stop) else {
-            return Ok(Default::default());
+            return Ok(runtime::mailbox::MailboxWait::default());
         };
         if !self.acquire(route.input())? {
-            return Ok(Default::default());
+            return Ok(runtime::mailbox::MailboxWait::default());
         }
         let mut hint = UnreadHint::default();
         let (scan, heads) =
@@ -1724,8 +1724,7 @@ impl OfferReceiver {
         Ok(self
             .receiver
             .as_ref()
-            .map(|seat| seat.prepare_wait(scan.contacts, scan.idle))
-            .unwrap_or_default())
+            .map_or_default(|seat| seat.prepare_wait(scan.contacts, scan.idle)))
     }
 
     fn serve(
@@ -2090,6 +2089,15 @@ fn commit_acknowledged(
     Ok(commits)
 }
 
+fn legacy_commit(legacy_event_id: String) -> crate::peer_offer::CommitReport {
+    use crate::peer_offer::{CommitReport, CommitStatus, LegacyCommit};
+    CommitReport::Legacy(LegacyCommit {
+        legacy_event_id,
+        status: CommitStatus::Committed,
+        reason: None,
+    })
+}
+
 fn offer_from_mailbox(
     mut receiver: Option<&mut runtime::mailbox::MailboxReceiver>,
     key: &crate::peer_offer::AckKey,
@@ -2098,7 +2106,7 @@ fn offer_from_mailbox(
     offered: &mut std::collections::HashSet<String>,
     input: &PeerInput,
 ) -> Result<crate::peer_offer::PeerOfferResponse, Error> {
-    use crate::peer_offer::{CommitReport, CommitStatus, LegacyCommit, PeerOfferError};
+    use crate::peer_offer::PeerOfferError;
     let acks: std::collections::HashSet<String> = request.ack.iter().cloned().collect();
     let before = unread_offer_frames(receiver.as_deref_mut(), offered, input).map_err(|e| {
         peer_offer_error(
@@ -2186,13 +2194,7 @@ fn offer_from_mailbox(
         request.max_bytes,
     );
     crate::peer_offer::retain_pending_offers(offered, &positions);
-    commits.extend(committed_legacy.iter().map(|event_id| {
-        CommitReport::Legacy(LegacyCommit {
-            legacy_event_id: event_id.clone(),
-            status: CommitStatus::Committed,
-            reason: None,
-        })
-    }));
+    commits.extend(committed_legacy.into_iter().map(legacy_commit));
     Ok(crate::peer_offer::PeerOfferResponse {
         text: presentation.text,
         commits,

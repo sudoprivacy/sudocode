@@ -373,7 +373,7 @@ fn provider_rejection_leaves_peer_pending_without_a_busy_retry_loop() {
     assert!(!saved
         .messages()
         .iter()
-        .any(|message| message.is_unanswered_turn_boundary()));
+        .any(runtime::ConversationMessage::is_unanswered_turn_boundary));
 }
 
 fn expect_paused_delivery(env: &TestEnv, sess: &PtySession) {
@@ -396,7 +396,7 @@ fn assert_single_peer_per_attempt(
     human: &str,
     supplement: Option<(usize, &str)>,
 ) {
-    assert!(!requests.is_empty());
+    assert_ne!(requests.len(), 0);
     for (index, request) in requests.iter().enumerate() {
         let body: serde_json::Value = serde_json::from_str(request).unwrap();
         let messages = body["messages"].as_array().unwrap();
@@ -544,7 +544,7 @@ fn retry_unanswered_tail(history: &str) {
     assert!(!saved
         .messages()
         .iter()
-        .any(|m| m.is_unanswered_turn_boundary()));
+        .any(runtime::ConversationMessage::is_unanswered_turn_boundary));
 }
 
 #[test]
@@ -650,12 +650,7 @@ fn replay_terminal_peer(history: &str, case: ReplayCase) {
     // OpenCompletedContext inherits only a completed prefix. Exercise a
     // genuine model change separately from a cold first-turn rejection.
     if seeded {
-        let status = common::turn_status_marker(&first);
-        let prompt = env.prompt("ESTABLISH-PEER-PREFIX", "single_turn_text");
-        first.send(&format!("{prompt}\r")).unwrap();
-        common::expect_turn_complete_after(&first, &status, BUDGET, "commit the old model");
-        assert_eq!(env.captured_message_count(), 1);
-        frame.body.push_str(" PARITY_SCENARIO:missing_scenario");
+        establish_completed_prefix(&env, &mut first, &mut frame);
     }
     let deliver = || {
         Mailbox::workspace_local(&root, peer.into())
@@ -688,21 +683,7 @@ fn replay_terminal_peer(history: &str, case: ReplayCase) {
     }
     wait_for_commit(&first);
     exit(&mut first);
-    let calls = env.captured_message_count();
-    assert_eq!(
-        calls,
-        usize::from(seeded) + if reject_first { 3 } else { 1 }
-    );
-    if reject_first {
-        let bodies = env.captured_message_bodies();
-        if seeded {
-            assert!(!bodies[0].contains("REPLAY-TERMINAL-91"));
-            assert!(bodies
-                .iter()
-                .all(|body| body.contains("ESTABLISH-PEER-PREFIX")));
-        }
-        assert_model_switch_retry(&bodies[usize::from(seeded)..], history == "0" || seeded);
-    }
+    let calls = check_terminal_attempts(&env, history, seeded, reject_first);
     let path = common::find_session_transcript(&env.workspace_root().join(".scode/sessions"))
         .expect("persisted CLI input");
     let transcript = || std::fs::read_to_string(&path).unwrap();
@@ -746,6 +727,39 @@ fn replay_terminal_peer(history: &str, case: ReplayCase) {
         env.captured_message_count(),
         calls + usize::from(!reject_first)
     );
+}
+
+fn establish_completed_prefix(env: &TestEnv, first: &mut PtySession, frame: &mut MailboxEnvelope) {
+    let status = common::turn_status_marker(first);
+    let prompt = env.prompt("ESTABLISH-PEER-PREFIX", "single_turn_text");
+    first.send(&format!("{prompt}\r")).unwrap();
+    common::expect_turn_complete_after(first, &status, BUDGET, "commit the old model");
+    assert_eq!(env.captured_message_count(), 1);
+    frame.body.push_str(" PARITY_SCENARIO:missing_scenario");
+}
+
+fn check_terminal_attempts(
+    env: &TestEnv,
+    history: &str,
+    seeded: bool,
+    reject_first: bool,
+) -> usize {
+    let calls = env.captured_message_count();
+    assert_eq!(
+        calls,
+        usize::from(seeded) + if reject_first { 3 } else { 1 }
+    );
+    if reject_first {
+        let bodies = env.captured_message_bodies();
+        if seeded {
+            assert!(!bodies[0].contains("REPLAY-TERMINAL-91"));
+            assert!(bodies
+                .iter()
+                .all(|body| body.contains("ESTABLISH-PEER-PREFIX")));
+        }
+        assert_model_switch_retry(&bodies[usize::from(seeded)..], history == "0" || seeded);
+    }
+    calls
 }
 
 #[test]

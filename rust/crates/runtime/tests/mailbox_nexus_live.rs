@@ -811,14 +811,12 @@ fn live_send_provisions_an_inbox_that_never_existed() {
 #[path = "common/peer_handover.rs"]
 mod peer_handover;
 
-/// Exercise the same authenticated transport and MailboxReceiver API used
+/// Exercise the same authenticated transport and `MailboxReceiver` API used
 /// for discovery, hints, presentation and commit. Both credentials are
 /// provisioned by the existing isolated, single-founder test harness.
 #[test]
 #[ignore = "requires a fresh auth-on WAL founder and two distinct test identities"]
 fn live_migrated_peer_receipt() {
-    use kernel::kernel::conditional_content::ConditionalContentError;
-    use runtime::mailbox::{CommitOutcome, CommitRefusalReason};
     let endpoint = std::env::var("NEXUS_A2A_TEST_ENDPOINT").unwrap();
     let source = std::env::var("NEXUS_A2A_TEST_CERT_DIR").unwrap();
     let target = std::env::var("NEXUS_A2A_STREAM_PEER_BUNDLE").unwrap();
@@ -857,7 +855,7 @@ fn live_migrated_peer_receipt() {
     // Reopening a durable transcript with a legacy mailbox cannot append
     // even if its envelope already carries a plausible send_id.
     send.ensure_conversation(&b).unwrap();
-    let mut env = MailboxEnvelope {
+    let env = MailboxEnvelope {
         from: a.clone(),
         to: b.clone(),
         body: "same".into(),
@@ -869,23 +867,47 @@ fn live_migrated_peer_receipt() {
         color: None,
         request_id: None,
     };
-    let mut control = env.clone();
-    control.kind = "session".to_owned();
     let scratch = tempfile::tempdir().unwrap();
     let queue = runtime::send_outbox::SendOutbox::new(scratch.path());
+    let env = check_offline_binding(&client, &peer(), &send, &mb, &queue, env);
+    check_migrated_owner(owner, &a, receiving);
+    check_legacy_contact(&endpoint, &mb, &send, &queue, env, receiving);
+    let register = runtime::mailbox::InboxConvention::new("").reader_path(&b, &a, &b);
+    let inspect = peer();
+    for path in [&register, &format!("{register}.seen")] {
+        assert_eq!(
+            inspect.stat(path, "").err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::NotFound),
+            "unexpected legacy state at {path}"
+        );
+    }
+    check_keyed_reconnect(&endpoint, &client, "");
+}
+
+fn check_offline_binding(
+    client: &Arc<NexusVfsClient>,
+    peer: &Arc<NexusVfsClient>,
+    send: &Mailbox,
+    mb: &Mailbox,
+    queue: &runtime::send_outbox::SendOutbox,
+    mut env: MailboxEnvelope,
+) -> MailboxEnvelope {
+    let (a, b) = (&env.from, &env.to);
+    let mut control = env.clone();
+    control.kind = "session".to_owned();
     let mut outgoing = env.clone();
-    outgoing.from.clone_from(&b);
-    outgoing.to.clone_from(&a);
+    outgoing.from.clone_from(b);
+    outgoing.to.clone_from(a);
     outgoing.body = "outgoing".into();
     outgoing.send_id = Some(format!("echo-{}", fresh()));
-    let old = mailbox(&peer(), &b, "").with_outbox(queue.clone());
+    let old = mailbox(peer, b, "").with_outbox(queue.clone());
     let error = old.send(outgoing.clone()).unwrap_err();
     assert!(error.contains("requires an idempotent append"), "{error}");
-    assert!(queue.list().unwrap().is_empty());
-    assert_eq!(mb.poll_conversation(&a, 0, 0).unwrap().1, 0);
+    assert_eq!(queue.list().unwrap().len(), 0);
+    assert_eq!(mb.poll_conversation(a, 0, 0).unwrap().1, 0);
     mb.send(outgoing.clone()).unwrap();
     mb.send(outgoing).unwrap();
-    assert_eq!(mb.poll_conversation(&a, 0, 0).unwrap().1, 1);
+    assert_eq!(mb.poll_conversation(a, 0, 0).unwrap().1, 1);
     let waiting = Mailbox::migrated_nexus_resolving(a.clone(), || {
         Err("fixture is still waiting for the credential".into())
     })
@@ -894,9 +916,9 @@ fn live_migrated_peer_receipt() {
     assert!(refused.contains("only ordinary peer messages"), "{refused}");
     assert!(send.send(control).is_err());
     let mut wrong = env.clone();
-    wrong.from = b.clone();
+    wrong.from.clone_from(b);
     assert!(waiting.send(wrong.clone()).is_err());
-    assert!(queue.list().unwrap().is_empty());
+    assert_eq!(queue.list().unwrap().len(), 0);
     assert!(send.send(wrong).is_err());
 
     // A credential outage must preserve the selected protocol even before
@@ -910,27 +932,36 @@ fn live_migrated_peer_receipt() {
     assert_eq!(saved[0].attempts, 0);
     assert_eq!(saved[0].envelope, env);
     assert!(saved[0].stream_once.is_some());
-    mailbox(&client, &a, "")
+    mailbox(client, a, "")
         .with_outbox(queue.clone())
         .retry_outbox(None)
         .unwrap();
     assert_eq!(queue.list().unwrap(), saved);
-    assert_eq!(mb.poll_conversation(&a, 0, 0).unwrap().1, 1);
-    migrated(Arc::clone(&client), &a, "")
+    assert_eq!(mb.poll_conversation(a, 0, 0).unwrap().1, 1);
+    migrated(Arc::clone(client), a, "")
         .with_outbox(queue.clone())
         .retry_outbox(None)
         .unwrap();
-    assert!(queue.list().unwrap().is_empty());
-    let (arrived, tail) = mb.poll_conversation(&a, 0, 0).unwrap();
+    assert_eq!(queue.list().unwrap().len(), 0);
+    let (arrived, tail) = mb.poll_conversation(a, 0, 0).unwrap();
     assert_eq!(tail, 2);
     assert_eq!(arrived, [env.clone()]);
     send.send(env.clone()).unwrap();
     send.send(env.clone()).unwrap();
     env.send_id = Some(format!("b-{}", fresh()));
     send.send(env.clone()).unwrap();
-    assert!(owner.list_conversations().unwrap().contains(&a));
+    env
+}
+
+fn check_migrated_owner(
+    owner: runtime::mailbox::MailboxReceiver,
+    a: &str,
+    receiving: impl Fn() -> Arc<Mailbox>,
+) {
+    use runtime::mailbox::{CommitOutcome, CommitRefusalReason};
+    assert!(owner.list_conversations().unwrap().iter().any(|peer| peer == a));
     let head = |owner: &runtime::mailbox::MailboxReceiver| {
-        let page = owner.unread_frames(&a).unwrap();
+        let page = owner.unread_frames(a).unwrap();
         assert_eq!(page.frames().len(), 1);
         let f = &page.frames()[0];
         assert_eq!(f.start(), page.start());
@@ -938,38 +969,38 @@ fn live_migrated_peer_receipt() {
         assert_eq!(f.records()[0].envelope().body, "same");
         (f.start(), f.end(), f.records()[0].delivery_id().to_owned())
     };
-    let echo = owner.unread_frames(&a).unwrap();
+    let echo = owner.unread_frames(a).unwrap();
     assert_eq!(echo.start(), 1);
     assert!(echo.frames().is_empty());
     let first = head(&owner);
     assert_eq!((first.0, first.1), (1, 2));
     assert_eq!(head(&owner), first);
     assert_eq!(
-        owner.commit_through(&a, 1, 3).unwrap(),
+        owner.commit_through(a, 1, 3).unwrap(),
         CommitOutcome::Refused(CommitRefusalReason::PositionMoved)
     );
     assert_eq!(head(&owner), first);
     drop(owner);
     let resumed = receiving().try_receive().unwrap().unwrap();
     assert_eq!(
-        resumed.commit_through(&a, 1, 2).unwrap(),
+        resumed.commit_through(a, 1, 2).unwrap(),
         CommitOutcome::Refused(CommitRefusalReason::PositionMoved)
     );
     assert_eq!(head(&resumed), first);
     assert_eq!(
-        resumed.commit_through(&a, 1, 2).unwrap(),
+        resumed.commit_through(a, 1, 2).unwrap(),
         CommitOutcome::Committed
     );
     let second = head(&resumed);
     assert_eq!((second.0, second.1), (2, 3));
     assert_ne!(second.2, first.2);
     assert_eq!(
-        resumed.commit_through(&a, 1, 2).unwrap(),
+        resumed.commit_through(a, 1, 2).unwrap(),
         CommitOutcome::Refused(CommitRefusalReason::PositionMoved)
     );
     assert_eq!(head(&resumed), second);
     assert_eq!(
-        resumed.commit_through(&a, 2, 3).unwrap(),
+        resumed.commit_through(a, 2, 3).unwrap(),
         CommitOutcome::Committed
     );
     drop(resumed);
@@ -977,32 +1008,53 @@ fn live_migrated_peer_receipt() {
         .try_receive()
         .unwrap()
         .unwrap()
-        .unread_frames(&a)
+        .unread_frames(a)
         .unwrap();
     assert_eq!(end.start(), 3);
     assert!(end.frames().is_empty());
+}
+
+fn check_rolling_refusal(
+    legacy: &Arc<NexusVfsClient>,
+    legacy_agent: &str,
+    queue: &runtime::send_outbox::SendOutbox,
+    env: &MailboxEnvelope,
+) {
+    // An empty bounded log has tail zero too. A real remote keep-forever
+    // open must refuse it before sending, without rewriting the older log.
+    let bounded = format!("rolling-{}", fresh());
+    mailbox(legacy, legacy_agent, "")
+        .ensure_conversation(&bounded)
+        .unwrap();
+    let guarded = migrated(Arc::clone(legacy), legacy_agent, "").with_outbox(queue.clone());
+    let mut refused = env.clone();
+    legacy_agent.clone_into(&mut refused.from);
+    refused.to.clone_from(&bounded);
+    let error = guarded.send(refused).unwrap_err();
+    assert!(error.contains("retention immutable"), "{error}");
+    assert_eq!(queue.list().unwrap().len(), 0);
+    let rolling = guarded.transcript_path(&bounded);
+    assert_eq!(legacy.stat(&rolling, "").unwrap().size, 0);
+}
+
+fn check_legacy_contact(
+    endpoint: &str,
+    mb: &Mailbox,
+    send: &Mailbox,
+    queue: &runtime::send_outbox::SendOutbox,
+    env: MailboxEnvelope,
+    receiving: impl Fn() -> Arc<Mailbox> + Copy,
+) {
+    use kernel::kernel::conditional_content::ConditionalContentError;
+    use runtime::mailbox::{CommitOutcome, CommitRefusalReason};
     // An older sender shares the same receiver. Neither a rejected control
     // nor a malformed request may obstruct a later ordinary message.
     let legacy_bundle = std::env::var("NEXUS_A2A_STREAM_LEGACY_BUNDLE").unwrap();
     let legacy_agent = runtime::nexus_mailbox::AgentCredential::load(&legacy_bundle)
         .unwrap()
         .agent;
-    let legacy = dial_bundle(&endpoint, &legacy_bundle);
-    // An empty bounded log has tail zero too. A real remote keep-forever
-    // open must refuse it before sending, without rewriting the older log.
-    let bounded = format!("rolling-{}", fresh());
-    mailbox(&legacy, &legacy_agent, "")
-        .ensure_conversation(&bounded)
-        .unwrap();
-    let guarded = migrated(Arc::clone(&legacy), &legacy_agent, "").with_outbox(queue.clone());
-    let mut refused = env.clone();
-    refused.from.clone_from(&legacy_agent);
-    refused.to.clone_from(&bounded);
-    let error = guarded.send(refused).unwrap_err();
-    assert!(error.contains("retention immutable"), "{error}");
-    assert!(queue.list().unwrap().is_empty());
-    let rolling = guarded.transcript_path(&bounded);
-    assert_eq!(legacy.stat(&rolling, "").unwrap().size, 0);
+    let legacy = dial_bundle(endpoint, &legacy_bundle);
+    check_rolling_refusal(&legacy, &legacy_agent, queue, &env);
     // Preserve the distinct malformed-input case on an unbounded stream.
     mb.ensure_conversation(&legacy_agent).unwrap();
     let mut incompatible = env.clone();
@@ -1012,7 +1064,7 @@ fn live_migrated_peer_receipt() {
     let old = mailbox(&legacy, &legacy_agent, "").with_outbox(queue.clone());
     let error = old.send(incompatible.clone()).unwrap_err();
     assert!(error.contains("requires an idempotent append"), "{error}");
-    assert!(queue.list().unwrap().is_empty());
+    assert_eq!(queue.list().unwrap().len(), 0);
     // Exercise the RPC directly, without SudoCode's preflight. A storage
     // key alone must not get control frames past the service.
     let path = mb.transcript_path(&legacy_agent);
@@ -1029,7 +1081,7 @@ fn live_migrated_peer_receipt() {
     valid.kind = "message".into();
     valid.body = "shutdown_request".into();
     let mut wrong = valid.clone();
-    wrong.to.clone_from(&a);
+    wrong.to.clone_from(&env.from);
     reject(&wrong.to_bytes(), id, "peer identities do not match");
     let corrected = valid.to_bytes();
     reject(&corrected, b"changed", "peer send ID differs");
@@ -1048,7 +1100,7 @@ fn live_migrated_peer_receipt() {
         );
         assert!(receiver.is_valid());
         assert!(receiver
-            .inspect_unread(&a)
+            .inspect_unread(send.self_id())
             .unwrap()
             .unwrap()
             .frames()
@@ -1056,8 +1108,8 @@ fn live_migrated_peer_receipt() {
     };
     check_contact(0);
     for _ in 0..2 {
-        let sent = legacy.write_stream_once(&path, &corrected, id, "").unwrap();
-        assert_eq!(sent, 0);
+        let offset = legacy.write_stream_once(&path, &corrected, id, "").unwrap();
+        assert_eq!(offset, 0);
     }
     assert_eq!(legacy.stat(&path, "").unwrap().size, 1);
     let receiver = receiving().try_receive().unwrap().unwrap();
@@ -1076,10 +1128,10 @@ fn live_migrated_peer_receipt() {
 
     // Hand over these same credentials and this same transcript to the
     // native worker and back, across one refusal and one interrupted offer.
-    peer_handover::exercise(&send, env, &receiving);
+    peer_handover::exercise(send, env, receiving);
     // Reconnect after the receiver has committed. The sender cannot change
     // the payload under that key or spend a second position on replay.
-    let again = dial_bundle(&endpoint, &legacy_bundle);
+    let again = dial_bundle(endpoint, &legacy_bundle);
     let mut changed = valid;
     changed.body = "different".into();
     let update = changed.to_bytes();
@@ -1091,16 +1143,6 @@ fn live_migrated_peer_receipt() {
     assert_eq!(again.stat(&path, "").unwrap().size, 1);
     check_contact(1);
     println!("VFS_PEER_APPEND_OK refused=3 replay_appends=0 position=1 post_commit_conflicts=1");
-    let register = runtime::mailbox::InboxConvention::new("").reader_path(&b, &a, &b);
-    let inspect = peer();
-    for path in [&register, &format!("{register}.seen")] {
-        assert_eq!(
-            inspect.stat(path, "").err().map(|e| e.kind()),
-            Some(std::io::ErrorKind::NotFound),
-            "unexpected legacy state at {path}"
-        );
-    }
-    check_keyed_reconnect(&endpoint, &client, "");
 }
 
 fn migrated(client: Arc<NexusVfsClient>, actor: &str, auth: &str) -> Mailbox {
@@ -1110,7 +1152,7 @@ fn migrated(client: Arc<NexusVfsClient>, actor: &str, auth: &str) -> Mailbox {
 }
 
 fn check_outbox_order(endpoint: &str, template: &MailboxEnvelope) {
-    use runtime::send_outbox::{SendOutbox, SendOutcome, MAX_ATTEMPTS};
+    use runtime::send_outbox::{SendOutbox, MAX_ATTEMPTS};
     let scratch = tempfile::tempdir().unwrap();
     let queue = || SendOutbox::new(scratch.path());
     let online = || migrated(dial(endpoint), &template.from, "").with_outbox(queue());
@@ -1203,8 +1245,25 @@ fn check_outbox_order(endpoint: &str, template: &MailboxEnvelope) {
     std::fs::write(&old, serde_json::to_vec(&record).unwrap()).unwrap();
     online().retry_outbox(None).unwrap();
     online().retry_outbox(None).unwrap();
-    assert!(queue().list().unwrap().is_empty());
-    let reports = queue().take_settled();
+    assert_eq!(queue().list().unwrap().len(), 0);
+    check_settled_order(&client, &path, &queue());
+    check_lost_order_reply(
+        &client,
+        &path,
+        scratch.path(),
+        &pending[3],
+        online,
+        &queue(),
+    );
+}
+
+fn check_settled_order(
+    client: &NexusVfsClient,
+    path: &str,
+    queue: &runtime::send_outbox::SendOutbox,
+) {
+    use runtime::send_outbox::SendOutcome;
+    let reports = queue.take_settled();
     assert_eq!(reports.len(), 4);
     for report in reports {
         if report.send_id == "older" {
@@ -1216,7 +1275,7 @@ fn check_outbox_order(endpoint: &str, template: &MailboxEnvelope) {
     }
     let mut offset = 0;
     for body in ["z-first", "a-second", "third"] {
-        let read = client.stream_read_at(&path, offset, false, 0, "").unwrap();
+        let read = client.stream_read_at(path, offset, false, 0, "").unwrap();
         let frame = MailboxEnvelope::from_bytes(&read.data).unwrap();
         assert_eq!(frame.body, body);
         if body == "third" {
@@ -1228,14 +1287,25 @@ fn check_outbox_order(endpoint: &str, template: &MailboxEnvelope) {
         assert_eq!(read.next_offset, offset + 1);
         offset = read.next_offset;
     }
-    assert_eq!(client.stat(&path, "").unwrap().size, offset);
+    assert_eq!(client.stat(path, "").unwrap().size, offset);
     println!("VFS_OUTBOX_ORDER_OK held=3 independent=1 ordered=3 duplicate=0 unknown=1");
+}
 
+fn check_lost_order_reply(
+    client: &NexusVfsClient,
+    path: &str,
+    directory: &std::path::Path,
+    last: &runtime::send_outbox::QueuedSend,
+    online: impl Fn() -> Mailbox,
+    queue: &runtime::send_outbox::SendOutbox,
+) {
+    use runtime::send_outbox::SendOutcome;
     // Reconstruct a lost reply for the real committed third send. The
     // reservation still names the original local file after ticket issue.
-    let last = &pending[3];
-    let file = scratch.path().join(format!("{}.json", last.send_id()));
-    let read = client.stream_read_at(&path, 2, false, 0, "").unwrap();
+    let offset = client.stat(path, "").unwrap().size;
+    assert_eq!(offset, 3);
+    let file = directory.join(format!("{}.json", last.send_id()));
+    let read = client.stream_read_at(path, 2, false, 0, "").unwrap();
     let issued = MailboxEnvelope::from_bytes(&read.data).unwrap();
     let mut request = serde_json::to_value(last).unwrap();
     request["attempts"] = 1.into();
@@ -1252,17 +1322,17 @@ fn check_outbox_order(endpoint: &str, template: &MailboxEnvelope) {
         let before = replant(&changed);
         assert!(online().retry_outbox(None).is_err());
         assert_eq!(std::fs::read(&file).unwrap(), before);
-        assert_eq!(client.stat(&path, "").unwrap().size, offset);
+        assert_eq!(client.stat(path, "").unwrap().size, offset);
     }
     replant(&issued);
     online().retry_outbox(None).unwrap();
-    assert!(queue().list().unwrap().is_empty());
-    let reports = queue().take_settled();
+    assert_eq!(queue.list().unwrap().len(), 0);
+    let reports = queue.take_settled();
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0].send_id, last.send_id());
     assert_eq!(reports[0].outcome, SendOutcome::Delivered);
     assert_eq!(reports[0].attempts, 2);
-    assert_eq!(client.stat(&path, "").unwrap().size, offset);
+    assert_eq!(client.stat(path, "").unwrap().size, offset);
     println!("VFS_OUTBOX_RECOVERY_OK held=3 ticket_refusals=2 recovered=1 tail=3");
 }
 
@@ -1299,7 +1369,7 @@ fn check_pinned_retry(client: &Arc<NexusVfsClient>, template: &MailboxEnvelope) 
     assert_eq!(queue.list().unwrap().len(), 1);
     next.body = "second".into();
     sender.send(next).unwrap();
-    assert!(queue.list().unwrap().is_empty());
+    assert_eq!(queue.list().unwrap().len(), 0);
     sender.retry_outbox(None).unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     for (offset, body) in [(0, "first"), (1, "second")] {

@@ -3,7 +3,7 @@
 //!
 //! The cluster assembles the services and owns their order, authenticated
 //! control grants and managed child profile. This binary supplies only the
-//! [`SudoCodeSpawnAdapter`] that runs a SudoCode agent in the daemon process.
+//! [`SudoCodeSpawnAdapter`] that runs a `SudoCode` agent in the daemon process.
 //!
 //! # Why a binary, and why here
 //!

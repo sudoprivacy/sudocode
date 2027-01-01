@@ -523,7 +523,7 @@ pub(crate) fn retain_pending_offers(offered: &mut HashSet<String>, positions: &[
     }
     let through: HashMap<_, _> = positions.iter().map(|(p, n)| (p.as_str(), *n)).collect();
     offered.retain(|id| {
-        !frame_id_end(id).is_some_and(|(peer, end)| through.get(peer).is_some_and(|n| end <= *n))
+        frame_id_end(id).is_none_or(|(peer, end)| through.get(peer).is_none_or(|n| end > *n))
     });
 }
 

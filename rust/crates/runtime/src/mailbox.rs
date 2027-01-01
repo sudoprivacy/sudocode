@@ -4754,29 +4754,59 @@ mod tests {
         pub(super) static HEAD_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
+    fn open_scan_mailbox(bundle: &str) -> Arc<Mailbox> {
+        use crate::fs_backend::NexusVfsFsBackend;
+        use crate::nexus_mailbox::{AgentCredential, Config};
+        let credential = AgentCredential::load(bundle).unwrap();
+        let config = Config {
+            endpoint: std::env::var("NEXUS_A2A_TEST_ENDPOINT").unwrap(),
+            agent: credential.agent,
+            tls: credential.tls,
+        };
+        let client = config.connect().unwrap();
+        let backend = NexusVfsFsBackend::from_arc_mtls(client, String::new(), "root");
+        Arc::new(Mailbox::over_migrated_nexus(
+            Arc::new(backend),
+            config.agent,
+        ))
+    }
+
+    // The integration harness checks these milestones separately from the
+    // receiver's own diagnostics, after the corresponding assertions pass.
+    fn record_test_progress(line: &str) {
+        use std::io::Write;
+        writeln!(std::io::stderr().lock(), "{line}").unwrap();
+    }
+
     /// Continue on the same isolated receiver after the ACP route handoff.
     #[test]
     #[ignore = "requires the populated 130-contact founder from the authenticated A2A suite"]
     fn live_stream_tail_admission() {
-        use crate::fs_backend::NexusVfsFsBackend;
-        use crate::nexus_mailbox::{AgentCredential, Config};
+        let mailbox = open_scan_mailbox(&std::env::var("NEXUS_A2A_SCAN_OWNER").unwrap());
+        let diagnostics = Arc::new(
+            telemetry::RetryDiagnostics::new("scan", mailbox.self_id(), "pending", "ready")
+                .with_notices(telemetry::RetryNotices::LogOnly),
+        );
+        let contacts = exercise_tail_admission(&mailbox, &diagnostics);
+        let mut resumed = mailbox.try_receive().unwrap().unwrap();
+        for (index, expected) in [(0, 4), (1, 2), (2, 0), (128, 0), (129, 0)] {
+            let page = resumed.unread_frames(&contacts[index]).unwrap();
+            assert_eq!(page.start(), expected);
+            assert_eq!(page.frames().len(), usize::from(index != 1));
+        }
+        record_test_progress(
+            "VFS_NATIVE_ADMISSION_OK held=128 fifo=2 replay=1 cancelled=1 poll_failed=0",
+        );
+        drain_and_check_scope(&mut resumed, &contacts);
+        exercise_passive_watch(&mailbox, resumed, &diagnostics);
+    }
+
+    fn exercise_tail_admission(
+        mailbox: &Arc<Mailbox>,
+        diagnostics: &Arc<telemetry::RetryDiagnostics>,
+    ) -> Vec<String> {
         use std::time::Duration;
 
-        fn open(bundle: &str) -> Arc<Mailbox> {
-            let credential = AgentCredential::load(bundle).unwrap();
-            let config = Config {
-                endpoint: std::env::var("NEXUS_A2A_TEST_ENDPOINT").unwrap(),
-                agent: credential.agent,
-                tls: credential.tls,
-            };
-            let client = config.connect().unwrap();
-            let backend = NexusVfsFsBackend::from_arc_mtls(client, String::new(), "root");
-            Arc::new(Mailbox::over_migrated_nexus(
-                Arc::new(backend),
-                config.agent,
-            ))
-        }
-        let mailbox = open(&std::env::var("NEXUS_A2A_SCAN_OWNER").unwrap());
         let owner = Arc::new(mailbox.try_receive().unwrap().unwrap());
         let streams = owner.streams.as_ref().unwrap();
         let contacts = owner.list_conversations().unwrap();
@@ -4796,17 +4826,13 @@ mod tests {
             assert!(held.wait_timeout(Duration::from_secs(30)));
             false
         });
-        let diagnostics = Arc::new(
-            telemetry::RetryDiagnostics::new("scan", mailbox.self_id(), "pending", "ready")
-                .with_notices(telemetry::RetryNotices::LogOnly),
-        );
         let start = |index: usize| {
             spawn_conversation_tail(
                 Arc::clone(&owner),
                 contacts[index].clone(),
                 None,
                 500,
-                Arc::clone(&diagnostics),
+                Arc::clone(diagnostics),
                 stop.clone(),
                 Arc::clone(&sink),
             )
@@ -4850,15 +4876,10 @@ mod tests {
             .iter()
             .any(|event| event.stall == DeliveryStall::PollFailed));
         drop(owner);
+        contacts
+    }
 
-        let mut resumed = mailbox.try_receive().unwrap().unwrap();
-        for (index, expected) in [(0, 4), (1, 2), (2, 0), (128, 0), (129, 0)] {
-            let page = resumed.unread_frames(&contacts[index]).unwrap();
-            assert_eq!(page.start(), expected);
-            assert_eq!(page.frames().len(), usize::from(index != 1));
-        }
-        eprintln!("VFS_NATIVE_ADMISSION_OK held=128 fifo=2 replay=1 cancelled=1 poll_failed=0");
-
+    fn drain_and_check_scope(resumed: &mut MailboxReceiver, contacts: &[String]) {
         // Drain the exact outstanding heads before testing idle discovery.
         for (i, peer) in contacts.iter().enumerate() {
             let page = resumed.unread_frames(peer).unwrap();
@@ -4879,7 +4900,7 @@ mod tests {
         }
         // A scoped inventory must filter before contacting the service. The
         // extra name is deliberately absent from the authenticated directory.
-        let mut scoped = contacts.clone();
+        let mut scoped = contacts.to_vec();
         scoped.push("outside-scope".into());
         HEAD_CALLS.set(0);
         let positions = resumed
@@ -4901,12 +4922,21 @@ mod tests {
         // An explicit read still uses the ordinary authenticated head.
         assert_eq!(resumed.unread_frames(&contacts[0]).unwrap().start(), 5);
         assert_eq!(HEAD_CALLS.replace(0), 1);
+    }
+
+    fn exercise_passive_watch(
+        mailbox: &Arc<Mailbox>,
+        resumed: MailboxReceiver,
+        diagnostics: &Arc<telemetry::RetryDiagnostics>,
+    ) {
+        use std::time::Duration;
+
         let resumed = Arc::new(resumed);
         let manifest = std::env::var("NEXUS_A2A_SCAN_BUNDLES").unwrap();
         let bundles = std::fs::read_to_string(manifest).unwrap();
         let mut lines = bundles.lines();
-        let slow = open(lines.next().unwrap());
-        let other = open(lines.next().unwrap());
+        let slow = open_scan_mailbox(lines.next().unwrap());
+        let other = open_scan_mailbox(lines.next().unwrap());
         let shutdown = crate::HookAbortSignal::new();
         let gate = crate::HookAbortSignal::new();
         let pause = gate.clone();
@@ -4924,7 +4954,7 @@ mod tests {
             discover_tails(
                 &resumed,
                 500,
-                &diagnostics,
+                diagnostics,
                 &shutdown,
                 &sink,
                 &shutdown,
@@ -4962,8 +4992,10 @@ mod tests {
             let page = reopened.unread_frames(sender.self_id()).unwrap();
             assert!(page.frames().is_empty());
         }
-        eprintln!("VFS_IDLE_SCAN_OK contacts=130 scoped_heads=0 native_heads=0 appended_heads=1");
-        eprintln!("VFS_NATIVE_WATCH_OK idle=130 workers=0 gap=1 independent=1 replay=0");
+        record_test_progress(
+            "VFS_IDLE_SCAN_OK contacts=130 scoped_heads=0 native_heads=0 appended_heads=1",
+        );
+        record_test_progress("VFS_NATIVE_WATCH_OK idle=130 workers=0 gap=1 independent=1 replay=0");
     }
 
     /// A message the consumer did not take must be re-delivered, not skipped.

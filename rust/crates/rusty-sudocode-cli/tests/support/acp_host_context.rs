@@ -554,7 +554,7 @@ async fn acp_native_peer_commit_is_bound_to_the_record_and_origin() {
         .await;
     assert_eq!(held["result"]["state"]["paused"], true, "{held}");
     assert_eq!(held["result"]["state"]["pending"][0]["clientId"], keys[0]);
-    assert!(server.captured_requests().await.is_empty());
+    assert_eq!(server.captured_requests().await.len(), 0);
     assert_eq!(inbox.read_position(PEER).unwrap().unwrap_or(0), 0);
 
     client

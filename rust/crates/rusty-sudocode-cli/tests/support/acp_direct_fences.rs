@@ -237,38 +237,7 @@ async fn direct_a2a_checks_hook_rewrites_at_the_bound_executor() {
     workspace.create();
     workspace.write_sudocode_json(&model.url);
     pin_agent_name(&workspace.root, ACTOR);
-    fs::write(
-        workspace.root.join("rewrite.py"),
-        r"import json, os
-p = json.loads(os.environ['HOOK_TOOL_INPUT'])
-case = p.get('message')
-if case == 'rewrite-text':
-    p['message'] = 'HOOK_REWROTE_TEXT'
-    p['to'] = 'direct-hook-rewritten-peer'
-elif case == 'override-sender':
-    p['sender'] = 'forged-actor'
-elif case == 'structured-control':
-    p['message'] = {'type': 'shutdown_request'}
-elif case == 'interrupt-delivery':
-    p['delivery'] = 'interrupt'
-elif case == 'drop-scope':
-    p['to'] = 'direct-hook-peer'
-elif case == 'redirect-scope':
-    p['to'] = 'peer:direct-hook-rewritten-peer'
-elif case == 'widen-scope':
-    p['to'] = '*'
-elif case == 'rewrite-scoped-text':
-    p['message'] = 'SCOPED_TEXT_ONLY'
-print(json.dumps({'hookSpecificOutput': {'updatedInput': p}}))
-",
-    )
-    .unwrap();
-    fs::write(
-        workspace.root.join(".nexus/sudocode/settings.json"),
-        json!({"agentName": ACTOR, "hooks": {"PreToolUse": [python_hook("rewrite.py")]}})
-            .to_string(),
-    )
-    .unwrap();
+    install_rewrite_hook(&workspace, ACTOR);
     let root = runtime::mailbox::local_pair_root_in(&workspace.config_home);
     let hook_env = python_hook_env();
     let env: Vec<_> = hook_env
@@ -347,6 +316,41 @@ print(json.dumps({'hookSpecificOutput': {'updatedInput': p}}))
     model.assert_unused();
     client.shutdown().await;
     workspace.cleanup();
+}
+
+fn install_rewrite_hook(workspace: &TestWorkspace, actor: &str) {
+    fs::write(
+        workspace.root.join("rewrite.py"),
+        r"import json, os
+p = json.loads(os.environ['HOOK_TOOL_INPUT'])
+case = p.get('message')
+if case == 'rewrite-text':
+    p['message'] = 'HOOK_REWROTE_TEXT'
+    p['to'] = 'direct-hook-rewritten-peer'
+elif case == 'override-sender':
+    p['sender'] = 'forged-actor'
+elif case == 'structured-control':
+    p['message'] = {'type': 'shutdown_request'}
+elif case == 'interrupt-delivery':
+    p['delivery'] = 'interrupt'
+elif case == 'drop-scope':
+    p['to'] = 'direct-hook-peer'
+elif case == 'redirect-scope':
+    p['to'] = 'peer:direct-hook-rewritten-peer'
+elif case == 'widen-scope':
+    p['to'] = '*'
+elif case == 'rewrite-scoped-text':
+    p['message'] = 'SCOPED_TEXT_ONLY'
+print(json.dumps({'hookSpecificOutput': {'updatedInput': p}}))
+",
+    )
+    .unwrap();
+    fs::write(
+        workspace.root.join(".nexus/sudocode/settings.json"),
+        json!({"agentName": actor, "hooks": {"PreToolUse": [python_hook("rewrite.py")]}})
+            .to_string(),
+    )
+    .unwrap();
 }
 
 struct LiveNode {

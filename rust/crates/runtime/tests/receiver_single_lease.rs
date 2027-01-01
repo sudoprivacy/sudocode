@@ -103,6 +103,33 @@ fn all_past(now: &[u64], before: &[u64]) -> bool {
     now.iter().zip(before).all(|(now, before)| now > before)
 }
 
+fn check_contact_links(root: &std::path::Path, peer: &str) {
+    // Resolve both persisted links using the historical names. A
+    // matching change in the sender and reader must not hide path drift.
+    let cid = a2a::conversation_id(AGENT, peer);
+    let shared = root.join("conversations").join(cid);
+    assert!(shared.join("transcript").is_file());
+    let expected = std::fs::canonicalize(shared).unwrap();
+    for (owner, contact) in [(AGENT, peer), (peer, AGENT)] {
+        let alias = format!("{}/agents/{owner}/conversations/{contact}", root.display());
+        let target = StdFsBackend.read_link(&alias).unwrap();
+        assert_eq!(std::fs::canonicalize(target).unwrap(), expected);
+    }
+}
+
+fn check_delivery_order(mut delivered: Vec<String>) {
+    delivered.sort();
+    let mut expected: Vec<String> = PEERS
+        .iter()
+        .flat_map(|peer| [format!("{peer} first"), format!("{peer} second")])
+        .collect();
+    expected.sort();
+    assert_eq!(
+        delivered, expected,
+        "each message on each conversation is delivered once"
+    );
+}
+
 #[test]
 fn a_receiver_with_five_conversations_asks_for_no_lock_but_its_seat() {
     let root = runtime::test_support::temp_dir_path("receiver-single-lease");
@@ -123,17 +150,7 @@ fn a_receiver_with_five_conversations_asks_for_no_lock_but_its_seat() {
     // while it runs.
     for peer in &PEERS[..3] {
         send(&convention, peer, &format!("{peer} first"));
-        // Resolve both persisted links using the historical names. A
-        // matching change in the sender and reader must not hide path drift.
-        let cid = a2a::conversation_id(AGENT, peer);
-        let shared = root.join("conversations").join(cid);
-        assert!(shared.join("transcript").is_file());
-        let expected = std::fs::canonicalize(shared).unwrap();
-        for (owner, contact) in [(AGENT, *peer), (*peer, AGENT)] {
-            let alias = format!("{}/agents/{owner}/conversations/{contact}", root.display());
-            let target = StdFsBackend.read_link(&alias).unwrap();
-            assert_eq!(std::fs::canonicalize(target).unwrap(), expected);
-        }
+        check_contact_links(&root, peer);
     }
     let seen: Arc<Mutex<Vec<String>>> = Arc::default();
     let stop = HookAbortSignal::new();
@@ -186,17 +203,7 @@ fn a_receiver_with_five_conversations_asks_for_no_lock_but_its_seat() {
 
     stop.abort();
     receiver.join().expect("the receiver stops");
-    let mut delivered = seen.lock().unwrap().clone();
-    delivered.sort();
-    let mut expected: Vec<String> = PEERS
-        .iter()
-        .flat_map(|peer| [format!("{peer} first"), format!("{peer} second")])
-        .collect();
-    expected.sort();
-    assert_eq!(
-        delivered, expected,
-        "each message on each conversation is delivered once"
-    );
+    check_delivery_order(seen.lock().unwrap().clone());
 
     // The one-shot read and its acknowledgement take the same seat, once for
     // all five conversations, and nothing else.

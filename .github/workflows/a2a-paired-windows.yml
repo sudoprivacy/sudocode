@@ -37,6 +37,8 @@ jobs:
           from pathlib import Path
           import difflib, os, subprocess, tempfile
           paths = [
+              "engine-acp/src/acp_ws_server.rs", "tools/tests/cohost_agent_store.rs",
+              "rusty-sudocode-cli/tests/support/acp_host_context.rs",
               "engine-acp/src/acp_sdk_server.rs", "engine-acp/src/peer_input.rs", "engine-acp/src/peer_offer.rs",
               "engine-acp/src/session_driver.rs", "engine-core/src/session_inputs.rs",
               "engine-core/tests/prompt_waits_for_binding.rs", "engine-events/src/lib.rs",

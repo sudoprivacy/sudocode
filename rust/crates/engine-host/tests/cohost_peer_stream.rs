@@ -8,6 +8,7 @@ use runtime::nexus_mailbox::PeerStorage;
 
 #[test]
 fn cohost_refuses_unqualified_storage_without_creating_a_fallback_log() {
+    const OPT_IN: &str = "SUDOCODE_EXPERIMENT_VFS_PEER_STREAMS";
     let desc = AgentDescriptor {
         pid: "process-7".into(),
         name: "alice".into(),
@@ -16,7 +17,6 @@ fn cohost_refuses_unqualified_storage_without_creating_a_fallback_log() {
         ..AgentDescriptor::default()
     };
     let storage = PeerStorage::VfsStreamV1;
-    const OPT_IN: &str = "SUDOCODE_EXPERIMENT_VFS_PEER_STREAMS";
     std::env::set_var(OPT_IN, "0");
     {
         let kernel = Arc::new(Kernel::new());

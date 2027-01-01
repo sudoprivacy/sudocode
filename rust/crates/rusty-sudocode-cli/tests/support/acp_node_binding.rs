@@ -475,9 +475,32 @@ async fn live_streams_acp_pending_offer_and_handoff() {
     let (_, closed) = client.send_request("session/close", directory).await;
     assert!(closed.get("error").is_none(), "{closed}");
     actor.assert_handoff(&peer, 2);
+    check_passive_hint(&actor, &peer, &observer, &workspace.root, &sid);
+    if actor.endpoint == peer.endpoint {
+        check_bound_peer(client, &workspace.root, &actor, &peer, &observer).await;
+    } else {
+        crash_before_commit(&mut client, &workspace, &actor, &peer).await;
+    }
+    assert!(model
+        .captured_requests()
+        .await
+        .iter()
+        .all(|r| r.path != "/v1/messages"));
+    node_home::assert_no_disk_mailboxes_below(&workspace.root);
+    workspace.cleanup();
+    eprintln!("VFS_STREAM_ACP_HANDOFF_OK");
+}
+
+fn check_passive_hint(
+    actor: &node_home::StreamActor,
+    peer: &node_home::StreamActor,
+    observer: &runtime::mailbox::Mailbox,
+    root: &Path,
+    sid: &str,
+) {
     // Keep the winner of the final stream claim through the passive wait.
     // A fallback poll, timeout or transport error must not pass as a hint.
-    let owner = actor.mixed_handoff(&peer, 2, &workspace.root);
+    let owner = actor.mixed_handoff(peer, 2, root);
     let contacts = owner.list_conversations().unwrap();
     assert!(contacts.contains(&peer.name));
     assert!(owner.unread_frames(&peer.name).unwrap().frames().is_empty());
@@ -503,43 +526,40 @@ async fn live_streams_acp_pending_offer_and_handoff() {
         runtime::mailbox::CommitOutcome::Committed
     );
     drop(owner);
-    actor.assert_handoff(&peer, 3);
+    actor.assert_handoff(peer, 3);
     eprintln!("VFS_STREAM_PASSIVE_HINT_OK elapsed={elapsed:?}");
-    if actor.endpoint != peer.endpoint {
-        crash_before_commit(&mut client, &workspace, &actor, &peer).await;
-    } else {
-        let sid = super::open_direct_session(&mut client, &workspace.root).await;
-        set_session_mode(&mut client, &sid, "workspace-write").await;
-        let body = format!("BOUND-PEER-{sid}");
-        let (_, result) = client
-            .send_request(
-                "_sudocode/a2a/send",
-                json!({"sessionId":sid,"to":format!("peer:{}",peer.name),"message":body,"summary":"scoped"}),
-            )
-            .await;
-        assert_eq!(result["result"]["isError"], false, "{result}");
-        let audit =
-            super::assert_direct_host_audit(&result, &sid, &actor.name, Path::new(""), "send");
-        assert_eq!(audit["requestedInputSha256"], audit["effectiveInputSha256"]);
-        let frames = observer.read_conversation(&actor.name).unwrap();
-        let sent = frames.last().unwrap();
-        assert_eq!(sent.from, actor.name);
-        assert_eq!(sent.to, peer.name);
-        assert_eq!(sent.body, body);
-        assert!(sent.send_id.is_some());
-        actor.mailbox().send(sent.clone()).unwrap();
-        assert_eq!(observer.read_conversation(&actor.name).unwrap(), frames);
-        eprintln!("VFS_BOUND_PEER_OK registered=1 replay_appends=0");
-        client.shutdown().await;
-    }
-    assert!(model
-        .captured_requests()
-        .await
-        .iter()
-        .all(|r| r.path != "/v1/messages"));
-    node_home::assert_no_disk_mailboxes_below(&workspace.root);
-    workspace.cleanup();
-    eprintln!("VFS_STREAM_ACP_HANDOFF_OK");
+}
+
+async fn check_bound_peer(
+    mut client: AcpTestClient,
+    root: &Path,
+    actor: &node_home::StreamActor,
+    peer: &node_home::StreamActor,
+    observer: &runtime::mailbox::Mailbox,
+) {
+    let sid = super::open_direct_session(&mut client, root).await;
+    set_session_mode(&mut client, &sid, "workspace-write").await;
+    let body = format!("BOUND-PEER-{sid}");
+    let (_, result) = client
+        .send_request(
+            "_sudocode/a2a/send",
+            json!({"sessionId":sid,"to":format!("peer:{}",peer.name),"message":body,"summary":"scoped"}),
+        )
+        .await;
+    assert_eq!(result["result"]["isError"], false, "{result}");
+    let audit =
+        super::assert_direct_host_audit(&result, &sid, &actor.name, Path::new(""), "send");
+    assert_eq!(audit["requestedInputSha256"], audit["effectiveInputSha256"]);
+    let frames = observer.read_conversation(&actor.name).unwrap();
+    let sent = frames.last().unwrap();
+    assert_eq!(sent.from, actor.name);
+    assert_eq!(sent.to, peer.name);
+    assert_eq!(sent.body, body);
+    assert!(sent.send_id.is_some());
+    actor.mailbox().send(sent.clone()).unwrap();
+    assert_eq!(observer.read_conversation(&actor.name).unwrap(), frames);
+    eprintln!("VFS_BOUND_PEER_OK registered=1 replay_appends=0");
+    client.shutdown().await;
 }
 
 fn wall_ms() -> u128 {
@@ -610,7 +630,7 @@ async fn crash_before_commit(
     let text = offer["result"]["text"].as_str().unwrap();
     assert!(text.contains(&first));
     let id = frame["deliveryIds"][0].as_str().unwrap();
-    assert!(!id.is_empty());
+    assert_ne!(id.len(), 0);
 
     // Reuse the identity on the other node, while the child is still alive.
     let remote = actor.via(peer);
@@ -740,7 +760,7 @@ async fn live_streams_fair_admission() {
         super::spawn_ws_client_with_env(&workspace, &[node_home::STREAM_EXPERIMENT]).await;
     super::negotiate_offers(&mut client, json!({"version":3})).await;
     let sid = super::open_direct_session(&mut client, &workspace.root).await;
-    let mut request = json!({"sessionId":sid,"threadId":"scan","maxBytes":131072});
+    let mut request = json!({"sessionId":sid,"threadId":"scan","maxBytes":131_072});
     let mut retained = None;
     for step in 0..=2 {
         let (_, response) = client
@@ -857,83 +877,7 @@ async fn live_streams_host_consumption() {
     // CI can join the same real streams with two stock native hosts. A
     // second handoff must observe exactly two new frames and no unread tail.
     let advanced = if let Some(config) = std::env::var_os("SCODE_NATIVE_PAIR_CONFIG") {
-        let runner = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../sdk/typescript/test/fixtures/nativeHostPair.cjs");
-        let exchange = |scenario: &'static str, position: u64| {
-            let (left, runner, config, pair) = (&left, &runner, &config, &pair);
-            let (codex, claude) = (&codex, &claude);
-            async move {
-                let proof = left.root.join(format!("{scenario}-acp-exit.json"));
-                let status = super::isolated_command(left, Path::new("node"))
-                    .arg(runner)
-                    .arg(config)
-                    .arg(pair)
-                    .arg(&proof)
-                    .arg(scenario)
-                    .env(flag, value)
-                    .status()
-                    .await
-                    .unwrap();
-                assert!(status.success(), "{scenario} exited with {status}");
-                codex.assert_handoff(claude, position);
-                let exit: Value = serde_json::from_slice(&fs::read(proof).unwrap()).unwrap();
-                let code = exit["exitCode"].as_u64().unwrap();
-                if code != 0 {
-                    // Only a witnessed abnormal exit permits the crash path.
-                    // Never steal the lease or treat an RPC error as busy.
-                    let mailbox = std::sync::Arc::new(claude.mailbox());
-                    let (owner, busy, elapsed) = receive_after_crash(&mailbox).await;
-                    drop(owner);
-                    eprintln!(
-                        "VFS_NATIVE_CRASH_RECOVERY exit={code} busy={busy} elapsed={elapsed:?}"
-                    );
-                }
-                claude.assert_handoff(codex, position);
-            }
-        };
-        exchange("host-pair", 4).await;
-        eprintln!("VFS_NATIVE_HOST_HANDOFF_OK positions=4,4");
-
-        // No receiver for Claude is running. The native Codex model must
-        // discover the offline peer and append once through its two MCP tools.
-        let proof = left.root.join("codex-model-send.json");
-        let status = super::isolated_command(&left, Path::new("node"))
-            .arg(&runner)
-            .arg(&config)
-            .arg(&pair)
-            .arg(&proof)
-            .arg("host-tools")
-            .env(flag, value)
-            .status()
-            .await
-            .unwrap();
-        assert!(status.success(), "native model send exited with {status}");
-        let sent: Value = serde_json::from_slice(&fs::read(proof).unwrap()).unwrap();
-        codex.assert_handoff(&claude, 5);
-        let mailbox = std::sync::Arc::new(claude.mailbox());
-        let owner = mailbox.try_receive().unwrap().unwrap();
-        let page = owner.unread_frames(&codex.name).unwrap();
-        assert_eq!(page.start(), 4);
-        assert_eq!(page.frames().len(), 1);
-        let frame = &page.frames()[0];
-        assert_eq!(frame.end(), 5);
-        assert_eq!(frame.records().len(), 1);
-        let envelope = frame.records()[0].envelope();
-        assert_eq!(envelope.from, codex.name);
-        assert_eq!(envelope.to, claude.name);
-        assert_eq!(envelope.body, sent["message"].as_str().unwrap());
-        assert_eq!(
-            owner.commit_through(&codex.name, 4, frame.end()).unwrap(),
-            runtime::mailbox::CommitOutcome::Committed
-        );
-        drop(owner);
-        claude.assert_handoff(&codex, 5);
-        eprintln!("VFS_NATIVE_CODEX_TOOLS_OK positions=5,5");
-
-        // This time both original sessions stay attached while their models
-        // call send. No observer reads the mailbox until both hosts exit.
-        exchange("host-roundtrip", 7).await;
-        eprintln!("VFS_NATIVE_ROUNDTRIP_OK positions=7,7 submissions=1");
+        check_native_pair(&left, &codex, &claude, &pair, &config).await;
         8
     } else {
         3
@@ -960,6 +904,92 @@ async fn live_streams_host_consumption() {
         workspace.cleanup();
     }
     eprintln!("VFS_STREAM_HOST_CONSUMPTION_OK");
+}
+
+async fn check_native_pair(
+    left: &TestWorkspace,
+    codex: &node_home::StreamActor,
+    claude: &node_home::StreamActor,
+    pair: &str,
+    config: &std::ffi::OsStr,
+) {
+    let (flag, value) = node_home::STREAM_EXPERIMENT;
+    let runner = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../sdk/typescript/test/fixtures/nativeHostPair.cjs");
+    let exchange = |scenario: &'static str, position: u64| {
+        let runner = &runner;
+        async move {
+            let proof = left.root.join(format!("{scenario}-acp-exit.json"));
+            let status = super::isolated_command(left, Path::new("node"))
+                .arg(runner)
+                .arg(config)
+                .arg(pair)
+                .arg(&proof)
+                .arg(scenario)
+                .env(flag, value)
+                .status()
+                .await
+                .unwrap();
+            assert!(status.success(), "{scenario} exited with {status}");
+            codex.assert_handoff(claude, position);
+            let exit: Value = serde_json::from_slice(&fs::read(proof).unwrap()).unwrap();
+            let code = exit["exitCode"].as_u64().unwrap();
+            if code != 0 {
+                // Only a witnessed abnormal exit permits the crash path.
+                // Never steal the lease or treat an RPC error as busy.
+                let mailbox = std::sync::Arc::new(claude.mailbox());
+                let (owner, busy, elapsed) = receive_after_crash(&mailbox).await;
+                drop(owner);
+                eprintln!(
+                    "VFS_NATIVE_CRASH_RECOVERY exit={code} busy={busy} elapsed={elapsed:?}"
+                );
+            }
+            claude.assert_handoff(codex, position);
+        }
+    };
+    exchange("host-pair", 4).await;
+    eprintln!("VFS_NATIVE_HOST_HANDOFF_OK positions=4,4");
+
+    // No receiver for Claude is running. The native Codex model must
+    // discover the offline peer and append once through its two MCP tools.
+    let proof = left.root.join("codex-model-send.json");
+    let status = super::isolated_command(left, Path::new("node"))
+        .arg(&runner)
+        .arg(config)
+        .arg(pair)
+        .arg(&proof)
+        .arg("host-tools")
+        .env(flag, value)
+        .status()
+        .await
+        .unwrap();
+    assert!(status.success(), "native model send exited with {status}");
+    let sent: Value = serde_json::from_slice(&fs::read(proof).unwrap()).unwrap();
+    codex.assert_handoff(claude, 5);
+    let mailbox = std::sync::Arc::new(claude.mailbox());
+    let owner = mailbox.try_receive().unwrap().unwrap();
+    let page = owner.unread_frames(&codex.name).unwrap();
+    assert_eq!(page.start(), 4);
+    assert_eq!(page.frames().len(), 1);
+    let frame = &page.frames()[0];
+    assert_eq!(frame.end(), 5);
+    assert_eq!(frame.records().len(), 1);
+    let envelope = frame.records()[0].envelope();
+    assert_eq!(envelope.from, codex.name);
+    assert_eq!(envelope.to, claude.name);
+    assert_eq!(envelope.body, sent["message"].as_str().unwrap());
+    assert_eq!(
+        owner.commit_through(&codex.name, 4, frame.end()).unwrap(),
+        runtime::mailbox::CommitOutcome::Committed
+    );
+    drop(owner);
+    claude.assert_handoff(codex, 5);
+    eprintln!("VFS_NATIVE_CODEX_TOOLS_OK positions=5,5");
+
+    // This time both original sessions stay attached while their models
+    // call send. No observer reads the mailbox until both hosts exit.
+    exchange("host-roundtrip", 7).await;
+    eprintln!("VFS_NATIVE_ROUNDTRIP_OK positions=7,7 submissions=1");
 }
 
 fn publish_pending_node_bundle(agents: &Path, actor: &str, bundle: &Path) {

@@ -55,6 +55,7 @@ jobs:
               "nexus-vfs-client/src/lib.rs",
               "nexus-vfs-client/tests/metadata_visibility.rs",
               "runtime/src/send_outbox.rs", "runtime/tests/mailbox_nexus_live.rs",
+              "commands/src/reports.rs", "runtime/tests/send_outbox.rs",
               "rusty-sudocode-cli/src/main.rs",
               "rusty-sudocode-cli/tests/pty_a2a_overlay.rs",
               "rusty-sudocode-cli/tests/pty_a2a_health.rs",
@@ -745,6 +746,7 @@ jobs:
           grep -F 'VFS_BOUND_PEER_OK registered=1 replay_appends=0' "$log"
           grep -F 'VFS_PEER_APPEND_OK refused=3 replay_appends=0 position=1 post_commit_conflicts=1' "$log"
           grep -F 'VFS_OUTBOX_ORDER_OK held=3 independent=1 ordered=3 duplicate=0 unknown=1' "$log"
+          grep -F 'VFS_OUTBOX_RECOVERY_OK held=3 ticket_refusals=2 recovered=1 tail=3' "$log"
           grep -F 'VFS_PINNED_RETRY_OK offline=1 ready=1 ordered=2 pending=0' "$log"
           grep -F 'VFS_STREAM_PASSIVE_HINT_OK' "$log"
           sha256sum rust/Cargo.toml rust/Cargo.lock ../nexus-vfs/Cargo.lock

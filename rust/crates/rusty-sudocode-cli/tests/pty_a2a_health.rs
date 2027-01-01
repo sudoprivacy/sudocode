@@ -293,13 +293,25 @@ fn queued_sends_are_shown_until_the_queue_empties() {
         .join(AGENT)
         .join("planted-send.json");
     assert!(record.is_file());
-    std::fs::write(record, serde_json::to_vec(&waited).unwrap()).unwrap();
+    std::fs::write(&record, serde_json::to_vec(&waited).unwrap()).unwrap();
     outbox.bump(&waited, waited.first_attempt_secs).unwrap();
     let degraded = status_until(&mut session, "the waiting send is shown", |status| {
         status.sending.starts_with("degraded: 1 queued for retry")
             && status.footer.contains("A2A: 1 send queued for 10m")
     });
     assert_eq!(degraded.health, "ok", "receiving is unaffected");
+    let invalid = record.with_file_name("unreadable.json");
+    std::fs::create_dir(&invalid).unwrap();
+    let unavailable = status_until(&mut session, "the outbox error is visible", |status| {
+        status.sending == "failing: outbox unreadable"
+            && status.footer.contains("A2A: outbox unreadable")
+    });
+    assert_eq!(unavailable.health, "ok");
+    std::fs::remove_dir(&invalid).unwrap();
+    status_until(&mut session, "the original send is visible again", |status| {
+        status.sending.starts_with("degraded: 1 queued for retry")
+            && status.footer.contains("A2A: 1 send queued for")
+    });
     let left = outbox.list().unwrap().remove(0);
     outbox.settle(&left, SendOutcome::Delivered).unwrap();
     status_until(

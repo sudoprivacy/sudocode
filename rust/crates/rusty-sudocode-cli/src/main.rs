@@ -2989,13 +2989,16 @@ fn a2a_health_tip(status: &runtime::mailbox::PeerStatus) -> Option<engine_core::
         problems.push(receiving);
     }
     let sending = &status.sending;
-    if sending.level == "warn" {
-        let sends = if sending.queued == 1 { "send" } else { "sends" };
-        problems.push(format!(
-            "{} {sends} queued{}",
-            sending.queued,
-            outage_age(sending.oldest_secs)
-        ));
+    match sending.queued {
+        None => problems.push("outbox unreadable".into()),
+        Some(count) if sending.level == "warn" => {
+            let sends = if count == 1 { "send" } else { "sends" };
+            problems.push(format!(
+                "{count} {sends} queued{}",
+                outage_age(sending.oldest_secs)
+            ));
+        }
+        Some(_) => {}
     }
     // Important, not Urgent: it stays visible at the prompt, but the footer
     // does not hold it through every turn of a session that may not use A2A

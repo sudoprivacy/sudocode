@@ -714,16 +714,15 @@ fn format_peer_report(peer: &runtime::mailbox::PeerStatus) -> String {
         _ => "ok".to_string(),
     };
     let sending = &peer.sending;
-    let sending_line = match (sending.level, sending.oldest_secs) {
-        (_, None) => "ok".to_string(),
-        ("warn", Some(secs)) => format!(
-            "degraded: {} queued for retry, the oldest for {secs}s",
-            sending.queued
-        ),
-        (_, Some(secs)) => format!(
-            "ok; {} queued for retry, the oldest for {secs}s",
-            sending.queued
-        ),
+    let sending_line = match (sending.queued, sending.oldest_secs) {
+        (None, _) => "failing: outbox unreadable".to_string(),
+        (Some(_), None) => "ok".to_string(),
+        (Some(count), Some(secs)) if sending.level == "warn" => {
+            format!("degraded: {count} queued for retry, the oldest for {secs}s")
+        }
+        (Some(count), Some(secs)) => {
+            format!("ok; {count} queued for retry, the oldest for {secs}s")
+        }
     };
     let mut report = format!(
         "Peers

@@ -2280,13 +2280,22 @@ impl Mailbox {
     /// Whether this mailbox's sends get out now.
     #[must_use]
     pub fn send_health(&self) -> SendHealth {
-        let queued = self.outbox.list().unwrap_or_else(|error| {
-            tracing::warn!(%error, "queued sends unreadable");
-            Vec::new()
-        });
-        let oldest_secs = queued.first().map(|oldest| {
-            crate::agent_mailbox::now_secs().saturating_sub(oldest.first_attempt_secs)
-        });
+        let queued = match self.outbox.list() {
+            Ok(entries) => entries,
+            Err(error) => {
+                tracing::warn!(%error, "queued sends unreadable");
+                return SendHealth {
+                    level: "fail",
+                    queued: None,
+                    oldest_secs: None,
+                };
+            }
+        };
+        let oldest_secs = queued
+            .iter()
+            .map(|entry| entry.first_attempt_secs)
+            .min()
+            .map(|oldest| crate::agent_mailbox::now_secs().saturating_sub(oldest));
         let level = if oldest_secs.is_some_and(|secs| secs >= degraded_grace().as_secs()) {
             "warn"
         } else {
@@ -2294,7 +2303,7 @@ impl Mailbox {
         };
         SendHealth {
             level,
-            queued: queued.len(),
+            queued: Some(queued.len()),
             oldest_secs,
         }
     }
@@ -3239,11 +3248,11 @@ pub struct PeerStatus {
 /// delivery and not settled yet, read from the outbox that holds them.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct SendHealth {
-    /// `"warn"` once the oldest queued send has waited past the grace period
-    /// receiving uses, otherwise `"ok"`.
+    /// Failure when the outbox cannot be read, warning once the oldest
+    /// queued send has waited past the grace period, otherwise healthy.
     pub level: &'static str,
-    /// Sends waiting for a retry.
-    pub queued: usize,
+    /// Sends waiting for a retry. Unknown if the snapshot is incomplete.
+    pub queued: Option<usize>,
     /// Whole seconds the oldest of them has waited.
     pub oldest_secs: Option<u64>,
 }

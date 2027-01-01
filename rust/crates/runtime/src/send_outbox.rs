@@ -14,6 +14,7 @@
 
 use std::path::{Path, PathBuf};
 
+use kernel::kernel::stream_delivery::{stream_ticket, ticket_tail};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::agent_mailbox::MailboxEnvelope;
@@ -56,10 +57,7 @@ impl StreamRequest {
     pub(crate) fn issue(envelope: &mut MailboxEnvelope, tail: u64) -> Result<(), String> {
         let id = validate_id(envelope)?;
         let nonce = uuid::Uuid::parse_str(id).map_err(|error| error.to_string())?;
-        envelope.send_id = Some(kernel::kernel::stream_delivery::stream_ticket(
-            tail,
-            nonce.as_u128(),
-        ));
+        envelope.send_id = Some(stream_ticket(tail, nonce.as_u128()));
         Ok(())
     }
 
@@ -122,8 +120,17 @@ impl TryFrom<Record> for QueuedSend {
             .as_ref()
             .and_then(|request| request.reservation.as_deref())
         {
-            uuid::Uuid::parse_str(nonce).map_err(|error| error.to_string())?;
-            if (record.attempts == 0) != (nonce == id) {
+            let reserved = uuid::Uuid::parse_str(nonce).map_err(|error| error.to_string())?;
+            // A submitted offline request keeps the local name and carries
+            // that same nonce in its wire ticket. Never sample a new tail.
+            let matches = if record.attempts == 0 {
+                nonce == id
+            } else {
+                ticket_tail(id.as_bytes())
+                    .map_err(|error| error.to_string())?
+                    .is_some_and(|tail| stream_ticket(tail, reserved.as_u128()) == id)
+            };
+            if !matches {
                 return Err("inconsistent queued stream reservation".into());
             }
         }
@@ -217,14 +224,18 @@ impl QueuedSend {
     /// leaves the send due.
     #[must_use]
     pub fn due(&self, now_secs: u64, base: std::time::Duration) -> bool {
+        // A persisted attempt count can exceed our limit. Settle it before
+        // computing backoff so it cannot stall the entire retry pass.
+        if self.past_limits(now_secs) {
+            return true;
+        }
         let mut gap = base.min(MAX_RETRY_DELAY);
         let mut next = std::time::Duration::ZERO;
         for _ in 1..self.attempts {
             next = next.saturating_add(gap);
             gap = gap.saturating_mul(2).min(MAX_RETRY_DELAY);
         }
-        self.past_limits(now_secs)
-            || now_secs.saturating_sub(self.first_attempt_secs) >= next.as_secs()
+        now_secs.saturating_sub(self.first_attempt_secs) >= next.as_secs()
     }
 }
 
@@ -535,6 +546,13 @@ impl SendOutbox {
         }
         // Retain the old tie-break only within the unnumbered legacy prefix.
         queued.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+        let mut previous = 0;
+        for order in queued.iter().filter_map(|entry| entry.queue_order) {
+            if order <= previous {
+                return Err("invalid or duplicate outbox sequence".into());
+            }
+            previous = order;
+        }
         Ok(queued)
     }
 
@@ -683,11 +701,17 @@ fn json_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     for entry in entries {
         let entry = entry.map_err(|error| format!("list {}: {error}", dir.display()))?;
         let path = entry.path();
-        if entry.file_type().is_ok_and(|kind| kind.is_file())
-            && path.extension().is_some_and(|ext| ext == "json")
-        {
-            files.push(path);
+        if path.extension().is_none_or(|ext| ext != "json") {
+            continue;
         }
+        // Ignoring an unreadable predecessor can admit a later send first.
+        let kind = entry
+            .file_type()
+            .map_err(|error| format!("inspect {}: {error}", path.display()))?;
+        if !kind.is_file() {
+            return Err(format!("expected a regular outbox file: {}", path.display()));
+        }
+        files.push(path);
     }
     Ok(files)
 }

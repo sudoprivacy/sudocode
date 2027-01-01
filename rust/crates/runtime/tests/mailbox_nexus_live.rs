@@ -1157,6 +1157,39 @@ fn check_outbox_order(endpoint: &str, template: &MailboxEnvelope) {
     assert!(pending[1..].iter().all(|entry| entry.attempts == 0));
     let client = dial(endpoint);
     assert_eq!(client.stat(&path, "").unwrap().size, 0);
+
+    // An unreadable predecessor must hold both a fresh send and the
+    // reconnect pass. Staging files never participate in the snapshot.
+    let saved = old.with_extension("json.tmp");
+    std::fs::rename(&old, &saved).unwrap();
+    std::fs::create_dir(&old).unwrap();
+    let blocked = || {
+        let sender = online();
+        let status = serde_json::to_value(sender.send_health()).unwrap();
+        assert_eq!(status["level"], "fail");
+        assert_eq!(status.get("queued"), Some(&serde_json::Value::Null));
+        assert_eq!(status.get("oldest_secs"), Some(&serde_json::Value::Null));
+        assert!(sender.retry_outbox(None).is_err());
+        assert!(sender.send(message.clone()).is_err());
+        assert_eq!(client.stat(&path, "").unwrap().size, 0);
+    };
+    blocked();
+    std::fs::remove_dir(&old).unwrap();
+    std::fs::rename(&saved, &old).unwrap();
+
+    // The clock and lexicographic ID must never break a tie between
+    // numbered sends. Restore the exact original bytes before continuing.
+    let second = scratch.path().join("a-second.json");
+    let bytes = std::fs::read(&second).unwrap();
+    let mut invalid: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    for order in [0, pending[1].queue_order.unwrap()] {
+        invalid["queue_order"] = order.into();
+        std::fs::write(&second, serde_json::to_vec(&invalid).unwrap()).unwrap();
+        blocked();
+    }
+    std::fs::write(&second, bytes).unwrap();
+    assert_eq!(online().send_health().queued, Some(4));
+    assert_eq!(queue().list().unwrap(), pending);
     let mut independent = message;
     independent.to = format!("independent-{}", fresh());
     let other = online().transcript_path(&independent.to);
@@ -1197,6 +1230,40 @@ fn check_outbox_order(endpoint: &str, template: &MailboxEnvelope) {
     }
     assert_eq!(client.stat(&path, "").unwrap().size, offset);
     println!("VFS_OUTBOX_ORDER_OK held=3 independent=1 ordered=3 duplicate=0 unknown=1");
+
+    // Reconstruct a lost reply for the real committed third send. The
+    // reservation still names the original local file after ticket issue.
+    let last = &pending[3];
+    let file = scratch.path().join(format!("{}.json", last.send_id()));
+    let read = client.stream_read_at(&path, 2, false, 0, "").unwrap();
+    let issued = MailboxEnvelope::from_bytes(&read.data).unwrap();
+    let mut request = serde_json::to_value(last).unwrap();
+    request["attempts"] = 1.into();
+    let mut replant = |envelope: &MailboxEnvelope| {
+        request["stream_once"]["frame"] = serde_json::to_string(envelope).unwrap().into();
+        let bytes = serde_json::to_vec(&request).unwrap();
+        std::fs::write(&file, &bytes).unwrap();
+        bytes
+    };
+    let other_ticket = kernel::kernel::stream_delivery::stream_ticket(2, 0);
+    for wrong in [other_ticket, "opaque".into()] {
+        let mut changed = issued.clone();
+        changed.send_id = Some(wrong);
+        let before = replant(&changed);
+        assert!(online().retry_outbox(None).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert_eq!(client.stat(&path, "").unwrap().size, offset);
+    }
+    replant(&issued);
+    online().retry_outbox(None).unwrap();
+    assert!(queue().list().unwrap().is_empty());
+    let reports = queue().take_settled();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].send_id, last.send_id());
+    assert_eq!(reports[0].outcome, SendOutcome::Delivered);
+    assert_eq!(reports[0].attempts, 2);
+    assert_eq!(client.stat(&path, "").unwrap().size, offset);
+    println!("VFS_OUTBOX_RECOVERY_OK held=3 ticket_refusals=2 recovered=1 tail=3");
 }
 
 fn check_pinned_retry(client: &Arc<NexusVfsClient>, template: &MailboxEnvelope) {

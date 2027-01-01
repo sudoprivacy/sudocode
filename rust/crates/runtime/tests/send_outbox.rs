@@ -233,4 +233,5 @@ fn the_background_schedule_backs_off_and_ends_a_send_by_its_age() {
         at(MAX_ATTEMPTS).due(t0, base),
         "a send past its limits is due, to be settled"
     );
+    assert!(at(u32::MAX).due(t0, base));
 }

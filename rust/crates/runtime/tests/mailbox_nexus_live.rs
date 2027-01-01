@@ -1049,6 +1049,13 @@ fn check_migrated_owner(
     let first = head(&owner);
     assert_eq!((first.0, first.1), (1, 2));
     assert_eq!(head(&owner), first);
+    for (start, end) in [(echo.start(), echo.start()), (0, first.1)] {
+        assert_eq!(
+            owner.commit_through(a, start, end).unwrap(),
+            CommitOutcome::Refused(CommitRefusalReason::PositionMoved)
+        );
+        assert_eq!(head(&owner), first);
+    }
     assert_eq!(
         owner.commit_through(a, 1, 3).unwrap(),
         CommitOutcome::Refused(CommitRefusalReason::PositionMoved)
@@ -1062,7 +1069,7 @@ fn check_migrated_owner(
     );
     assert_eq!(head(&resumed), first);
     assert_eq!(
-        resumed.commit_through(a, 1, 2).unwrap(),
+        resumed.commit_through(a, first.0, first.1).unwrap(),
         CommitOutcome::Committed
     );
     let second = head(&resumed);
@@ -1074,7 +1081,7 @@ fn check_migrated_owner(
     );
     assert_eq!(head(&resumed), second);
     assert_eq!(
-        resumed.commit_through(a, 2, 3).unwrap(),
+        resumed.commit_through(a, second.0, second.1).unwrap(),
         CommitOutcome::Committed
     );
     drop(resumed);
@@ -1086,6 +1093,7 @@ fn check_migrated_owner(
         .unwrap();
     assert_eq!(end.start(), 3);
     assert!(end.frames().is_empty());
+    println!("VFS_RECEIPT_INTERVAL_OK empty=1 past=1 widened=1 stale=1 consumed=2");
 }
 
 fn check_rolling_refusal(

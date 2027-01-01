@@ -9,7 +9,7 @@ permissions:
 # Only this disposable runner creates a preview tag. Neither checkout
 # has push credentials. The production tag, install pins and services stay put.
 env:
-  VFS_HEAD: 'bede99cb97c69384fe37adefc27764814ccb22d7'
+  VFS_HEAD: 'b2f4adae16954a47f80340748e8c84e3c8d5cb4e'
 
 jobs:
   formatting:
@@ -762,6 +762,7 @@ jobs:
           grep -F 'VFS_BOUND_PEER_OK registered=1 replay_appends=0' "$log"
           grep -F 'VFS_PEER_APPEND_OK refused=3 replay_appends=0 position=1 post_commit_conflicts=1' "$log"
           grep -F 'VFS_LEGACY_CONTACT_OK deferred=1 ready=1 resumed=1 stalls=0' "$log"
+          grep -F 'VFS_RECEIPT_INTERVAL_OK empty=1 past=1 widened=1 stale=1 consumed=2' "$log"
           grep -F 'VFS_OUTBOX_ORDER_OK held=3 independent=1 ordered=3 duplicate=0 unknown=1' "$log"
           grep -F 'VFS_OUTBOX_RECOVERY_OK held=3 ticket_refusals=2 recovered=1 tail=3' "$log"
           grep -F 'VFS_PINNED_RETRY_OK offline=1 ready=1 ordered=2 pending=0' "$log"

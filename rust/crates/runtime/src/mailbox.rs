@@ -510,7 +510,7 @@ impl StreamSeat {
     }
 
     fn commit(&self, peer: &str, start: u64, end: u64) -> Result<CommitOutcome, String> {
-        if start.checked_add(1) == Some(end) && self.call(|inbox| inbox.commit(peer, start))? {
+        if self.call(|inbox| inbox.commit(peer, start..end))? {
             Ok(CommitOutcome::Committed)
         } else {
             Ok(CommitOutcome::Refused(CommitRefusalReason::PositionMoved))
@@ -538,7 +538,7 @@ impl StreamSeat {
             }
             #[cfg(test)]
             tests::HEAD_CALLS.set(tests::HEAD_CALLS.get() + 1);
-            let (start, data) = match inbox.head(peer, 0) {
+            let (interval, data) = match inbox.head(peer, 0) {
                 Err(
                     error @ (a2a::ReceiveError::MissingTranscript
                     | a2a::ReceiveError::IncompatibleFrame),
@@ -553,13 +553,14 @@ impl StreamSeat {
                 }
                 other => other?,
             };
+            let start = interval.start;
             let Some(data) = data else {
                 return Ok(Some(UnreadFrames {
                     start,
                     frames: Vec::new(),
                 }));
             };
-            let end = start.checked_add(1).ok_or(a2a::ReceiveError::Refused)?;
+            let end = interval.end;
             let env = MailboxEnvelope::from_bytes(data).ok_or(a2a::ReceiveError::Refused)?;
             let record = MailboxRecord::new(env, &mailbox.transcript_path(peer), true, end, 0);
             Ok(Some(UnreadFrames {
@@ -803,7 +804,8 @@ impl MailboxReceiver {
     }
 
     /// Apply the same conditional commit as [`Mailbox::commit_through`]
-    /// without acquiring a second receiver seat.
+    /// without acquiring a second receiver seat. For a stream, pass back
+    /// both bounds of the frame returned by this receiver.
     ///
     /// # Errors
     /// Returns an error on a storage failure while ownership still holds.
@@ -840,7 +842,8 @@ pub enum CommitRefusalReason {
     /// Another instance holds this conversation's reader, or this claim was
     /// lost before the write.
     LeaseLost,
-    /// The register is neither at `start` nor past `end`.
+    /// The register is neither at `start` nor past `end`, or the stream
+    /// interval does not match the receiver's outstanding frame.
     PositionMoved,
 }
 
@@ -4216,7 +4219,7 @@ impl TailProgress<'_> {
         let mut frames = page.frames.into_iter();
         if let Some(frame) = frames.next() {
             if frame.start != start
-                || start.checked_add(1) != Some(frame.end)
+                || frame.end <= start
                 || frame.records.len() != 1
                 || frames.next().is_some()
             {

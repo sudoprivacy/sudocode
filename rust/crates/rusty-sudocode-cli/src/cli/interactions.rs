@@ -190,19 +190,13 @@ impl Questions {
         );
     }
 
-    pub(crate) fn refresh(
-        &mut self,
-        session_id: String,
-        commands: &Sender<EngineCommand>,
-        ui: &UiCommandSender,
-    ) {
-        if self.enabled {
-            if self.session_id.as_ref() != Some(&session_id) {
-                self.session_id = Some(session_id);
-                self.snapshot = None;
-                self.dismiss(ui);
-            }
-            self.send(InteractionAction::Snapshot, commands);
+    /// The engine rebinds the journal when the lifecycle lease is released.
+    /// While a picker holds that lease, only retire the old projection.
+    pub(crate) fn select_session(&mut self, session_id: &str, ui: &UiCommandSender) {
+        if self.enabled && self.session_id.as_deref() != Some(session_id) {
+            self.session_id = Some(session_id.to_owned());
+            self.snapshot = None;
+            self.dismiss(ui);
         }
     }
 

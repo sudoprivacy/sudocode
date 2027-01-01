@@ -139,6 +139,8 @@ pathlib.Path(sys.argv[1]).write_bytes(b'selected memory\n')
     child.expect("Select memory file to edit").unwrap();
     child.send(".nexus").unwrap();
     child.expect(r"1 match.*filter: .nexus").unwrap();
+    let screen = common::screen_tail(&child, 2400);
+    assert!(!screen.contains("Question request failed"), "{screen}");
     child.send("\r").unwrap();
     child.expect("Opened memory file at").unwrap();
     assert_eq!(

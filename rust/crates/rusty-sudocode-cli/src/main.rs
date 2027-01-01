@@ -3998,11 +3998,7 @@ fn run_repl_iocraft_dispatch(
                     if is_slash {
                         (session_display, effort_resolver) =
                             picker_context(&cli_shared.lock().expect("LiveCli mutex poisoned"));
-                        questions.refresh(
-                            session_display.session_id.clone(),
-                            &commands,
-                            &repl_ui_cmd,
-                        );
+                        questions.select_session(&session_display.session_id, &repl_ui_cmd);
                         if pending_slash_selection.is_some() {
                             selection_lease = lease;
                         }
@@ -4055,12 +4051,8 @@ fn run_repl_iocraft_dispatch(
                             repl_ui_cmd.begin_turn();
                         }
                         repl_ui_cmd.set_cache_tip(cli.cache_ttl_tip());
-                        questions.refresh(
-                            cli.lifecycle.session_handle().id,
-                            &commands,
-                            &repl_ui_cmd,
-                        );
                         (session_display, effort_resolver) = picker_context(&cli);
+                        questions.select_session(&session_display.session_id, &repl_ui_cmd);
                         if pending_slash_selection.is_none() {
                             selection_lease = None;
                         }

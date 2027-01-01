@@ -1565,7 +1565,7 @@ def native_guard_files():
         "e2e/local-acceptance/cohost_acceptance.py": "39cd3a272fdcc7aab3d1434911238924edd208fd247db80ae7cb90e6abb80dc0",
         "e2e/local-acceptance/contract_reads_acceptance.py": "0334d86aff40b82a03fc7dd1c668b2f15ab5606e252096819a05d72059c8ebf1",
         "e2e/local-acceptance/deferred_push_acceptance.py": "336686a3ebec10e1dce88c10090dc0192e1d31326e60a072ab7a84dd97975f06",
-        "e2e/local-acceptance/dependency_scope_acceptance.py": "7f956068b42fb793b0414a1e8d0a5900852a3a2793026445c3275e30f252c825",
+        "e2e/local-acceptance/dependency_scope_acceptance.py": "002b970b7c3f8255d43734c5a10a803c4f5029fc3569dfb37f79a1386387b65b",
         "e2e/local-acceptance/docker_health_acceptance.py": "b345936241f10efa0aa44541886f7e41a09284b2925d0e97a74b37ef0e3dde92",
         "e2e/local-acceptance/examples_acceptance.py": "0c681b8cde0f60c773cfb0eee82f6b0262dd3f7f79d437591cca0daaaae7f581",
         "e2e/local-acceptance/fixture_environment.py": "8b6985281d33187318caa091aea0947f8f6b45ac1c66de65f85f7893a8a444a1",
@@ -1629,7 +1629,7 @@ def stage_profile_executor(root, policy_ref, name, policy_root):
     selection = {key: policy[key] for key in ["version", "repository", "checks"]}
     data = json.dumps(selection, sort_keys=True, separators=(",", ":")).encode()
     actual_scope = hashlib.sha256(data).hexdigest()
-    if actual_scope != "8679ddfbda5cb62ae550019d13071d3e91aa7ef155583c23c522031ec46c7e18":
+    if actual_scope != "dec473ef0a6d9cf18843a8a8b22b7e663ccdc779969bb5356f1e726133786742":
         raise RuntimeError(f"Native grouping scope policy changed: SHA256 {actual_scope}. "
                            "Update the selection digest in .github/local-acceptance/checks.py stage_profile_executor, "
                            "then rerun contract-update through the installed hook. No grouping guard has started.")

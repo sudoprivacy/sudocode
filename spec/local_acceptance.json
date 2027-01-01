@@ -19,6 +19,7 @@
         "e2e/local-acceptance/**",
         "spec/local_acceptance*.json",
         ".github/workflows/local-acceptance*.yml",
+        ".github/workflows/managed-performance.yml",
         ".github/workflows/acp-client.yml",
         ".github/scripts/ci_input_scope.py"
       ],

@@ -479,3 +479,53 @@ fn count_search_and_read_stay_visible_in_one_live_group() {
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
 }
+
+#[test]
+fn inspect_stored_output_before_an_active_turn_releases_the_session() {
+    let env = TestEnv::new_mock("inspect-active");
+    let path = saved_tool_history(&env);
+    let gate = env.workspace_root().join("stream-release");
+    fs::write(env.workspace_root().join("next.txt"), "next file").unwrap();
+    let mut cli = env.spawn_with_env_at_size(
+        &[
+            "--resume",
+            path.to_str().unwrap(),
+            "--permission-mode",
+            "read-only",
+        ],
+        &[("PAGER", ""), ("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")],
+        60,
+        110,
+    );
+    common::expect_input_line_cleared(&cli, env.timeout(), "ready");
+    let marker = common::turn_status_marker(&cli);
+    let prompt = env.tool_batch_prompt(&serde_json::json!([{
+        "id": "next-read", "name": "read_file", "input": {"path": "next.txt"},
+        "stream_wait_for": gate, "stream_pause_at": "arguments"
+    }]));
+    cli.send(&format!("{prompt}\r")).unwrap();
+    common::expect_screen(
+        &cli,
+        |_| gate.with_extension("ready").exists(),
+        env.timeout(),
+        "real turn is still streaming",
+    );
+    cli.send("/inspect workspace\r").unwrap();
+    common::expect_screen(
+        &cli,
+        |screen| screen.contains("Tool history") && screen.contains("Verify workspace"),
+        env.timeout(),
+        "can inspect earlier calls while the engine owns the turn",
+    );
+    cli.send("\r").unwrap();
+    common::expect_screen(
+        &cli,
+        |screen| screen.contains("ONLY_IN_OUTPUT"),
+        env.timeout(),
+        "the busy snapshot can read its own saved attachment",
+    );
+    fs::write(gate, "continue").unwrap();
+    common::expect_turn_complete_after(&cli, &marker, env.timeout(), "original turn finishes");
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+}

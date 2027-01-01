@@ -2090,12 +2090,8 @@ impl SessionLifecycle for SessionEngine {
             visit(session);
             return Ok(());
         }
-        self.read_snapshot(Some(session_id), |reader| {
-            let session = reader.read().map_err(|error| error.to_string())?;
-            visit(&session);
-            Ok(())
-        })?
-        .ok_or_else(|| "No saved history available during this turn.".to_string())
+        self.read_snapshot(Some(session_id), |reader| reader.inspect_history(visit))?
+            .ok_or_else(|| "No saved history available during this turn.".to_string())
     }
 
     fn session_handle(&self) -> SessionHandle {

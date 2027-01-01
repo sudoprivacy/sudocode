@@ -118,7 +118,7 @@ pub(super) fn render(
     };
     let (symbol, role) = if status == ToolStatus::Error {
         ("✗", TextRole::Error)
-    } else if shell && (output.get("backgroundTaskId").is_some() || !output.is_object()) {
+    } else if shell && (output["backgroundTaskId"].is_string() || !output.is_object()) {
         ("•", TextRole::Secondary)
     } else {
         ("✓", TextRole::Info)

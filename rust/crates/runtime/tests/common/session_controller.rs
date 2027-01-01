@@ -51,11 +51,11 @@ pub fn wait_native_session(client: &NexusVfsClient, agent: &str) -> Value {
 
 pub struct Controller {
     stopped: Arc<AtomicBool>,
-    worker: Option<JoinHandle<Result<(), String>>>,
+    worker: Option<JoinHandle<Result<LiveReads, String>>>,
     client: Arc<NexusVfsClient>,
     pid: Value,
     auth: String,
-    requests: mpsc::Sender<ControlRequest>,
+    requests: Option<mpsc::Sender<ControlRequest>>,
     session_id: String,
     notifications: Mutex<mpsc::Receiver<Value>>,
 }
@@ -85,6 +85,14 @@ enum Handshake {
     Manual,
 }
 
+/// Report actual live calls separately from frames drained out of a batch.
+#[derive(Debug, Default)]
+pub struct LiveReads {
+    pub calls: usize,
+    pub receive_only: usize,
+    pub empty: usize,
+}
+
 /// Shared framed transport for automatic and manually driven ACP frontends.
 /// The first committed append anchors this new attachment's reader.
 pub struct ControllerTransport {
@@ -92,6 +100,7 @@ pub struct ControllerTransport {
     endpoint: SessionEndpoint,
     token: String,
     delivery: ControllerDelivery,
+    reads: LiveReads,
 }
 
 enum ControllerDelivery {
@@ -131,6 +140,7 @@ impl ControllerTransport {
             endpoint,
             token: auth.to_string(),
             delivery,
+            reads: LiveReads::default(),
         }
     }
 
@@ -195,6 +205,13 @@ impl ControllerTransport {
     }
 
     pub fn receive(&mut self) -> Result<Option<SessionPayload>, String> {
+        self.receive_live_or_mailbox(false)
+    }
+
+    fn receive_live_or_mailbox(
+        &mut self,
+        receive_only: bool,
+    ) -> Result<Option<SessionPayload>, String> {
         if let ControllerDelivery::Live {
             pid,
             received,
@@ -209,8 +226,14 @@ impl ControllerTransport {
                     &self.token,
                     pid,
                     *received,
-                    200,
+                    // A bidirectional controller must check for local submissions.
+                    // Once the last sender is gone, use the live protocol's full
+                    // wait. Publication and closure both wake the read immediately.
+                    if receive_only { 1_000 } else { 200 },
                 )?;
+                self.reads.calls += 1;
+                self.reads.receive_only += usize::from(receive_only);
+                self.reads.empty += usize::from(batch.frames.is_empty());
                 if batch.resync_required {
                     return Err(
                         "live ACP replay expired; explicit session recovery is required".into(),
@@ -328,14 +351,21 @@ fn run_controller(
     incoming: &mpsc::Receiver<ControlRequest>,
     notifications: &mpsc::Sender<Value>,
     mut handshake: AutomaticHandshake,
-) -> Result<(), String> {
+) -> Result<LiveReads, String> {
     if handshake.mode != Handshake::Manual {
         transport.send(json!({"jsonrpc":"2.0","id":"test-init","method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}))?;
     }
     let mut pending = BTreeMap::new();
     let mut next_request = 0u64;
     while !stop.load(Ordering::Acquire) {
-        while let Ok(request) = incoming.try_recv() {
+        let payload = loop {
+            let request = match incoming.try_recv() {
+                Ok(request) => request,
+                Err(mpsc::TryRecvError::Empty) => break transport.receive()?,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    break transport.receive_live_or_mailbox(true)?
+                }
+            };
             let mut message = request.message;
             if let Some(reply) = request.reply {
                 let id = format!("fixture-request-{next_request}");
@@ -344,8 +374,8 @@ fn run_controller(
                 pending.insert(id, reply);
             }
             transport.send(message)?;
-        }
-        match transport.receive()? {
+        };
+        match payload {
             Some(SessionPayload::Rpc { message }) => {
                 if handshake.mode == Handshake::Manual {
                     let _ = notifications.send(message);
@@ -399,10 +429,22 @@ fn run_controller(
             None => {}
         }
     }
-    Ok(())
+    Ok(transport.reads)
 }
 
 impl Controller {
+    /// Half-close local submissions. Queued requests still drain before the
+    /// controller switches to receiving through the real transport close.
+    pub fn finish_requests(&mut self) {
+        self.requests = None;
+    }
+
+    fn requests(&self) -> &mpsc::Sender<ControlRequest> {
+        self.requests
+            .as_ref()
+            .expect("controller submissions closed")
+    }
+
     #[must_use]
     pub fn attach(client: &Arc<NexusVfsClient>, started: &Value, auth: &str) -> Self {
         Self::attach_session(client, started, auth, "/", None)
@@ -451,7 +493,7 @@ impl Controller {
         reason = "native dual-input PTYs drive the raw ACP protocol"
     )]
     pub fn send_raw(&self, message: Value) {
-        self.requests
+        self.requests()
             .send(ControlRequest {
                 message,
                 reply: None,
@@ -496,7 +538,7 @@ impl Controller {
             client: Arc::clone(client),
             pid: started["session_id"].clone(),
             auth: auth.to_string(),
-            requests,
+            requests: Some(requests),
             session_id: String::new(),
             notifications: Mutex::new(received_notifications),
         };
@@ -581,14 +623,14 @@ impl Controller {
 
     pub fn request_async(&self, method: &str, params: Value) -> mpsc::Receiver<Value> {
         let (reply, response) = mpsc::sync_channel(1);
-        self.requests
+        self.requests()
             .send(ControlRequest::new(method, params, Some(reply)))
             .expect("controller request channel");
         response
     }
 
     pub fn notify(&self, method: &str, params: Value) {
-        self.requests
+        self.requests()
             .send(ControlRequest::new(method, params, None))
             .expect("controller notification channel");
     }
@@ -606,7 +648,8 @@ impl Controller {
         self.notifications.lock().unwrap().recv_timeout(timeout)
     }
 
-    pub fn wait_closed(mut self) {
+    pub fn wait_closed(mut self) -> LiveReads {
+        self.finish_requests();
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while !self.worker.as_ref().unwrap().is_finished() {
             assert!(
@@ -620,7 +663,7 @@ impl Controller {
             .unwrap()
             .join()
             .expect("controller thread")
-            .expect("controller channel");
+            .expect("controller channel")
     }
 
     fn cancel_session(&self) {

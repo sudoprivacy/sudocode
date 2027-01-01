@@ -27,12 +27,16 @@ impl ControlObservation {
         let stop = Arc::clone(&stopped);
         let worker = std::thread::spawn(move || {
             let started = session_controller::wait_native_session(&client, &agent);
-            let controller = session_controller::Controller::observe_native(&client, &started, "");
+            let mut controller =
+                session_controller::Controller::observe_native(&client, &started, "");
             let snapshot = controller.request(
                 "_sudocode/session/input",
                 json!({"sessionId":controller.session_id(),"action":"snapshot"}),
             );
             assert!(snapshot["result"]["state"].is_object(), "{snapshot}");
+            // Subscription is the observer's last request. Keep the same
+            // authenticated reader attached until the terminal closes.
+            controller.finish_requests();
             std::fs::write(ready, controller.session_id()).unwrap();
             let mut counts = std::collections::BTreeMap::<String, u64>::new();
             let mut closing = None;
@@ -62,7 +66,11 @@ impl ControlObservation {
                     );
                 }
             }
-            controller.wait_closed();
+            let reads = controller.wait_closed();
+            assert!(
+                reads.receive_only > 0,
+                "missing receive-only live read: {reads:?}"
+            );
             assert!(
                 counts
                     .get("_sudocode/session/input_update:control")
@@ -71,7 +79,12 @@ impl ControlObservation {
                     > 0,
                 "performance must exercise the subscribed input-delivery extension"
             );
-            json!({"status":"passed", "notifications":counts})
+            json!({
+                "status": "passed", "notifications": counts,
+                "live_reads": {
+                    "calls": reads.calls, "receive_only": reads.receive_only, "empty": reads.empty
+                }
+            })
         });
         Self {
             stopped,

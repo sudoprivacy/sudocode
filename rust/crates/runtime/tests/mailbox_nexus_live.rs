@@ -936,7 +936,7 @@ fn check_legacy_first_contact() {
         rig.position().is_some_and(|p| p > 0)
     });
     assert_eq!(rig.deliveries(READY).len(), 1);
-    assert!(rig.deliveries(LATER).is_empty());
+    assert_eq!(rig.deliveries(LATER), [] as [Instant; 0]);
     send_to(&rig.sender, &pending, &rig.agent, LATER, &rig.auth).unwrap();
     wait_until("the completed index", Duration::from_secs(20), &|| {
         rig.observer

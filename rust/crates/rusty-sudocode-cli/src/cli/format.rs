@@ -2732,7 +2732,10 @@ fn format_context_tokens(n: usize) -> String {
     }
 }
 
-pub(crate) fn plural<N: std::fmt::Display + PartialEq + From<u8>>(count: N, noun: &str) -> String {
+pub(crate) fn plural<N: Copy + std::fmt::Display + PartialEq + From<u8>>(
+    count: N,
+    noun: &str,
+) -> String {
     let suffix = if count == N::from(1) {
         ""
     } else if noun.ends_with("ch") {

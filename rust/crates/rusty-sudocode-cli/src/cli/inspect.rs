@@ -73,12 +73,11 @@ impl Record<'_> {
         let mut text = format!("{BOLD}{}{RESET}\n", self.label());
         section(&mut text, "Input", self.input);
         let result = session.stored_tool_output(self.output);
-        let output = match &result {
-            Ok(full) => full.as_ref(),
-            Err(_) => {
-                text.push_str("\nSaved attachment unavailable. Showing the recorded preview.\n");
-                self.output
-            }
+        let output = if let Ok(full) = &result {
+            full.as_ref()
+        } else {
+            text.push_str("\nSaved attachment unavailable. Showing the recorded preview.\n");
+            self.output
         };
         let (result, feedback) = split_hook_feedback(output);
         section(&mut text, "Output", result);
@@ -189,7 +188,7 @@ impl Inspector {
         self,
         ui: &UiCommandSender,
         out: &OutputSender,
-        before: Option<Key>,
+        before: Option<&Key>,
     ) -> Option<SlashSelectionHandler> {
         let mut options = Vec::new();
         let mut keys = Vec::new();
@@ -200,7 +199,7 @@ impl Inspector {
             .inspect_history(&self.session_id, &mut |session| {
                 let list = records(session);
                 let mut iter = list.iter().rev();
-                if let Some(key) = &before {
+                if let Some(key) = before {
                     if !iter.any(|entry| entry.matches(key)) {
                         return;
                     }
@@ -251,7 +250,7 @@ impl Inspector {
         let ui = ui.clone();
         Some(SlashSelectionHandler(Box::new(move |choice, _, out| {
             if choice == "older" {
-                return self.page(&ui, out, keys.pop());
+                return self.page(&ui, out, keys.last());
             }
             let key = keys.get(choice.parse::<usize>().ok()?)?;
             let mut details = None;

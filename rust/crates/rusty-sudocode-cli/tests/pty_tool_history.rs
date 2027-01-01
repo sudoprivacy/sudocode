@@ -440,3 +440,42 @@ fn inspect_resumed_calls_by_scope_without_a_visible_index() {
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
 }
+
+#[test]
+fn count_search_and_read_stay_visible_in_one_live_group() {
+    let env = TestEnv::new_mock("inspect-live");
+    fs::write(
+        env.workspace_root().join("fixture.txt"),
+        "alpha parity line\nbeta line\ngamma parity line\n",
+    )
+    .unwrap();
+    let mut cli = env.spawn_with_env_at_size(
+        &["--permission-mode", "read-only"],
+        &[("NO_COLOR", "1")],
+        55,
+        110,
+    );
+    common::expect_input_line_cleared(&cli, env.timeout(), "ready");
+    let marker = common::turn_status_marker(&cli);
+    let prompt = env.prompt("Read and count matches", "multi_tool_turn_roundtrip");
+    cli.send(&format!("{prompt}\r")).unwrap();
+    common::expect_turn_complete_after(&cli, &marker, env.timeout(), "both tools finished");
+    let screen = cli.render(|s| s.raw().contents());
+    let (tools, answer) = screen
+        .split_once("multi-tool roundtrip complete")
+        .unwrap_or_else(|| panic!("{screen}"));
+    assert!(tools.contains("✓ Read fixture.txt"), "{screen}");
+    assert!(tools.contains("✓ Grep(parity) in fixture.txt"), "{screen}");
+    assert_eq!(
+        tools.matches("1 file read · 1 search · 2 matches").count(),
+        1,
+        "{screen}"
+    );
+    assert!(!tools.contains("alpha parity line"), "{screen}");
+    assert!(
+        answer.contains("alpha parity line"),
+        "model still received file content: {screen}"
+    );
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+}

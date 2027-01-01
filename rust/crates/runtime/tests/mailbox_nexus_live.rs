@@ -882,6 +882,76 @@ fn live_migrated_peer_receipt() {
         );
     }
     check_keyed_reconnect(&endpoint, &client, "");
+    check_legacy_first_contact();
+}
+
+// Stop first contact after the receiver's index link. The legacy register
+// guard cannot admit the reader yet. A second, complete conversation must
+// still reach both the ACP inventory and the native worker on this node.
+fn check_legacy_first_contact() {
+    use runtime::mailbox::InboxConvention;
+    const READY: &str = "ready while another contact is being created";
+    const LATER: &str = "the first append after the index";
+    let (rig, receiver) = StallRig::prepare("first-contact");
+    rig.send(READY);
+    let pending = format!("a-pending-{}", fresh());
+    let layout = InboxConvention::new("");
+    let link = layout.chat_list_path(&rig.agent, &pending);
+    let root = layout.conversation_root(&rig.agent, &pending);
+    rig.sender.ensure_link(&link, &root, &rig.auth).unwrap();
+    let register = layout.reader_path(&rig.agent, &pending, &rig.agent);
+    let absent = |path: &str| {
+        assert_eq!(
+            rig.sender.stat(path, &rig.auth).err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::NotFound),
+            "unexpected state at {path}"
+        );
+    };
+    absent(&layout.transcript_path(&rig.agent, &pending));
+    assert!(rig.observer.read_position(&pending).is_err());
+    {
+        let mut owner = receiver.try_receive().unwrap().unwrap();
+        let peers = owner.list_conversations().unwrap();
+        assert_eq!(peers, [pending.clone(), rig.peer.clone()]);
+        assert!(owner.inspect_unread(&pending).unwrap().is_none());
+        let rows = owner
+            .scan_unread(
+                &peers,
+                |_| true,
+                |peer, page| (peer.to_owned(), page.frames().len()),
+            )
+            .unwrap();
+        assert_eq!(rows, [(rig.peer.clone(), 1)]);
+        assert!(owner.is_valid());
+    }
+    {
+        let held = receiver.read_pending().unwrap();
+        let bodies: Vec<_> = held.messages().map(|m| m.body.as_str()).collect();
+        assert_eq!(bodies, [READY]);
+    }
+    absent(&register);
+
+    let rig = rig.attach(receiver, |_, _| true);
+    wait_until("the complete contact", Duration::from_secs(20), &|| {
+        rig.position().is_some_and(|p| p > 0)
+    });
+    assert_eq!(rig.deliveries(READY).len(), 1);
+    assert!(rig.deliveries(LATER).is_empty());
+    send_to(&rig.sender, &pending, &rig.agent, LATER, &rig.auth).unwrap();
+    wait_until("the completed index", Duration::from_secs(20), &|| {
+        rig.observer
+            .read_position(&pending)
+            .unwrap()
+            .is_some_and(|p| p > 0)
+    });
+    assert_eq!(rig.deliveries(LATER).len(), 1);
+    assert_eq!(rig.deliveries(READY).len(), 1);
+    let stalls: Vec<_> = runtime::mailbox::delivery_events()
+        .into_iter()
+        .filter(|event| event.peer == pending || event.peer == rig.peer)
+        .collect();
+    assert!(stalls.is_empty(), "unexpected delivery stalls: {stalls:?}");
+    println!("VFS_LEGACY_CONTACT_OK deferred=1 ready=1 resumed=1 stalls=0");
 }
 
 fn check_offline_binding(

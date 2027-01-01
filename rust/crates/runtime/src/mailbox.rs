@@ -26,26 +26,8 @@ use crate::send_outbox::{QueuedSend, SendOutcome, StreamRequest};
 use kernel::kernel::conditional_content::ConditionalContentError;
 use kernel::kernel::KernelError::StreamReceiptExpired;
 
-/// Whether `path` is a log a send APPENDS to — a conversation's transcript.
-///
-/// Re-exported from the a2a substrate so that a backend deciding "is this
-/// framed?" and a test asserting the same thing cannot each answer it
-/// separately. They did: both spelled the leaf themselves, and when the log
-/// moved to `…/transcript` both silently said "not a stream" — sending a JSONL
-/// line to the local filesystem instead of a record to the daemon, and
-/// reporting success.
-///
-/// The daemon decides this, and it is the same question it answers when it
-/// chooses what to stamp and what a cross-org guest may reach, so there is one
-/// predicate and scode reads it rather than holding an opinion.
-pub use a2a::is_conversation_transcript_path;
-/// Directory an A2A inbox lives under.
-///
-/// scode's convention, not nexus's: nexus supplies the zone prefix, routing and
-/// replication, and is deliberately agnostic about what the names under it
-/// mean. So this constant belongs to scode and lives with the convention that
-/// uses it.
-pub const A2A_INBOX_BASE: &str = "/agents";
+/// Use the same address convention as the node for inboxes and transcripts.
+pub use a2a::{is_conversation_transcript_path, A2A_INBOX_BASE};
 
 /// The shared root under which same-machine standalone `scode` processes keep
 /// their mailboxes, so two started in different folders can address each other.
@@ -762,6 +744,7 @@ impl MailboxReceiver {
                 frames: Vec::new(),
             })),
             (Some(streams), None) => streams.read(mailbox, peer, StreamRead::Scan(deferred)),
+            (None, _) if !mailbox.legacy_contact_ready(peer)? => Ok(None),
             (None, _) => mailbox.unread_frames(peer).map(Some),
         })
     }
@@ -885,6 +868,28 @@ impl MailboxBackend {
     }
 }
 
+/// A positive observation is local to the connection that made it. No
+/// lock spans I/O and a reconnect does not retain the previous credentials.
+#[derive(Default)]
+struct ContactBindings(std::sync::Mutex<HashMap<String, Weak<dyn FsBackend>>>);
+
+impl ContactBindings {
+    fn contains(&self, peer: &str, backend: &Arc<dyn FsBackend>) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(peer)
+            .is_some_and(|old| old.ptr_eq(&Arc::downgrade(backend)))
+    }
+
+    fn remember(&self, peer: &str, backend: &Arc<dyn FsBackend>) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(peer.to_owned(), Arc::downgrade(backend));
+    }
+}
+
 /// Transport-agnostic agent mailbox.
 ///
 /// Wraps an [`FsBackend`] + path convention, providing send/receive that
@@ -894,10 +899,9 @@ pub struct Mailbox {
     backend: MailboxBackend,
     self_id: String,
     convention: InboxConvention,
-    /// Remember successful contact provisioning only on the connection
-    /// that performed it. A reconnect must check both links again without
-    /// keeping the old backend or its credentials alive.
-    provisioned: std::sync::Mutex<HashMap<String, Weak<dyn FsBackend>>>,
+    /// Seeing a transcript never exempts a sender from checking both links.
+    provisioned: ContactBindings,
+    observed: ContactBindings,
     /// Whether every writer this mailbox reads was authenticated by its
     /// transport, so a frame's `from` is the writer's identity rather than its
     /// claim. Set by the constructor that knows: never by a sender.
@@ -930,7 +934,8 @@ impl Mailbox {
             ),
             self_id,
             convention,
-            provisioned: std::sync::Mutex::new(HashMap::new()),
+            provisioned: ContactBindings::default(),
+            observed: ContactBindings::default(),
             authenticated_senders: false,
             outbox_pass: std::sync::Mutex::new(()),
             outbox_retry_interval: OUTBOX_RETRY_INTERVAL,
@@ -1124,22 +1129,33 @@ impl Mailbox {
         backend: &Arc<dyn FsBackend>,
         recipient: &str,
     ) -> Result<(), Unsent> {
-        let binding = Arc::downgrade(backend);
-        {
-            let seen = self
-                .provisioned
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if seen.get(recipient).is_some_and(|old| old.ptr_eq(&binding)) {
-                return Ok(());
-            }
+        if self.provisioned.contains(recipient, backend) {
+            return Ok(());
         }
         self.build_conversation(backend.as_ref(), recipient)?;
-        self.provisioned
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(recipient.to_string(), binding);
+        self.provisioned.remember(recipient, backend);
         Ok(())
+    }
+
+    /// An index can be published before the legacy register is safe to
+    /// access. Defer only a missing first transcript, never a denied stat,
+    /// a disappearing log or a failed register read. The node still checks
+    /// the storage type and permissions on the actual operation.
+    fn legacy_contact_ready(&self, peer: &str) -> Result<bool, String> {
+        let backend = self.backend.resolve()?;
+        if self.observed.contains(peer, &backend) || self.provisioned.contains(peer, &backend) {
+            return Ok(true);
+        }
+        let path = self.transcript_path(peer);
+        // exists() can deliberately hide permission refusals as absence.
+        match backend.stat(&path) {
+            Ok(_) => {
+                self.observed.remember(peer, &backend);
+                Ok(true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(format!("inspect first transcript {path}: {error}")),
+        }
     }
 
     /// Whether the backend frames appends at `path` itself (a `DT_STREAM` record
@@ -1510,6 +1526,9 @@ impl Mailbox {
             return Ok(PendingMessages { batches });
         };
         for peer in self.list_conversations()? {
+            if !self.legacy_contact_ready(&peer)? {
+                continue;
+            }
             if let Some(batch) = self.read_unread_seated(&peer, &seat)? {
                 batches.push(batch);
             }
@@ -3699,7 +3718,13 @@ enum NativeContact {
 impl MailboxReceiver {
     fn native_contact(&self, peer: &str, idle: Option<u64>) -> Result<NativeContact, String> {
         if self.streams.is_none() {
-            return Ok(NativeContact::Tail(None));
+            return self.checked(|mailbox| {
+                Ok(if mailbox.legacy_contact_ready(peer)? {
+                    NativeContact::Tail(None)
+                } else {
+                    NativeContact::Held
+                })
+            });
         }
         let mut deferred = None;
         match self.inspect_contact(peer, idle, &mut deferred)? {

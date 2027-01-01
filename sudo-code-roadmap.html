@@ -4723,7 +4723,6 @@ namespace for the new TUI work.</p>
 <table>
   <thead><tr><th>Task</th><th>Description</th><th>Status</th></tr></thead>
   <tbody>
-    <tr><td>3.1</td><td>Collapsible tool output. For tool results longer than N lines (default 15), show a summary with an <code>[+] Expand</code> hint.</td><td>Planned</td></tr>
     <tr><td>3.2</td><td>Syntax-highlighted tool results. Apply syntect highlighting to bash stdout / <code>read_file</code> content / <code>REPL</code> output. PR #184 adds <code>format_repl_result</code> + <code>render_stdout_stderr_block</code> so REPL tool results also get proper formatting.</td><td><strong>Shipped</strong> (PR #180, #184)</td></tr>
     <tr><td>3.3</td><td>Tool call timeline. Show a compact summary after all tool calls complete: <code>🔧 bash → ✓ | read_file → ✓ | edit_file → ✓ (3 tools, 1.2s)</code>.</td><td><strong>Shipped</strong> (PR #180)</td></tr>
     <tr><td>3.4</td><td>Diff-aware <code>edit_file</code> display. Render a colored unified diff. The <code>EditFileOutput</code> schema already carries <code>original_file</code>, <code>old_string</code>, and <code>new_string</code>, so no schema change is needed; the CLI computes the diff in-process. Defensively strip any <code>\n\nHook feedback:</code> suffix before <code>serde_json::from_str</code> so hook fire does not silently disable the preview.</td><td>Planned</td></tr>
@@ -4847,7 +4846,6 @@ impact, lowest implementation cost first:</p>
   <li><strong>Phase 0</strong> — module decomposition</li>
   <li><strong>Phase 1.1–1.2</strong> — status bar with live tokens</li>
   <li><strong>Phase 2.4</strong> — main-stream pacing</li>
-  <li><strong>Phase 3.1</strong> — collapsible tool output</li>
   <li><strong>Phase 2.1</strong> — live markdown rendering</li>
   <li><del>Phase 3.2</del> — <strong>shipped</strong> (PR #180 + #184)</li>
   <li><strong>Phase 3.4</strong> — diff-aware edit display</li>
@@ -4988,7 +4986,6 @@ bounded chunks, and retained layouts have both entry and byte limits.</p>
   <tbody>
     <tr><td>Next</td><td>Keep an unfinished composer draft when a question takes focus</td><td>Codex keeps composer state under its bottom-pane views. Scode clears input_value when ShowQuestion and ClearQuestion run. Reproduce a question arriving during a Unicode draft/paste, then separate composer state from temporary answer state, including cursor ownership.</td><td>Reuse the same draft and paste store; no duplicate editor loop. Preserve bytes and cursor through answer, cancellation, pager handoff and resize.</td></tr>
     <tr><td>Next</td><td>Search prior prompts while preserving an unfinished draft</td><td>Codex documents Ctrl-R preview and cancellation restoring the original draft. Scode has no reverse search: iocraft TextInput walks the session's prompt history with Up/Down (seeded on resume), and help no longer advertises the rustyline Ctrl-R. Implement one owner over that prompt history.</td><td>No history parsing or allocation on ordinary typing; bounded matches, exact draft/paste restoration on cancel, unchanged input latency and idle writes.</td></tr>
-    <tr><td>Next</td><td>Inspect complete historical tool output and diffs</td><td>Current cards truncate results and retain full source in the session. Add on-demand inspection through existing terminal pager ownership and persisted tool identities. Compare against Codex disclosure without retaining a second conversation viewport.</td><td>Load details only on request; release them on close. Measure large outputs, pager exit, cancellation and RSS growth.</td></tr>
     <tr><td>Later</td><td>Find text in the current conversation, including collapsed tool results</td><td>Current /search targets workspace files. Use an unambiguous conversation action over existing session records; Codex's bounded incremental search is a useful reference. Keep file search semantics.</td><td>Bound bytes scanned per input turn, support cancellation and large sessions, keep stable result identities and avoid a permanent duplicate text index.</td></tr>
     <tr><td>Later</td><td>Edit a proposed plan in an external editor and review the changed source</td><td>CCB exposes an editor action. Reuse scode's existing editor handoff and the engine's saved-plan comparison; a changed file requires fresh review. Verify CLI and ACP retain the same approval semantics.</td><td>No polling while idle; restore terminal, draft and cancellation after editor failure. Measure reopen latency on long documents.</td></tr>
   </tbody>

@@ -961,8 +961,8 @@ fn tool_result(
     // arguments on screen when a call fails (an error card used to collapse to
     // just the tool name), with the error text supplied as the body.
     let in_val: serde_json::Value = serde_json::from_str(input).unwrap_or(serde_json::Value::Null);
-    let out_val: serde_json::Value =
-        serde_json::from_str(payload).unwrap_or(serde_json::Value::String(payload.to_string()));
+    let out_val: serde_json::Value = serde_json::from_str(payload)
+        .unwrap_or_else(|_| serde_json::Value::String(payload.to_string()));
     let kind = ToolKind::from_name(name);
     let status = if kind == Some(ToolKind::WritePlan) && !is_error {
         plan::status(&out_val, status)
@@ -1276,13 +1276,32 @@ fn stdout_stderr_card(
     } else {
         3
     };
-    let preview_count = visible
-        .iter()
-        .enumerate()
-        .filter(|(_, line)| !line.trim().is_empty())
-        .nth(limit)
-        .map_or(visible.len(), |(index, _)| index)
-        .min(limit + 2);
+    let prefix_len = |limit: usize| {
+        visible
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| !line.trim().is_empty())
+            .nth(limit)
+            .map_or(visible.len(), |(index, _)| index)
+            .min(limit + 2)
+    };
+    let mut preview_count = prefix_len(limit);
+    // The final line often carries the verdict. Keep a bounded prefix and
+    // the last non-empty row, with the omission marker between them.
+    let tail = if compact && limit < TOOL_OUTPUT_DISPLAY_MAX_LINES && total > preview_count {
+        let tail = first
+            .lines()
+            .chain(second.lines())
+            .rev()
+            .take(total - preview_count)
+            .find(|line| !line.trim().is_empty());
+        if tail.is_some() {
+            preview_count = prefix_len(limit - 1);
+        }
+        tail
+    } else {
+        None
+    };
     visible.truncate(preview_count);
     let mut body = String::new();
 
@@ -1296,7 +1315,7 @@ fn stdout_stderr_card(
     }
 
     if total > preview_count {
-        let remaining = total - preview_count;
+        let remaining = total - preview_count - usize::from(tail.is_some());
         let line_or_lines = if remaining == 1 { "line" } else { "lines" };
         let hint = if compact {
             "Ctrl+O details"
@@ -1307,6 +1326,9 @@ fn stdout_stderr_card(
             body,
             "\n{DIM}… +{remaining} more {line_or_lines} · {hint}{RESET}"
         );
+        if let Some(tail) = tail {
+            let _ = write!(body, "\n{}", truncate_to_width(tail, max_content_width));
+        }
     }
 
     ToolCardContent::new(header, body)
@@ -1344,7 +1366,7 @@ fn read_summary(input: &serde_json::Value, output: Option<&serde_json::Value>) -
             );
         }
         (_, _, Some(total)) => {
-            let _ = write!(header, " {DIM}({total} lines){RESET}");
+            let _ = write!(header, " {DIM}({}){RESET}", plural(total, "line"));
         }
         _ => {}
     }
@@ -1929,7 +1951,7 @@ pub(crate) fn glob_card(
     let mut header = search_identity("Glob", input);
     if let Some(output) = output {
         if let Some(count) = output["numFiles"].as_u64() {
-            let _ = write!(header, " {DIM}→ {count} files{RESET}");
+            let _ = write!(header, " {DIM}→ {}{RESET}", plural(count, "file"));
         }
     }
     ToolCardContent::header_only(header)
@@ -1945,9 +1967,9 @@ pub(crate) fn grep_card(
         if let Some(files) = output["numFiles"].as_u64() {
             let _ = write!(header, " {DIM}→ ");
             if let Some(matches) = output["numMatches"].as_u64() {
-                let _ = write!(header, "{matches} matches across ");
+                let _ = write!(header, "{} across ", plural(matches, "match"));
             }
-            let _ = write!(header, "{files} files{RESET}");
+            let _ = write!(header, "{}{RESET}", plural(files, "file"));
         }
     }
     ToolCardContent::header_only(header)
@@ -2710,12 +2732,15 @@ fn format_context_tokens(n: usize) -> String {
     }
 }
 
-fn plural(count: usize, noun: &str) -> String {
-    if count == 1 {
-        format!("{count} {noun}")
+pub(crate) fn plural<N: std::fmt::Display + PartialEq + From<u8>>(count: N, noun: &str) -> String {
+    let suffix = if count == N::from(1) {
+        ""
+    } else if noun.ends_with("ch") {
+        "es"
     } else {
-        format!("{count} {noun}s")
-    }
+        "s"
+    };
+    format!("{count} {noun}{suffix}")
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -4100,7 +4125,7 @@ mod tests {
         let plain = ok_card_plain(&grep_card(&input, Some(&output), ToolStatus::Ok));
         assert!(plain.contains("Grep(TODO)"), "{plain}");
         assert!(plain.contains("in src/"), "{plain}");
-        assert!(plain.contains("0 matches across 1 files"), "{plain}");
+        assert!(plain.contains("0 matches across 1 file"), "{plain}");
     }
 
     #[test]

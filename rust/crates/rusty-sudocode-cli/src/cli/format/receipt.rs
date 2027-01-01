@@ -3,7 +3,7 @@
 use std::{collections::HashSet, fmt::Write as _};
 
 use super::{
-    theme, wrap_ansi_to_width, TextRole, ToolCardContent, ToolKind, ToolStatus, DIM, RESET,
+    plural, theme, wrap_ansi_to_width, TextRole, ToolCardContent, ToolKind, ToolStatus, DIM, RESET,
 };
 use crate::render::text_layout::{single_line, truncate_to_width};
 use serde_json::Value;
@@ -59,31 +59,17 @@ impl Exploration {
         let mut parts = Vec::new();
         let files = group.files.len();
         if files != 0 {
+            let count = plural(files, "file");
             if files < group.reads {
-                parts.push(format!(
-                    "{} reads of {files} file{}",
-                    group.reads,
-                    if files == 1 { "" } else { "s" }
-                ));
+                parts.push(format!("{} reads of {count}", group.reads));
             } else {
-                parts.push(format!(
-                    "{files} file{} read",
-                    if files == 1 { "" } else { "s" }
-                ));
+                parts.push(format!("{count} read"));
             }
         }
         if group.searches != 0 {
-            parts.push(format!(
-                "{} search{}",
-                group.searches,
-                if group.searches == 1 { "" } else { "es" }
-            ));
+            parts.push(plural(group.searches, "search"));
             if !group.counts_missing {
-                parts.push(format!(
-                    "{} match{}",
-                    group.matches,
-                    if group.matches == 1 { "" } else { "es" }
-                ));
+                parts.push(plural(group.matches, "match"));
             }
         }
         Some(format!(

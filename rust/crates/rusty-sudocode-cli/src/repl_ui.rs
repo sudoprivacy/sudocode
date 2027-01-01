@@ -443,13 +443,13 @@ impl FuzzySelectState {
         if self.filter.is_empty() {
             lines.push(format!(
                 "{}{}",
-                caption.muted(&format!("{total} items  ")),
+                caption.muted(&format!("{}  ", crate::cli::format::plural(total, "item"))),
                 self.question.prompt
             ));
         } else {
             lines.push(format!(
                 "{}{}{}{}{}",
-                caption.muted(&format!("{total} match  ")),
+                caption.muted(&format!("{}  ", crate::cli::format::plural(total, "match"))),
                 self.question.prompt,
                 caption.muted(" (filter: "),
                 self.filter,

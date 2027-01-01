@@ -3,6 +3,7 @@
 use std::{collections::HashMap, fmt::Write as _, sync::Arc};
 
 use runtime::{ContentBlock, Session};
+use serde::Deserialize as _;
 use serde_json::Value;
 
 use super::format::{describe_tool_progress, shell_status, split_hook_feedback, ToolKind};
@@ -99,9 +100,7 @@ fn section(text: &mut String, title: &str, value: &str) {
     for (key, value) in fields {
         let _ = writeln!(text, "{}", single_line(&key));
         if key == "structuredPatch" {
-            if let Ok(patch) =
-                serde_json::from_value::<Vec<runtime::StructuredPatchHunk>>(value.clone())
-            {
+            if let Ok(patch) = Vec::<runtime::StructuredPatchHunk>::deserialize(&value) {
                 for hunk in patch {
                     let _ = writeln!(
                         text,

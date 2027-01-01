@@ -303,10 +303,8 @@ fn push_call(session: &mut Session, name: &str, input: &Value, result: &Value, o
         .unwrap();
 }
 
-#[test]
-fn inspect_resumed_calls_by_scope_without_a_visible_index() {
+fn saved_tool_history(env: &TestEnv) -> std::path::PathBuf {
     use serde_json::json;
-    let env = TestEnv::new_mock("tool-inspect");
     let root = env.workspace_root();
     let path = root.join("receipts.jsonl");
     let mut saved = Session::new()
@@ -338,6 +336,13 @@ fn inspect_resumed_calls_by_scope_without_a_visible_index() {
     );
     push_call(
         &mut saved,
+        "bash",
+        &json!({"command":"make test"}),
+        &json!({"stdout":"Building\nRunning tests\nNOISY_MIDDLE\nPassed 79 tests\n","exit_code":0}),
+        false,
+    );
+    push_call(
+        &mut saved,
         "grep_search",
         &json!({"pattern":"older","path":"src/cache"}),
         &json!({"numFiles":1,"filenames":["src/cache/storage.rs"]}),
@@ -356,7 +361,13 @@ fn inspect_resumed_calls_by_scope_without_a_visible_index() {
         }]))
         .unwrap();
     saved.save_to_path(&path).unwrap();
-    drop(saved);
+    path
+}
+
+#[test]
+fn inspect_resumed_calls_by_scope_without_a_visible_index() {
+    let env = TestEnv::new_mock("tool-inspect");
+    let path = saved_tool_history(&env);
     let mut cli = env.spawn_with_env_at_size(
         &["--resume", path.to_str().unwrap()],
         &[("PAGER", ""), ("NO_COLOR", "1")],
@@ -376,6 +387,7 @@ fn inspect_resumed_calls_by_scope_without_a_visible_index() {
         "src/event.rs",
         "2 files read · 1 search · 12 matches",
         "Verify workspace",
+        "Passed 79 tests",
         "src/cache/storage.rs",
         "✗ Bash(cargo check) exit 101",
         "E1001: immediate diagnosis",
@@ -385,6 +397,7 @@ fn inspect_resumed_calls_by_scope_without_a_visible_index() {
     }
     for hidden in [
         "ONLY_IN_COMMAND",
+        "NOISY_MIDDLE",
         "READ_SOURCE_HIDDEN",
         "ONLY_IN_OUTPUT",
         "0 matches",
@@ -402,7 +415,7 @@ fn inspect_resumed_calls_by_scope_without_a_visible_index() {
     cli.send("\r").unwrap();
     common::expect_screen(
         &cli,
-        |s| s.contains("Tool history") && s.contains("1 items"),
+        |s| s.contains("Tool history") && s.contains("1 item  "),
         env.timeout(),
         "one matching command",
     );

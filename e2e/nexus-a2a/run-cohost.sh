@@ -166,6 +166,23 @@ echo "   $CONFIG_HOME/sudocode.json"
 # question is always WHERE it stopped, and at `warn` the log says none of it.
 export RUST_LOG="${RUST_LOG:-info}"
 
+if [ "$peer_stream" = 1 ]; then
+  # A cohost must keep the cluster's managed service. Replacing it with
+  # an embedded-only declaration silently accepts this broken child profile.
+  AUTHON_DATA_DIR="$WORK_DIR/profile-check"
+  mkdir -p "$AUTHON_DATA_DIR"/{data,id}
+  printf '{}\n' >"$AUTHON_DATA_DIR/broken.json"
+  NEXUS_MANAGED_CHILD_PROFILE="$(native_path "$AUTHON_DATA_DIR/broken.json")" authon_boot
+  authon_wait_log "invalid managed child profile:" 45
+  if wait "$AUTHON_DAEMON_PID"; then
+    echo "!! a malformed child profile did not stop cohost boot" >&2
+    exit 1
+  fi
+  AUTHON_DAEMON_PID=
+  AUTHON_DATA_DIR="$WORK_DIR"
+  echo "COHOST_PROFILE_REFUSED_OK"
+fi
+
 echo "== 3. co-host daemon on :${AUTHON_PORT}, TLS on =="
 authon_boot
 # Offline minting also needs the control zone initialized and committed.
@@ -259,6 +276,7 @@ if [ "$peer_stream" = 1 ]; then
   fi
   grep -F 'test result: ok. 1 passed; 0 failed;' "$WORK_DIR/stream.log" >/dev/null
   grep -F 'COHOST_CONTROL_ISOLATED_OK' "$WORK_DIR/stream.log" >/dev/null
+  grep -F 'COHOST_CONSENT_OK authority=1 pending_after_send=1 revoked=1 peer_frames=1' "$WORK_DIR/stream.log" >/dev/null
   echo "COHOST PEER STREAM E2E OK"
   exit 0
 fi

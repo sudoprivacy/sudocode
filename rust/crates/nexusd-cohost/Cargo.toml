@@ -27,8 +27,6 @@ daemon = [
   # Owner runtimes mount durable CAS for conditional control records.
   "nexus-cluster/driver-cas-local",
   "dep:a2a",
-  "dep:managed-agent",
-  "dep:kernel",
   "dep:engine-acp",
   "dep:anyhow",
 ]
@@ -62,19 +60,10 @@ egress-gate = ["daemon", "nexus-cluster/egress-gate"]
 egress-gate-presidio = ["egress-gate", "nexus-cluster/egress-gate-presidio"]
 
 [dependencies]
-# The daemon itself — every flag, every service, every boot path of
-# `nexusd-cluster`, entered through `run_with_services` so this binary chooses
-# the service set instead of forking the composition root.
+# The cluster owns service assembly, including managed subprocess support.
 nexus-cluster = { workspace = true, optional = true }
-# The two services it declares. `a2a` is the messaging substrate a co-hosted
-# agent receives on; `managed-agent` is the control plane whose spawn provider
-# this binary supplies.
+# The operator selects the storage mode for the embedded peer runtime.
 a2a = { workspace = true, optional = true }
-managed-agent = { workspace = true, optional = true, features = ["subprocess-host"] }
-# `ServiceDecl` — the shape a service is handed to the kernel in. The co-host
-# builds one by hand because the provider is the assembly's choice, not the
-# service's.
-kernel = { workspace = true, optional = true }
 # `SudoCodeSpawnAdapter` — the agent runtime this daemon hosts. A path dep, not a
 # git one, which is the whole reason this crate lives here: the nexus-vfs rev is
 # named once for the workspace, and the runtime cannot be a rev older than the

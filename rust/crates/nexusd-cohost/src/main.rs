@@ -1,18 +1,9 @@
 //! `nexusd-cohost` — the nexus cluster daemon that hosts sudocode agents
 //! in-process.
 //!
-//! It is `nexusd-cluster` plus a runtime body, and that is literal: it asks the
-//! cluster crate for its own default service set and replaces ONE entry. Where the
-//! cluster daemon installs the managed-agent control plane WITHOUT a runtime body
-//! — it can register an agent, stamp its procfs subtree and answer `get_session`,
-//! but nothing turns `spawn` into a running loop — this binary installs it WITH
-//! [`SudoCodeSpawnAdapter`], so a spawn becomes a real sudocode agent on a thread
-//! inside this process, reaching the kernel through `KernelFsBackend`.
-//!
-//! Asking rather than re-listing is the point. A hand-written list is a copy of
-//! nexus-vfs's, and a copy drifts the moment a service is added there: this binary
-//! would keep booting the old set, silently, with every test green. The first
-//! draft of this file had already lost the `driver-ai` `llm_mount` entry that way.
+//! The cluster assembles the services and owns their order, authenticated
+//! control grants and managed child profile. This binary supplies only the
+//! [`SudoCodeSpawnAdapter`] that runs a SudoCode agent in the daemon process.
 //!
 //! # Why a binary, and why here
 //!
@@ -56,19 +47,10 @@ fn main() -> Result<()> {
         _ => anyhow::bail!("unsupported SUDOCODE_COHOST_PEER_STORAGE"),
     };
     nexus_cluster::run_with_services(BINARY_NAME, move |ctx| {
-        let mut services = nexus_cluster::default_service_decls(ctx);
-        // By NAME, not by position: the default set's order is nexus-vfs's
-        // business, and an index would silently pick the wrong service the first
-        // time that order changed.
-        services.retain(|decl| decl.name != managed_agent::SERVICE_NAME);
-        // The same posture that arms the a2a stamping hook decides whether
-        // the agents' peers are verified.
-        services.push(managed_agent::service_decl_with_spawn(Arc::new(
-            SudoCodeSpawnAdapter {
-                authenticated_senders: ctx.auth_armed,
-                peer_storage,
-            },
-        )));
-        services
+        let provider = SudoCodeSpawnAdapter {
+            authenticated_senders: ctx.auth_armed,
+            peer_storage,
+        };
+        nexus_cluster::service_decls(ctx, Some(Arc::new(provider)))
     })
 }

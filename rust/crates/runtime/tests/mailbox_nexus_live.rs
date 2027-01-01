@@ -618,6 +618,7 @@ fn check_agent_controller(
         .agent;
     let control = dial_bundle(endpoint, &bundle);
     let sender = migrated(control.clone(), &actor, "");
+    check_native_consent(&dial(endpoint), &control, &sender, &actor, &ask);
     let target = "cohost-control-peer";
     let path = sender.transcript_path(target);
     let start =
@@ -670,6 +671,86 @@ fn check_agent_controller(
     refuse_mailbox(&request);
     assert_eq!(control.stat(&path, "").unwrap().size, 1);
     println!("COHOST_CONTROL_ISOLATED_OK live=1 refused=3 peer_frames=1");
+}
+
+// The session credential belongs to the original operator. The two actors
+// can request control under one owner, but only the host can decide.
+fn check_native_consent(
+    host: &NexusVfsClient,
+    control: &NexusVfsClient,
+    sender: &Mailbox,
+    actor: &str,
+    template: &MailboxEnvelope,
+) {
+    use serde_json::json;
+
+    let owner = &template.from;
+    let proof = uuid::Uuid::new_v4();
+    let sid = format!("native-{}", fresh());
+    let registered = cohost_rpc(
+        host,
+        "agent_runtime_register_v1",
+        &json!({
+            "name": owner, "connection_id": uuid::Uuid::new_v4(), "registration_id": proof
+        }),
+    )
+    .unwrap();
+    let instance = &registered["result"];
+    assert!(instance["incarnation"].is_string());
+    let publish = |revision: u64| {
+        let status = json!({
+            "instance": instance, "registration_id": proof,
+            "update": {
+                "identity": {"os_pid": std::process::id(), "session_id": sid},
+                "revision": revision,
+                "status": {"foreground": {"state": "idle"}, "background": {
+                    "agents": 0, "terminals": 0, "execution_unconfirmed": 0, "tool_operations": 0
+                }}
+            }
+        });
+        cohost_rpc(host, "managed_agent.publish_runtime_v1", &status).unwrap()
+    };
+    assert!(publish(1).is_null());
+    let request = json!({"instance": instance, "session_id": sid});
+    let ticket = cohost_rpc(control, "managed_agent.request_control_v1", &request).unwrap();
+    let notice = publish(2);
+    assert!(ticket["request_id"].is_string());
+    assert_eq!(notice["request_id"], ticket["request_id"]);
+    assert_eq!(notice["controller"], actor);
+    assert_eq!(notice["can_remember"], true);
+    assert_eq!(notice["preauthorized"], false);
+    let query = json!({"instance": instance, "request_id": ticket["request_id"]});
+    let status = || cohost_rpc(control, "managed_agent.control_status_v1", &query).unwrap();
+    let path = sender.transcript_path(owner);
+    assert_eq!(
+        control.stat(&path, "").err().map(|error| error.kind()),
+        Some(std::io::ErrorKind::NotFound)
+    );
+    let note = MailboxEnvelope {
+        from: actor.to_owned(),
+        to: owner.clone(),
+        body: "ordinary peer text during a pending request".into(),
+        ..template.clone()
+    };
+    sender.send(note.clone()).unwrap();
+    assert_eq!(status()["state"], "pending");
+    let revoke = json!({
+        "instance": instance, "registration_id": proof, "controller": actor, "session_id": sid
+    });
+    let revoked = cohost_rpc(host, "managed_agent.revoke_control_v1", &revoke).unwrap();
+    assert_eq!(revoked["revoked"], true);
+    assert_eq!(status()["state"], "closed");
+    assert!(publish(3).is_null());
+    assert_eq!(host.stat(&path, "").unwrap().size, 1);
+    let read = host.stream_read_at(&path, 0, false, 0, "").unwrap();
+    let stored = MailboxEnvelope::from_bytes(&read.data).unwrap();
+    assert_eq!(stored.from, actor);
+    assert_eq!(stored.to, *owner);
+    assert_eq!(stored.body, note.body);
+    let release = json!({"instance": instance});
+    let closed = cohost_rpc(host, "agent_runtime_unregister_v1", &release).unwrap();
+    assert_eq!(closed["result"], true);
+    println!("COHOST_CONSENT_OK authority=1 pending_after_send=1 revoked=1 peer_frames=1");
 }
 
 /// A send to an agent that has NEVER RUN reaches it.

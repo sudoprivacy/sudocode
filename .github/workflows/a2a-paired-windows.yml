@@ -48,6 +48,7 @@ jobs:
               "runtime/src/external_a2a.rs", "rusty-sudocode-cli/tests/support/acp_direct_fences.rs",
               "engine-host/src/peer.rs", "runtime/src/config_schema.rs", "runtime/src/experiments.rs",
               "engine-host/src/peer/runtime_observation.rs",
+              "runtime/src/conversation/turn.rs",
               "runtime/src/agent_mailbox.rs", "runtime/src/fs_backend.rs", "runtime/src/hooks.rs", "runtime/src/mailbox.rs", "runtime/src/nexus_mailbox.rs",
               "runtime/tests/receiver_single_lease.rs", "runtime/tests/mailbox_append_reconcile.rs",
               "runtime/tests/mailbox_delivery.rs",
@@ -430,6 +431,7 @@ jobs:
           sha256sum rust/Cargo.toml rust/Cargo.lock rust/crates/service-host/runtime-artifacts.json ../nexus-vfs/Cargo.lock
           (cd rust && cargo tree --locked -i oid-registry)
       - name: Run workspace Clippy against the paired VFS revision
+        id: workspace_lint
         working-directory: scode/rust
         run: python ../.github/scripts/ci_clippy.py
       - name: Exercise the regular cold fetch and cached daemon lookup
@@ -793,3 +795,9 @@ jobs:
           grep -F 'FROZEN_PAIR_RESTORE_OK mapped=2,1 retried=1 pending=2..3 resumed=1 committed=3' "$log"
           grep -F 'FROZEN_OUTBOX_OK confirmed=2 wrong_writer=1 wrong_owner=1 changed=1 held=2 retries=0' "$log"
           grep -F 'test result: ok. 1 passed; 0 failed' "$log"
+      # The queue command above is authoritative. On its first failure, also
+      # collect diagnostics from downstream crates without another full build.
+      - name: Collect downstream Clippy diagnostics after a failed workspace check
+        if: failure() && steps.workspace_lint.outcome == 'failure'
+        working-directory: scode/rust
+        run: cargo clippy --workspace --locked --all-features --all-targets --keep-going --message-format=short

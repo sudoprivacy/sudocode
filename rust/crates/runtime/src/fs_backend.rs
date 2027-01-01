@@ -823,7 +823,7 @@ impl TailPayload {
     }
 }
 
-/// The Read RPC has no bit distinguishing older whole-file DT_REG replies
+/// The Read RPC has no bit distinguishing older whole-file `DT_REG` replies
 /// from newer ones already sliced at the requested offset. Resolve that
 /// ambiguity only for remote byte logs. The linked kernel already honors
 /// byte offsets. Streams keep one read per frame on either backend.
@@ -843,7 +843,7 @@ fn read_rpc_tail_with(
                     "byte log became a stream during tail read",
                 ))
             }
-            frame => return Ok(frame),
+            frame @ TailPayload::Frame(..) => return Ok(frame),
         }
     })
 }
@@ -2146,7 +2146,7 @@ impl<K: KernelConvenience + KernelFsAccess + Send + Sync + 'static> FsBackend
             || self
                 .zone_context
                 .as_ref()
-                .is_some_and(|zone| zone.has_resource_restriction())
+                .is_some_and(HostZoneContext::has_resource_restriction)
         {
             return Ok(None);
         }

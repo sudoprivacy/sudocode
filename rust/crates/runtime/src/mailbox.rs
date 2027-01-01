@@ -22,7 +22,7 @@ use crate::agent_mailbox::MailboxEnvelope;
 use crate::fs_backend::{
     FsBackend, KernelFsAccess, KernelFsBackend, PeerStreamBackend, StreamAppender,
 };
-use crate::send_outbox::StreamRequest;
+use crate::send_outbox::{QueuedSend, SendOutcome, StreamRequest};
 use kernel::kernel::conditional_content::ConditionalContentError;
 use kernel::kernel::KernelError::StreamReceiptExpired;
 
@@ -244,6 +244,12 @@ impl InboxConvention {
 type BackendResolver = dyn Fn() -> Result<Arc<dyn FsBackend>, String> + Send + Sync;
 type StreamResolver = dyn Fn() -> Result<Arc<dyn PeerStreamBackend>, String> + Send + Sync;
 type SendBinding = (Arc<dyn FsBackend>, Option<Arc<dyn StreamAppender>>);
+
+/// Whether the next entry for this peer may proceed in the same pass.
+enum RetryProgress {
+    Settled,
+    Held,
+}
 
 /// A fixed transport, or a host's still-unavailable binding to that transport.
 /// Resolving must keep the selected namespace and return the actual backend;
@@ -588,7 +594,7 @@ impl StreamSeat {
 
 impl crate::fs_backend::FsLock for StreamSeat {
     fn renew(&self) -> std::io::Result<bool> {
-        self.call(|inbox| inbox.renew())
+        self.call(a2a::RemoteInbox::renew)
             .map(|()| true)
             .map_err(std::io::Error::other)
     }
@@ -1645,7 +1651,7 @@ impl Mailbox {
         // error handling. A separate retry pass obtains its own binding.
         let binding = match self.backend.for_send() {
             Ok(backend) => backend,
-            Err(error) => return Err(self.persist_unsent(&envelope, error, 0, !existing_send_id)),
+            Err(error) => return Err(self.persist_unsent(&envelope, &error, 0, !existing_send_id)),
         };
         let (backend, streams) = &binding;
         let writer = self.peer_writer(backend.as_ref(), streams.as_deref(), &envelope);
@@ -1800,7 +1806,7 @@ impl Mailbox {
     ) -> Result<(), String> {
         let tail = match self.prepare_stream(backend, appender, path, &envelope.to, fresh) {
             Err(error) if error.refused => return Err(error.message),
-            Err(error) => return Err(self.queue_stream(&envelope, error.message, fresh)),
+            Err(error) => return Err(self.queue_stream(&envelope, &error.message, fresh)),
             Ok(tail) => tail,
         };
         // A crash between transmission and reply must leave the exact bytes
@@ -1855,13 +1861,13 @@ impl Mailbox {
         if unsent.refused || !backend.frames_append_logs() {
             return unsent.message;
         }
-        self.persist_unsent(envelope, unsent.message, 1, false)
+        self.persist_unsent(envelope, &unsent.message, 1, false)
     }
 
     fn persist_unsent(
         &self,
         envelope: &MailboxEnvelope,
-        message: String,
+        message: &str,
         attempts: u32,
         fresh: bool,
     ) -> String {
@@ -1875,7 +1881,7 @@ impl Mailbox {
         )
     }
 
-    fn queue_stream(&self, envelope: &MailboxEnvelope, message: String, fresh: bool) -> String {
+    fn queue_stream(&self, envelope: &MailboxEnvelope, message: &str, fresh: bool) -> String {
         let request = StreamRequest::new(&self.transcript_path(&envelope.to), envelope)
             .and_then(|r| if fresh { r.reserve(envelope) } else { Ok(r) });
         let queued = request.and_then(|r| self.outbox.enqueue(envelope, Some(r), 0));
@@ -1892,7 +1898,7 @@ impl Mailbox {
 
     fn queued_message(
         envelope: &MailboxEnvelope,
-        message: String,
+        message: &str,
         result: Result<(), String>,
     ) -> String {
         let send_id = envelope.send_id.as_deref().unwrap_or_default();
@@ -2063,9 +2069,8 @@ impl Mailbox {
     fn retry_queued(
         &self,
         pinned: Option<&SendBinding>,
-        pick: impl Fn(&crate::send_outbox::QueuedSend) -> bool,
+        pick: impl Fn(&QueuedSend) -> bool,
     ) -> Result<(), String> {
-        use crate::send_outbox::{QueuedSend, SendOutcome};
         let _pass = self
             .outbox_pass
             .lock()
@@ -2089,7 +2094,7 @@ impl Mailbox {
         if queued.is_empty() {
             return Ok(());
         }
-        let (backend, streams) = match pinned {
+        let binding = match pinned {
             Some(binding) => binding.clone(),
             None => self.backend.for_send()?,
         };
@@ -2099,162 +2104,171 @@ impl Mailbox {
             if stalled.contains(&entry.envelope.to) {
                 continue;
             }
-            let now = crate::agent_mailbox::now_secs();
-            let path = self.transcript_path(&entry.envelope.to);
-            if self.check_peer_send(&entry.envelope).is_err() {
-                // A queued legacy control or different writer cannot downgrade
-                // to an ordinary append. Keep unknown outcomes explicit.
-                if entry.past_limits(now) {
-                    self.outbox.expire(&entry)?;
-                } else {
-                    stalled.push(entry.envelope.to);
-                }
-                continue;
-            }
-            let writer = self.peer_writer(backend.as_ref(), streams.as_deref(), &entry.envelope);
-            let first_submission = entry.attempts == 0;
-            if first_submission {
-                if entry.past_limits(now) {
-                    self.outbox.expire(&entry)?;
-                    continue;
-                }
-                let request = match &entry.stream_once {
-                    Some(bound) if writer.is_some() && bound.path == path => Some(bound.clone()),
-                    Some(_) => {
-                        stalled.push(entry.envelope.to);
-                        continue;
-                    }
-                    None => writer
-                        .map(|_| StreamRequest::new(&path, &entry.envelope))
-                        .transpose()?,
-                };
-                let prepared = match (writer, &request) {
-                    (Some(appender), Some(request)) => self.prepare_stream(
-                        &backend,
-                        appender,
-                        &path,
-                        &entry.envelope.to,
-                        request.needs_ticket(),
-                    ),
-                    _ => Ok(None),
-                };
-                let Ok(tail) = prepared else {
-                    stalled.push(entry.envelope.to);
-                    continue;
-                };
-                self.outbox.bind(&mut entry, request, tail)?;
-            }
-            let envelope = &entry.envelope;
-            // A downgrade must not replay an unknown keyed write as an
-            // ordinary append. An old timeout cannot be promoted without
-            // evidence that its identity was imported into this stream.
-            let replay = match (&entry.stream_once, writer) {
-                (Some(request), Some(writer)) if request.path == path => Some((request, writer)),
-                (None, None) => None,
-                _ => {
-                    tracing::warn!(%path, send_id = entry.send_id(), "queued send held across stream protocol or identity change");
-                    if entry.past_limits(now) {
-                        self.outbox.settle(&entry, SendOutcome::Unknown)?;
-                    } else {
-                        stalled.push(entry.envelope.to);
-                    }
-                    continue;
-                }
-            };
-            // No attempt before the stream exists. Never write a raw frame
-            // to a byte-addressed transcript.
-            if !(first_submission && replay.is_some())
-                && !matches!(self.prepare(&backend, &envelope.to, &path), Ok(true))
-            {
-                if entry.past_limits(now) {
-                    self.outbox.expire(&entry)?;
-                } else {
-                    stalled.push(entry.envelope.to);
-                }
-                continue;
-            }
-            let check_legacy = |settle| {
-                Self::find_send(
-                    backend.as_ref(),
-                    &path,
-                    envelope,
-                    LegacySearch::default(),
-                    settle,
-                )
-            };
-            if replay.is_none() {
-                match check_legacy(std::time::Duration::ZERO) {
-                    SendSearch::Found => {
-                        self.settle_delivered(&entry, false, now)?;
-                        continue;
-                    }
-                    SendSearch::Conflict => {
-                        self.outbox.settle(&entry, SendOutcome::Unknown)?;
-                        continue;
-                    }
-                    SendSearch::Missing(_) | SendSearch::Unreadable(_) => {}
-                }
-            }
-            if entry.past_limits(now) {
-                self.outbox.expire(&entry)?;
-                continue;
-            }
-            let delivered = if let Some((request, writer)) = replay {
-                match request.submit(writer, envelope) {
-                    Ok(_) => true,
-                    Err(ConditionalContentError::Failed(StreamReceiptExpired)) => {
-                        self.outbox.settle_attempt(
-                            &entry,
-                            SendOutcome::Unknown,
-                            !first_submission,
-                        )?;
-                        continue;
-                    }
-                    Err(error) => {
-                        tracing::info!(%path, %error, send_id = entry.send_id(), "keyed send still unconfirmed");
-                        false
-                    }
-                }
-            } else {
-                match backend.append(&path, &envelope.to_bytes()) {
-                    Ok(()) => true,
-                    Err(error) if append_wrote_nothing(&error) => {
-                        tracing::info!(%path, %error, send_id = entry.send_id(), "queued mailbox send was not appended");
-                        stalled.push(entry.envelope.to);
-                        continue;
-                    }
-                    Err(error) => {
-                        tracing::info!(%path, %error, send_id = entry.send_id(), "queued mailbox send failed again");
-                        match check_legacy(RECONCILE_DEADLINE) {
-                            SendSearch::Found => true,
-                            SendSearch::Conflict => {
-                                self.outbox.settle(&entry, SendOutcome::Unknown)?;
-                                continue;
-                            }
-                            SendSearch::Missing(_) | SendSearch::Unreadable(_) => false,
-                        }
-                    }
-                }
-            };
-            if delivered {
-                self.settle_delivered(&entry, !first_submission, now)?;
-            } else {
-                if !first_submission {
-                    self.outbox.bump(&entry, now)?;
-                }
+            if let RetryProgress::Held = self.retry_head(&binding, &mut entry)? {
                 stalled.push(entry.envelope.to);
             }
         }
         Ok(())
     }
 
+    fn expire_or_hold(&self, entry: &QueuedSend, now: u64) -> Result<RetryProgress, String> {
+        if !entry.past_limits(now) {
+            return Ok(RetryProgress::Held);
+        }
+        self.outbox.expire(entry)?;
+        Ok(RetryProgress::Settled)
+    }
+
+    /// Check the original writer and bind any unresolved send before submission.
+    fn retry_head(
+        &self,
+        (backend, streams): &SendBinding,
+        entry: &mut QueuedSend,
+    ) -> Result<RetryProgress, String> {
+        let now = crate::agent_mailbox::now_secs();
+        let path = self.transcript_path(&entry.envelope.to);
+        if self.check_peer_send(&entry.envelope).is_err() {
+            // Never downgrade a queued legacy control or a different writer.
+            return self.expire_or_hold(entry, now);
+        }
+        let writer = self.peer_writer(backend.as_ref(), streams.as_deref(), &entry.envelope);
+        let first_submission = entry.attempts == 0;
+        if first_submission {
+            if entry.past_limits(now) {
+                self.outbox.expire(entry)?;
+                return Ok(RetryProgress::Settled);
+            }
+            let request = match &entry.stream_once {
+                Some(bound) if writer.is_some() && bound.path == path => Some(bound.clone()),
+                Some(_) => return Ok(RetryProgress::Held),
+                None => writer
+                    .map(|_| StreamRequest::new(&path, &entry.envelope))
+                    .transpose()?,
+            };
+            let prepared = match (writer, &request) {
+                (Some(appender), Some(request)) => self.prepare_stream(
+                    backend,
+                    appender,
+                    &path,
+                    &entry.envelope.to,
+                    request.needs_ticket(),
+                ),
+                _ => Ok(None),
+            };
+            let Ok(tail) = prepared else {
+                return Ok(RetryProgress::Held);
+            };
+            self.outbox.bind(entry, request, tail)?;
+        }
+
+        // An old timeout cannot be promoted without proof that its identity
+        // was imported. Never replay a keyed request as an ordinary append.
+        let replay = match (&entry.stream_once, writer) {
+            (Some(request), Some(writer)) if request.path == path => Some((request, writer)),
+            (None, None) => None,
+            _ => {
+                tracing::warn!(%path, send_id = entry.send_id(), "queued send held across stream protocol or identity change");
+                if !entry.past_limits(now) {
+                    return Ok(RetryProgress::Held);
+                }
+                self.outbox.settle(entry, SendOutcome::Unknown)?;
+                return Ok(RetryProgress::Settled);
+            }
+        };
+        // Only a fresh keyed submission was already prepared before bind.
+        let prepared = (first_submission && replay.is_some())
+            || matches!(self.prepare(backend, &entry.envelope.to, &path), Ok(true));
+        if !prepared {
+            return self.expire_or_hold(entry, now);
+        }
+        self.retry_prepared(
+            backend.as_ref(),
+            &path,
+            entry,
+            replay,
+            first_submission,
+            now,
+        )
+    }
+
+    fn retry_prepared(
+        &self,
+        backend: &dyn FsBackend,
+        path: &str,
+        entry: &QueuedSend,
+        replay: Option<(&StreamRequest, &dyn StreamAppender)>,
+        first_submission: bool,
+        now: u64,
+    ) -> Result<RetryProgress, String> {
+        let envelope = &entry.envelope;
+        let check_legacy =
+            |settle| Self::find_send(backend, path, envelope, LegacySearch::default(), settle);
+        if replay.is_none() {
+            match check_legacy(std::time::Duration::ZERO) {
+                SendSearch::Found => {
+                    self.settle_delivered(entry, false, now)?;
+                    return Ok(RetryProgress::Settled);
+                }
+                SendSearch::Conflict => {
+                    self.outbox.settle(entry, SendOutcome::Unknown)?;
+                    return Ok(RetryProgress::Settled);
+                }
+                SendSearch::Missing(_) | SendSearch::Unreadable(_) => {}
+            }
+        }
+        if entry.past_limits(now) {
+            self.outbox.expire(entry)?;
+            return Ok(RetryProgress::Settled);
+        }
+        let delivered = if let Some((request, writer)) = replay {
+            match request.submit(writer, envelope) {
+                Ok(_) => true,
+                Err(ConditionalContentError::Failed(StreamReceiptExpired)) => {
+                    self.outbox
+                        .settle_attempt(entry, SendOutcome::Unknown, !first_submission)?;
+                    return Ok(RetryProgress::Settled);
+                }
+                Err(error) => {
+                    tracing::info!(%path, %error, send_id = entry.send_id(), "keyed send still unconfirmed");
+                    false
+                }
+            }
+        } else {
+            match backend.append(path, &envelope.to_bytes()) {
+                Ok(()) => true,
+                Err(error) if append_wrote_nothing(&error) => {
+                    tracing::info!(%path, %error, send_id = entry.send_id(), "queued mailbox send was not appended");
+                    return Ok(RetryProgress::Held);
+                }
+                Err(error) => {
+                    tracing::info!(%path, %error, send_id = entry.send_id(), "queued mailbox send failed again");
+                    match check_legacy(RECONCILE_DEADLINE) {
+                        SendSearch::Found => true,
+                        SendSearch::Conflict => {
+                            self.outbox.settle(entry, SendOutcome::Unknown)?;
+                            return Ok(RetryProgress::Settled);
+                        }
+                        SendSearch::Missing(_) | SendSearch::Unreadable(_) => false,
+                    }
+                }
+            }
+        };
+        if delivered {
+            self.settle_delivered(entry, !first_submission, now)?;
+            return Ok(RetryProgress::Settled);
+        }
+        if !first_submission {
+            self.outbox.bump(entry, now)?;
+        }
+        Ok(RetryProgress::Held)
+    }
+
     fn settle_delivered(
         &self,
-        entry: &crate::send_outbox::QueuedSend,
+        entry: &QueuedSend,
         retried: bool,
         now_secs: u64,
     ) -> Result<(), String> {
-        use crate::send_outbox::SendOutcome;
         if let Some(attempts) =
             self.outbox
                 .settle_attempt(entry, SendOutcome::Delivered, retried)?
@@ -4304,11 +4318,12 @@ impl ConversationTail {
                 if self.abort.is_aborted() {
                     return BatchEnd::Stopped;
                 }
-                match self.receiver.mailbox.handovers.offer(
-                    delivery.clone(),
-                    record,
-                    self.sink.as_ref(),
-                ) {
+                match self
+                    .receiver
+                    .mailbox
+                    .handovers
+                    .offer(&delivery, record, self.sink.as_ref())
+                {
                     Offered::Taken => break,
                     Offered::Refused => return BatchEnd::Refused,
                     // A tail of the seat before this one is still offering
@@ -4546,11 +4561,11 @@ impl Handovers {
     }
 
     /// Wait for an unanswered handover instead of calling the consumer twice.
-    fn offer(&self, delivery: Delivery, record: &MailboxRecord, sink: &RecordSink) -> Offered {
+    fn offer(&self, delivery: &Delivery, record: &MailboxRecord, sink: &RecordSink) -> Offered {
         let envelope = record.envelope();
         {
             let mut open = self.open();
-            match open.get(&delivery) {
+            match open.get(delivery) {
                 Some(true) => {
                     tracing::info!(from = %envelope.from, send_id = ?envelope.send_id, "mailbox did not hand over a record its consumer already accepted");
                     return Offered::Taken;
@@ -4567,7 +4582,7 @@ impl Handovers {
         // Not under the lock: a consumer can hold a record for a whole turn.
         let mut handover = PendingHandover {
             owner: self,
-            delivery: &delivery,
+            delivery,
             accepted: false,
         };
         handover.accepted = sink(record);

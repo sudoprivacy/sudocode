@@ -244,23 +244,8 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         // (the status line's `+Ns`/`Σs`) and stamped onto the turn's last
         // assistant message so it persists and re-sums on resume.
         let turn_started_at = std::time::Instant::now();
-        // Match CC's resume sentinel: an unanswered prompt or tool result must
-        // not merge with a new user turn. Append it only at this outer turn
-        // boundary, never between a tool result and its in-flight continuation.
-        if !resumed
-            && self
-                .session
-                .messages
-                .iter()
-                .rev()
-                .find(|message| message.role != MessageRole::System)
-                .is_some_and(|message| {
-                    matches!(message.role, MessageRole::User | MessageRole::Tool)
-                })
-        {
-            self.session
-                .push_message(ConversationMessage::unanswered_turn_boundary())
-                .map_err(|error| RuntimeError::new(error.to_string()))?;
+        if !resumed {
+            self.close_unanswered_turn()?;
         }
         // Hook workers share the current observer's progress sink, so slow
         // hooks never hold the event loop while reporting lifecycle changes.
@@ -297,6 +282,23 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             (committed == super::tool_context::PromptInputCommit::Committed)
                 .then_some(turn_started_at),
         )
+    }
+
+    // An unanswered prompt or tool result must not merge with a new user
+    // turn. Keep the sentinel out of retries and in-flight continuations.
+    fn close_unanswered_turn(&mut self) -> Result<(), RuntimeError> {
+        let last = self
+            .session
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role != MessageRole::System);
+        if last.is_some_and(|m| matches!(m.role, MessageRole::User | MessageRole::Tool)) {
+            self.session
+                .push_message(ConversationMessage::unanswered_turn_boundary())
+                .map_err(|error| RuntimeError::new(error.to_string()))?;
+        }
+        Ok(())
     }
 
     async fn commit_turn_inputs(

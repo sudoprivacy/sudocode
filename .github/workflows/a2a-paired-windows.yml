@@ -295,6 +295,8 @@ jobs:
           grep -F 'CODEX_WAKE_TIMELINE_OK inflight=waiting queued=1 running=1 exhausted=3 reopened=1' codex-protocol.log
           grep -F 'PASS Codex wake ownership:' codex-protocol.log
           grep -F 'PASS Codex legacy continuation:' codex-protocol.log
+          grep -F 'PASS Codex idle parity: two history modes, stale foreign and ordinary, owned, recent, anonymous, active, queued' codex-protocol.log
+          grep -E '^CODEX_LEGACY_IDLE_OK attempts=2 commits=1 elapsed_ms=(6[0-9]|7[0-4])[0-9]{3}$' codex-protocol.log
           grep -F 'PASS Codex receipt downgrade:' codex-protocol.log
           grep -F 'PASS Codex receipt suffix:' codex-protocol.log
           grep -F 'PASS Codex prior batch:' codex-protocol.log

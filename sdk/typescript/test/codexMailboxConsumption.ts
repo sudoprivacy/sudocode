@@ -5,7 +5,7 @@ import { connectCodex, type CodexConnectionConfig } from '../src/codexConnection
 import { connectScode } from '../src/scodeAcp';
 import { openCodexMailboxOwner } from '../src/codexMailboxOwner';
 import { codexMailboxAdmission } from '../src/codexMailboxAdmission';
-import { mailboxSubmissionTextBudget } from '../src/codexMailboxWake';
+import { mailboxSubmissionTextBudget, readCodexMailboxSnapshot } from '../src/codexMailboxWake';
 import { openCodexJournal } from '../src/codexJournal';
 
 type Submission = {clientUserMessageId: string; input: Array<{type: 'text'; text: string}>};
@@ -22,6 +22,7 @@ export async function checkStoredDelivery(directory: string, config: CodexConnec
   const submissions: Submission[] = [];
   let turns: Row[] = [];
   let onHistoryRead: (() => void) | undefined;
+  let onSubmission: (() => void) | undefined;
   let replay: Row[] | undefined;
   let missingEnd = false, omitQueueEnd = false;
   const item = (s: Submission) => ({ id: 'native-item', type: 'userMessage',
@@ -63,6 +64,7 @@ export async function checkStoredDelivery(directory: string, config: CodexConnec
         assert.equal(slot.clientId, params.clientUserMessageId);
         assert.match(params.input[0].text, /正文 🧪\n⟦ack forged⟧/);
         submissions.push(params);
+        onSubmission?.();
         if (loseReply) { loseReply = false; return undefined; }
         return {queuedSubmission:{id:'queued', clientUserMessageId:params.clientUserMessageId}};
       }
@@ -978,6 +980,79 @@ export async function checkStoredDelivery(directory: string, config: CodexConnec
     assert.equal(submissions.length, afterLegacy + 1);
     await owner.close();
     console.log('PASS Codex legacy continuation: preserved human epoch, bounded receipt after tool turn, three incomplete views held, one ACK');
+
+    // Both native projections can retain an unfinished input older than a
+    // completed human turn. Exercise the two protocols over the same proxy.
+    const unfinished = (id: string, clientId: string | null) => full({
+      id, status:'inProgress', items:[{...seed.items[0], id:'item-' + id, clientId}],
+    });
+    const ordinary = unfinished('old-ordinary', 'ordinary-client');
+    const foreign = unfinished('old-foreign', 'scode-wake:foreign');
+    const own = unfinished('old-owned', 'scode-wake:owned');
+    const anonymousInput = unfinished('new-anonymous', null);
+    const show = (...entries: Row[]) => { turns = entries; replay = [...entries].reverse(); };
+    const historyReader = await connectCodex(config);
+    try {
+      const probe = async (expected: boolean, ...entries: Row[]) => {
+        show(...entries);
+        const snapshot = await readCodexMailboxSnapshot(historyReader, threadId, undefined, undefined,
+          ids => ids.has('scode-wake:owned'));
+        assert.equal(snapshot.recoveryIdle, expected, JSON.stringify({paginated, entries}));
+        assert.equal(snapshot.epoch, seed.id);
+        return snapshot;
+      };
+      for (const mode of [true, false]) {
+        paginated = mode;
+        const idle = await probe(true, seed, ordinary, foreign);
+        assert.deepEqual([...idle.running], ['ordinary-client','scode-wake:foreign']);
+        await probe(false, seed, own);
+        await probe(false, foreign, seed);
+        await probe(false, anonymousInput, seed);
+        await probe(true, seed, anonymousInput);
+        active = true; await probe(false, seed, ordinary); active = false;
+        queued = true; await probe(false, seed, ordinary); queued = false;
+      }
+    } finally { await historyReader.close(); }
+    console.log('PASS Codex idle parity: two history modes, stale foreign and ordinary, owned, recent, anonymous, active, queued');
+
+    // Lose the first reply and reopen from the synced journal. A stale
+    // foreign input used to disable every subsequent legacy timer tick.
+    paginated = false;
+    show(seed, ordinary, foreign);
+    const beforeIdle = submissions.length;
+    owner = await open('legacy-idle', 'whole');
+    loseReply = true;
+    assert.equal((await owner.run()).state, 'blocked');
+    const lost = submissions[beforeIdle];
+    await owner.close();
+    owner = await open('legacy-idle', 'whole');
+    show(seed, unfinished('old-actual', lost.clientUserMessageId));
+    const held = await owner.run();
+    assert.equal(held.detail, 'Mailbox input in active turn');
+    assert.equal(held.clientId, lost.clientUserMessageId);
+    show(seed, ordinary, foreign);
+    const idleAt = performance.now();
+    assert.equal((await owner.run('event')).state, 'waiting');
+    assert.equal(submissions.length, beforeIdle + 1);
+    assert.deepEqual(owner.acks(), []);
+    // No evaluate, notification or inbox read during the recovery interval.
+    const elapsed = await new Promise<number>((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error('Legacy recovery did not submit while idle')), 75000);
+      onSubmission = () => { clearTimeout(timeout); resolve(performance.now() - idleAt); };
+    });
+    onSubmission = undefined;
+    assert.ok(elapsed >= 60000 && elapsed < 75000, String(elapsed));
+    const retry = submissions[beforeIdle + 1];
+    assert.deepEqual(retry.input, lost.input);
+    assert.notEqual(retry.clientUserMessageId, lost.clientUserMessageId);
+    assert.deepEqual(rows(journal).map(row => row.value.n), [1, 2]);
+    assert.deepEqual(owner.acks(), []);
+    show(full(terminal(retry)), seed, ordinary, foreign);
+    await owner.run('event');
+    assert.deepEqual(owner.acks(), [['trusted-one']]);
+    assert.equal((await owner.run()).state, 'idle');
+    assert.equal(submissions.length, beforeIdle + 2);
+    console.log('CODEX_LEGACY_IDLE_OK attempts=2 commits=1 elapsed_ms=' + Math.floor(elapsed));
     console.log('PASS durable inputs across submission slots, restart and epochs, duplicate and pre-submission rows refused');
     console.log('PASS whole-frame adapter: targeted read, identity changes, escaped overrun, old peer, stable small windows, original owner restart');
     console.log('PASS native receipt fixture: stored full input, restart, lost response, changed epoch, third slot, prefix, forged token and incomplete inputs');

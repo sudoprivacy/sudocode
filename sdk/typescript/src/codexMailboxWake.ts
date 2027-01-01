@@ -185,14 +185,12 @@ async function reconcileWakeHistory(turns: TurnHeader[], readInputs: ReadInputs,
   let blocksRecovery = false;
   for (const [index, entry] of turns.entries()) {
     if (entry.status === 'inProgress') {
-      for (const {clientId: id} of await readInputs(entry.id)) {
-        if (!id) continue;
-        running.add(id);
-        // Native can retain inProgress headers across completed human turns.
-        // Keep their IDs for reconciliation. The owner also checks older
-        // inputs against its own journal before starting the recovery timer.
-        if (index < epochIndex) blocksRecovery = true;
-      }
+      // A newer unfinished input holds recovery even without a client ID.
+      // Older ones can outlive a completed human turn. Keep their IDs so
+      // the owner can still recognize its own outstanding submissions.
+      const inputs = await readInputs(entry.id);
+      if (index < epochIndex && inputs.length) blocksRecovery = true;
+      for (const {clientId} of inputs) if (clientId) running.add(clientId);
     } else if (!remaining || remaining.size || index < checkThrough) {
       for (const {clientId: id, textHash} of await readInputs(entry.id)) {
         if (!id) continue;
@@ -288,16 +286,20 @@ export async function readCodexMailboxSnapshot(native: CodexConnection, threadId
   const queue = await inventory.queue(threadId);
   const queued = new Set(queue.map(row => row.clientUserMessageId));
   const metadata = await readCodexMailboxThread(native, threadId, false);
-  if (metadata.historyMode === 'paginated') {
-    const { blocksRecovery, storedInputs, ...history } = await paginatedWakeHistory(pages, threadId, finishedIds, receiptAfter);
-    const fresh = await readCodexMailboxThread(native, threadId, false);
-    if (fresh.historyMode !== 'paginated') throw new Error('Native mailbox history mode changed during observation');
+  const snapshot = (fresh: typeof metadata,
+    { blocksRecovery, storedInputs, ...history }: Awaited<ReturnType<typeof reconcileWakeHistory>>): CodexMailboxSnapshot => {
     return { ...history, loaded: fresh.status.type !== 'notLoaded', idle: fresh.status.type === 'idle',
       activeTurn: metadata.status.type === 'active' && fresh.status.type === 'active' ? history.activeTurn : undefined,
       storedInputs: metadata.ephemeral === false && fresh.ephemeral === false ? storedInputs : undefined,
       recoveryIdle: metadata.status.type === 'idle' && fresh.status.type === 'idle' && !queue.length
         && !blocksRecovery && !hasRunningWake(history.running),
       queueEmpty: queue.length === 0, queued };
+  };
+  if (metadata.historyMode === 'paginated') {
+    const history = await paginatedWakeHistory(pages, threadId, finishedIds, receiptAfter);
+    const fresh = await readCodexMailboxThread(native, threadId, false);
+    if (fresh.historyMode !== metadata.historyMode) throw new Error('Native mailbox history mode changed during observation');
+    return snapshot(fresh, history);
   }
   const turns = await pages('thread/turns/list', { threadId, sortDirection: 'desc', itemsView: 'full' },
     value => z.object({ data: z.array(turn), nextCursor: cursor }).parse(value));
@@ -306,12 +308,7 @@ export async function readCodexMailboxSnapshot(native: CodexConnection, threadId
   if (thread.historyMode === 'legacy' && metadata.ephemeral === false && thread.ephemeral === false
       && (turns.some(row => row.itemsView === 'full') || thread.turns.some(row => row.itemsView === 'full'))) {
     const readInputs = legacyWakeInputs(turns, thread.turns);
-    const { blocksRecovery, ...history } = await reconcileWakeHistory(turns, readInputs, finishedIds, receiptAfter);
-    return { ...history, loaded: thread.status.type !== 'notLoaded', idle: thread.status.type === 'idle',
-      activeTurn: metadata.status.type === 'active' && thread.status.type === 'active' ? history.activeTurn : undefined,
-      recoveryIdle: thread.status.type === 'idle' && metadata.status.type === 'idle' && !queue.length
-        && !blocksRecovery && !history.running.size,
-      queueEmpty: queue.length === 0, queued };
+    return snapshot(thread, await reconcileWakeHistory(turns, readInputs, finishedIds, receiptAfter));
   }
   // Older hosts without explicit full views still provide retry information.
   // Never infer durable consumption from those client IDs.

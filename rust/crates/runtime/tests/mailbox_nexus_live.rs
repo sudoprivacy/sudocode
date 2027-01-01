@@ -3035,6 +3035,11 @@ impl StallRig {
         name: &str,
         consume: impl Fn(&lease_fault::Probe, &MailboxEnvelope) -> bool + Send + Sync + 'static,
     ) -> Self {
+        let (rig, receiver) = Self::prepare(name);
+        rig.attach(receiver, consume)
+    }
+
+    fn prepare(name: &str) -> (Self, Arc<Mailbox>) {
         let endpoint = std::env::var("NEXUS_A2A_TEST_ENDPOINT").expect("set daemon endpoint");
         let auth = std::env::var("NEXUS_API_KEY").unwrap_or_default();
         let tag = fresh();
@@ -3054,21 +3059,6 @@ impl StallRig {
             agent.clone(),
             runtime::mailbox::InboxConvention::new(String::new()),
         ));
-        let seen: Arc<std::sync::Mutex<Vec<(String, Instant)>>> = Arc::default();
-        let abort = runtime::HookAbortSignal::new();
-        let handle = {
-            let (seen, probe) = (Arc::clone(&seen), Arc::clone(&probe));
-            runtime::mailbox::spawn_inbox_poller(
-                receiver,
-                200,
-                "stall-rig",
-                abort.clone(),
-                move |m| {
-                    seen.lock().unwrap().push((m.body.clone(), Instant::now()));
-                    consume(&probe, m)
-                },
-            )
-        };
         let rig = Self {
             observer: mailbox(&dial(&endpoint), &agent, &auth),
             sender: dial(&endpoint),
@@ -3076,14 +3066,33 @@ impl StallRig {
             peer,
             auth,
             probe,
-            seen,
-            abort,
-            receiver: Some(handle),
+            seen: Arc::default(),
+            abort: runtime::HookAbortSignal::new(),
+            receiver: None,
         };
+        (rig, receiver)
+    }
+
+    fn attach(
+        mut self,
+        receiver: Arc<Mailbox>,
+        consume: impl Fn(&lease_fault::Probe, &MailboxEnvelope) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        let (seen, probe) = (Arc::clone(&self.seen), Arc::clone(&self.probe));
+        self.receiver = Some(runtime::mailbox::spawn_inbox_poller(
+            receiver,
+            200,
+            "stall-rig",
+            self.abort.clone(),
+            move |m| {
+                seen.lock().unwrap().push((m.body.clone(), Instant::now()));
+                consume(&probe, m)
+            },
+        ));
         wait_until("the seat", Duration::from_secs(20), &|| {
-            rig.probe.holds_seat()
+            self.probe.holds_seat()
         });
-        rig
+        self
     }
 
     fn send(&self, body: &str) {
@@ -3489,11 +3498,7 @@ fn live_stall_from_a_lapsed_lease_is_recorded_as_lease_lost_with_its_age() {
 #[test]
 #[ignore = "requires the harness's real mTLS Nexus daemon"]
 fn live_retry_diagnostics_distinguish_commit_lapse_from_register_io() {
-    use lease_fault::Fault;
-    use runtime::mailbox::{DeliveryStall, LeaseLoss};
-    use std::sync::atomic::{AtomicBool, Ordering};
     const CHILD_LOG: &str = "SCODE_COMMIT_RETRY_FIXTURE_LOG";
-    const LAPSE: &str = "accepted before a commit's lease lapses";
 
     // Isolate the existing process-wide local sink; never mutate the parent
     // test process's logging environment or depend on a previous test's sink.
@@ -3523,20 +3528,65 @@ fn live_retry_diagnostics_distinguish_commit_lapse_from_register_io() {
         return;
     };
 
+    check_commit_diagnostics(&log);
+}
+
+fn check_commit_diagnostics(log: &str) {
+    use lease_fault::Fault;
+    use runtime::mailbox::{DeliveryStall, LeaseLoss};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const SETTLE: &str = "settle the receiver";
+    const LAPSE: &str = "accepted before a commit's lease lapses";
+
+    // First contact can publish the index before the transcript is readable.
+    // Establish a readable, unconsumed frame before the first claim. Keep the
+    // entire stall history so an unexpected claim or poll failure still fails.
+    let (rig, receiver) = StallRig::prepare("commit-retry");
+    rig.send(SETTLE);
+    let (frames, end) = rig
+        .observer
+        .poll_conversation(&rig.peer, 0, DELIVERY_WAIT_MS)
+        .expect("read the setup frame without claiming it");
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].body, SETTLE);
+    assert!(end > 0);
+    assert_eq!(rig.position(), None);
+
     let armed = AtomicBool::new(false);
-    let rig = StallRig::start("commit-retry", move |probe, message| {
+    let rig = rig.attach(receiver, move |probe, message| {
         if message.body == LAPSE && !armed.swap(true, Ordering::AcqRel) {
             hold_seat_renewal_past(probe, Instant::now(), Duration::from_secs(21));
         }
         true
     });
-    rig.send("settle the receiver");
     wait_until(
         "the receiver's first commit",
         Duration::from_secs(20),
         &|| rig.position().is_some_and(|offset| offset > 0),
     );
     let before = rig.position().unwrap();
+    assert_eq!(before, end);
+    assert_eq!(rig.deliveries(SETTLE).len(), 1);
+    let records_for = |operation: &str| -> Vec<serde_json::Value> {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|record| {
+                record["attributes"]["context"]["peer"] == rig.peer
+                    && record["attributes"]["context"]["operation"] == operation
+            })
+            .collect()
+    };
+    let setup = rig.stalls();
+    assert!(
+        setup.is_empty(),
+        "unexpected setup stalls: {setup:?}, claim errors: {:?}",
+        records_for("claim")
+            .iter()
+            .map(|record| &record["attributes"]["error"])
+            .collect::<Vec<_>>()
+    );
     rig.send(LAPSE);
     wait_until("the lapsed commit refusal", Duration::from_mins(1), &|| {
         !rig.stalls().is_empty()
@@ -3544,6 +3594,7 @@ fn live_retry_diagnostics_distinguish_commit_lapse_from_register_io() {
     let first = rig.stalls();
     assert_eq!(first.len(), 1, "one commit refusal: {first:?}");
     assert_eq!(first[0].stall, DeliveryStall::CommitRefused);
+    assert_eq!(first[0].offset, Some(before));
     assert!(matches!(first[0].loss, Some(LeaseLoss::Lapsed { .. })));
     rig.probe.release_seat_renewal();
     wait_until("the commit on a new grant", Duration::from_mins(1), &|| {
@@ -3554,19 +3605,8 @@ fn live_retry_diagnostics_distinguish_commit_lapse_from_register_io() {
         1,
         "the consumer accepted it: the new grant records it without a second hand-over"
     );
-    let commit_records = || -> Vec<serde_json::Value> {
-        std::fs::read_to_string(&log)
-            .unwrap_or_default()
-            .lines()
-            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-            .filter(|record| {
-                record["attributes"]["context"]["peer"] == rig.peer
-                    && record["attributes"]["context"]["operation"] == "commit"
-            })
-            .collect()
-    };
     assert!(
-        commit_records().is_empty(),
+        records_for("commit").is_empty(),
         "lease expiry is attribution, not a transport reconnect notice"
     );
 
@@ -3582,7 +3622,7 @@ fn live_retry_diagnostics_distinguish_commit_lapse_from_register_io() {
     let events = rig.stalls();
     assert_eq!(events[1].stall, DeliveryStall::CommitRefused);
     assert_eq!(events[1].loss, None, "keep the refusal's original cause");
-    let records = commit_records();
+    let records = records_for("commit");
     assert!(
         records.iter().any(|record| {
             let props = &record["attributes"];

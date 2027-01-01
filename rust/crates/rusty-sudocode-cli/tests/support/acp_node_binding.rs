@@ -448,30 +448,7 @@ async fn live_streams_acp_pending_offer_and_handoff() {
         .send(super::peer_envelope(&peer.name, &actor.name, &incoming))
         .unwrap();
     super::await_unread(&mut client, &sid).await;
-    let offer = |ack: Vec<String>| {
-        json!({
-            "sessionId":sid,"threadId":"native-stream","maxBytes":8000,"ack":ack
-        })
-    };
-    let method = "_sudocode/session/peer_offer";
-    let (_, first) = client.send_request(method, offer(vec![])).await;
-    let frame = &first["result"]["frames"][0];
-    assert_eq!(frame["complete"], true, "{first}");
-    let text = first["result"]["text"].as_str().unwrap();
-    assert!(text.contains(&incoming), "truncated peer offer");
-    let tokens = super::offer_tokens(text, "ack");
-    assert_eq!(tokens.len(), 1);
-    let (_, retry) = client.send_request(method, offer(vec![])).await;
-    let repeated = &retry["result"]["frames"][0];
-    assert_eq!(repeated["redelivery"], true);
-    assert_eq!(repeated["deliveryIds"], frame["deliveryIds"]);
-    assert_eq!(repeated["frameId"], frame["frameId"]);
-    let (_, committed) = client.send_request(method, offer(tokens)).await;
-    assert_eq!(
-        committed["result"]["commits"][0]["status"], "committed",
-        "{committed}"
-    );
-    assert_eq!(committed["result"]["unread"], 0);
+    check_offer_redelivery(&mut client, &sid, &incoming).await;
     let (_, closed) = client.send_request("session/close", directory).await;
     assert!(closed.get("error").is_none(), "{closed}");
     actor.assert_handoff(&peer, 2);
@@ -489,6 +466,33 @@ async fn live_streams_acp_pending_offer_and_handoff() {
     node_home::assert_no_disk_mailboxes_below(&workspace.root);
     workspace.cleanup();
     eprintln!("VFS_STREAM_ACP_HANDOFF_OK");
+}
+
+async fn check_offer_redelivery(client: &mut AcpTestClient, sid: &str, incoming: &str) {
+    let offer = |ack: Vec<String>| {
+        json!({
+            "sessionId":sid,"threadId":"native-stream","maxBytes":8000,"ack":ack
+        })
+    };
+    let method = "_sudocode/session/peer_offer";
+    let (_, first) = client.send_request(method, offer(vec![])).await;
+    let frame = &first["result"]["frames"][0];
+    assert_eq!(frame["complete"], true, "{first}");
+    let text = first["result"]["text"].as_str().unwrap();
+    assert!(text.contains(incoming), "truncated peer offer");
+    let tokens = super::offer_tokens(text, "ack");
+    assert_eq!(tokens.len(), 1);
+    let (_, retry) = client.send_request(method, offer(vec![])).await;
+    let repeated = &retry["result"]["frames"][0];
+    assert_eq!(repeated["redelivery"], true);
+    assert_eq!(repeated["deliveryIds"], frame["deliveryIds"]);
+    assert_eq!(repeated["frameId"], frame["frameId"]);
+    let (_, committed) = client.send_request(method, offer(tokens)).await;
+    assert_eq!(
+        committed["result"]["commits"][0]["status"], "committed",
+        "{committed}"
+    );
+    assert_eq!(committed["result"]["unread"], 0);
 }
 
 fn check_passive_hint(
@@ -860,7 +864,7 @@ async fn live_streams_host_consumption() {
     let script = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../sdk/typescript/dist/testing/streamHostIntegration.cjs");
     assert!(script.is_file(), "build the SDK test bundle first");
-    let (flag, value) = node_home::STREAM_EXPERIMENT;
+    let (flag, _) = node_home::STREAM_EXPERIMENT;
     let pair = json!({"scodeArgv":argv, "codex":codex_config, "claude":claude_config}).to_string();
     let status = super::isolated_command(&left, Path::new("node"))
         .arg(&script)

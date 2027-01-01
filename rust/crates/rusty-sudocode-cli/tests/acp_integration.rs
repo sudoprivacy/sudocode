@@ -9923,16 +9923,7 @@ async fn acp_peer_offers_read_a_large_frame_in_windows() {
         if window + 1 == count {
             break;
         }
-        assert!(
-            offer_tokens(&text, "ack").is_empty(),
-            "no ack before the last window"
-        );
-        let after = text
-            .split("after: \"")
-            .nth(1)
-            .and_then(|rest| rest.split('"').next())
-            .expect("continuation token")
-            .to_string();
+        let after = offer_continuation(&text);
         if window + 1 < count {
             let (_, wrong) = client
                 .send_request(
@@ -9976,6 +9967,17 @@ async fn acp_peer_offers_read_a_large_frame_in_windows() {
     assert_eq!(acked["result"]["unread"], 0);
     client.shutdown().await;
     workspace.cleanup();
+}
+
+fn offer_continuation(text: &str) -> &str {
+    assert!(
+        offer_tokens(text, "ack").is_empty(),
+        "no ack before the last window"
+    );
+    text.split("after: \"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("continuation token")
 }
 
 fn check_offer_fragment(

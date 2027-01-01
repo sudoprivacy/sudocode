@@ -894,7 +894,7 @@ fn check_offline_binding(
 ) -> MailboxEnvelope {
     let (a, b) = (&env.from, &env.to);
     let mut control = env.clone();
-    control.kind = "session".to_owned();
+    "session".clone_into(&mut control.kind);
     let mut outgoing = env.clone();
     outgoing.from.clone_from(b);
     outgoing.to.clone_from(a);

@@ -264,6 +264,17 @@ fn frozen_legacy_pair_maps_real_native_and_pull_progress_without_replaying_a_ret
     assert_eq!(raw[1], first);
     assert_eq!(raw[2].body, "still pending");
     assert_eq!(end, tail as u64);
+    // Reconstruct a staging copy of the original sender's pending records
+    // from the two real frames whose replies we treat as lost. Close it
+    // before capture and reopen it only on the isolated destination.
+    #[cfg(a2a_restore)]
+    let staged = outboxes.path().join("staged");
+    #[cfg(a2a_restore)]
+    {
+        let copies = SendOutbox::new(&staged);
+        copies.queue(&raw[0]).unwrap();
+        copies.queue(&raw[2]).unwrap();
+    }
     assert!(FrozenStream::capture(&kernel, [&a, &b], second).is_err());
     let snapshot = FrozenStream::capture(&kernel, [&a, &b], tail).unwrap();
     let left = sender.read_position("receiver").unwrap();
@@ -288,7 +299,7 @@ fn frozen_legacy_pair_maps_real_native_and_pull_progress_without_replaying_a_ret
         assert_eq!(last.end(), tail as u64);
         assert_eq!(last.records().len(), 1);
         assert_eq!(last.records()[0].envelope(), &raw[2]);
-        restore_and_receive(&import, &last.records()[0]);
+        restore_and_receive(&import, &last.records()[0], &staged);
     }
 }
 
@@ -298,6 +309,7 @@ fn frozen_legacy_pair_maps_real_native_and_pull_progress_without_replaying_a_ret
 fn restore_and_receive(
     import: &a2a::migration::Import<'_>,
     pending: &runtime::mailbox::MailboxRecord,
+    staged: &std::path::Path,
 ) {
     use kernel::kernel::OperationContext;
     use runtime::agent_operation_context;
@@ -338,6 +350,9 @@ fn restore_and_receive(
         result
     };
     assert_eq!(restore().unwrap(), import.positions());
+    assert_eq!(restore().unwrap(), import.positions());
+    reconcile_frozen_outbox(&kernel, staged, pending);
+    // Recheck the entire keyed history and both original reader positions.
     assert_eq!(restore().unwrap(), import.positions());
 
     let open = |actor: &str| {
@@ -396,6 +411,69 @@ fn restore_and_receive(
     assert!(end.frames().is_empty());
     assert_eq!(kernel.stream_tail(&path).unwrap(), 3);
     println!("FROZEN_PAIR_RESTORE_OK mapped=2,1 retried=1 pending=2..3 resumed=1 committed=3");
+}
+
+#[cfg(a2a_restore)]
+fn reconcile_frozen_outbox(
+    kernel: &Arc<Kernel>,
+    staged: &std::path::Path,
+    pending: &runtime::mailbox::MailboxRecord,
+) {
+    use runtime::send_outbox::{SendOutbox, SendOutcome};
+
+    let owner = |actor: &str| {
+        KernelFsBackend::for_agent_descriptor(Arc::clone(kernel), &descriptor(actor), "/")
+    };
+    let writer = owner("sender");
+    let queue = SendOutbox::new(staged);
+    let original = queue.list().unwrap();
+    assert_eq!(original.len(), 2);
+    let last = pending.envelope();
+    assert_eq!(&original[1].envelope, last);
+    // "same" exists under both writers, at different positions.
+    let wrong = owner("receiver");
+    assert!(queue.reconcile_restored(&wrong, "receiver").is_err());
+    let mut other = descriptor("sender");
+    other.owner_id = "other-owner".into();
+    let other = KernelFsBackend::for_agent_descriptor(Arc::clone(kernel), &other, "/");
+    assert_eq!(queue.reconcile_restored(&other, "receiver").unwrap(), None);
+    assert_eq!(queue.list().unwrap(), original);
+    assert!(queue.take_settled().is_empty());
+
+    let scratch = tempfile::tempdir().unwrap();
+    let conflict = SendOutbox::new(scratch.path().join("conflict"));
+    let mut altered = last.clone();
+    altered.body.push('!');
+    conflict.queue(&altered).unwrap();
+    assert!(conflict.reconcile_restored(&writer, "receiver").is_err());
+    assert_eq!(conflict.list().unwrap()[0].envelope, altered);
+    assert!(conflict.take_settled().is_empty());
+
+    let held = SendOutbox::new(scratch.path().join("held"));
+    let mut absent = last.clone();
+    absent.send_id = Some("absent".into());
+    held.queue(&absent).unwrap();
+    held.queue(last).unwrap();
+    let blocked = held.list().unwrap();
+    assert_eq!(blocked.len(), 2);
+    assert_eq!(held.reconcile_restored(&writer, "receiver").unwrap(), None);
+    assert_eq!(held.list().unwrap(), blocked);
+    assert!(held.take_settled().is_empty());
+
+    for entry in original {
+        let reopened = SendOutbox::new(staged);
+        let id = reopened.reconcile_restored(&writer, "receiver").unwrap();
+        assert_eq!(id.as_deref(), Some(entry.send_id()));
+        let reports = queue.take_settled();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].send_id, entry.send_id());
+        assert_eq!(reports[0].outcome, SendOutcome::Delivered);
+        assert_eq!(reports[0].attempts, 1);
+    }
+    assert!(queue.list().unwrap().is_empty());
+    assert_eq!(queue.reconcile_restored(&writer, "receiver").unwrap(), None);
+    assert!(queue.take_settled().is_empty());
+    println!("FROZEN_OUTBOX_OK confirmed=2 wrong_writer=1 wrong_owner=1 changed=1 held=2 retries=0");
 }
 
 #[test]

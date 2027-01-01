@@ -338,6 +338,47 @@ impl SendOutbox {
         self.enqueue(envelope, None, 1)
     }
 
+    /// Reconcile one submitted legacy head after an offline pair restore.
+    /// Use only the frozen writer's outbox and its isolated destination.
+    /// Returns the settled ID, or None when no head can be confirmed. Never
+    /// submits a request, advances a reader or skips an unresolved predecessor.
+    ///
+    /// # Errors
+    /// Invalid identity, conflicting bytes, or unreadable evidence. Leave
+    /// the destination offline and retain the original queue for recovery.
+    pub fn reconcile_restored(
+        &self,
+        writer: &crate::KernelFsBackend<kernel::kernel::Kernel>,
+        peer: &str,
+    ) -> Result<Option<String>, String> {
+        let Some(entry) = self.list()?.into_iter().find(|e| e.envelope.to == peer) else {
+            return Ok(None);
+        };
+        if entry.stream_once.is_some() || entry.attempts == 0 {
+            return Ok(None);
+        }
+        let env = &entry.envelope;
+        let id = entry.send_id();
+        let ticket = ticket_tail(id.as_bytes()).map_err(|e| e.to_string())?;
+        if ticket.is_some() || !a2a::is_peer_message(&env.from, peer, &env.kind, &env.body) {
+            return Err("expected an ordinary legacy send".into());
+        }
+        let path = crate::mailbox::InboxConvention::new("").transcript_path(&env.from, peer);
+        let Some(frame) = writer
+            .restored_peer_frame(&env.from, &path, id.as_bytes())
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+        if frame.is_empty() || frame != env.to_bytes() {
+            return Err("restored receipt names different message bytes".into());
+        }
+        // No queue lock spans a kernel call. Only the original request
+        // can be retired, through the same terminal report as a live retry.
+        self.settle_attempt(&entry, SendOutcome::Delivered, false)
+            .map(|settled| settled.map(|_| id.to_owned()))
+    }
+
     /// Bind a previously unresolved request before any writer can see it.
     /// Old outbox entries always had at least one attempt.
     pub(crate) fn bind(

@@ -1861,8 +1861,8 @@ impl<K: KernelConvenience + KernelFsAccess> PeerStreamBackend for KernelFsBacken
     }
 }
 
-impl<K: KernelConvenience + KernelFsAccess> StreamAppender for KernelFsBackend<K> {
-    fn observed_tail(&self, path: &str) -> io::Result<u64> {
+impl<K: KernelConvenience + KernelFsAccess> KernelFsBackend<K> {
+    fn peer_stream_stat(&self, path: &str) -> io::Result<StatResult> {
         self.authorize_target(path, ResourceAccessKind::Read)?;
         if self.to_kernel(path)? != path || !crate::mailbox::is_conversation_transcript_path(path) {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -1872,7 +1872,42 @@ impl<K: KernelConvenience + KernelFsAccess> StreamAppender for KernelFsBackend<K
         if stat.entry_type != DT_STREAM {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        Ok(stat.size)
+        Ok(stat)
+    }
+}
+
+impl KernelFsBackend<Kernel> {
+    // Offline only. A frozen destination lets the writer compare its own
+    // Raft receipt and the original frame without claiming a reader seat.
+    pub(crate) fn restored_peer_frame(
+        &self,
+        actor: &str,
+        path: &str,
+        request: &[u8],
+    ) -> io::Result<Option<Vec<u8>>> {
+        self.receiver_zone(actor).map_err(io::Error::other)?;
+        let stat = self.peer_stream_stat(path)?;
+        if stat.stream_capacity != Some(a2a::DURABLE_TRANSCRIPT_RETENTION as u64) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let Some(offset) = self
+            .kernel
+            .stream_append_offset(path, &self.ctx, request)
+            .map_err(kernel_err)?
+        else {
+            return Ok(None);
+        };
+        let (data, next, eof) = self.tail_read(path, offset, 0)?;
+        if offset >= stat.size || eof || offset.checked_add(1) != Some(next) {
+            return Err(io::Error::other("incomplete restored stream receipt"));
+        }
+        Ok(Some(data))
+    }
+}
+
+impl<K: KernelConvenience + KernelFsAccess> StreamAppender for KernelFsBackend<K> {
+    fn observed_tail(&self, path: &str) -> io::Result<u64> {
+        Ok(self.peer_stream_stat(path)?.size)
     }
 
     fn write_stream_once(

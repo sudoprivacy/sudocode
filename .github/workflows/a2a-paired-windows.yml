@@ -788,4 +788,5 @@ jobs:
             cargo --config 'target.x86_64-pc-windows-msvc.rustflags=["--cfg=a2a_restore"]' \
             test --locked -p runtime --test mailbox_delivery -- --exact "$test_name" --nocapture 2>&1 | tee "$log"
           grep -F 'FROZEN_PAIR_RESTORE_OK mapped=2,1 retried=1 pending=2..3 resumed=1 committed=3' "$log"
+          grep -F 'FROZEN_OUTBOX_OK confirmed=2 wrong_writer=1 wrong_owner=1 changed=1 held=2 retries=0' "$log"
           grep -F 'test result: ok. 1 passed; 0 failed' "$log"

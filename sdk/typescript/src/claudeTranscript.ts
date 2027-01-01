@@ -103,9 +103,24 @@ export function beforeClaudeSubmission(projects: string, sessionId: string) {
 
 const PAGE_BYTES = 256 * 1024;
 const MAX_RECORD_BYTES = 2 * 1024 * 1024;
-// A native marker is ASCII. Also inspect JSON Unicode escapes, which can
-// conceal any of its characters on the wire.
-const possibleInput = (line: Buffer) => line.includes(MAILBOX_HOST_RECEIPT) || line.includes('\\u');
+// Every character of the ASCII header can also be a six-byte JSON escape.
+// On an oversized line, a control escape from a tool (e.g. ANSI colour)
+// alone must not block all later receipts. Match either spelling per byte.
+// Case folding can only withhold a line. Only storedText can prove input.
+const marker = Buffer.from(MAILBOX_HOST_RECEIPT);
+const markerOverlap = 6 * marker.length - 1;
+const encodedMarker = new RegExp(Array.from(marker, byte => {
+  const hex = byte.toString(16).padStart(2, '0');
+  return '(?:\\x' + hex + '|\\\\u00' + hex + ')';
+}).join(''), 'i');
+
+function possibleInput(line: Buffer, oversized: boolean) {
+  if (line.includes(marker)) return true;
+  if (!line.includes('\\u')) return false;
+  // Keep the full UTF-8/JSON check for bounded records. A byte-preserving
+  // projection suffices for scanning a page we cannot parse as a whole.
+  return !oversized || encodedMarker.test(line.toString('latin1'));
+}
 
 /** Read the complete candidate interval with bounded memory. A newer match
  * cannot hide an earlier duplicate. Never return partial scan results. */
@@ -133,7 +148,7 @@ export async function claudeStoredInputs(projects: string, sessionId: string,
         const line = bytes.subarray(start, end);
         const tooLarge = oversized || line.length > MAX_RECORD_BYTES;
         oversized = false;
-        if (!possibleInput(line)) continue;
+        if (!possibleInput(line, tooLarge)) continue;
         if (tooLarge) return;
         const text = storedText(JSON.parse(utf8.decode(line)), sessionId);
         if (text === undefined) continue;
@@ -146,9 +161,9 @@ export async function claudeStoredInputs(projects: string, sessionId: string,
       if (oversized || carry.length > MAX_RECORD_BYTES) {
         // A single large tool trace may span many pages. Discard only
         // unrelated bytes and retain enough overlap to find a split marker.
-        if (possibleInput(carry)) return;
+        if (possibleInput(carry, true)) return;
         oversized = true;
-        carry = carry.subarray(1 - Buffer.byteLength(MAILBOX_HOST_RECEIPT));
+        carry = carry.subarray(-markerOverlap);
       }
     }
     if (oversized || carry.length || !current()) return;

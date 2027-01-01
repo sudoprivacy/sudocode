@@ -312,6 +312,11 @@ jobs:
           grep -F 'PASS Claude mixed hook:' claude-reconnect.log
           grep -F 'PASS Claude interrupted ACK: retired before crash' claude-reconnect.log
           grep -F 'PASS Claude interrupted ACK: pre-commit crash' claude-reconnect.log
+          node dist/testing/mcpIntegration.cjs "$(cygpath -aw dist/server.cjs)" --case=buried | tee claude-history.log
+          grep -Fx 'CLAUDE_ESCAPED_SCAN_OK unrelated=2 duplicate=1 split=3' claude-history.log
+          grep -F 'PASS Claude history: older input across a page boundary, no duplicate delivery, one ACK' claude-history.log
+          node dist/testing/mcpIntegration.cjs "$(cygpath -aw dist/server.cjs)" --case=duplicate | tee claude-duplicate.log
+          grep -F 'PASS Claude history: duplicate outside the last 2 MiB refused without another submission' claude-duplicate.log
       - name: Verify idle queue ownership through autojoin and the MCP entry
         working-directory: scode/sdk/typescript
         run: |

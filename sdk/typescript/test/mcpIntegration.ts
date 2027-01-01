@@ -862,6 +862,41 @@ async function checkClaudeConsumption(wide = false, escaped = false, long?: 'dup
     assert.equal(await seen(), false, 'unreadable potential receipt anywhere in a large record');
     beforeInput = undefined;
     write(record);
+    // A real JSON encoder escapes colour codes. The old reader held every
+    // proof indefinitely when such an unrelated trace exceeded its line cap.
+    const trace = long ? JSON.stringify({type:'assistant', sessionId,
+      data:'\x1b[32m' + 'x'.repeat(3 * 1024 * 1024) + '\x1b[0m'}) + '\n' : '';
+    if (long === 'buried') {
+      assert.match(MAILBOX_HOST_RECEIPT, /^[a-z .,;\[\]]+$/i, 'plain ASCII with no JSON short escapes');
+      assert.ok(trace.includes('\\u001b') && Buffer.byteLength(trace) > 2 * 1024 * 1024);
+      fs.appendFileSync(file, trace);
+      assert.equal(await seen(), true, 'a later colour escape is unrelated');
+      const original = JSON.stringify(record);
+      const encoded = [...MAILBOX_HOST_RECEIPT].map(c =>
+        '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0').toUpperCase()).join('');
+      const escapedLine = original.replace(MAILBOX_HOST_RECEIPT, encoded);
+      assert.notEqual(escapedLine, original);
+      assert.deepEqual(JSON.parse(escapedLine), record);
+      fs.writeFileSync(file, trace + escapedLine + '\n');
+      assert.equal(await seen(), true, 'a fully escaped receipt after a large tool result');
+      fs.appendFileSync(file, original + '\n');
+      assert.equal(await seen(), false, 'the escaped and raw spelling count as duplicates');
+      // Page nine discards the start of the oversized line. Split the last
+      // escape after its fifth byte so the next page needs the full overlap.
+      const head = original + '\n{"data":"';
+      const base = 9 * 256 * 1024;
+      for (const spelling of [MAILBOX_HOST_RECEIPT, encoded, encoded.slice(0, 6) + MAILBOX_HOST_RECEIPT.slice(1)]) {
+        const start = base - spelling.length + 1;
+        const padding = 'x'.repeat(start - Buffer.byteLength(head));
+        const line = head + padding + spelling + '"}\n';
+        assert.equal(Buffer.byteLength(line.slice(0, -4)), base);
+        fs.writeFileSync(file, line);
+        assert.equal(await claudeStoredInputs(projects, sessionId, new Set([{textHash:key}]), () => true),
+          undefined, 'a split oversized candidate makes the entire observation incomplete');
+      }
+      write(record);
+      console.log('CLAUDE_ESCAPED_SCAN_OK unrelated=2 duplicate=1 split=3');
+    }
     const other = path.join(projects, 'duplicate'); fs.mkdirSync(other);
     fs.copyFileSync(file, path.join(other, path.basename(file)));
     assert.equal(await seen(), false, 'two possible roots');
@@ -893,7 +928,7 @@ async function checkClaudeConsumption(wide = false, escaped = false, long?: 'dup
       const head = JSON.stringify({type:'system', value:''});
       const pad = JSON.stringify({type:'system', value:'y'.repeat(fill - head.length - 1)}) + '\n';
       assert.equal(Buffer.byteLength(pad), fill);
-      fs.writeFileSync(watched, prefix + pad + line + noise.repeat(83)
+      fs.writeFileSync(watched, prefix + pad + line + noise.repeat(83) + trace
         + (long === 'duplicate' ? JSON.stringify({...record,uuid:randomUUID()}) + '\n' : ''));
     }
     fs.unlinkSync(acpChanged);

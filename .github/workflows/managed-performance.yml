@@ -1,0 +1,80 @@
+name: Managed CLI performance
+
+# Direct vs. managed terminal hosting, measured on the release executable. The
+# comparisons take about two hours, so they run here instead of holding every
+# merge-queue entry. rust-ci.yml keeps the functional managed journeys there.
+on:
+  schedule:
+    - cron: '23 18 * * *'
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - .github/workflows/managed-performance.yml
+      - e2e/nexus-a2a/managed-comparisons.py
+      - e2e/nexus-a2a/run-managed-subprocess.sh
+      # Both budgets, the paired runners and the browser harness live here.
+      - e2e/terminal-resize/**
+      - '!e2e/terminal-resize/**/*.md'
+      - rust/crates/scode-benchmark-drivers/**
+      - rust/crates/rusty-sudocode-cli/tests/common/**
+      - rust/crates/rusty-sudocode-cli/tests/pty_hyperlinks.rs
+      - rust/crates/rusty-sudocode-cli/tests/pty_render_performance.rs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: managed-performance-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    name: Direct and managed CLI comparisons
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      SCODE_TEST_BACKEND: mock
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: ./.github/actions/rust-toolchain
+        id: rust_toolchain
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+          shared-key: ci-dependencies
+          env-vars: ImageOS
+          cmd-format: ${{ steps.rust_toolchain.outputs.dependency-cache-command }}
+          save-if: false
+      - name: Install the shared process supervisor
+        run: python3 -m pip install psutil==7.2.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: e2e/terminal-resize/package-lock.json
+      - name: Prepare the shared terminal and browser observer
+        run: |
+          npm ci --prefix e2e/terminal-resize
+          e2e/terminal-resize/node_modules/.bin/playwright install --with-deps chromium
+      - name: Compare direct and managed hosting on the pinned daemon
+        env:
+          NEXUS_A2A_NATIVE_BENCHMARK_DIR: ${{ runner.temp }}/managed-native-performance
+        run: e2e/nexus-a2a/run-managed-subprocess.sh
+      - name: Retain direct and managed CLI performance comparisons
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: managed-native-performance
+          path: ${{ runner.temp }}/managed-native-performance
+          if-no-files-found: ignore
+          retention-days: 7

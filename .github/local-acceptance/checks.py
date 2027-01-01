@@ -1538,8 +1538,8 @@ def native_guard_files():
         ".github/workflows/release.yml": "cab35f221abe2bee92c9f05830005b48dea27121b98baf7f86436f90769ac127",
         "e2e/local-acceptance/release_artifact_acceptance.py": "88aec2bbaaf500d3acdbbd5a6edd28d85ad55a689e66dd1b9646831199b9d4dc",
         "rust/crates/rusty-sudocode-cli/build.rs": "0a9aaa8ba5a8a72c802b8df16f9b8a017f2ff5641167078983517794221f916b",
-        ".github/scripts/ci_input_scope.py": "feea7ccd2d41d3d89d2a154543d835ae10ed753ff7e3acc2d3a9883ae700f04c",
-        ".github/workflows/rust-ci.yml": "f6d6102a14ee32b55966eb956ca3a0364ebdbde484395ddb1e6f3003df60bf63",
+        ".github/scripts/ci_input_scope.py": "8068de77fc71d7efda57ca8f828b7ebaf92ad85f3167c3994df2280f1dc5ee64",
+        ".github/workflows/rust-ci.yml": "b54027e8b5aee747bbd47c474949176723bcb0d94e4c1d2303162e912c4f8b2b",
         "e2e/terminal-resize/setup_windows.py": "f10420a57c46d3c673c8120316a5a5dc4cc1a234cbbac94c96831fb85ee4bf4e",
         ".github/actions/vfs-search-cache/functional.toml": "b18466ab7343e44325977e3eb4cf49e8abb744a758aadd9bd1c91519ad871f42",
         ".github/ci/cohost-plugin-crypto.toml": "50136efa17796f552251774f6b02fadd4b82ebc9add28022def5eab6872d0415",
@@ -1565,7 +1565,7 @@ def native_guard_files():
         "e2e/local-acceptance/cohost_acceptance.py": "39cd3a272fdcc7aab3d1434911238924edd208fd247db80ae7cb90e6abb80dc0",
         "e2e/local-acceptance/contract_reads_acceptance.py": "0334d86aff40b82a03fc7dd1c668b2f15ab5606e252096819a05d72059c8ebf1",
         "e2e/local-acceptance/deferred_push_acceptance.py": "336686a3ebec10e1dce88c10090dc0192e1d31326e60a072ab7a84dd97975f06",
-        "e2e/local-acceptance/dependency_scope_acceptance.py": "6a0a89918b704116c507facb1f03b7a77b476b01df379e7927f7d77e033cb7eb",
+        "e2e/local-acceptance/dependency_scope_acceptance.py": "002b970b7c3f8255d43734c5a10a803c4f5029fc3569dfb37f79a1386387b65b",
         "e2e/local-acceptance/docker_health_acceptance.py": "b345936241f10efa0aa44541886f7e41a09284b2925d0e97a74b37ef0e3dde92",
         "e2e/local-acceptance/examples_acceptance.py": "0c681b8cde0f60c773cfb0eee82f6b0262dd3f7f79d437591cca0daaaae7f581",
         "e2e/local-acceptance/fixture_environment.py": "8b6985281d33187318caa091aea0947f8f6b45ac1c66de65f85f7893a8a444a1",
@@ -1629,7 +1629,7 @@ def stage_profile_executor(root, policy_ref, name, policy_root):
     selection = {key: policy[key] for key in ["version", "repository", "checks"]}
     data = json.dumps(selection, sort_keys=True, separators=(",", ":")).encode()
     actual_scope = hashlib.sha256(data).hexdigest()
-    if actual_scope != "8679ddfbda5cb62ae550019d13071d3e91aa7ef155583c23c522031ec46c7e18":
+    if actual_scope != "dec473ef0a6d9cf18843a8a8b22b7e663ccdc779969bb5356f1e726133786742":
         raise RuntimeError(f"Native grouping scope policy changed: SHA256 {actual_scope}. "
                            "Update the selection digest in .github/local-acceptance/checks.py stage_profile_executor, "
                            "then rerun contract-update through the installed hook. No grouping guard has started.")

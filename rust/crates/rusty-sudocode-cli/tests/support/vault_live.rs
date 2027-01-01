@@ -4,12 +4,14 @@
 //! isolated scode homes that run the real `scode vault tool` entry against it.
 //!
 //! `SUDOCODE_VAULT_LIVE` names a directory holding `nexusd-cluster` and
-//! the platform's signed plugin library in `plugins/` (`libnexus_vault.so` or
-//! `.dylib`, with its `.sig`), as `e2e/vault-live/lib.sh` lays it out.
+//! the platform's signed plugin library in `plugins/` (`libnexus_vault.so`,
+//! `libnexus_vault.dylib` or `nexus_vault.dll`, with its `.sig`), as
+//! `e2e/vault-live/lib.sh` lays it out.
 
 use std::cell::RefCell;
-use std::fmt::Write as _;
+use std::collections::hash_map::RandomState;
 use std::fs::{self, File};
+use std::hash::{BuildHasher as _, Hasher as _};
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -322,30 +324,48 @@ pub fn record(case: &str, observed: &Value) {
 
 /// A random canary value, unique to this run.
 pub fn canary() -> String {
-    let mut bytes = [0_u8; 16];
-    File::open("/dev/urandom")
-        .and_then(|mut source| source.read_exact(&mut bytes))
-        .expect("random canary");
-    let mut value = String::from("vault-live-canary-");
-    for byte in bytes {
-        write!(value, "{byte:02x}").expect("format the canary");
-    }
-    value
+    // The standard library keys each `RandomState` from the system's random
+    // source, on every platform.
+    let random = || RandomState::new().build_hasher().finish();
+    format!("vault-live-canary-{:016x}{:016x}", random(), random())
 }
 
-/// Every process command line on this host that contains `needle`, as `ps`
-/// reports them, which reads the same on Linux and macOS.
+/// Every process command line on this host that contains `needle`.
 pub fn command_lines_containing(needle: &str) -> Vec<String> {
-    let output = Command::new("ps")
-        .args(["-axww", "-o", "args="])
+    let output = process_listing()
         .output()
-        .expect("run ps");
-    assert!(output.status.success(), "ps failed: {output:?}");
+        .expect("list process command lines");
+    assert!(
+        output.status.success(),
+        "the process listing failed: {output:?}"
+    );
     String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter(|line| line.contains(needle))
         .map(str::to_owned)
         .collect()
+}
+
+/// `ps`, whose report reads the same on Linux and macOS.
+#[cfg(not(windows))]
+fn process_listing() -> Command {
+    let mut listing = Command::new("ps");
+    listing.args(["-axww", "-o", "args="]);
+    listing
+}
+
+/// Windows PowerShell's process inventory. It runs with its own modules: a
+/// PowerShell 7 ancestor can leave its module path in the environment.
+#[cfg(windows)]
+fn process_listing() -> Command {
+    let home = PathBuf::from(std::env::var_os("SystemRoot").expect("Windows sets SystemRoot"))
+        .join("System32/WindowsPowerShell/v1.0");
+    let mut listing = Command::new(home.join("powershell.exe"));
+    listing
+        .env("PSModulePath", home.join("Modules"))
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
+        .arg("Get-CimInstance Win32_Process | ForEach-Object { $_.CommandLine }");
+    listing
 }
 
 /// Every file under `dir` whose bytes contain `needle`.

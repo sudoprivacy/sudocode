@@ -807,6 +807,10 @@ impl AnthropicClient {
         // the request as oversized, reject immediately without a network
         // round trip.
         registry::preflight_message_request(request)?;
+        if runtime::managed_dispatch::enabled() {
+            // The host grants inference only, never a second count_tokens upload.
+            return Ok(());
+        }
 
         let Some(limit) = model_token_limit(&request.model) else {
             return Ok(());
@@ -1309,6 +1313,17 @@ impl MessageStream {
                         "Anthropic",
                         &self.request.model,
                         "response ended before the first message event",
+                    ));
+                }
+                // A proxy can close exactly between SSE frames and deliver a
+                // complete HTTP body. Without a model stop this is still an
+                // interruption. Route it through the same recovery and usage
+                // accounting as a truncated HTTP body.
+                if self.completion == MessageCompletion::Streaming {
+                    return Err(ApiError::incomplete_stream(
+                        "Anthropic",
+                        &self.request.model,
+                        "response ended before a stop reason or message_stop",
                     ));
                 }
                 return Ok(None);

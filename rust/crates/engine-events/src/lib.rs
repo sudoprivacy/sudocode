@@ -128,6 +128,8 @@ pub enum ImageInputPolicy {
 /// Optional identity and optimistic context check for a durable turn.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PromptContext {
+    /// Transient, host-issued authorization, never derived from user input.
+    pub host_managed_goal: Option<serde_json::Value>,
     pub trace_id: String,
     pub expected_context: Option<ContextRef>,
     pub image_policy: ImageInputPolicy,

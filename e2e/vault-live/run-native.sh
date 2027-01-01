@@ -191,17 +191,13 @@ make_bundle() {
         export PATH="$CARGO_HOME/bin:$PATH"
     fi
     export CARGO_TARGET_DIR="$WORK/target"
-    # The live test and its certgen dev-dependency compile off Linux through
-    # this cfg; on Linux the target cfg already selects them.
-    case "$target" in
-        *-linux-*) ;;
-        *) export RUSTFLAGS="${RUSTFLAGS:-} --cfg vault_live" ;;
-    esac
+    select_live_test "$target"
 
     log "bundle $target from $head"
     channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml | tr -d '\r')"
     # Only the bundle line may reach stdout.
-    interruptible rustup toolchain install "$channel" --profile minimal >&2
+    # Without the flag rustup also updates itself, outside the work directory.
+    interruptible rustup toolchain install "$channel" --profile minimal --no-self-update >&2
     interruptible rustup target add "$target" --toolchain "$channel" >&2
     fetch_archives "$NEXUS_ARCH" "$VAULT_ARCH"
     interruptible build_binaries "$target" "$WORK/build.json"

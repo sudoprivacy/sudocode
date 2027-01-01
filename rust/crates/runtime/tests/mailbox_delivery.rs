@@ -473,7 +473,9 @@ fn reconcile_frozen_outbox(
     assert!(queue.list().unwrap().is_empty());
     assert_eq!(queue.reconcile_restored(&writer, "receiver").unwrap(), None);
     assert!(queue.take_settled().is_empty());
-    println!("FROZEN_OUTBOX_OK confirmed=2 wrong_writer=1 wrong_owner=1 changed=1 held=2 retries=0");
+    println!(
+        "FROZEN_OUTBOX_OK confirmed=2 wrong_writer=1 wrong_owner=1 changed=1 held=2 retries=0"
+    );
 }
 
 #[test]

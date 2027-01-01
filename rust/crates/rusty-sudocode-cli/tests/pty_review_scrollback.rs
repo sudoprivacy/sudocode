@@ -66,6 +66,7 @@ fn real_terminal_long_reviews_preserve_scrollback_and_reading_position() {
             "cols":120, "rows":40, "prompt":prompt, "kind":kind,
             "expected":80, "isLive":env.is_live(), "isNoColor":no_color,
             "env":{
+                "SUDOCODE_NONBLOCKING_INTERACTIONS":"0",
                 "SUDOCODE_PLAN_FILE":env.workspace_root().join("review-plan.md"),
                 "TERM":if no_color { "dumb" } else { "xterm-256color" },
                 "COLORTERM":"truecolor", "COLORFGBG":"15;0"

@@ -982,7 +982,7 @@ fn question_wait_keeps_sibling_output_visible_and_queues_second_question() {
     let env = TestEnv::new("parallel-questions");
     fifo(&env, "read.fifo");
     let question = |id: &str, prompt: &str| json!({"id":id, "name":"AskUserQuestion", "input":{"questions":[{"id":"q1","prompt":prompt}]}});
-    let mut sess = start(
+    let mut sess = start_with_env(
         &env,
         &[
             question("first", "FIRST_PARALLEL_QUESTION"),
@@ -990,6 +990,7 @@ fn question_wait_keeps_sibling_output_visible_and_queues_second_question() {
             question("second", "SECOND_PARALLEL_QUESTION"),
         ],
         "10",
+        &[("SUDOCODE_NONBLOCKING_INTERACTIONS", "0")],
     );
     release(
         writer(&env, "read.fifo", &sess),
@@ -1132,7 +1133,7 @@ if p.get('command')=='cat protected.txt':
         json!({"hooks":{"PreToolUse":["python3 ask.py"]}}).to_string(),
     )
     .unwrap();
-    let mut sess = start(
+    let mut sess = start_with_env(
         &env,
         &[
             json!({"id":"question", "name":"AskUserQuestion", "input":{"questions":[{"id":"q1","prompt":"QUEUE_FIRST_QUESTION"}]}}),
@@ -1140,6 +1141,7 @@ if p.get('command')=='cat protected.txt':
             bash("free", "cat free.txt"),
         ],
         "10",
+        &[("SUDOCODE_NONBLOCKING_INTERACTIONS", "0")],
     );
     // Asynchronous hooks may make either prompt ready first. The shared
     // input queue serializes arrival, not the provider's tool declaration order.
@@ -1199,13 +1201,14 @@ fn cancelling_a_question_preserves_sibling_result_and_releases_input() {
         "READ_SURVIVES_QUESTION_CANCEL",
     )
     .unwrap();
-    let mut sess = start(
+    let mut sess = start_with_env(
         &env,
         &[
             json!({"id":"question", "name":"AskUserQuestion", "input":{"questions":[{"id":"q1","prompt":"CANCEL_THIS_QUESTION"}]}}),
             bash("read", "cat read.txt"),
         ],
         "10",
+        &[("SUDOCODE_NONBLOCKING_INTERACTIONS", "0")],
     );
     common::expect_screen(
         &sess,

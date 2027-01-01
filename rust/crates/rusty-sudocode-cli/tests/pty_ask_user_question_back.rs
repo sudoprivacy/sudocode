@@ -141,7 +141,10 @@ fn going_back_reopens_an_answered_question_with_its_answer_selected() {
     if env.is_live() {
         return;
     }
-    let mut sess = env.spawn_with_env(&["--permission-mode", "read-only"], &[]);
+    let mut sess = env.spawn_with_env(
+        &["--permission-mode", "read-only"],
+        &[("SUDOCODE_NONBLOCKING_INTERACTIONS", "0")],
+    );
     // Tall enough to keep the committed card on screen above the mock's reply,
     // which echoes the whole raw result.
     sess.resize(200, 120).unwrap();
@@ -222,12 +225,15 @@ fn a_boolean_question_offers_yes_and_no() {
     let prompt = env.tool_batch_prompt(
         &json!([{"id":"question-boolean", "name":"AskUserQuestion", "input":input}]),
     );
-    let mut sess = env.spawn(&[
-        "--permission-mode",
-        "read-only",
-        "--allowedTools",
-        "AskUserQuestion",
-    ]);
+    let mut sess = env.spawn_with_env(
+        &[
+            "--permission-mode",
+            "read-only",
+            "--allowedTools",
+            "AskUserQuestion",
+        ],
+        &[("SUDOCODE_NONBLOCKING_INTERACTIONS", "0")],
+    );
     common::expect_input_line_cleared(&sess, env.timeout(), "initial prompt");
     let turn = common::turn_status_marker(&sess);
     sess.send(&format!("{prompt}\r")).unwrap();
@@ -295,12 +301,15 @@ fn a_multi_select_question_sends_every_chosen_option() {
     let prompt = env.tool_batch_prompt(
         &json!([{"id":"question-multi", "name":"AskUserQuestion", "input":input}]),
     );
-    let mut sess = env.spawn(&[
-        "--permission-mode",
-        "read-only",
-        "--allowedTools",
-        "AskUserQuestion",
-    ]);
+    let mut sess = env.spawn_with_env(
+        &[
+            "--permission-mode",
+            "read-only",
+            "--allowedTools",
+            "AskUserQuestion",
+        ],
+        &[("SUDOCODE_NONBLOCKING_INTERACTIONS", "0")],
+    );
     // Wide enough to keep the hint line on one row.
     sess.resize(60, 160).unwrap();
     common::expect_input_line_cleared(&sess, env.timeout(), "initial prompt");
@@ -513,6 +522,7 @@ fn question_custom_input_defaults_and_explicit_opt_out_roundtrip() {
             "AskUserQuestion",
         ],
         &[
+            ("SUDOCODE_NONBLOCKING_INTERACTIONS", "0"),
             ("SCODE_LOG_BODIES", "1"),
             ("SCODE_LOG_PATH", trace.to_str().unwrap()),
         ],

@@ -148,6 +148,7 @@ fn start(env: &TestEnv, path: &std::path::Path) -> PtySession {
             "write_plan",
         ],
         &[
+            ("SUDOCODE_NONBLOCKING_INTERACTIONS", "0"),
             ("SUDOCODE_MAX_TOOL_USE_CONCURRENCY", "1"),
             ("SUDOCODE_PLAN_FILE", path.to_str().unwrap()),
             ("NO_COLOR", ""),

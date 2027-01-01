@@ -80,6 +80,10 @@ pub trait EngineDelegate: Send + Sync + 'static {
     }
     /// Bind out-of-turn lifecycle changes to this pump's existing event route.
     fn attach_lifecycle(&self, _events: crate::LifecycleEvents) {}
+    /// A host may configure delivery only when this workspace allows it.
+    fn allows_nonblocking_interactions(&self) -> bool {
+        runtime::session_interactions::environment_override() != Some(false)
+    }
     /// Called at session composition, never while a turn owns the runtime lock.
     fn interaction_journal(
         &self,

@@ -2073,7 +2073,9 @@ fn initialize_meta(subagent_events: Option<u64>) -> Map<String, serde_json::Valu
     sudocode_ns.insert("hostSkills".to_string(), json!({ "version": 1 }));
     sudocode_ns.insert("hostContext".to_string(), json!({ "version": 1 }));
     sudocode_ns.insert("runtimeStatus".to_string(), json!({ "version": 1 }));
-    if runtime::experiments::is_enabled(runtime::experiments::Experiment::NonblockingInteractions) {
+    // Initialization precedes session/new. Advertise support, then enforce
+    // each workspace's setting when the host requests delivery.
+    if runtime::session_interactions::environment_override() != Some(false) {
         sudocode_ns.insert(
             "interactions".to_string(),
             json!({ "version": 1, "experimental": true }),

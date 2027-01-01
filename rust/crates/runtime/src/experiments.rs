@@ -43,8 +43,6 @@ pub enum Experiment {
     McpConfigServers,
     /// Independent runtime continuations over a durable session record log.
     SharedSessionHistory,
-    /// Session-owned question/review/approval lifecycle under acceptance.
-    NonblockingInteractions,
     /// Host-authorized, single-dispatch goals on a dedicated ACP connection.
     HostManagedGoal,
 }
@@ -59,7 +57,6 @@ impl Experiment {
         Experiment::CoordinatorMode,
         Experiment::McpConfigServers,
         Experiment::SharedSessionHistory,
-        Experiment::NonblockingInteractions,
         Experiment::HostManagedGoal,
     ];
 
@@ -71,7 +68,6 @@ impl Experiment {
             Experiment::CoordinatorMode => "coordinatorMode",
             Experiment::McpConfigServers => "mcpConfigServers",
             Experiment::SharedSessionHistory => "sharedSessionHistory",
-            Experiment::NonblockingInteractions => "nonblockingInteractions",
             Experiment::HostManagedGoal => "hostManagedGoal",
         }
     }
@@ -83,7 +79,6 @@ impl Experiment {
             Experiment::CoordinatorMode => "COORDINATOR_MODE",
             Experiment::McpConfigServers => "MCP_CONFIG_SERVERS",
             Experiment::SharedSessionHistory => "SHARED_SESSION_HISTORY",
-            Experiment::NonblockingInteractions => "NONBLOCKING_INTERACTIONS",
             Experiment::HostManagedGoal => "HOST_MANAGED_GOAL",
         }
     }
@@ -96,9 +91,7 @@ impl Experiment {
         match self {
             Experiment::CoordinatorMode => Some("SUDOCODE_COORDINATOR_MODE"),
             Experiment::McpConfigServers => Some("SUDOCODE_ENABLE_MCP"),
-            Experiment::SharedSessionHistory
-            | Experiment::NonblockingInteractions
-            | Experiment::HostManagedGoal => None,
+            Experiment::SharedSessionHistory | Experiment::HostManagedGoal => None,
         }
     }
 }
@@ -136,7 +129,7 @@ pub fn is_enabled(experiment: Experiment) -> bool {
 /// Parse an env var as a tri-state flag: `Some(true)` for truthy,
 /// `Some(false)` for explicit falsy, `None` when unset/unrecognized
 /// (falls through to the next precedence level).
-fn env_flag(var: &str) -> Option<bool> {
+pub(crate) fn env_flag(var: &str) -> Option<bool> {
     let value = std::env::var(var).ok()?;
     match value.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "on" | "yes" => Some(true),

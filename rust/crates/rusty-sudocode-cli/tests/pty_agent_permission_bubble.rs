@@ -205,6 +205,7 @@ fn spawn_invoice_parent(env: &TestEnv, captured: &Path) -> pty_expect::PtySessio
             "Agent",
         ],
         &[
+            ("SUDOCODE_NONBLOCKING_INTERACTIONS", "0"),
             ("SUDOCODE_INTERRUPT_QUEUE_MODE", "on"),
             ("SUDOCODE_DUMP_REQUESTS", captured.to_str().unwrap()),
         ],

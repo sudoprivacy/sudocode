@@ -1140,7 +1140,10 @@ fn escape_flush_preserves_the_question_and_its_answer_owner() {
     let env = TestEnv::new("flush-awaiting-answer");
     let mut session = env.spawn_with_env(
         &["--permission-mode", "danger-full-access"],
-        &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")],
+        &[
+            ("SUDOCODE_NONBLOCKING_INTERACTIONS", "0"),
+            ("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue"),
+        ],
     );
     session.resize(60, 120).unwrap();
     common::expect_input_line_cleared(&session, Duration::from_secs(30), "initial prompt");

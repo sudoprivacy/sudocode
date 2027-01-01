@@ -22,6 +22,13 @@ const MAX_PENDING: usize = 64;
 const MAX_RECEIPTS: usize = 128;
 use storage::MAX_BYTES;
 
+/// Process overrides are known before an ACP client selects a workspace.
+#[must_use]
+pub fn environment_override() -> Option<bool> {
+    crate::experiments::env_flag("SUDOCODE_NONBLOCKING_INTERACTIONS")
+        .or_else(|| crate::experiments::env_flag("SUDOCODE_EXPERIMENT_NONBLOCKING_INTERACTIONS"))
+}
+
 pub(crate) fn storage_path(transcript: &Path) -> PathBuf {
     transcript.with_extension("interactions.json")
 }
@@ -185,6 +192,17 @@ pub(crate) fn needs_attention(snapshot: &storage::Snapshot, sid: &str) -> Result
     let journal: Journal = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
     validate_journal(&journal, sid)?;
     Ok(journal.records.iter().any(|r| !r.status.is_closed()))
+}
+
+/// Changing a setting between launches must not strand a pending decision
+/// or let the next turn bypass an approval waiting in the saved session.
+pub fn check_blocking_resume(session: &Session) -> Result<(), String> {
+    if let Some(sidecars) = session.sidecars() {
+        if needs_attention(&sidecars.interactions, &session.session_id)? {
+            return Err("Resolve outstanding interactions before disabling nonblockingInteractions. Resume with SUDOCODE_NONBLOCKING_INTERACTIONS=1 and use /questions.".into());
+        }
+    }
+    Ok(())
 }
 
 impl InteractionJournal {

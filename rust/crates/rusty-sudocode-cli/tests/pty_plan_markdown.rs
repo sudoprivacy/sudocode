@@ -23,6 +23,7 @@ fn start(env: &TestEnv, no_color: bool) -> PtySession {
             "write_plan,write_file,read_file,AskUserQuestion",
         ],
         &[
+            ("SUDOCODE_NONBLOCKING_INTERACTIONS", "0"),
             ("SUDOCODE_PLAN_FILE", plan.to_str().unwrap()),
             ("SUDOCODE_TODO_STORE", todos.to_str().unwrap()),
             ("NO_COLOR", if no_color { "1" } else { "" }),

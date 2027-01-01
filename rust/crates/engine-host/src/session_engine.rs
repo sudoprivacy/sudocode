@@ -224,6 +224,9 @@ impl SessionSource {
 }
 
 pub struct SessionEngine {
+    // The renderer and engine bind once per session. A model rebuild cannot
+    // switch the delivery owner or drop outstanding approvals.
+    nonblocking_interactions: bool,
     managed_goal: std::sync::OnceLock<Arc<engine_core::ManagedGoal>>,
     interaction_journal:
         std::sync::Mutex<Option<std::sync::Arc<runtime::session_interactions::InteractionJournal>>>,
@@ -369,8 +372,12 @@ impl SessionEngine {
         host_prompt_sections: Vec<String>,
         allows_session_replacement: bool,
     ) -> Result<Self, String> {
+        if !session.runtime.nonblocking_interactions {
+            runtime::session_interactions::check_blocking_resume(session.runtime.session())?;
+        }
         let runtime_identity = SessionSource::new(&session);
         Ok(Self {
+            nonblocking_interactions: session.runtime.nonblocking_interactions,
             managed_goal: std::sync::OnceLock::new(),
             interaction_journal: std::sync::Mutex::default(),
             agent_directory: std::sync::RwLock::new(session.runtime.agent_directory.clone()),
@@ -643,6 +650,9 @@ impl SessionEngine {
         mut new_session: runtime::Session,
         handle: SessionHandle,
     ) -> Result<(), String> {
+        if !self.nonblocking_interactions && session.handle.id != handle.id {
+            runtime::session_interactions::check_blocking_resume(&new_session)?;
+        }
         let cwd = session.cwd.clone();
         let _scope = runtime::WorkspaceRootScope::enter(&cwd);
         // The rebuilt runtime is stamped with today's date. Carry the outgoing
@@ -1242,6 +1252,10 @@ fn require_fit_without_compaction(
 }
 
 impl engine_core::EngineDelegate for SessionEngine {
+    fn allows_nonblocking_interactions(&self) -> bool {
+        self.nonblocking_interactions
+    }
+
     fn history_page(
         &self,
         session_id: &str,
@@ -1881,6 +1895,7 @@ pub type EffortResolver =
 /// rare, non-hot-path management ops (export / status / slash / undo), so the
 /// clones cost nothing on the critical path.
 pub trait SessionLifecycle: Send + Sync + 'static {
+    fn nonblocking_interactions(&self) -> bool;
     fn goal_command(&self, args: &str) -> Result<String, String>;
     /// Manage this session's primary memory with an explicit client action.
     fn manage_memory(
@@ -2009,6 +2024,10 @@ pub trait SessionLifecycle: Send + Sync + 'static {
 }
 
 impl SessionLifecycle for SessionEngine {
+    fn nonblocking_interactions(&self) -> bool {
+        self.nonblocking_interactions
+    }
+
     fn goal_command(&self, args: &str) -> Result<String, String> {
         self.lock_session()
             .runtime

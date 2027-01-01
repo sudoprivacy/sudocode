@@ -47,10 +47,13 @@ fn submit(session: &mut PtySession, prompt: &str) {
 }
 
 fn start(env: &TestEnv) -> PtySession {
-    let mut session = env.spawn_with_env(
-        &["--permission-mode", "danger-full-access"],
-        &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")],
-    );
+    start_with_env(env, &[])
+}
+
+fn start_with_env(env: &TestEnv, extra: &[(&str, &str)]) -> PtySession {
+    let mut flags = vec![("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")];
+    flags.extend_from_slice(extra);
+    let mut session = env.spawn_with_env(&["--permission-mode", "danger-full-access"], &flags);
     session.resize(60, 100).unwrap();
     common::expect_input_line_cleared(&session, common::DEFAULT_TIMEOUT, "initial prompt");
     session
@@ -176,7 +179,7 @@ fn streaming_output_cannot_hide_a_running_foreground_turn() {
 )]
 fn question_owns_the_status_until_answered_then_running_resumes() {
     let env = quiet_fixture("foreground-question-activity", "QUESTION_TOOL_FINISHED");
-    let mut session = start(&env);
+    let mut session = start_with_env(&env, &[("SUDOCODE_NONBLOCKING_INTERACTIONS", "0")]);
     let _release = ReleaseFiles(env.workspace_root().to_path_buf());
     let marker = common::turn_status_marker(&session);
     let prompt = if env.is_mock() {

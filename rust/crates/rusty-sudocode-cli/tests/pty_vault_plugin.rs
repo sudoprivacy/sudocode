@@ -177,7 +177,7 @@ fn vault_use_stops_at_the_permission_prompt_in_a_workspace_write_session() {
     let config_home = config_home_outside(&env);
     merge_user_settings(
         config_home.path(),
-        &json!({"vault": vault_section(&env), "plugins": enabled_plugin()}),
+        &json!({"nonblockingInteractions":false,"vault": vault_section(&env), "plugins": enabled_plugin()}),
     );
     let mut session = spawn(
         &env,

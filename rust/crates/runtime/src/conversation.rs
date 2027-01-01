@@ -2829,7 +2829,7 @@ where
                 }
             }
         });
-        let prepared =
+        let mut prepared =
             PreparedCompaction::new(&frozen, config, target, ideal).with_description(description);
         if !prepared.has_source() {
             if options.allow_repeat_skip && before <= report.safe_history_budget {
@@ -2858,7 +2858,8 @@ where
                     "protected history makes revised target infeasible".into(),
                 ));
             }
-            let completed_before = scope.snapshot().completed_responses;
+            let begun = scope.snapshot();
+            let completed_before = begun.completed_responses;
             let attempt = prepared
                 .attempt(
                     &mut self.api_client,
@@ -2916,6 +2917,17 @@ where
                 }
                 Err(error) => {
                     let message = error.to_string();
+                    // Nothing was sent: the request does not fit. Give up the
+                    // optional description before the cached prefix.
+                    if error.is_context_window_blocked()
+                        && snapshot.attempts == begun.attempts
+                        && prepared.drop_description()
+                    {
+                        tracing::warn!(
+                            "no room to refresh the peer description; the last one stays"
+                        );
+                        continue;
+                    }
                     if cache_safe
                         && !completed
                         && (error.is_context_window_blocked()

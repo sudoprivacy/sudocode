@@ -730,10 +730,10 @@ impl Mailbox {
             return None;
         }
         let label = format!("{frontend} · {machine} · {workspace}");
-        let label = if label.chars().count() > crate::agent_description::MAX_DESCRIPTION_CHARS {
+        let label = if label.chars().count() > crate::agent_description::MAX_ATTACHMENT_CHARS {
             let mut short: String = label
                 .chars()
-                .take(crate::agent_description::MAX_DESCRIPTION_CHARS - 1)
+                .take(crate::agent_description::MAX_ATTACHMENT_CHARS - 1)
                 .collect();
             short.push('…');
             short

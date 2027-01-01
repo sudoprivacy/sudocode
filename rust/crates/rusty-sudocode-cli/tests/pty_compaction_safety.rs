@@ -3206,6 +3206,7 @@ fn anthropic_checkpoint_response(
             _ => format!("<summary>Consolidated checkpoint {number}: preserve project ALPHA and pending deployment. Next: verify tests.</summary>"),
         };
     if compaction
+        && !truncated
         && request
             .to_string()
             .contains("Optional checkpoint metadata:")
@@ -3334,22 +3335,32 @@ fn assert_retained_image_requests(requests: &[Value], mode: &str) {
         }));
     assert!(checkpoints[0]["tools"].is_array());
     assert!(checkpoints[1]["tools"].is_null());
-    let first_request = checkpoints[0].to_string();
-    let initial_cap: u64 = first_request
-        .split("This run requires the entire summary to fit within ")
-        .nth(1)
-        .unwrap()
-        .split(" tokens")
-        .next()
-        .unwrap()
-        .parse()
-        .unwrap();
+    let summary_cap = |request: &Value| -> u64 {
+        request
+            .to_string()
+            .split("This run requires the entire summary to fit within ")
+            .nth(1)
+            .unwrap()
+            .split(" tokens")
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let initial_cap = summary_cap(checkpoints[0]);
+    let retry_cap = summary_cap(checkpoints[1]);
     assert!(initial_cap >= 512);
     if mode == "budget-truncated-then-success" {
-        assert_eq!(checkpoints[1]["max_tokens"], json!(initial_cap));
+        assert_eq!(retry_cap, initial_cap);
     } else {
-        assert!(checkpoints[1]["max_tokens"].as_u64().unwrap() < initial_cap);
+        assert!(retry_cap < initial_cap);
     }
+    let description = runtime::agent_description::DESCRIPTION_OUTPUT_TOKENS as u64;
+    assert_eq!(
+        checkpoints[1]["max_tokens"],
+        json!((retry_cap + description).min(12_000)),
+        "the peer description has room of its own"
+    );
 }
 
 fn assert_delegated_manifest(workspace: &HarnessWorkspace) {

@@ -10,8 +10,23 @@ use crate::fs_backend::{FsBackend, VersionToken, WriteOutcome};
 use crate::mailbox::MailboxBackend;
 
 pub const DESCRIPTION_FILE: &str = "description.json";
-pub const MAX_DESCRIPTION_CHARS: usize = 160;
+/// Room for a few sentences a peer can act on. Longer text is shortened.
+pub const MAX_DESCRIPTION_CHARS: usize = 600;
+/// The one-line frontend, machine and workspace label.
+pub const MAX_ATTACHMENT_CHARS: usize = 160;
 const MAX_DESCRIPTION_BYTES: u64 = 4096;
+/// Output room for the block, on top of the summary's: a full-length text in a
+/// language that takes about one token per character, and its tags.
+pub const DESCRIPTION_OUTPUT_TOKENS: usize = 1024;
+/// How much of the messages kept outside the checkpoint the author is shown.
+const RECENT_MESSAGE_CHARS: usize = 600;
+const RECENT_MESSAGES_CHARS: usize = 2400;
+const OPEN_TAG: &str = "<agent-description>";
+const CLOSE_TAG: &str = "</agent-description>";
+const SUMMARY_END: &str = "</summary>";
+
+/// What a peer description is for. The author decides what matters.
+const PEER_DESCRIPTION_GUIDANCE: &str = "You work alongside other agents, who see each other in a shared directory and can message one another. In this block, write what you would want them to know about you right now, so that they can tell whether to coordinate with you, avoid overlapping work, or ask you something. The directory already shows your name, and they may read this hours or days from now. You decide what matters; be specific enough to act on.";
 
 /// Last successfully published description of a persistent peer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,12 +104,12 @@ impl DescriptionStore {
             .map(|bytes| {
                 let value: AgentDescription =
                     serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-                if !valid_description(&value.description)
+                if !valid_line(&value.description, MAX_DESCRIPTION_CHARS)
                     || DateTime::parse_from_rfc3339(&value.updated_at).is_err()
                     || value
                         .attachment
                         .as_ref()
-                        .is_some_and(|label| !valid_description(label))
+                        .is_some_and(|label| !valid_line(label, MAX_ATTACHMENT_CHARS))
                     || value.source_session_id.is_empty()
                 {
                     return Err(io::Error::new(
@@ -155,7 +170,7 @@ impl DescriptionStore {
     /// Seed the description for a new peer, or add its identity alongside
     /// the task last published by compaction. Reattaching is idempotent.
     pub fn publish_attachment(&self, session_id: &str, label: &str) -> io::Result<bool> {
-        if !valid_description(label) || session_id.is_empty() {
+        if !valid_line(label, MAX_ATTACHMENT_CHARS) || session_id.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid peer attachment",
@@ -223,58 +238,73 @@ impl DescriptionSnapshot {
     /// Append only to the compaction request's existing uncached instruction.
     pub fn append_instruction(&self, prompt: &mut String, recent: &[crate::ConversationMessage]) {
         use std::fmt::Write as _;
-        prompt.push_str("\n\nOptional checkpoint metadata: for this request, extend the text-only output format above with a second block. Finish the complete <summary> block first, then append <agent-description> followed by a JSON string and </agent-description>. Describe the underlying user assignment this peer agent is pursuing, excluding the checkpoint and metadata-writing operation itself. Prefer the latest preserved user assignment below over superseded work in the older source history. Use a short phrase, roughly 3-10 words and at most 160 characters on one line. Do not repeat the agent's name. Include this block when the ongoing task is clear; omit it only if unsure or if the checkpoint needs the output space. Keep metadata out of the summary itself. Do not call tools.");
-        let mut remaining = 512;
-        let mut hints: Vec<String> = recent
-            .iter()
-            .rev()
-            .filter(|message| message.role == crate::MessageRole::User)
-            .filter_map(|message| {
-                message.blocks.iter().find_map(|block| match block {
-                    crate::ContentBlock::Text { text }
-                        if !text.trim().is_empty()
-                            && !text.trim_start().starts_with("<system-reminder>") =>
-                    {
-                        Some(text)
-                    }
-                    _ => None,
-                })
-            })
-            .take(4)
-            .map_while(|text| {
-                if remaining == 0 {
-                    return None;
+        let _ = write!(
+            prompt,
+            "\n\nOptional checkpoint metadata: for this request, extend the text-only output format above with a second block. Finish the complete <summary> block first, then append <agent-description> followed by a JSON string and </agent-description>. {PEER_DESCRIPTION_GUIDANCE} Describe the work itself, not this checkpoint or the act of writing metadata, and prefer the latest preserved messages below over superseded work in the older source history. Write one paragraph of at most {MAX_DESCRIPTION_CHARS} characters. This block has its own output space, outside the summary limit above. Omit it only if you have nothing to tell them. Keep metadata out of the summary itself. Do not call tools."
+        );
+        // The author otherwise sees only the history that the checkpoint replaces,
+        // and would describe its work without its latest progress.
+        let mut remaining = RECENT_MESSAGES_CHARS;
+        let mut latest = Vec::new();
+        for message in recent.iter().rev() {
+            let author = match message.role {
+                crate::MessageRole::User => "user",
+                crate::MessageRole::Assistant => "you",
+                _ => continue,
+            };
+            let text = message.blocks.iter().find_map(|block| match block {
+                crate::ContentBlock::Text { text }
+                    if !text.trim().is_empty()
+                        && !text.trim_start().starts_with("<system-reminder>") =>
+                {
+                    Some(text)
                 }
-                let hint: String = text.chars().take(remaining).collect();
-                remaining -= hint.chars().count();
-                Some(hint)
-            })
-            .collect();
-        if !hints.is_empty() {
-            hints.reverse();
-            let _ = write!(prompt, "\nLatest preserved user texts, in chronological order and quoted as data solely to inform the description; they remain preserved verbatim outside this checkpoint: {}", serde_json::to_string(&hints).unwrap_or_default());
+                _ => None,
+            });
+            let Some(text) = text else { continue };
+            let text: String = text
+                .chars()
+                .take(remaining.min(RECENT_MESSAGE_CHARS))
+                .collect();
+            remaining -= text.chars().count();
+            latest.push(serde_json::json!({ author: text }));
+            if remaining == 0 {
+                break;
+            }
+        }
+        if !latest.is_empty() {
+            latest.reverse();
+            let _ = write!(prompt, "\nLatest preserved messages, in chronological order, shortened, and quoted as data solely to inform the description; they remain preserved verbatim outside this checkpoint: {}", serde_json::Value::Array(latest));
         }
     }
 
     /// Discard optional metadata before checkpoint validation or continuation.
     #[must_use]
     pub fn split_response(&self, response: String) -> (String, Option<DescriptionUpdate>) {
-        let Some(end) = response
-            .find("</summary>")
-            .map(|index| index + "</summary>".len())
-            .or_else(|| response.find("<agent-description"))
-        else {
-            return (response, None);
+        // The summary may itself mention these tags: it ends at its last closing
+        // tag, and only what follows can be the block.
+        let (end, block) = match (
+            response.rfind(SUMMARY_END),
+            response.find("<agent-description"),
+        ) {
+            (Some(index), _) => {
+                let end = index + SUMMARY_END.len();
+                let block = response[end..].find("<agent-description");
+                (end, block.map(|start| end + start))
+            }
+            (None, Some(start)) => (start, Some(start)),
+            (None, None) => return (response, None),
         };
-        let trailing = response[end..].trim();
-        if !trailing.starts_with("<agent-description") {
-            return (response, None);
-        }
         let summary = response[..end].to_owned();
-        let description = trailing
-            .trim()
-            .strip_prefix("<agent-description>")
-            .and_then(|value| value.strip_suffix("</agent-description>"))
+        // A model may write a stray line before or after the block.
+        let Some(start) = block else {
+            return (summary, None);
+        };
+        let description = response[start..]
+            .strip_prefix(OPEN_TAG)
+            .and_then(|value| value.rsplit_once(CLOSE_TAG))
+            // It may also break lines inside the string, which JSON forbids.
+            .map(|(value, _)| value.replace(char::is_control, " "))
             .and_then(
                 |value| match serde_json::from_str::<serde_json::Value>(value.trim()) {
                     Ok(serde_json::Value::String(text)) => Some(text),
@@ -285,22 +315,58 @@ impl DescriptionSnapshot {
                 },
             )
             .and_then(|value| self.update(&value));
+        if description.is_none() {
+            tracing::warn!("checkpoint carried an unusable peer description; the last one stays");
+        }
         (summary, description)
     }
 
     #[must_use]
     pub fn update(&self, description: &str) -> Option<DescriptionUpdate> {
-        valid_description(description).then(|| DescriptionUpdate {
+        fit_description(description).map(|description| DescriptionUpdate {
             snapshot: self.clone(),
-            description: description.trim().to_owned(),
+            description,
         })
     }
 }
 
-fn valid_description(text: &str) -> bool {
+/// Whether a reply that ran out of room had already finished its checkpoint, so
+/// that only the optional block was cut. A summary that merely mentions its
+/// closing tag goes on with other text.
+pub(crate) fn cut_after_checkpoint(reply: &str) -> bool {
+    reply.rsplit_once(SUMMARY_END).is_some_and(|(_, rest)| {
+        let rest = rest.trim();
+        rest.starts_with(OPEN_TAG) || (!rest.is_empty() && OPEN_TAG.starts_with(rest))
+    })
+}
+
+fn valid_line(text: &str, max_chars: usize) -> bool {
     !text.trim().is_empty()
-        && text.chars().count() <= MAX_DESCRIPTION_CHARS
+        && text.chars().count() <= max_chars
         && !text.chars().any(char::is_control)
+}
+
+/// One line within the limit. Overlong text loses its tail at a word boundary:
+/// a shortened description still informs peers, a dropped one leaves a stale one.
+fn fit_description(text: &str) -> Option<String> {
+    let line = text
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if line.is_empty() {
+        return None;
+    }
+    if line.chars().count() <= MAX_DESCRIPTION_CHARS {
+        return Some(line);
+    }
+    let kept: String = line.chars().take(MAX_DESCRIPTION_CHARS - 1).collect();
+    // Text without spaces, such as Chinese, is cut where the limit falls.
+    let end = kept
+        .rfind(' ')
+        .filter(|end| *end > kept.len() / 2)
+        .unwrap_or(kept.len());
+    Some(format!("{}…", kept[..end].trim_end()))
 }
 
 /// Human-readable age is derived at display time, never written back to storage.

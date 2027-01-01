@@ -291,7 +291,7 @@ impl CaptureState {
         let content = response_content(request, number);
         let usage = json!({"input_tokens": if self.pressure_next.swap(false, Ordering::Relaxed) { 990_000 } else { 2_000 },"output_tokens":100});
         let tool_use = content["type"] == "tool_use";
-        let stop_reason = if tool_use { "tool_use" } else { "end_turn" };
+        let stop_reason = stop_reason(&content);
         let shape = self.diagnostic_shape.load(Ordering::Relaxed);
         let diagnostics = json!({"marker":"缓存诊断 → café", "comparison":"fixture-only"});
         if shape == DIAGNOSTIC_JSON {
@@ -1346,6 +1346,19 @@ fn todo_response(last: &str, number: usize) -> Option<Value> {
     )
 }
 
+fn stop_reason(content: &Value) -> &'static str {
+    if content["type"] == "tool_use" {
+        "tool_use"
+    } else if content["text"]
+        .as_str()
+        .is_some_and(|text| text.trim_end().ends_with("CUT_HERE"))
+    {
+        "max_tokens"
+    } else {
+        "end_turn"
+    }
+}
+
 fn response_content(request: &Value, number: usize) -> Value {
     let compact = request.to_string().contains(COMPACT);
     let last = request["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
@@ -1421,6 +1434,9 @@ fn response_content(request: &Value, number: usize) -> Value {
         json!({"type":"text","text": if compact {
             let checkpoint = if last.contains("PEER_DESCRIPTION_PLAIN_INVALID") {
                 mock_anthropic_service::CANNED_COMPACTION_SUMMARY.replace("<summary>", "").replace("</summary>", "")
+            } else if last.contains("PEER_DESCRIPTION_STRAY") {
+                // Work on this very feature mentions the tags in its summary.
+                mock_anthropic_service::CANNED_COMPACTION_SUMMARY.replace("<summary>", "<summary>\nAbout `</summary>` and `<agent-description>`.")
             } else {
                 mock_anthropic_service::CANNED_COMPACTION_SUMMARY.to_owned()
             };
@@ -1437,14 +1453,35 @@ fn response_content(request: &Value, number: usize) -> Value {
             } else if last.contains("PEER_DESCRIPTION_UNTERMINATED") {
                 format!("{checkpoint}\n<agent-description>broken optional metadata")
             } else {
-                let description = if last.contains("PEER_DESCRIPTION_RAW") {
-                    "Investigating peer discovery"
-                } else {
-                    "\"Investigating peer discovery\""
-                };
-                format!("{checkpoint}\n<agent-description>{description}</agent-description>\n")
+                format!("{checkpoint}\n{}\n", peer_description_block(&last))
             }
         } else { format!("PREFIX_REPLY_{number}") }})
+    }
+}
+
+/// Enough for a peer to act on, and longer than the 160 characters that once
+/// made the client discard a description.
+const PEER_WORK: &str = "Reworking peer discovery so that agents can see who is changing what. The cause is found and the fix is in review as change 42; it touches the directory listing and the checkpoint instruction. Please do not rename the listing fields until it lands. Next: the same for bridged agents.";
+
+/// The ways a model has been seen to write its description block.
+fn peer_description_block(request: &str) -> String {
+    let block = |text: String| format!("<agent-description>{text}</agent-description>");
+    if request.contains("PEER_DESCRIPTION_RAW") {
+        block(PEER_WORK.to_owned())
+    } else if request.contains("PEER_DESCRIPTION_LINES") {
+        // A raw line break is not valid inside a JSON string.
+        block(format!("\"{}\"", PEER_WORK.replace(". ", ".\n")))
+    } else if request.contains("PEER_DESCRIPTION_CUT") {
+        "<agent-description>\"Reworking peer CUT_HERE".to_owned()
+    } else if request.contains("PEER_DESCRIPTION_STRAY") {
+        format!(
+            "\nREADY\n\n{}\n\nREADY",
+            block(json!(PEER_WORK).to_string())
+        )
+    } else if request.contains("PEER_DESCRIPTION_LONG") {
+        block(json!(PEER_WORK.repeat(4)).to_string())
+    } else {
+        block(json!(PEER_WORK).to_string())
     }
 }
 
@@ -1461,12 +1498,35 @@ fn peer_description_settings(env: &TestEnv, agent: &str) {
 
 #[test]
 fn peer_descriptions_survive_compaction_restart_and_real_discovery_without_changing_prefix() {
-    for raw_metadata in [false, true] {
-        assert_peer_description_lifecycle(raw_metadata);
+    for form in [
+        "",
+        "PEER_DESCRIPTION_RAW",
+        "PEER_DESCRIPTION_LINES",
+        "PEER_DESCRIPTION_STRAY",
+    ] {
+        assert_eq!(assert_peer_description_lifecycle(form), PEER_WORK, "{form}");
     }
 }
 
-fn assert_peer_description_lifecycle(raw_metadata: bool) {
+#[test]
+fn an_overlong_peer_description_is_shortened_instead_of_leaving_a_stale_one() {
+    let shown = assert_peer_description_lifecycle("PEER_DESCRIPTION_LONG");
+    let kept = shown
+        .strip_suffix('…')
+        .expect("a shortened description says so");
+    assert!(shown.chars().count() <= runtime::agent_description::MAX_DESCRIPTION_CHARS);
+    assert!(kept.len() > PEER_WORK.len(), "most of the room is used");
+    let full = PEER_WORK.repeat(4);
+    assert!(full.starts_with(kept), "{shown}");
+    assert!(
+        full[kept.len()..].starts_with(' '),
+        "no word is cut: {shown}"
+    );
+}
+
+/// Compact a session whose model describes its work in `form`, restart it, and
+/// return the description another agent then reads.
+fn assert_peer_description_lifecycle(form: &str) -> String {
     let env = TestEnv::new_mock("peer-description-lifecycle");
     let capture = Capture::new();
     let path = fixture(&env, &capture);
@@ -1478,14 +1538,7 @@ fn assert_peer_description_lifecycle(raw_metadata: bool) {
     let mut cli = spawn(&env, &path);
     turn(
         &mut cli,
-        &format!(
-            "CURRENT_PEER_WORK: investigate peer discovery after changing tasks. {}",
-            if raw_metadata {
-                "PEER_DESCRIPTION_RAW"
-            } else {
-                ""
-            }
-        ),
+        &format!("CURRENT_PEER_WORK: investigate peer discovery after changing tasks. {form}"),
     );
     turn(&mut cli, "Continue with this assignment.");
     assert!(
@@ -1498,7 +1551,6 @@ fn assert_peer_description_lifecycle(raw_metadata: bool) {
     common::expect_input_line_cleared(&cli, WAIT, "peer description committed");
     let published = std::fs::read(&metadata).unwrap();
     let description: Value = serde_json::from_slice(&published).unwrap();
-    assert_eq!(description["description"], "Investigating peer discovery");
     assert!(description["updated_at"].as_str().is_some());
     let compact = capture.bodies().pop().unwrap();
     assert_peer_compaction_prefix(&ordinary, &compact);
@@ -1507,7 +1559,11 @@ fn assert_peer_description_lifecycle(raw_metadata: bool) {
     let saved = Session::load_from_path(&path).unwrap();
     assert_eq!(description["source_session_id"], saved.session_id);
     let continuation = checkpoint_text(&saved);
-    assert!(!continuation.contains("agent-description"));
+    assert!(
+        continuation.contains("verify the compaction roundtrip"),
+        "the checkpoint keeps its last section: {continuation}"
+    );
+    assert!(!continuation.contains("Reworking peer discovery"));
     assert!(!continuation.contains("Optional checkpoint metadata:"));
     drop(saved);
     let mut resumed = spawn(&env, &path);
@@ -1521,7 +1577,7 @@ fn assert_peer_description_lifecycle(raw_metadata: bool) {
     for request in capture.bodies() {
         fixed_prefix(&ordinary, &request);
         if !request.to_string().contains(COMPACT) {
-            assert!(!request.to_string().contains("<agent-description>"));
+            assert!(!request.to_string().contains("Reworking peer discovery"));
             assert!(!request
                 .to_string()
                 .contains("Optional checkpoint metadata:"));
@@ -1529,6 +1585,7 @@ fn assert_peer_description_lifecycle(raw_metadata: bool) {
     }
 
     assert_peer_description_discovery(&env, &capture, &description);
+    description["description"].as_str().unwrap().to_owned()
 }
 
 fn assert_peer_compaction_prefix(ordinary: &Value, compact: &Value) {
@@ -1540,6 +1597,10 @@ fn assert_peer_compaction_prefix(ordinary: &Value, compact: &Value) {
         .pop()
         .unwrap();
     assert!(instruction.to_string().contains("CURRENT_PEER_WORK"));
+    assert!(
+        instruction.to_string().contains("PREFIX_REPLY_"),
+        "the author sees its own latest words, which the checkpoint leaves out"
+    );
     assert!(!instruction
         .to_string()
         .contains("Output only a <summary> block"));
@@ -1601,9 +1662,7 @@ fn assert_peer_description_discovery(env: &TestEnv, capture: &Capture, descripti
         .any(|row| row["name"] == "empty-peer" && row.get("description").is_none()));
     common::expect_screen_settled(
         &observer,
-        |screen| {
-            screen.contains("Investigating peer discovery") && screen.contains("updated just now")
-        },
+        |screen| screen.contains("Reworking peer discovery") && screen.contains("updated just now"),
         WAIT,
         "peer description and age are visible",
     );
@@ -1612,7 +1671,7 @@ fn assert_peer_description_discovery(env: &TestEnv, capture: &Capture, descripti
 
 #[test]
 fn optional_peer_metadata_never_causes_a_checkpoint_repair_request() {
-    for mode in ["MISSING", "INVALID", "PLAIN_INVALID", "UNTERMINATED"] {
+    for mode in ["MISSING", "INVALID", "PLAIN_INVALID", "UNTERMINATED", "CUT"] {
         let env = TestEnv::new_mock("peer-description-optional");
         let capture = Capture::new();
         let path = fixture(&env, &capture);

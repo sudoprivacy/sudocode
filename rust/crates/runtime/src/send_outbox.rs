@@ -709,7 +709,10 @@ fn json_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
             .file_type()
             .map_err(|error| format!("inspect {}: {error}", path.display()))?;
         if !kind.is_file() {
-            return Err(format!("expected a regular outbox file: {}", path.display()));
+            return Err(format!(
+                "expected a regular outbox file: {}",
+                path.display()
+            ));
         }
         files.push(path);
     }

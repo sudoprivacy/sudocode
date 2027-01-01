@@ -308,10 +308,14 @@ fn queued_sends_are_shown_until_the_queue_empties() {
     });
     assert_eq!(unavailable.health, "ok");
     std::fs::remove_dir(&invalid).unwrap();
-    status_until(&mut session, "the original send is visible again", |status| {
-        status.sending.starts_with("degraded: 1 queued for retry")
-            && status.footer.contains("A2A: 1 send queued for")
-    });
+    status_until(
+        &mut session,
+        "the original send is visible again",
+        |status| {
+            status.sending.starts_with("degraded: 1 queued for retry")
+                && status.footer.contains("A2A: 1 send queued for")
+        },
+    );
     let left = outbox.list().unwrap().remove(0);
     outbox.settle(&left, SendOutcome::Delivered).unwrap();
     status_until(

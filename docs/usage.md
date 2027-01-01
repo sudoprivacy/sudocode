@@ -714,12 +714,20 @@ other results continue to render while it waits. When one call asks several
 questions, ← or Shift+Tab returns to the previous question with its answer
 selected, so an answer can be changed before the last one is given. MCP tools
 can overlap when they declare `readOnlyHint` and use stdio or Streamable HTTP;
-other MCP transports and resource/prompt wrappers remain serial. A visible
-tool card may still be queued: the amber border marks actual execution.
-Until its result arrives, a card stays open with a dashed `╎` tail; the
-completed card closes with `╰─`. While a call runs, its border breathes between
-amber and a fainter shade about once a second; with 16 colors or `NO_COLOR`
-it stays steady.
+other MCP transports and resource/prompt wrappers remain serial.
+
+When several calls are pending, each gets one line. `●` means running and `○`
+means queued, even with `NO_COLOR`. The status row shows counts such as
+`2 running · 3 queued` unless a tool is reporting progress. A batch can run
+one call at a time. For example, `Send`, a file-writing command, `Monitor`
+startup and `TodoWrite` each wait for earlier calls to finish.
+The ten-row preview reserves space for messages, then running tools, then
+queued tools. Visible rows keep their arrival order. A count shows how many
+calls were folded.
+
+A single call keeps its open frame with a dashed `╎` tail when it fits.
+The running marker or frame pulses amber and stays steady with 16 colors or
+`NO_COLOR`. Completed cards close with `╰─` in scrollback.
 Completed results appear immediately, even while another call is still running.
 Captured stdout/stderr belongs to that Bash invocation; a concurrently spawned
 sibling cannot keep its output pipes open after the command exits.

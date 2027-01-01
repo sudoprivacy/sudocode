@@ -830,7 +830,43 @@ pub(crate) fn render_tool_card(content: &ToolCardContent, status: ToolStatus) ->
     )
 }
 
-/// SSOT for how a tool call looks on screen: an L-frame whose color carries
+fn tool_status_color(status: ToolStatus, is_pulse_low: bool) -> Color {
+    let color = theme().color(match status {
+        ToolStatus::Queued => TextRole::Secondary,
+        ToolStatus::Running => TextRole::Brand,
+        ToolStatus::Ok => TextRole::Info,
+        ToolStatus::Error => TextRole::Error,
+        ToolStatus::Review => TextRole::Secondary,
+    });
+    if is_pulse_low && status == ToolStatus::Running {
+        theme()
+            .brand_pulse_low(crate::render::ColorSupport::detect())
+            .unwrap_or(color)
+    } else {
+        color
+    }
+}
+
+/// The same highlighted identity as a full card, in one gutter-aligned row.
+/// Shape carries the lifecycle even without color.
+pub(crate) fn pending_tool_row(
+    content: &ToolCardContent,
+    status: ToolStatus,
+    width: usize,
+    is_pulse_low: bool,
+) -> String {
+    let marker = if status == ToolStatus::Running {
+        "●"
+    } else {
+        "○"
+    };
+    let color = ansi_fg(tool_status_color(status, is_pulse_low));
+    let title = crate::render::left_frame::single_line_header(&content.header);
+    let row = format!("{RESET}{color}{marker}{RESET} {title}");
+    format!("{}{RESET}", truncate_to_width(&row, width))
+}
+
+/// A single pending call or a finished result uses an L-frame whose color carries
 /// the status. `╭─ header` / `│ body…` / `╰─`, colored amber (running),
 /// syntax-theme green (ok), or red (error). A call that is still queued or
 /// running has not finished, so its frame stays open with a `╎` tail and closes
@@ -854,27 +890,14 @@ pub(crate) fn render_tool_card_with_width(
 ) -> String {
     use crate::render::left_frame;
 
-    let color = theme().color(match status {
-        ToolStatus::Queued => TextRole::Secondary,
-        ToolStatus::Running => TextRole::Brand,
-        ToolStatus::Ok => TextRole::Info,
-        ToolStatus::Error => TextRole::Error,
-        ToolStatus::Review => TextRole::Secondary,
-    });
-    let color = if is_pulse_low && status == ToolStatus::Running {
-        theme()
-            .brand_pulse_low(crate::render::ColorSupport::detect())
-            .unwrap_or(color)
-    } else {
-        color
-    };
+    let color = tool_status_color(status, is_pulse_low);
     let tail = if matches!(status, ToolStatus::Queued | ToolStatus::Running) {
         left_frame::Tail::Open
     } else {
         left_frame::Tail::Closed
     };
     // Keep the full identity cached so a running card reveals more on resize.
-    let header = content.header.replace(['\n', '\r', '\t'], " ");
+    let header = left_frame::single_line_header(&content.header);
     let is_truncated = display_width(&header) > left_frame::header_width(term_width);
     let command = content
         .command
@@ -887,7 +910,7 @@ pub(crate) fn render_tool_card_with_width(
     let title = header_rows
         .as_ref()
         .and_then(|rows| rows.first())
-        .map_or(header.as_str(), String::as_str);
+        .map_or(header.as_ref(), String::as_str);
     left_frame::render(
         title,
         header_rows

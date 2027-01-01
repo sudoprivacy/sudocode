@@ -253,7 +253,9 @@ impl ActivityState {
                 reason,
             },
             ActivityPhase::Reasoning => StatusContent::Reasoning,
-            ActivityPhase::Working if tools.count > 0 || tools.progress.is_some() => {
+            ActivityPhase::Working
+                if tools.running + tools.queued > 0 || tools.progress.is_some() =>
+            {
                 StatusContent::Tools(tools)
             }
             ActivityPhase::Working => StatusContent::Working,
@@ -283,9 +285,22 @@ impl ActivityState {
 /// This is not a second tool registry or independently maintained counter.
 #[derive(Default)]
 pub(crate) struct ToolActivity<'a> {
-    pub(crate) count: usize,
+    pub(crate) running: usize,
+    pub(crate) queued: usize,
     pub(crate) name: Option<&'a str>,
     pub(crate) progress: Option<&'a str>,
+}
+
+impl ToolActivity<'_> {
+    pub(crate) fn counts(&self) -> String {
+        match (self.running, self.queued) {
+            (0, 0) => String::new(),
+            (0, 1) => "1 tool queued".into(),
+            (0, queued) => format!("{queued} tools queued"),
+            (running, 0) => format!("{running} running"),
+            (running, queued) => format!("{running} running · {queued} queued"),
+        }
+    }
 }
 
 /// Mutually exclusive content modules inside the existing status row.
@@ -317,7 +332,10 @@ impl StatusContent<'_> {
                 if let Some(progress) = tools.progress {
                     return progress.into();
                 }
-                match tools.count {
+                if tools.queued > 0 {
+                    return tools.counts().into();
+                }
+                match tools.running {
                     0 => "Running…".to_string(),
                     1 => format!("Running {}…", tools.name.unwrap_or("tool")),
                     count => format!("Running {count} tools…"),

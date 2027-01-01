@@ -5,6 +5,7 @@ use std::{collections::HashSet, fmt::Write as _};
 use super::{
     plural, theme, wrap_ansi_to_width, TextRole, ToolCardContent, ToolKind, ToolStatus, DIM, RESET,
 };
+use crate::render::left_frame;
 use crate::render::text_layout::{single_line, truncate_to_width};
 use serde_json::Value;
 
@@ -73,7 +74,7 @@ impl Exploration {
             }
         }
         Some(format!(
-            "    {DIM}{} · Ctrl+O details{RESET}",
+            "  {DIM}{} · Ctrl+O details{RESET}",
             parts.join(" · ")
         ))
     }
@@ -123,18 +124,14 @@ pub(super) fn render(
     } else {
         ("✓", TextRole::Info)
     };
-    let color = theme().fg_seq(role);
-    let cols = width.saturating_sub(4).max(1);
+    let frame = format!("{RESET}{}", theme().fg_seq(role));
+    let cols = left_frame::body_width(width);
     let label = content
         .header
         .strip_prefix("📝 ")
         .or_else(|| content.header.strip_prefix("✏️ "))
         .unwrap_or(&content.header);
     let mut header = label.replace(['\n', '\r', '\t'], " ");
-    let mut body = String::new();
-    if let Some(script) = &content.command {
-        let _ = writeln!(body, "{script}");
-    }
     if !shell
         && output
             .as_str()
@@ -142,35 +139,34 @@ pub(super) fn render(
     {
         let _ = write!(header, " {DIM}· saved output · Ctrl+O{RESET}");
     }
-    if matches!(kind, Some(Grep | Glob)) && status == ToolStatus::Ok {
-        if let Some(files) = output["filenames"].as_array() {
-            // These are returned hits. A search scope is not a record of
-            // every file the backend opened.
-            for path in files.iter().filter_map(Value::as_str) {
-                let _ = writeln!(body, "{}", single_line(path));
-            }
-        }
-        if output["truncated"] == true
+    let search = matches!(kind, Some(Grep | Glob)) && status == ToolStatus::Ok;
+    if search
+        && (output["truncated"] == true
             || output["appliedLimit"].is_number()
-            || output["appliedOffset"].is_number()
-        {
-            let _ = write!(header, " {DIM}· windowed{RESET}");
-        }
-    }
-    if let Some(detail) = &content.body {
-        body.push_str(detail);
+            || output["appliedOffset"].is_number())
+    {
+        let _ = write!(header, " {DIM}· windowed{RESET}");
     }
     let mut text = String::new();
     for (n, row) in wrap_ansi_to_width(&header, cols).iter().enumerate() {
         if n == 0 {
-            let _ = write!(text, "  {RESET}{color}{symbol}{RESET} {row}");
+            let _ = write!(text, "{frame}{symbol}{RESET} {row}");
         } else {
-            let _ = write!(text, "\n    {row}");
+            let _ = write!(text, "\n  {row}");
         }
     }
-    for line in body.lines() {
-        for row in wrap_ansi_to_width(line, cols) {
-            let _ = write!(text, "\n  {RESET}{color}│{RESET} {row}");
+    if search {
+        if let Some(files) = output["filenames"].as_array() {
+            // Returned hits only. The scope does not tell us which other
+            // files the backend opened.
+            for path in files.iter().filter_map(Value::as_str) {
+                left_frame::append_body_line(&mut text, &single_line(path), width, &frame);
+            }
+        }
+    }
+    for source in content.command.iter().chain(content.body.iter()) {
+        for line in source.lines() {
+            left_frame::append_body_line(&mut text, line, width, &frame);
         }
     }
     Receipt { text, exploration }

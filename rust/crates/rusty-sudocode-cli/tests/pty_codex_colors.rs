@@ -619,11 +619,7 @@ fn expect_tool_border(sess: &PtySession, header: &str, foreground: &str, marker:
                 let raw = screen.raw();
                 let rows: Vec<_> = raw.rows(0, raw.size().1).collect();
                 let running = marker == "╎";
-                let prefix = if running {
-                    "╭─".to_string()
-                } else {
-                    format!("  {marker}")
-                };
+                let prefix = if running { "╭─" } else { marker };
                 let Some(start) = rows
                     .iter()
                     .rposition(|row| row.starts_with(&format!("{prefix} {header}")))
@@ -640,7 +636,7 @@ fn expect_tool_border(sess: &PtySession, header: &str, foreground: &str, marker:
                 } else {
                     let count = rows[start + 1..]
                         .iter()
-                        .take_while(|line| line.starts_with("  │"))
+                        .take_while(|line| line.starts_with("│"))
                         .count();
                     if count == 0
                         || rows
@@ -652,14 +648,8 @@ fn expect_tool_border(sess: &PtySession, header: &str, foreground: &str, marker:
                     start + count
                 };
                 (start..=end).all(|row| {
-                    let columns = if !running {
-                        2..3
-                    } else if row == start {
-                        0..2
-                    } else {
-                        0..1
-                    };
-                    columns.into_iter().all(|col| {
+                    let columns = if running && row == start { 2 } else { 1 };
+                    (0..columns).all(|col| {
                         let cell = raw.cell(u16::try_from(row).unwrap(), col).unwrap();
                         format!("{:?}", cell.fgcolor()) == foreground
                             && format!("{:?}", cell.bgcolor()) == "Default"

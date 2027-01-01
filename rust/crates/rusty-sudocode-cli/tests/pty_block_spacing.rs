@@ -149,7 +149,7 @@ fn assert_file_receipts(sess: &PtySession, expected: &BTreeMap<&str, usize>, fin
     let end = assistant_position(&rows, final_text);
     assert!(intro < end, "transcript out of order: {rows:#?}");
     let headers: Vec<_> = (intro + 1..end)
-        .filter(|&row| rows[row].starts_with("  ✓ "))
+        .filter(|&row| rows[row].starts_with("✓ "))
         .collect();
     assert_eq!(
         headers.len(),
@@ -169,7 +169,7 @@ fn assert_file_receipts(sess: &PtySession, expected: &BTreeMap<&str, usize>, fin
             assert_gap(&rows, before, header, 1);
         }
         let first = (header + 1..end)
-            .find(|&i| rows[i].starts_with("  │ "))
+            .find(|&i| rows[i].starts_with("│ "))
             .unwrap();
         let title = rows[header..first]
             .iter()

@@ -324,11 +324,11 @@ fn resumed_card_layout(is_error: bool) {
         let marker = if is_error { "✗" } else { "✓" };
         let start = rows
             .iter()
-            .position(|row| row.starts_with(&format!("  {marker} Inspect full input")))
+            .position(|row| row.starts_with(&format!("{marker} Inspect full input")))
             .unwrap();
         assert!(rows[start].contains("Bash"), "purpose and action: {rows:?}");
         assert!(
-            rows[start + 1].starts_with("  │ $ printf"),
+            rows[start + 1].starts_with("│ $ printf"),
             "command starts immediately after title: {rows:?}"
         );
         let before = rows
@@ -346,9 +346,7 @@ fn resumed_card_layout(is_error: bool) {
             .unwrap();
         assert_eq!(after, end + 2, "one blank row after evidence: {rows:?}");
         assert!(
-            rows[start + 1..end]
-                .iter()
-                .all(|row| row.starts_with("  │ ")),
+            rows[start + 1..end].iter().all(|row| row.starts_with("│ ")),
             "aligned evidence: {rows:?}"
         );
         assert!(rows[start + 1..end]
@@ -388,7 +386,7 @@ fn compact_read_keeps_input_and_reveals_source_on_demand() {
     assert!(
         !rows
             .lines()
-            .any(|line| line.starts_with("  │ ") && line.contains("XXXXX")),
+            .any(|line| line.starts_with("│ ") && line.contains("XXXXX")),
         "{rows}"
     );
     sess.send("草稿draft").unwrap();

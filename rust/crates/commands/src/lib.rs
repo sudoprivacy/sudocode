@@ -731,13 +731,6 @@ const SLASH_COMMAND_SPECS: &[SlashCommandSpec] = &[
         resume_supported: false,
     },
     SlashCommandSpec {
-        name: "undo",
-        aliases: &[],
-        summary: "Undo the last file write or edit",
-        argument_hint: None,
-        resume_supported: false,
-    },
-    SlashCommandSpec {
         name: "stop",
         aliases: &[],
         summary: "Stop the current generation",
@@ -876,6 +869,13 @@ const SLASH_COMMAND_SPECS: &[SlashCommandSpec] = &[
         summary: "Show or change the working directory",
         argument_hint: Some("[path]"),
         resume_supported: true,
+    },
+    SlashCommandSpec {
+        name: "inspect",
+        aliases: &[],
+        summary: "Browse saved tool calls and results (Ctrl+O)",
+        argument_hint: Some("[filter]"),
+        resume_supported: false,
     },
     SlashCommandSpec {
         name: "history",
@@ -1397,6 +1397,9 @@ pub enum SlashCommand {
     AddDir {
         path: Option<String>,
     },
+    Inspect {
+        filter: Option<String>,
+    },
     History {
         count: Option<String>,
     },
@@ -1444,6 +1447,7 @@ impl SlashCommand {
             Self::Doctor => "/doctor",
             Self::Config { .. } | Self::ConfigSet { .. } => "/config",
             Self::Memory { .. } => "/memory",
+            Self::Inspect { .. } => "/inspect",
             Self::History { .. } => "/history",
             Self::Diff => "/diff",
             Self::Status => "/status",
@@ -1771,6 +1775,7 @@ pub fn validate_slash_command_input(
         "tag" => SlashCommand::Tag { label: remainder },
         "output-style" => SlashCommand::OutputStyle { style: remainder },
         "add-dir" => SlashCommand::AddDir { path: remainder },
+        "inspect" => SlashCommand::Inspect { filter: remainder },
         "history" => SlashCommand::History {
             count: optional_single_arg(command, &args, "[count]")?,
         },
@@ -2315,9 +2320,10 @@ pub enum TurnPolicy {
 pub fn slash_command_turn_policy(command: &SlashCommand) -> TurnPolicy {
     match command {
         // An unknown command is reported at once; it never runs.
-        SlashCommand::Help | SlashCommand::Tasks { args: None } | SlashCommand::Unknown(_) => {
-            TurnPolicy::Now
-        }
+        SlashCommand::Help
+        | SlashCommand::Inspect { .. }
+        | SlashCommand::Tasks { args: None }
+        | SlashCommand::Unknown(_) => TurnPolicy::Now,
         SlashCommand::Model { .. } | SlashCommand::Effort { .. } => TurnPolicy::NextTurn,
         _ => TurnPolicy::AfterTurn,
     }
@@ -2326,10 +2332,10 @@ pub fn slash_command_turn_policy(command: &SlashCommand) -> TurnPolicy {
 fn slash_command_category(name: &str) -> &'static str {
     match name {
         "help" | "questions" | "status" | "cost" | "resume" | "session" | "version" | "usage"
-        | "stats" | "rename" | "clear" | "compact" | "history" | "tokens" | "cache" | "exit"
-        | "summary" | "tag" | "thinkback" | "copy" | "share" | "feedback" | "rewind" | "pin"
-        | "unpin" | "bookmarks" | "context" | "files" | "focus" | "unfocus" | "retry" | "stop"
-        | "undo" => "Session",
+        | "stats" | "rename" | "clear" | "compact" | "history" | "inspect" | "tokens" | "cache"
+        | "exit" | "summary" | "tag" | "thinkback" | "copy" | "share" | "feedback" | "rewind"
+        | "pin" | "unpin" | "bookmarks" | "context" | "files" | "focus" | "unfocus" | "retry"
+        | "stop" | "undo" => "Session",
         "model" | "permissions" | "auth" | "account" | "config" | "memory" | "theme" | "vim"
         | "voice" | "color" | "effort" | "fast" | "brief" | "output-style" | "keybindings"
         | "privacy-settings" | "stickers" | "language" | "profile" | "max-tokens"
@@ -5188,6 +5194,7 @@ pub fn handle_slash_command(
         | SlashCommand::Tag { .. }
         | SlashCommand::OutputStyle { .. }
         | SlashCommand::AddDir { .. }
+        | SlashCommand::Inspect { .. }
         | SlashCommand::History { .. }
         | SlashCommand::Undo
         | SlashCommand::ConfigSet { .. }
@@ -5800,7 +5807,7 @@ mod tests {
         assert!(!help.contains("/login"));
         assert!(!help.contains("/logout"));
         assert!(help.contains("/account [name]"));
-        assert_eq!(slash_command_specs().len(), 144);
+        assert_eq!(slash_command_specs().len(), 143);
         assert!(resume_supported_slash_commands().len() >= 39);
     }
 

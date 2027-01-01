@@ -3,8 +3,9 @@
 //! that loads the real, signed Vault plugin and follows its owner's grants
 //! file, with a real HTTP server as the operations' target. Skipped unless
 //! `SUDOCODE_VAULT_LIVE` points at those artifacts; `e2e/vault-live/run.sh`
-//! fetches and checks them, then runs this file in a container, and
-//! `e2e/vault-live/run-native.sh` runs it on a host such as macOS arm64.
+//! fetches and checks them, then runs this file in a container,
+//! `e2e/vault-live/run-native.sh` runs it on a host such as macOS arm64, and
+//! the `Vault live PTY` workflow runs it on Linux, macOS arm64 and Windows.
 //!
 //! Every case scans what it produced for the canary secret: tool stdout (stderr
 //! must be empty), the runtime's log and every process command line. The one
@@ -131,6 +132,27 @@ fn assert_unseen(runtime: &Runtime, outputs: &[&str], secret: &str) {
     assert_eq!(command_lines_containing(secret), Vec::<String>::new());
 }
 
+/// A process that carries `marker` on its command line and waits for input.
+#[cfg(not(windows))]
+fn marked_process(marker: &str) -> std::process::Command {
+    // Two commands keep the shell itself alive (a lone command may replace
+    // it, marker and all), and `read` blocks without starting a child.
+    let mut process = std::process::Command::new("sh");
+    process.args(["-c", "read -r line; :", marker]);
+    process
+}
+
+/// A process that carries `marker` on its command line and waits for input.
+#[cfg(windows)]
+fn marked_process(marker: &str) -> std::process::Command {
+    use std::os::windows::process::CommandExt as _;
+    // `set /p` waits for a line without starting a child, and `rem` carries
+    // the marker. The command is passed as written: cmd reads its own quoting.
+    let mut process = std::process::Command::new("cmd");
+    process.raw_arg(format!("/d /c \"set /p line= & rem {marker}\""));
+    process
+}
+
 /// Every case trusts the command-line scan to find the canary if it were
 /// there; a scan that saw nothing would pass them all. It must see a process
 /// that carries a marker.
@@ -138,10 +160,7 @@ fn assert_unseen(runtime: &Runtime, outputs: &[&str], secret: &str) {
 fn the_command_line_scan_sees_a_marked_process() {
     let Some(_live) = live() else { return };
     let marker = canary();
-    // Two commands keep the shell itself alive (a lone command may replace
-    // it, marker and all), and `read` blocks without starting a child.
-    let mut process = std::process::Command::new("sh")
-        .args(["-c", "read -r line; :", &marker])
+    let mut process = marked_process(&marker)
         .stdin(std::process::Stdio::piped())
         .spawn()
         .expect("spawn a marked process");

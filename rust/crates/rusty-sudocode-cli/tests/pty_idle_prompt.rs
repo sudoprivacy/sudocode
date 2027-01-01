@@ -184,10 +184,15 @@ mod wakeups {
     /// Wake-ups per second while a background shell runs and nobody types.
     /// Its footer icon redraws every 400 ms, and each redraw also wakes the
     /// reactor thread a few times. Its monitor thread looks for the exit and
-    /// for new output every 200 ms. Together they measure about 20 on Linux,
-    /// 35 on macOS and 67 on Windows. An idle prompt with one 80 ms timer
-    /// measured about 100 on Linux and Windows and about 165 on macOS.
-    const RUNNING_TASK_WAKEUPS_PER_SECOND: f64 = 100.0;
+    /// for new output every 200 ms. Together they measure about 20 on Linux
+    /// and 35 on macOS. An idle prompt with one 80 ms timer measured about 100
+    /// on Linux and 165 on macOS.
+    ///
+    /// The Windows count includes the times a busy machine preempts a thread,
+    /// so it rises with load. The quietest window of a run measured 74 to 86
+    /// without added load and up to 136 with 16 of 20 CPUs kept busy. With the
+    /// footer icon redrawing every 80 ms, no window measured below 208.
+    const RUNNING_TASK_WAKEUPS_PER_SECOND: f64 = if cfg!(windows) { 170.0 } else { 100.0 };
 
     const WINDOW: Duration = Duration::from_secs(3);
 

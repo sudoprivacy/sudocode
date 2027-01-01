@@ -14,8 +14,13 @@ on:
       - .github/workflows/managed-performance.yml
       - e2e/nexus-a2a/managed-comparisons.py
       - e2e/nexus-a2a/run-managed-subprocess.sh
-      - e2e/terminal-resize/managed-benchmark.py
-      - e2e/terminal-resize/performance-policy.json
+      # Both budgets, the paired runners and the browser harness live here.
+      - e2e/terminal-resize/**
+      - '!e2e/terminal-resize/**/*.md'
+      - rust/crates/scode-benchmark-drivers/**
+      - rust/crates/rusty-sudocode-cli/tests/common/**
+      - rust/crates/rusty-sudocode-cli/tests/pty_hyperlinks.rs
+      - rust/crates/rusty-sudocode-cli/tests/pty_render_performance.rs
 
 permissions:
   contents: read

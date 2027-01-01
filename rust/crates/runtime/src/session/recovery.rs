@@ -78,6 +78,19 @@ impl SessionSnapshotReader {
         })
     }
 
+    /// A graph projection contains messages, not a filesystem binding.
+    /// Reattach the captured source for on-demand reads of tool attachments.
+    /// The snapshot never needs to acquire another writer.
+    pub fn inspect_history(&self, visit: &mut dyn FnMut(&Session)) -> Result<(), String> {
+        let session = self
+            .read()
+            .map_err(|error| error.to_string())?
+            .with_persistence_path(&self.persistence.path)
+            .with_fs_backend(Arc::clone(&self.persistence.fs));
+        visit(&session);
+        Ok(())
+    }
+
     pub fn read(&self) -> Result<Session, SessionError> {
         let persistence = &self.persistence;
         let writer = match &*persistence

@@ -1299,6 +1299,37 @@ impl Session {
         Ok((path_str, full.len() as u64))
     }
 
+    /// Resolve only the attachment referenced by a stored result, with the
+    /// same session namespace and filesystem as the writer. The opaque key
+    /// survives context replacement even when a provider reuses a call ID.
+    pub fn stored_tool_output<'a>(
+        &self,
+        result: &'a str,
+    ) -> std::io::Result<std::borrow::Cow<'a, str>> {
+        let Some(header) = result
+            .lines()
+            .next()
+            .and_then(|s| s.strip_prefix("<persisted-output bytes="))
+        else {
+            return Ok(std::borrow::Cow::Borrowed(result));
+        };
+        let invalid =
+            || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid saved tool output");
+        let (size, key) = header.split_once(" id=\"").ok_or_else(invalid)?;
+        let key = key.strip_suffix("\">").ok_or_else(invalid)?;
+        if key.is_empty() || Self::sanitize_offload_id(key) != key {
+            return Err(invalid());
+        }
+        let path = self.tool_results_dir().ok_or_else(invalid)?.join(key);
+        let data = self.backend().read(&path.to_string_lossy())?;
+        if size.parse::<usize>().ok() != Some(data.len()) {
+            return Err(invalid());
+        }
+        String::from_utf8(data)
+            .map(std::borrow::Cow::Owned)
+            .map_err(|_| invalid())
+    }
+
     /// Opaque attachment key scoped to the originating assistant message.
     /// Legacy transcripts retain their existing attachment names.
     #[must_use]

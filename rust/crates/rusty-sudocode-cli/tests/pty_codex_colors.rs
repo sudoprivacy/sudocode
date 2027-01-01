@@ -609,38 +609,47 @@ fn expect_bash_sample(sess: &PtySession, sample: &Value, prefix: &str, no_color:
     );
 }
 
-/// `tail` is how the frame ends: `╎` while the call is in flight, `╰─` once
-/// its result is committed.
-fn expect_tool_border(sess: &PtySession, header: &str, foreground: &str, tail: &str) {
+/// Running cards retain an open frame. Completion replaces it with a
+/// regular-weight status mark and aligned evidence, without a closing row.
+fn expect_tool_border(sess: &PtySession, header: &str, foreground: &str, marker: &str) {
     common::expect_screen(
         sess,
         |_| {
             sess.render(|screen| {
                 let raw = screen.raw();
                 let rows: Vec<_> = raw.rows(0, raw.size().1).collect();
-                let Some(start) = rows.iter().rposition(|row| row.contains(header)) else {
-                    return false;
-                };
-                // No new icon or column: the original opening frame precedes
-                // the tool name, and every following row shares its column.
-                if !rows[start].starts_with(&format!("╭─ {header}")) {
-                    return false;
-                }
-                let Some(end) = (start + 1..rows.len()).find(|&row| rows[row].starts_with(tail))
+                let running = marker == "╎";
+                let prefix = if running { "╭─" } else { marker };
+                let Some(start) = rows
+                    .iter()
+                    .rposition(|row| row.starts_with(&format!("{prefix} {header}")))
                 else {
                     return false;
                 };
-                (start..=end).all(|row| {
-                    let strokes = if row == start {
-                        2
-                    } else if row == end {
-                        u16::try_from(tail.chars().count()).unwrap()
-                    } else if rows[row].starts_with('│') {
-                        1
-                    } else {
+                let end = if running {
+                    let Some(end) =
+                        (start + 1..rows.len()).find(|&row| rows[row].starts_with(marker))
+                    else {
                         return false;
                     };
-                    (0..strokes).all(|col| {
+                    end
+                } else {
+                    let count = rows[start + 1..]
+                        .iter()
+                        .take_while(|line| line.starts_with("│"))
+                        .count();
+                    if count == 0
+                        || rows
+                            .get(start + count + 1)
+                            .is_some_and(|line| line.trim() == "╰─")
+                    {
+                        return false;
+                    }
+                    start + count
+                };
+                (start..=end).all(|row| {
+                    let columns = if running && row == start { 2 } else { 1 };
+                    (0..columns).all(|col| {
                         let cell = raw.cell(u16::try_from(row).unwrap(), col).unwrap();
                         format!("{:?}", cell.fgcolor()) == foreground
                             && format!("{:?}", cell.bgcolor()) == "Default"
@@ -651,7 +660,7 @@ fn expect_tool_border(sess: &PtySession, header: &str, foreground: &str, tail: &
             })
         },
         common::DEFAULT_TIMEOUT,
-        "tool status color and regular frame strokes",
+        "tool status color and aligned regular strokes",
     );
 }
 
@@ -669,9 +678,9 @@ fn expect_completed_bash_borders(sess: &PtySession, light: bool, no_color: bool)
         sess,
         &format!("Bash({})", mock_anthropic_service::CODEX_BASH_SINGLE),
         success,
-        "╰─",
+        "✓",
     );
-    expect_tool_border(sess, "Bash(# Shell colors", success, "╰─");
+    expect_tool_border(sess, "Bash", success, "✓");
 }
 
 fn assert_running_title_resizes(sess: &mut PtySession, header: &str, light: bool, no_color: bool) {
@@ -845,7 +854,7 @@ fn no_color_bash_commands_preserve_plain_source_and_output() {
 }
 
 #[test]
-fn denied_tool_keeps_a_red_border_without_a_new_status_icon() {
+fn denied_tool_has_a_red_failure_marker_and_evidence() {
     let env = TestEnv::new_mock("tool-border-denied");
     let mut sess = env.spawn_with_env(
         &["--permission-mode", "read-only"],
@@ -867,7 +876,7 @@ fn denied_tool_keeps_a_red_border_without_a_new_status_icon() {
         common::DEFAULT_TIMEOUT,
         "denied Bash result",
     );
-    expect_tool_border(&sess, "Bash(printf 'alpha from bash')", "Idx(1)", "╰─");
+    expect_tool_border(&sess, "Bash(printf 'alpha from bash')", "Idx(1)", "✗");
     finish(&mut sess);
 }
 
@@ -1045,7 +1054,7 @@ fn bash_diff_handles_new_deleted_and_truncated_files() {
     }
     assert!(sess
         .render(|s| s.raw().contents())
-        .contains("full output preserved in session"));
+        .contains("Ctrl+O details"));
     finish(&mut sess);
 }
 

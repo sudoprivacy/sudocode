@@ -275,3 +275,257 @@ fn assert_resumed_tool_requests(dump: &std::path::Path, target: &str) {
         "the selected model received the continued history"
     );
 }
+
+/// Build a real saved transcript without depending on model output ordering.
+/// Reuse the same provider call ID in different assistant messages.
+fn push_call(session: &mut Session, name: &str, input: &Value, result: &Value, offload: bool) {
+    let id = "repeat";
+    session
+        .push_message(ConversationMessage::assistant(vec![
+            ContentBlock::ToolUse {
+                id: id.into(),
+                name: name.into(),
+                input: input.to_string(),
+                thought_signature: None,
+            },
+        ]))
+        .unwrap();
+    let result = result.to_string();
+    let stored = if offload {
+        let (_, size) = session.offload_tool_result(id, result.as_bytes()).unwrap();
+        let key = session.tool_output_id(id);
+        format!("<persisted-output bytes={size} id=\"{key}\">\nPreview only\n</persisted-output>")
+    } else {
+        result
+    };
+    session
+        .push_message(ConversationMessage::tool_result(id, name, stored, false))
+        .unwrap();
+}
+
+fn saved_tool_history(env: &TestEnv) -> std::path::PathBuf {
+    use serde_json::json;
+    let root = env.workspace_root();
+    let path = root.join("receipts.jsonl");
+    let mut saved = Session::new()
+        .with_workspace_root(root)
+        .with_persistence_path(&path);
+    saved.push_user_text("Explore the repo").unwrap();
+    for filename in ["src/中文.rs", "src/main.rs"] {
+        push_call(
+            &mut saved,
+            "read_file",
+            &json!({"path": filename}),
+            &json!({"file":{"content":"READ_SOURCE_HIDDEN","totalLines":90,"startLine":4,"numLines":12}}),
+            false,
+        );
+    }
+    push_call(
+        &mut saved,
+        "grep_search",
+        &json!({"pattern":"bind","path":"src","glob":"*.rs"}),
+        &json!({"numMatches":12,"numFiles":2,"filenames":["src/lib.rs","src/event.rs"]}),
+        false,
+    );
+    push_call(
+        &mut saved,
+        "bash",
+        &json!({"description":"Verify workspace","command":"cargo test\nline2\nline3\nline4\nONLY_IN_COMMAND"}),
+        &json!({"stdout":"first\nsecond\nthird\nONLY_IN_OUTPUT\n","exit_code":0}),
+        true,
+    );
+    push_call(
+        &mut saved,
+        "bash",
+        &json!({"command":"make test"}),
+        &json!({"stdout":"Building\nRunning tests\nNOISY_MIDDLE\nPassed 79 tests\n","exit_code":0}),
+        false,
+    );
+    push_call(
+        &mut saved,
+        "grep_search",
+        &json!({"pattern":"older","path":"src/cache"}),
+        &json!({"numFiles":1,"filenames":["src/cache/storage.rs"]}),
+        false,
+    );
+    push_call(
+        &mut saved,
+        "bash",
+        &json!({"command":"cargo check"}),
+        &json!({"stdout":"NOISY\n".repeat(40),"stderr":"E1001: immediate diagnosis","returnCodeInterpretation":"exit_code:101"}),
+        false,
+    );
+    saved
+        .push_message(ConversationMessage::assistant(vec![ContentBlock::Text {
+            text: "Inspection ready.".into(),
+        }]))
+        .unwrap();
+    saved.save_to_path(&path).unwrap();
+    path
+}
+
+#[test]
+fn inspect_resumed_calls_by_scope_without_a_visible_index() {
+    let env = TestEnv::new_mock("tool-inspect");
+    let path = saved_tool_history(&env);
+    let mut cli = env.spawn_with_env_at_size(
+        &["--resume", path.to_str().unwrap()],
+        &[("PAGER", ""), ("NO_COLOR", "1")],
+        80,
+        110,
+    );
+    common::expect_input_line_cleared(&cli, env.timeout(), "ready");
+    let screen = cli.render(|screen| screen.raw().contents());
+    for needle in [
+        "Read src/中文.rs",
+        "Read src/main.rs",
+        "lines 4–15",
+        "Grep(bind)",
+        "in src",
+        "glob *.rs",
+        "src/lib.rs",
+        "src/event.rs",
+        "2 files read · 1 search · 12 matches",
+        "Verify workspace",
+        "Passed 79 tests",
+        "src/cache/storage.rs",
+        "✗ Bash(cargo check) exit 101",
+        "E1001: immediate diagnosis",
+        "Ctrl+O",
+    ] {
+        assert!(screen.contains(needle), "missing {needle}: {screen}");
+    }
+    for hidden in [
+        "ONLY_IN_COMMAND",
+        "NOISY_MIDDLE",
+        "READ_SOURCE_HIDDEN",
+        "ONLY_IN_OUTPUT",
+        "0 matches",
+        "#26",
+    ] {
+        assert!(!screen.contains(hidden), "unexpected {hidden}: {screen}");
+    }
+    assert_eq!(
+        screen.matches("files read").count(),
+        1,
+        "a shell ends the read group"
+    );
+    cli.send("/inspect workspace").unwrap();
+    common::expect_input_line(&cli, "/inspect workspace", env.timeout(), "filter");
+    cli.send("\r").unwrap();
+    common::expect_screen(
+        &cli,
+        |s| s.contains("Tool history") && s.contains("1 item  "),
+        env.timeout(),
+        "one matching command",
+    );
+    cli.send("\r").unwrap();
+    common::expect_screen(
+        &cli,
+        |s| s.contains("ONLY_IN_COMMAND") && s.contains("ONLY_IN_OUTPUT"),
+        env.timeout(),
+        "record and saved attachment",
+    );
+    cli.send("/inspect no-such-scope\r").unwrap();
+    common::expect_screen(
+        &cli,
+        |s| s.contains("No matching completed tool calls"),
+        env.timeout(),
+        "no matches",
+    );
+    assert!(
+        env.captured_message_bodies().is_empty(),
+        "inspection must not prompt the model"
+    );
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+}
+
+#[test]
+fn count_search_and_read_stay_visible_in_one_live_group() {
+    let env = TestEnv::new_mock("inspect-live");
+    fs::write(
+        env.workspace_root().join("fixture.txt"),
+        "alpha parity line\nbeta line\ngamma parity line\n",
+    )
+    .unwrap();
+    let mut cli = env.spawn_with_env_at_size(
+        &["--permission-mode", "read-only"],
+        &[("NO_COLOR", "1")],
+        55,
+        110,
+    );
+    common::expect_input_line_cleared(&cli, env.timeout(), "ready");
+    let marker = common::turn_status_marker(&cli);
+    let prompt = env.prompt("Read and count matches", "multi_tool_turn_roundtrip");
+    cli.send(&format!("{prompt}\r")).unwrap();
+    common::expect_turn_complete_after(&cli, &marker, env.timeout(), "both tools finished");
+    let screen = cli.render(|s| s.raw().contents());
+    let (tools, answer) = screen
+        .split_once("multi-tool roundtrip complete")
+        .unwrap_or_else(|| panic!("{screen}"));
+    assert!(tools.contains("✓ Read fixture.txt"), "{screen}");
+    assert!(tools.contains("✓ Grep(parity) in fixture.txt"), "{screen}");
+    assert_eq!(
+        tools.matches("1 file read · 1 search · 2 matches").count(),
+        1,
+        "{screen}"
+    );
+    assert!(!tools.contains("alpha parity line"), "{screen}");
+    assert!(
+        answer.contains("alpha parity line"),
+        "model still received file content: {screen}"
+    );
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+}
+
+#[test]
+fn inspect_stored_output_before_an_active_turn_releases_the_session() {
+    let env = TestEnv::new_mock("inspect-active");
+    let path = saved_tool_history(&env);
+    let gate = env.workspace_root().join("stream-release");
+    fs::write(env.workspace_root().join("next.txt"), "next file").unwrap();
+    let mut cli = env.spawn_with_env_at_size(
+        &[
+            "--resume",
+            path.to_str().unwrap(),
+            "--permission-mode",
+            "read-only",
+        ],
+        &[("PAGER", ""), ("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")],
+        60,
+        110,
+    );
+    common::expect_input_line_cleared(&cli, env.timeout(), "ready");
+    let marker = common::turn_status_marker(&cli);
+    let prompt = env.tool_batch_prompt(&serde_json::json!([{
+        "id": "next-read", "name": "read_file", "input": {"path": "next.txt"},
+        "stream_wait_for": gate, "stream_pause_at": "arguments"
+    }]));
+    cli.send(&format!("{prompt}\r")).unwrap();
+    common::expect_screen(
+        &cli,
+        |_| gate.with_extension("ready").exists(),
+        env.timeout(),
+        "real turn is still streaming",
+    );
+    cli.send("/inspect workspace\r").unwrap();
+    common::expect_screen(
+        &cli,
+        |screen| screen.contains("Tool history") && screen.contains("Verify workspace"),
+        env.timeout(),
+        "can inspect earlier calls while the engine owns the turn",
+    );
+    cli.send("\r").unwrap();
+    common::expect_screen(
+        &cli,
+        |screen| screen.contains("ONLY_IN_OUTPUT"),
+        env.timeout(),
+        "the busy snapshot can read its own saved attachment",
+    );
+    fs::write(gate, "continue").unwrap();
+    common::expect_turn_complete_after(&cli, &marker, env.timeout(), "original turn finishes");
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+}

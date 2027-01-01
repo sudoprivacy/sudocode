@@ -29,6 +29,7 @@ pub(crate) fn render_repl_help() -> String {
         format!("  Auto-save            {SESSION_AUTO_SAVE_PATH}"),
         "  Resume latest        /resume latest".to_string(),
         "  Browse sessions      /session list".to_string(),
+        "  Ctrl+O               Inspect saved tool calls · /inspect [filter]".to_string(),
         "  Show prompt history  /history [count]".to_string(),
         String::new(),
         render_slash_command_help_filtered(STUB_COMMANDS),

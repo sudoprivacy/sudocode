@@ -2303,6 +2303,7 @@ fn run_resume_command(
         | SlashCommand::PrivacySettings
         | SlashCommand::Plan { .. }
         | SlashCommand::Review { .. }
+        | SlashCommand::Inspect { .. }
         | SlashCommand::Tasks { .. }
         | SlashCommand::Theme { .. }
         | SlashCommand::Voice { .. }
@@ -3204,6 +3205,7 @@ fn run_repl_iocraft_dispatch(
     // ↑ recalls the session's earlier prompts, so a resumed session continues
     // its own input history.
     let session = cli.lifecycle.session_snapshot();
+    let history_source = Arc::clone(&cli.lifecycle);
     let seed_todos = session.current_todos();
     let input_history = collect_session_prompt_history(&session)
         .into_iter()
@@ -3449,6 +3451,14 @@ fn run_repl_iocraft_dispatch(
     // iocraft's InputSlot and store the callback here. The coordinator
     // loop routes the QuestionAnswer to this closure instead of the
     // tool-question path.
+    let inspect_tools = |session_id: &str, filter: Option<String>| {
+        cli::inspect::Inspector {
+            lifecycle: Arc::clone(&history_source),
+            session_id: session_id.to_owned(),
+            filter: filter.unwrap_or_default(),
+        }
+        .open(&repl_ui_cmd, &repl_output)
+    };
     let mut pending_slash_selection: Option<SlashSelectionHandler> = None;
     let mut selection_lease: Option<engine_core::LifecycleGuard> = None;
     let mut input_state = engine_events::InputState::default();
@@ -3697,6 +3707,14 @@ fn run_repl_iocraft_dispatch(
                         &session_display.model,
                     ));
                 }
+                repl_ui::InputEvent::InspectTools => {
+                    if pending_slash_selection.is_none()
+                        && mid_turn_selection.is_none()
+                        && pending_question_answer.lock().unwrap().is_none()
+                    {
+                        mid_turn_selection = inspect_tools(&session_display.session_id, None);
+                    }
+                }
                 repl_ui::InputEvent::InspectDocument(document) => {
                     // The turn owns LiveCli while awaiting its answer. Pager
                     // inspection needs only terminal ownership, never that lock
@@ -3798,6 +3816,16 @@ fn run_repl_iocraft_dispatch(
                             }
                         } else {
                             repl_output.println("Finish or dismiss the active selection before reviewing another request.");
+                        }
+                        continue;
+                    }
+                    if let Ok(Some(SlashCommand::Inspect { filter })) = &parsed {
+                        if pending_slash_selection.is_none()
+                            && mid_turn_selection.is_none()
+                            && pending_question_answer.lock().unwrap().is_none()
+                        {
+                            mid_turn_selection =
+                                inspect_tools(&session_display.session_id, filter.clone());
                         }
                         continue;
                     }
@@ -4760,10 +4788,7 @@ impl LiveCli {
         if session.messages().is_empty() {
             return String::new();
         }
-        render_engine::replay(
-            session.messages(),
-            cli::format::ToolResultView::WithTodoPanel,
-        )
+        render_engine::replay(session.messages(), cli::format::ToolResultView::Interactive)
     }
 
     /// Build the status line for a freshly resumed session: the same B2 line the
@@ -4840,7 +4865,7 @@ impl LiveCli {
         // never committed to durable scrollback, so `Running` cannot outlive
         // the call regardless of whether a `ui` overlay is present.
         let tool_result_view = if ui.is_some() {
-            cli::format::ToolResultView::WithTodoPanel
+            cli::format::ToolResultView::Interactive
         } else {
             cli::format::ToolResultView::Standalone
         };
@@ -5735,6 +5760,7 @@ impl LiveCli {
             | SlashCommand::PrivacySettings
             | SlashCommand::Plan { .. }
             | SlashCommand::Review { .. }
+            | SlashCommand::Inspect { .. }
             | SlashCommand::Tasks { .. }
             | SlashCommand::Theme { .. }
             | SlashCommand::Voice { .. }

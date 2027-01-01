@@ -296,11 +296,11 @@ impl SessionEngine {
 
     /// Read outside both the turn and identity locks. A session switch during
     /// storage I/O invalidates the result, even if the old ID was resumed.
-    fn read_snapshot(
+    fn read_snapshot<T>(
         &self,
         expected_id: Option<&str>,
-        read: impl FnOnce(&runtime::SessionSnapshotReader) -> Result<Value, String>,
-    ) -> Result<Option<Value>, String> {
+        read: impl FnOnce(&runtime::SessionSnapshotReader) -> Result<T, String>,
+    ) -> Result<Option<T>, String> {
         let reader = {
             let source = self
                 .runtime_identity
@@ -1891,6 +1891,13 @@ pub trait SessionLifecycle: Send + Sync + 'static {
     fn workspace_root(&self) -> Result<String, String>;
     /// A clone of the current session (for export / status / read inspection).
     fn session_snapshot(&self) -> runtime::Session;
+    /// Project a local history view on demand. Never wait for the turn mutex
+    /// or keep a copy of the transcript behind a picker.
+    fn inspect_history(
+        &self,
+        session_id: &str,
+        visit: &mut dyn FnMut(&runtime::Session),
+    ) -> Result<(), String>;
     /// The active session's handle (id + persistence path). Owned clone so a
     /// slash-command handler can name the session without touching the runtime
     /// mid-turn.
@@ -2068,6 +2075,23 @@ impl SessionLifecycle for SessionEngine {
     }
     fn session_snapshot(&self) -> runtime::Session {
         self.lock_session().runtime.session().clone()
+    }
+
+    fn inspect_history(
+        &self,
+        session_id: &str,
+        visit: &mut dyn FnMut(&runtime::Session),
+    ) -> Result<(), String> {
+        if let Ok(guard) = self.session.try_lock() {
+            let session = guard.runtime.session();
+            if session.session_id != session_id {
+                return Err("Session changed. Reopen tool history.".into());
+            }
+            visit(session);
+            return Ok(());
+        }
+        self.read_snapshot(Some(session_id), |reader| reader.inspect_history(visit))?
+            .ok_or_else(|| "No saved history available during this turn.".to_string())
     }
 
     fn session_handle(&self) -> SessionHandle {

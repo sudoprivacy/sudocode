@@ -2390,7 +2390,7 @@ fn run_agent_list(
     host: Option<&dyn runtime::runtime_status::RuntimeObservationHost>,
 ) -> Result<String, String> {
     validate_agent_list(input)?;
-    let rows = directory_rows(fs, host)?;
+    let DirectoryRows { rows, .. } = directory_rows(fs, host)?;
     let agents: Vec<_> = rows
         .iter()
         .map(|row| AgentAddress {
@@ -2412,14 +2412,28 @@ pub fn collect_agent_directory(
     fs: &dyn FsBackend,
     host: Option<&dyn runtime::runtime_status::RuntimeObservationHost>,
 ) -> Result<Value, String> {
-    let agents = directory_rows(fs, host)?;
+    let DirectoryRows { rows, unknown } = directory_rows(fs, host)?;
+    let mut agents = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut agent = json!(row);
+        if row.kind == "peer" && !row.active && unknown.contains(&row.send_to) {
+            agent["active"] = Value::Null;
+        }
+        agents.push(agent);
+    }
     Ok(json!({ "agents": agents, "count": agents.len() }))
+}
+
+struct DirectoryRows {
+    rows: Vec<AgentListRow>,
+    // Only the navigator distinguishes an expired registration from an exit.
+    unknown: BTreeSet<String>,
 }
 
 fn directory_rows(
     fs: &dyn FsBackend,
     host: Option<&dyn runtime::runtime_status::RuntimeObservationHost>,
-) -> Result<Vec<AgentListRow>, String> {
+) -> Result<DirectoryRows, String> {
     use runtime::runtime_status::{AgentPresenceState, ZonePresence};
 
     let Some(host) = host else {
@@ -2427,7 +2441,10 @@ fn directory_rows(
             return Err("agent presence unavailable for the authenticated mailbox".into());
         }
         // Standalone filesystem mailboxes have no online observation source.
-        return collect_agent_list(&BTreeSet::new(), fs);
+        return Ok(DirectoryRows {
+            rows: collect_agent_list(&BTreeSet::new(), fs)?,
+            unknown: BTreeSet::new(),
+        });
     };
     let presence = host
         .zone_presence()
@@ -2448,15 +2465,12 @@ fn directory_rows(
             online.insert(agent.name);
         }
     }
-    let rows = collect_agent_list(&online, fs)?;
-    // An expired registration outside our address book cannot affect discovery.
-    if rows
-        .iter()
-        .any(|row| row.kind == "peer" && unknown.contains(&row.send_to))
-    {
-        return Err("agent presence unavailable: unknown peer activity".into());
-    }
-    Ok(rows)
+    // A complete snapshot can include an expired heartbeat. Keep that address
+    // routable and limit its uncertainty to the affected peer.
+    Ok(DirectoryRows {
+        rows: collect_agent_list(&online, fs)?,
+        unknown,
+    })
 }
 
 #[allow(clippy::needless_pass_by_value)]

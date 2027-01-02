@@ -87,6 +87,8 @@ Call `agent_list` with an empty object. Each row in `agents` contains
 `name`, `active` and optionally `description`. Copy `name` unchanged into
 `send.to`. A subagent uses its task handle so two workers can share a display
 label. A peer and a task sharing a routing key produce an explicit error.
+For a peer, `active: true` means the zone observed it online. A false value
+can also mean its heartbeat expired. You can still send it durable mail.
 The terminal navigator retains the attachment, display label and refresh time.
 Descriptions are optional and persist until replaced or removed.
 

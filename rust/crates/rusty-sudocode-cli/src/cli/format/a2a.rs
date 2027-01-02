@@ -216,9 +216,12 @@ pub(super) fn agent_list_card(
     let hidden = agents.len() - listed.len();
     let hidden_active = active - listed.iter().filter(|agent| is_active(agent)).count();
     if hidden > 0 {
-        rows.push(match (active, hidden_active) {
-            (0, _) => format!("… +{hidden} agents · full list preserved in session"),
-            (_, 0) => format!("… +{hidden} inactive agents · full list preserved in session"),
+        let rich_rows = agents.iter().all(|agent| agent.get("kind").is_some());
+        rows.push(match hidden_active {
+            0 if active > 0 && rich_rows => {
+                format!("… +{hidden} inactive agents · full list preserved in session")
+            }
+            0 => format!("… +{hidden} agents · full list preserved in session"),
             _ => format!(
                 "… +{hidden} agents ({hidden_active} active) · full list preserved in session"
             ),
@@ -273,6 +276,10 @@ pub(crate) fn agent_row(agent: &Value) -> Option<String> {
     }
     match (kind, agent.get("active").and_then(Value::as_bool)) {
         ("peer", Some(true)) => row.push_str(" · online"),
+        ("peer", None) if agent.get("active").is_some_and(Value::is_null) => {
+            row.push_str(" · unknown peer activity");
+        }
+        ("agent", Some(false)) => row.push_str(" · activity unconfirmed"),
         ("peer", _) => {}
         (_, Some(active)) => row.push_str(if active { " · active" } else { " · inactive" }),
         (_, None) => {}

@@ -40,10 +40,13 @@ fn peer_refresh_distinguishes_exit_from_an_incomplete_or_unknown_report() {
     );
     writer.send("/exit\r").unwrap();
     assert_eq!(writer.expect_eof().unwrap(), 0);
+    let pair_root = local_pair_root_in(env.config_home());
+    let other = Mailbox::workspace_local(&pair_root, "other-peer".into());
+    other.ensure_presence().unwrap();
 
     // A third route owns its entry but cannot establish this peer's state.
     // Drive the same socket protocol as the second process above.
-    let routes = local_pair_root_in(env.config_home()).join("runtime-instances");
+    let routes = pair_root.join("runtime-instances");
     let route = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     route.set_nonblocking(true).unwrap();
     let owner = std::fs::File::create_new(routes.join("partial.owner.lock")).unwrap();
@@ -59,11 +62,6 @@ fn peer_refresh_distinguishes_exit_from_an_incomplete_or_unknown_report() {
             "incomplete zone directory",
         ),
         (
-            json!({"version":2,"zone_id":"root","complete":true,
-                "agents":[{"name":peer,"state":"unknown"}]}),
-            "unknown peer activity",
-        ),
-        (
             json!({"version":1,"zone_id":"root","complete":true,"agents":[]}),
             "invalid runtime presence response",
         ),
@@ -72,17 +70,39 @@ fn peer_refresh_distinguishes_exit_from_an_incomplete_or_unknown_report() {
         answer_directory_probe(&route, &entry, &report, env.timeout());
         common::expect_screen(
             &reader,
-            |s| s.contains(expected) && !s.contains(peer),
+            |s| s.contains(expected) && !s.contains(peer) && !s.contains("other-peer"),
             env.timeout(),
             expected,
         );
     }
+    let mixed = json!({"version":2,"zone_id":"root","complete":true,"agents":[
+        {"name":peer,"state":"unknown"},{"name":"other-peer","state":"online"}
+    ]});
+    reader.send("r").unwrap();
+    answer_directory_probe(&route, &entry, &mixed, env.timeout());
+    common::expect_screen(
+        &reader,
+        |s| {
+            s.contains("directory-writer · unknown peer activity")
+                && s.contains("other-peer · online")
+                && !s.contains("directory-writer · online")
+                && !s.contains("unavailable")
+        },
+        env.timeout(),
+        "expired attendance affects only that peer",
+    );
     // The retired route's leftover entry is no longer part of the snapshot.
     drop(owner);
     reader.send("r").unwrap();
     common::expect_screen(
         &reader,
-        |s| s.contains(peer) && !s.contains(" · online") && !s.contains("unavailable"),
+        |s| {
+            s.contains(peer)
+                && s.contains("other-peer")
+                && !s.contains(" · online")
+                && !s.contains("unknown peer activity")
+                && !s.contains("unavailable")
+        },
         env.timeout(),
         "the address remains after exit without an online indicator",
     );

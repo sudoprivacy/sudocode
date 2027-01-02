@@ -710,10 +710,11 @@ cannot receive. An offline peer can still receive durable mail. A failed
 presence lookup makes discovery fail without returning false activity bits.
 The Node client calls `runtime_directory.presence_v2` in its authenticated
 zone. The client allows five seconds for the round trip, including the
-node's three-second fan-out. A complete response can establish that a
-missing peer is offline. An incomplete response or an explicit `unknown`
-for an addressable peer prevents a boolean result. An expired registration
-outside the address book does not invalidate an otherwise complete list.
+node's three-second fan-out. An incomplete response fails discovery. In a
+complete response, a missing peer is offline and an explicit `unknown`
+means the registration expired without proof of exit. Both remain addressable
+with `active: false`. The navigator marks the latter as unknown. Other
+addresses and their observed activity remain available.
 Use matching node and client versions. Discovery never retries an older
 protocol or changes the mailbox selected for sending. Hosts with only a
 filesystem mailbox have no observed online peers.

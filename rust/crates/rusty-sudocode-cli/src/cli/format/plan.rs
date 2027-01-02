@@ -12,7 +12,7 @@ fn review_status(output: &Value) -> Option<PlanReviewStatus> {
 pub(super) fn status(output: &Value, fallback: ToolStatus) -> ToolStatus {
     match review_status(output) {
         Some(PlanReviewStatus::RevisionRequested | PlanReviewStatus::Cancelled) => {
-            ToolStatus::Review
+            ToolStatus::Neutral
         }
         _ => fallback,
     }

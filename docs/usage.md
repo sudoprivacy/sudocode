@@ -608,9 +608,12 @@ returning. Consecutive successful reads and searches share a short summary.
 Match totals appear only when all searches supplied counts. Each operation
 appears immediately, even if another tool is still running.
 
-A check mark indicates success and a cross indicates an error. A background
+Short results use `✓` for success, `✗` for failure and `•` for a background
+launch. A wrapped title or output gets a continuous left border in the same
+status color. Without color, the mark stays in the frame title. A background
 launch identifies the task. Shell commands show their purpose when supplied,
-a highlighted command preview and a few lines of output. Failures prioritize
+a highlighted command preview and a few lines of output. If the command
+would break across title rows, it starts on its own `$` row. Failures prioritize
 diagnostics. Unified patches keep additional context. Approvals still show the
 proposed operation before execution.
 

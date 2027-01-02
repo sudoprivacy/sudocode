@@ -364,6 +364,119 @@ fn saved_tool_history(env: &TestEnv) -> std::path::PathBuf {
     path
 }
 
+fn seed_shell_layout(env: &TestEnv, path: &std::path::Path) {
+    use serde_json::json;
+
+    let mut saved = Session::new().with_workspace_root(env.workspace_root());
+    saved.push_user_text("Check the workspace").unwrap();
+    push_call(
+        &mut saved,
+        "bash",
+        &json!({"description":"Inspect 仓库 changes","command":"git status --short"}),
+        &json!({"stdout":"","exit_code":0}),
+        false,
+    );
+    push_call(
+        &mut saved,
+        "bash",
+        &json!({"description":"Find process","command":format!("pgrep -af {}", "long-name".repeat(12))}),
+        &json!({"stdout":"PROCESS_LIST_END","exit_code":101}),
+        false,
+    );
+    for (command, result) in [
+        ("false", json!({"exit_code":1})),
+        ("watch", json!({"backgroundTaskId":"T1"})),
+    ] {
+        push_call(
+            &mut saved,
+            "bash",
+            &json!({"command":command}),
+            &result,
+            false,
+        );
+    }
+    saved
+        .push_message(ConversationMessage::assistant(vec![ContentBlock::Text {
+            text: "Checks complete.".into(),
+        }]))
+        .unwrap();
+    saved.save_to_path(path).unwrap();
+}
+
+/// A purpose and a single command can occupy two physical rows even when
+/// there is no stdout. Keep both inside one frame, with no dangling header.
+#[test]
+fn empty_shell_result_uses_actual_title_width_for_the_frame() {
+    use unicode_width::UnicodeWidthStr;
+
+    let env = TestEnv::new_mock("tool-title-wrap");
+    let path = env.workspace_root().join("title.jsonl");
+    seed_shell_layout(&env, &path);
+    let title = "Inspect 仓库 changes · Bash(git status --short)";
+    let fits = u16::try_from(format!("✓ {title}").width()).unwrap();
+    let mut success_color = None;
+    for (width, no_color) in [(fits, ""), (fits - 1, ""), (fits - 1, "1")] {
+        let mut cli = env.spawn_with_env_at_size(
+            &["--resume", path.to_str().unwrap()],
+            &[
+                ("NO_COLOR", no_color),
+                ("TERM", "xterm-256color"),
+                ("COLORTERM", "truecolor"),
+            ],
+            50,
+            width,
+        );
+        common::expect_input_line_cleared(&cli, env.timeout(), "replay ready");
+        cli.render(|screen| {
+            let raw = screen.raw();
+            let rows: Vec<_> = raw.rows(0, raw.size().1).collect();
+            let start = rows
+                .iter()
+                .position(|row| row.contains("Inspect 仓库"))
+                .unwrap();
+            if no_color.is_empty() {
+                let cue = raw.cell(u16::try_from(start).unwrap(), 0).unwrap();
+                let color = cue.fgcolor();
+                assert_eq!(*success_color.get_or_insert(color), color, "{rows:?}");
+            }
+            if width == fits {
+                assert_eq!(rows[start], format!("✓ {title}"), "{rows:?}");
+                assert!(!rows[start + 1].starts_with('╰'), "{rows:?}");
+            } else {
+                let lead = if no_color.is_empty() {
+                    "╭─ "
+                } else {
+                    "╭─ ✓ "
+                };
+                assert_eq!(
+                    rows[start],
+                    format!("{lead}Inspect 仓库 changes · Bash"),
+                    "{rows:?}"
+                );
+                assert_eq!(rows[start + 1], "│ $ git status --short", "{rows:?}");
+                assert_eq!(rows[start + 2], "╰─", "{rows:?}");
+            }
+            let failed = rows
+                .iter()
+                .position(|row| row.contains("Find process"))
+                .unwrap();
+            assert!(
+                rows[failed].ends_with("Find process · Bash exit 101"),
+                "{rows:?}"
+            );
+            assert!(rows[failed + 1].starts_with("│ $ pgrep -af "), "{rows:?}");
+            assert!(rows[failed + 1].ends_with("… · Ctrl+O"), "{rows:?}");
+            assert_eq!(rows[failed + 2], "│ PROCESS_LIST_END", "{rows:?}");
+            assert_eq!(rows[failed + 3], "╰─", "{rows:?}");
+            for label in ["✗ Bash(false) exit 1", "• Bash(watch) backgrounded (T1)"] {
+                assert!(rows.iter().any(|line| line == label), "{rows:?}");
+            }
+        });
+        cli.send("/exit\r").unwrap();
+        assert_eq!(cli.expect_eof().unwrap(), 0);
+    }
+}
+
 #[test]
 fn inspect_resumed_calls_by_scope_without_a_visible_index() {
     let env = TestEnv::new_mock("tool-inspect");
@@ -380,7 +493,7 @@ fn inspect_resumed_calls_by_scope_without_a_visible_index() {
         "Read src/中文.rs",
         "Read src/main.rs",
         "lines 4–15",
-        "Grep(bind)",
+        "╭─ ✓ Grep(bind)",
         "in src",
         "glob *.rs",
         "src/lib.rs",
@@ -389,7 +502,7 @@ fn inspect_resumed_calls_by_scope_without_a_visible_index() {
         "Verify workspace",
         "Passed 79 tests",
         "src/cache/storage.rs",
-        "✗ Bash(cargo check) exit 101",
+        "╭─ ✗ Bash(cargo check) exit 101",
         "E1001: immediate diagnosis",
         "Ctrl+O",
     ] {

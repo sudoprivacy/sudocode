@@ -373,6 +373,10 @@ fn the_effort_picker_during_a_turn_belongs_to_the_model_chosen_in_that_turn() {
 
 #[test]
 fn model_picker_and_confirmation_have_separate_history_from_streaming_thinking() {
+    // Each independently signed summary owns a lead, even when the model
+    // picker and its confirmation are inserted between the two summaries.
+    let first = "✻ First reasoning marker.";
+    let second = "✻ Second reasoning marker.";
     let env = TestEnv::new_mock("thinking-model-picker-spacing");
     let gate = env.workspace_root().join("release-tool");
     let release = Release(env.workspace_root().to_path_buf());
@@ -404,11 +408,7 @@ fn model_picker_and_confirmation_have_separate_history_from_streaming_thinking()
     session.send("\r").unwrap();
     common::expect_screen(
         &session,
-        |screen| {
-            screen
-                .lines()
-                .any(|row| row.trim() == "✻ First reasoning marker.")
-        },
+        |screen| screen.lines().any(|row| row.trim() == first),
         env.timeout(),
         "thinking before the model picker",
     );
@@ -441,9 +441,7 @@ fn model_picker_and_confirmation_have_separate_history_from_streaming_thinking()
     let screen = common::expect_screen_rows_settled(
         &session,
         |screen| {
-            screen
-                .lines()
-                .any(|row| row.trim() == "Second reasoning marker.")
+            screen.lines().any(|row| row.trim() == second)
                 && screen.contains("Concurrency batch done.")
         },
         env.timeout(),
@@ -454,14 +452,14 @@ fn model_picker_and_confirmation_have_separate_history_from_streaming_thinking()
         "nothing more is asked when the turn ends:\n{screen}"
     );
     let rows: Vec<_> = screen.lines().collect();
-    let boundaries = [
-        "✻ First reasoning marker.",
-        "❯ /model",
-        "Current:",
-        "Model switches to ",
-        "Second reasoning marker.",
-    ]
-    .map(|marker| {
+    for marker in [first, second] {
+        assert_eq!(
+            rows.iter().filter(|row| row.trim() == marker).count(),
+            1,
+            "{screen}"
+        );
+    }
+    let boundaries = [first, "❯ /model", "Current:", "Model switches to ", second].map(|marker| {
         rows.iter()
             .position(|row| row.trim_start().starts_with(marker))
             .unwrap_or_else(|| panic!("missing {marker}:\n{screen}"))

@@ -305,7 +305,8 @@ without a result or could not request finalization.
 prerequisites (Python modules, the signing key's sign/verify round trip, gh,
 PowerShell 7, the MSVC toolchain, the compiler cache and each shared compiler
 store's size and last write, and Docker) with the fix for each; it grants no
-acceptance. The checks themselves
+acceptance. On Windows it also reports a home path that makes default run
+folders too long, with the commands that avoid it. The checks themselves
 also verify the MSVC toolchain and Docker before joining the host queue, and a
 compiler-cache server that does not answer a probe compile within 2 minutes is
 replaced by plain Cargo for that run.

@@ -8,6 +8,9 @@ const windows = process.platform === 'win32';
  * window without a turn and without entering the model's history. Windows needs
  * about 0.3 s to start the shell, so there it runs after the reply. */
 const EVENT = windows ? 'Stop' : 'UserPromptSubmit';
+/** Seconds. Codex shows an error when a hook runs out of time, and a first
+ * PowerShell start on a busy Windows machine has taken 30 s. */
+const TIMEOUT = windows ? 60 : 5;
 const SCRIPT = windows ? 'stuck-notice.cmd' : 'stuck-notice.sh';
 
 /** Print the notice for a conversation whose enrollment outcome is unknown,
@@ -75,8 +78,8 @@ function same(a: string, b: string): boolean {
 export interface NoticeInstallation { changed: string[]; hook: 'installed' | 'present' | 'absent'; command: string; problem?: string }
 
 /** Install the hook, or move it to this package. Codex trusts a hook by its
- * command text and its position in the file, so the command names a script at a
- * fixed path and a new hook goes last: an update asks the user nothing again.
+ * whole entry, timeout included, and its position in the file, so the command
+ * names a script at a fixed path and a new hook goes last: an update asks the user nothing again.
  * An update adds the hook once; one the user removed stays removed. The notice
  * is optional, so a failure is reported as `problem` and never thrown. */
 export function installCodexNotice(options: { node: string; entry: string; configFile: string; stateDirectory: string; codexHome: string; update: boolean }): NoticeInstallation {
@@ -88,7 +91,9 @@ export function installCodexNotice(options: { node: string; entry: string; confi
   let wroteFirst = false;
   try {
     if (windows) {
-      const unusable = [file, options.node, options.entry, options.configFile, options.stateDirectory].find(name => /[%&<>()@^|'"`$!;,=]/.test(name));
+      // The shell reads the script's path. The others stand in quotes inside the batch file.
+      const unusable = /[%&<>()@^|'"`$!;,=\u201c-\u201e]/.test(file) ? file
+        : [options.node, options.entry, options.configFile, options.stateDirectory].find(name => /[%"]/.test(name));
       if (unusable) throw new Error(`a Windows hook cannot name the path ${unusable}`);
     }
     const earlier = existsSync(file);
@@ -116,7 +121,7 @@ export function installCodexNotice(options: { node: string; entry: string; confi
       backup = path.join(backups, `hooks-${new Date().toISOString().replace(/[:.]/g, '')}.json`);
       writeFileSync(backup, before, { flag: 'wx', mode: 0o600 });
     }
-    const next = { ...settings, hooks: { ...settings.hooks, [EVENT]: [...groups, { hooks: [{ type: 'command', command, timeout: 5 }] }] } };
+    const next = { ...settings, hooks: { ...settings.hooks, [EVENT]: [...groups, { hooks: [{ type: 'command', command, timeout: TIMEOUT }] }] } };
     atomicWrite(hooksFile, JSON.stringify(next, null, 2) + '\n', before ? statSync(hooksFile).mode & 0o777 : 0o600);
     if (wroteFirst) changed.push(`wrote the notice script ${file}`);
     changed.push(`added a ${EVENT} hook to ${hooksFile}${backup ? ` (previous copy: ${backup})` : ''}`);

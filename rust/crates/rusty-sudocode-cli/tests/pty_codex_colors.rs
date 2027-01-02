@@ -628,7 +628,7 @@ fn expect_tool_border(sess: &PtySession, header: &str, foreground: &str, tail: &
                         .iter()
                         .take_while(|line| line.starts_with('│'))
                         .count();
-                if !rows.get(end).is_some_and(|line| line.trim() == tail)
+                if rows.get(end).is_none_or(|line| line.trim() != tail)
                     || (tail == "╰─" && end == start + 1)
                 {
                     return false;

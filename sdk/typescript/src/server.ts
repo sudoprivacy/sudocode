@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import { parseArgs } from 'node:util';
 import { runScodeMcp } from './mcp';
 import { runCodexMcp, runCodexMcpOwner, observeCodexOwner, prepareCodexMcp, prepareExistingCodexBinding, prepareWindowsCodexOwner, launchCodexFromConfig, recoverCompletedCodexBinding } from './codexMcp';
+import { codexNotice } from './codexNotice';
 import { installCommandShutdownSignals } from './lifecycle';
 import { runCodexEnrollment, prepareCodexEnrollment, refreshCodexProfiles } from './codexEnrollment';
 import { installCodexMcp, checkCodexNative } from './codexSetup';
@@ -63,7 +64,7 @@ async function main(): Promise<void> {
     'recover-claude-binding': {type:'string'},
     'recover-codex-binding': {type:'string'}, 'original-grant': {type:'string'},
     'enroll-codex': {type:'boolean'}, 'refresh-codex-profiles': {type:'boolean'},
-    'claude-watch': {type:'boolean'}, 'claude-deliver': {type:'boolean'}, claude: {type:'boolean'},
+    'claude-watch': {type:'boolean'}, 'claude-deliver': {type:'boolean'}, claude: {type:'boolean'}, 'codex-notice': {type:'boolean'},
     'init-codex-operator': {type:'boolean'}, 'nexus-operator': {type:'string'}, 'scode-argv': {type:'string'}, 'scode-env': {type:'string'},
     'setup-claude': {type:'boolean'}, issuer: {type:'string'}, 'node-data-dir': {type:'string'}, 'nexus-enroll': {type:'string'},
     'nexus-enroll-argv': {type:'string'}, 'config-root': {type:'string'}, 'claude-command': {type:'string'}, 'claude-argv': {type:'string'},
@@ -106,6 +107,7 @@ async function main(): Promise<void> {
       + 'scode-acp-bridge --recover-claude-binding SESSION_ID --config FILE  (finish the original enrollment of a session whose scode_status says recovery-required; issues no second credential)\n'
       + 'scode-acp-bridge --claude-watch --config FILE  (Claude Code SessionStart and CwdChanged hook: watch the session\'s delivery spool)\n'
       + 'scode-acp-bridge --claude-deliver --config FILE  (Claude Code FileChanged asyncRewake hook: exit 2 with new deliveries)\n'
+      + 'scode-acp-bridge --codex-notice --config FILE  (Codex UserPromptSubmit hook: say once in the window that this conversation could not join)\n'
       + 'scode-acp-bridge --launch-codex --config FILE -- NATIVE_ARGS  (ordinary foreground launch; preserves configured user review)\n'
       + 'scode-acp-bridge --install-codex --config FILE --command-entry PUBLIC_CODEX  (one-time installation of a prepared authorized machine)\n'
       + 'scode-acp-bridge --check-codex-native --config FILE  (read-only check that the runtime reaches its existing native daemon)\n'
@@ -222,6 +224,12 @@ async function main(): Promise<void> {
     // Exit 2 hands stderr to Claude: mid-turn, or by waking an idle session.
     const text=claudeDeliver(values.config,input);
     if(text){process.stderr.write(text);process.exitCode=2;}
+    return;
+  }
+  if(values['codex-notice']){
+    if(Object.entries(values).some(([key,value])=>value!==undefined&&!['config','codex-notice'].includes(key)))throw new Error('--codex-notice takes only --config');
+    const output=codexNotice(values.config,await hookInput());
+    if(output)console.log(output);
     return;
   }
   if(values.claude){

@@ -205,6 +205,56 @@ async function main(): Promise<void> {
     assert.equal(code, result.ok ? 0 : 1, 'the exit code follows ok');
     return result;
   };
+  /** The window notice: what the installed hook prints, as Codex runs it, and what setup does to the user's hooks. */
+  const noticeCase = async (target: Home): Promise<void> => {
+    type Hooks = { hooks: Record<string, Array<{ hooks: Array<{ command: string }> }>> };
+    const hooksFile = path.join(target.codexHome, 'hooks.json');
+    const installed = JSON.parse(fs.readFileSync(hooksFile, 'utf8')) as Hooks;
+    const { command } = installed.hooks.UserPromptSubmit[0].hooks[0];
+    assert(!command.includes(server), 'the trusted command does not change with the package');
+    const agents = path.join(target.configRoot, 'codex', 'codex-agents');
+    const id = '01a2d481-5f34-7732-b127-b9262bc7eedc', file = path.join(agents, `${id}.json`);
+    const binding = { version: 2, threadId: id, actor: 'codex-notice', operationId: '11111111-1111-4111-8111-111111111111', origin: 'enrollment',
+      workspace: target.home, canonicalWorkspace: target.home, state: 'recovery_required' };
+    const prompt = (input = JSON.stringify({ session_id: id, prompt: 'say "session_id":"x" twice' })): string => {
+      const ran = spawnSync('/bin/sh', ['-c', command], { input, encoding: 'utf8', env: { PATH: '/usr/bin:/bin' }, timeout: 15000 });
+      assert.equal(ran.status, 0, ran.stderr);
+      assert.equal(ran.stderr, '');
+      return ran.stdout;
+    };
+    fs.mkdirSync(agents, { recursive: true });
+    assert.equal(prompt(), '', 'a conversation without a binding');
+    for (const state of ['pending', 'provisioning']) {
+      fs.writeFileSync(file, JSON.stringify({ ...binding, state }));
+      assert.equal(prompt(), '', `${state} can still finish by itself`);
+    }
+    fs.writeFileSync(file, '{"state": "recovery_required"');
+    assert.equal(prompt(), '', 'a damaged record');
+    fs.writeFileSync(file, JSON.stringify(binding, null, 2));
+    for (const input of ['', 'not json', '{"session_id":"../../x"}']) assert.equal(prompt(input), '');
+    const shown = JSON.parse(prompt()) as { systemMessage: string };
+    assert.deepEqual(Object.keys(shown), ['systemMessage'], 'nothing for the model');
+    assert.match(shown.systemMessage, /start a new conversation/);
+    assert(!shown.systemMessage.includes(id) && !shown.systemMessage.includes(target.home));
+    assert.equal(prompt(), '', 'once per failure');
+    fs.writeFileSync(file, JSON.stringify({ ...binding, operationId: '22222222-2222-4222-8222-222222222222' }));
+    assert.notEqual(prompt(), '', 'another failure is news');
+    fs.rmSync(file); fs.rmSync(path.join(agents, `${id}.notice`));
+
+    // The user's own hooks stay where they are: Codex trusts each by its position.
+    const own = { description: 'mine', hooks: { Stop: [{ hooks: [{ type: 'command', command: 'true' }] }], UserPromptSubmit: [{ hooks: [{ type: 'command', command: 'echo mine' }] }] } };
+    fs.writeFileSync(hooksFile, JSON.stringify(own));
+    assert((await setup(target)).instructions.some(line => line.includes('trust a new hook')));
+    const merged = JSON.parse(fs.readFileSync(hooksFile, 'utf8')) as Hooks & { description: string };
+    assert.deepEqual({ ...merged, hooks: { ...merged.hooks, UserPromptSubmit: merged.hooks.UserPromptSubmit.slice(0, 1) } }, own);
+    assert.equal(merged.hooks.UserPromptSubmit[1].hooks[0].command, command);
+    fs.writeFileSync(hooksFile, '{ broken');
+    const left = await setup(target);
+    assert(left.ok && left.instructions.some(line => line.includes('left as it is')), JSON.stringify(left));
+    assert.equal(fs.readFileSync(hooksFile, 'utf8'), '{ broken');
+    fs.writeFileSync(hooksFile, JSON.stringify(installed, null, 2) + '\n');
+    assert.deepEqual((await setup(target)).changed, []);
+  };
   const toml = (target: Home): string => fs.existsSync(target.toml) ? fs.readFileSync(target.toml, 'utf8') : '';
   const calls = (target: Home): string[] => fs.existsSync(path.join(target.codexHome, 'codex-cli.log'))
     ? fs.readFileSync(path.join(target.codexHome, 'codex-cli.log'), 'utf8').trim().split('\n').map(line => (JSON.parse(line) as string[]).slice(0, 3).join(' ')) : [];
@@ -287,7 +337,7 @@ async function main(): Promise<void> {
     // The whole setup in one command.
     const first = await setup(fresh, ['--issuer', 'https://founder.example:2126']);
     assert.equal(first.state, 'installed', JSON.stringify(first));
-    assert.equal(first.changed.length, windows ? 6 : 5, 'grant, operator record, bridge config, background server, on Windows the scheduled task, MCP entry');
+    assert.equal(first.changed.length, windows ? 6 : 7, 'grant, operator record, bridge config, background server, on Windows the scheduled task, MCP entry, elsewhere the notice script and hook');
     assertRegistered(fresh, server);
     const runtime = JSON.parse(fs.readFileSync(fresh.config, 'utf8')) as Record<string, unknown> & { endpoint: { port: number; token: string };
       native: { codexArgv: string[]; env?: Record<string, string> } };
@@ -411,6 +461,26 @@ async function main(): Promise<void> {
     assert.deepEqual(after.endpoint, runtime.endpoint);
     assert.equal(after.enrollmentArgv[1], newerServer);
     assert.equal((await setup(fresh, [], { entry: newerServer, port: false })).state, 'already_installed');
+
+    if (!windows) {
+      const notice = await home('notice');
+      assert.equal((await setup(notice, ['--issuer', 'https://founder.example:2126'])).state, 'installed');
+      await noticeCase(notice);
+      // An update moves the script and leaves the trusted hook alone. It does not put back a hook the user removed,
+      // and it adds one to an attachment made before there was a notice.
+      const hooksFile = path.join(notice.codexHome, 'hooks.json'), script = path.join(notice.configRoot, 'codex', 'stuck-notice.sh');
+      const hooks = fs.readFileSync(hooksFile, 'utf8');
+      assert.equal((await update(notice, { entry: newerServer })).state, 'moved');
+      assert.equal(fs.readFileSync(hooksFile, 'utf8'), hooks);
+      assert(fs.readFileSync(script, 'utf8').includes(newerServer) && !fs.readFileSync(script, 'utf8').includes(server));
+      fs.rmSync(hooksFile);
+      assert.equal((await update(notice)).state, 'moved');
+      assert(!fs.existsSync(hooksFile), 'a removed hook stays removed');
+      fs.rmSync(script);
+      const added = await update(notice, { entry: newerServer });
+      assert(added.instructions.some(line => line.includes('trust a new hook')), JSON.stringify(added));
+      assert.equal(fs.readFileSync(hooksFile, 'utf8'), hooks);
+    }
 
     // After an scode update: the attachment an older package made is moved, with its
     // approvals and identities, and without the flags only setup has.

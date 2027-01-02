@@ -153,3 +153,4 @@ jobs:
           name: scode-acp-${{ matrix.os }}-${{ github.event.pull_request.head.sha }}
           path: worktree/sdk/typescript/artifacts/*
           if-no-files-found: error
+          retention-days: 5

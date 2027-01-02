@@ -15,6 +15,12 @@ env:
   CARGO_PROFILE_DEV_DEBUG: '0'
   CARGO_PROFILE_TEST_DEBUG: '0'
 
+# Preview builds are superseded by the next push to the feature branch;
+# cancel the older run instead of paying for two installer builds.
+concurrency:
+  group: installer-preview-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-installer:
     name: installer-${{ matrix.name }}
@@ -123,3 +129,4 @@ jobs:
           name: ${{ matrix.installer_name }}
           path: rust/dist/${{ matrix.installer_name }}
           if-no-files-found: error
+          retention-days: 5

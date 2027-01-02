@@ -469,9 +469,43 @@ credentials; it does not reuse the model proxy key.
 The API URL above is the default when `provider` is `bocha`; it can be
 omitted. `SUDOCODE_BOCHA_API_URL` overrides it, and
 `SUDOCODE_WEB_SEARCH_PROVIDER=bocha` selects Bocha for a single process.
-The existing `WebSearch` tool returns titles, URLs, and summaries, with
-domain inclusion/exclusion, deduplication, and at most eight results.
-Existing Tavily configurations continue to use `provider: "tavily"`.
+`WebSearch` normalizes domain filters before sending them and uses the
+same names to check returned URLs. It accepts internationalized names,
+trailing dots and HTTP(S) URLs. Empty lists impose no restriction.
+Invalid entries fail the search. Duplicate URLs are removed in source
+order. Bocha returns up to eight results.
+
+For a Tavily-compatible endpoint, use `provider: "tavily"` or set
+`SUDOCODE_WEB_SEARCH_PROVIDER=tavily`, `SUDOCODE_TAVILY_API_URL` and
+`SUDOCODE_TAVILY_API_KEY`. `SUDOCODE_WEB_SEARCH_MAX_RESULTS` sets both
+the requested and returned result limit for this provider. Values from 1
+to 50 are accepted. A missing or invalid value selects eight. The client
+rejects redirects and responses over 8 MiB.
+
+Each hit includes the upstream summary once as `snippet` and preserves any
+source metadata (`rank`, `site_name`, `date`, `authority`, `rerank_score`).
+If the endpoint supplies `raw_content`, a persistent session with
+`read_tool_output` enabled can store it separately. A successful write
+adds a session-local `bodyRef` to that hit. Forks do not inherit the page.
+A missing reference leaves the summary usable. The limits are 128 KiB per
+page, 2 MiB per search and 16 MiB per session. `bodyTruncated` indicates
+whether the stored page was shortened. Shared storage uses a short
+exclusive lease while saving pages. A busy or lost lease leaves the
+affected hits with summaries only.
+
+When a search exceeds the 50,000-byte tool output budget, the inline
+preview keeps source links and available page references together.
+Summaries share the remaining space. When present, `fullResultsId`
+lets `read_tool_output` retrieve the original search JSON, including
+complete summaries. If the source metadata alone exceeds the budget,
+the preview shortens titles and reports `totalResults`. Links that
+cannot fit are omitted. Each included URL stays intact.
+
+The model can use `read_tool_output(id=bodyRef, pattern="...")` to find up
+to 20 matching lines, or pass a byte `offset` and `limit` to read a window
+(default 4 KiB, maximum 8 KiB). Continue at `nextOffset` until it is null.
+Only requested excerpts enter the conversation. This reads the stored
+source without making another network request.
 
 ```bash
 scode --allowedTools WebSearch "Use WebSearch to find the Rust official website and cite the result URLs."

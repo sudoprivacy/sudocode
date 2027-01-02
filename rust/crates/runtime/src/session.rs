@@ -205,6 +205,110 @@ impl fmt::Debug for SessionPersistence {
     }
 }
 
+/// A search page belongs to the session that fetched it. Unlike offloaded
+/// tool outputs, these optional attachments are never inherited by forks.
+#[derive(Clone, Debug)]
+pub struct SearchPages {
+    binding: SessionPersistence,
+    dir: PathBuf,
+}
+
+impl SearchPages {
+    const PREFIX: &'static str = "webpage:";
+
+    #[must_use]
+    pub fn is_reference(id: &str) -> bool {
+        id.starts_with(Self::PREFIX)
+    }
+
+    /// Return only a generated reference and whether the stored page was cut.
+    /// A missing body, full quota, or storage failure leaves the snippet usable.
+    pub fn store<'a>(&self, bodies: impl Iterator<Item = &'a str>) -> Vec<Option<(String, bool)>> {
+        const PAGE_BYTES: usize = 128 * 1024;
+        const SEARCH_BYTES: usize = 2 * 1024 * 1024;
+        const SESSION_BYTES: u64 = 16 * 1024 * 1024;
+
+        let Ok(state) = self.binding.writer.lock() else {
+            return Vec::new();
+        };
+        let SessionWriterState::Active(writer) = &*state else {
+            return Vec::new();
+        };
+        // The transcript guard already serializes native writers across processes.
+        let Ok(_guard) = writer.write() else {
+            return Vec::new();
+        };
+        let fs = &self.binding.fs;
+        let dir = self.dir.to_string_lossy();
+        if fs.create_dir_all(&dir).is_err() {
+            return Vec::new();
+        }
+        // Each stream writer has its own mutex. Share a lease on the page
+        // directory's quota across resumes, and stop if ownership is lost.
+        let lease = if fs.fenced_locks() {
+            None
+        } else {
+            let Ok(Some(lock)) =
+                fs.try_lock(&self.dir.join(".quota.lock").to_string_lossy(), 30_000)
+            else {
+                return Vec::new();
+            };
+            Some(lock)
+        };
+        let Ok(entries) = fs.readdir(&dir) else {
+            return Vec::new();
+        };
+        let mut remaining = SESSION_BYTES;
+        for entry in entries {
+            let Ok(meta) = fs.stat(&self.dir.join(entry.name).to_string_lossy()) else {
+                return Vec::new();
+            };
+            remaining = remaining.saturating_sub(meta.len);
+        }
+        let mut budget = SEARCH_BYTES.min(usize::try_from(remaining).unwrap_or_default());
+        bodies
+            .map(|body| {
+                if budget == 0 || body.trim().is_empty() {
+                    return None;
+                }
+                let end = body.floor_char_boundary(PAGE_BYTES.min(budget));
+                if end == 0 {
+                    return None;
+                }
+                if lease
+                    .as_ref()
+                    .is_some_and(|lock| !matches!(lock.renew(), Ok(true)))
+                {
+                    budget = 0;
+                    return None;
+                }
+                let key = uuid::Uuid::new_v4().simple().to_string();
+                // A lost remote reply may still mean the write committed.
+                budget -= end;
+                fs.write_atomic(
+                    &self.dir.join(&key).to_string_lossy(),
+                    &body.as_bytes()[..end],
+                )
+                .ok()?;
+                Some((format!("{}{key}", Self::PREFIX), end < body.len()))
+            })
+            .collect()
+    }
+
+    /// Never interpret a model-supplied id as a path.
+    #[must_use]
+    pub fn read(&self, id: &str) -> Option<Vec<u8>> {
+        let key = id.strip_prefix(Self::PREFIX)?;
+        if key.len() != 32 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        self.binding
+            .fs
+            .read(&self.dir.join(key).to_string_lossy())
+            .ok()
+    }
+}
+
 /// Durable ownership and repository bindings for a hosted transcript.
 /// Procfs paths change with each pid; these bindings must match before a host
 /// may relocate a session to its new process workspace.
@@ -1195,6 +1299,19 @@ impl Session {
     #[must_use]
     pub fn tool_results_dir(&self) -> Option<PathBuf> {
         Self::tool_results_dir_for(self.persistence_path()?, &self.session_id)
+    }
+
+    /// Session-owned search pages are reclaimed together with the transcript.
+    #[must_use]
+    pub fn search_pages_dir_for(path: &Path, session_id: &str) -> Option<PathBuf> {
+        Self::attachment_dir_for(path, session_id, "web-search")
+    }
+
+    pub(crate) fn search_pages(&self) -> Option<SearchPages> {
+        Some(SearchPages {
+            binding: self.persistence.clone()?,
+            dir: Self::search_pages_dir_for(self.persistence_path()?, &self.session_id)?,
+        })
     }
 
     /// Publish a fork after its inherited full tool outputs are available.

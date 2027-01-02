@@ -490,6 +490,8 @@ impl AckKey {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OfferFrame {
     pub conversation: String,
+    /// Retained only for this local read. Host tokens stay stable on replay.
+    pub receipt: Option<runtime::mailbox::PeerReceipt>,
     pub start: u64,
     pub end: u64,
     pub delivery_ids: Vec<String>,
@@ -1230,6 +1232,7 @@ mod tests {
         }
         let first = OfferFrame {
             conversation: "peer".into(),
+            receipt: None,
             start: 0,
             end: 9000,
             delivery_ids: vec!["d".into()],
@@ -1276,6 +1279,7 @@ mod tests {
     fn frame(conversation: &str, start: u64, end: u64, body: &str) -> OfferFrame {
         OfferFrame {
             conversation: conversation.into(),
+            receipt: None,
             start,
             end,
             delivery_ids: vec![format!("d-{start}")],
@@ -1800,6 +1804,7 @@ mod tests {
     fn a_read_names_an_unread_frame_or_says_why_none() {
         let frame = |start, end| OfferFrame {
             conversation: "peer:with:colons".into(),
+            receipt: None,
             start,
             end,
             delivery_ids: Vec::new(),

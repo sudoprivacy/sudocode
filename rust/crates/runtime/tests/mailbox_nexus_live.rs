@@ -1041,49 +1041,44 @@ fn check_migrated_owner(
         assert_eq!(f.start(), page.start());
         assert_eq!(f.records().len(), 1);
         assert_eq!(f.records()[0].envelope().body, "same");
-        (f.start(), f.end(), f.records()[0].delivery_id().to_owned())
+        let id = f.records()[0].delivery_id().to_owned();
+        (f.start()..f.end(), id, f.receipt().unwrap().clone())
     };
     let echo = owner.unread_frames(a).unwrap();
     assert_eq!(echo.start(), 1);
     assert!(echo.frames().is_empty());
     let first = head(&owner);
-    assert_eq!((first.0, first.1), (1, 2));
+    assert_eq!(first.0, 1..2);
     assert_eq!(head(&owner), first);
-    for (start, end) in [(echo.start(), echo.start()), (0, first.1)] {
-        assert_eq!(
-            owner.commit_through(a, start, end).unwrap(),
-            CommitOutcome::Refused(CommitRefusalReason::PositionMoved)
-        );
+    let refused = CommitOutcome::Refused(CommitRefusalReason::PositionMoved);
+    let old = Some(&first.2);
+    for interval in [echo.start()..echo.start(), 0..first.0.end, 1..3] {
+        assert_eq!(owner.commit_through(a, interval, old).unwrap(), refused);
         assert_eq!(head(&owner), first);
     }
-    assert_eq!(
-        owner.commit_through(a, 1, 3).unwrap(),
-        CommitOutcome::Refused(CommitRefusalReason::PositionMoved)
-    );
-    assert_eq!(head(&owner), first);
     drop(owner);
     let resumed = receiving().try_receive().unwrap().unwrap();
-    assert_eq!(
-        resumed.commit_through(a, 1, 2).unwrap(),
-        CommitOutcome::Refused(CommitRefusalReason::PositionMoved)
-    );
-    assert_eq!(head(&resumed), first);
-    assert_eq!(
-        resumed.commit_through(a, first.0, first.1).unwrap(),
-        CommitOutcome::Committed
-    );
+    let commit = |interval, receipt| resumed.commit_through(a, interval, receipt).unwrap();
+    assert_eq!(commit(1..2, old), refused);
+    let fresh = head(&resumed);
+    assert_eq!(fresh.0, first.0);
+    assert_eq!(fresh.1, first.1);
+    assert_ne!(fresh.2, first.2);
+    // Same peer, durable delivery ID and interval. A late response from
+    // the previous dispatcher must still leave this fresh offer untouched.
+    assert_eq!(commit(1..2, old), refused);
+    assert_eq!(commit(1..2, None), refused);
+    assert_eq!(head(&resumed), fresh);
+    let proof = Some(&fresh.2);
+    assert_eq!(commit(fresh.0, proof), CommitOutcome::Committed);
     let second = head(&resumed);
-    assert_eq!((second.0, second.1), (2, 3));
-    assert_ne!(second.2, first.2);
-    assert_eq!(
-        resumed.commit_through(a, 1, 2).unwrap(),
-        CommitOutcome::Refused(CommitRefusalReason::PositionMoved)
-    );
+    assert_eq!(second.0, 2..3);
+    assert_ne!(second.1, first.1);
+    assert_eq!(commit(1..2, proof), refused);
+    assert_eq!(commit(2..3, proof), refused);
     assert_eq!(head(&resumed), second);
-    assert_eq!(
-        resumed.commit_through(a, second.0, second.1).unwrap(),
-        CommitOutcome::Committed
-    );
+    let result = commit(second.0, Some(&second.2));
+    assert_eq!(result, CommitOutcome::Committed);
     drop(resumed);
     let end = receiving()
         .try_receive()
@@ -1094,6 +1089,7 @@ fn check_migrated_owner(
     assert_eq!(end.start(), 3);
     assert!(end.frames().is_empty());
     println!("VFS_RECEIPT_INTERVAL_OK empty=1 past=1 widened=1 stale=1 consumed=2");
+    println!("VFS_RECEIPT_HANDOFF_OK same_id=1 old_refused=1 missing_refused=1 fresh_committed=1");
 }
 
 fn check_rolling_refusal(
@@ -1177,7 +1173,7 @@ fn check_legacy_contact(
         assert_eq!(page.start(), expected);
         assert!(page.frames().is_empty());
         assert_eq!(
-            receiver.commit_through(&legacy_agent, 0, 1).unwrap(),
+            receiver.commit_through(&legacy_agent, 0..1, None).unwrap(),
             CommitOutcome::Refused(CommitRefusalReason::PositionMoved)
         );
         assert!(receiver.is_valid());
@@ -1201,10 +1197,9 @@ fn check_legacy_contact(
     let records = page.frames()[0].records();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].envelope(), &valid);
-    assert_eq!(
-        receiver.commit_through(&legacy_agent, 0, 1).unwrap(),
-        CommitOutcome::Committed
-    );
+    let receipt = page.frames()[0].receipt();
+    let committed = receiver.commit_through(&legacy_agent, 0..1, receipt);
+    assert_eq!(committed.unwrap(), CommitOutcome::Committed);
     drop(receiver);
     check_contact(1);
 

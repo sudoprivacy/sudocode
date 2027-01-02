@@ -2014,6 +2014,7 @@ fn unread_offer_frames(
                 });
                 let mut offer = crate::peer_offer::OfferFrame {
                     conversation: peer.clone(),
+                    receipt: frame.receipt().cloned(),
                     delivery,
                     start: frame.start(),
                     end: frame.end(),
@@ -2060,9 +2061,11 @@ fn commit_acknowledged(
         else {
             continue;
         };
+        // A stream offers one head. Legacy registers can cover a whole prefix.
+        let receipt = frames.first().and_then(|frame| frame.receipt.as_ref());
         let (status, reason) = match receiver
             .ok_or_else(|| "missing receiver".to_owned())
-            .and_then(|owner| owner.commit_through(peer, from, to))
+            .and_then(|owner| owner.commit_through(peer, from..to, receipt))
             .map_err(|e| {
                 peer_offer_error(
                     &PeerOfferError::MailboxUnavailable(e),

@@ -96,11 +96,9 @@ pub fn exercise(sender: &Mailbox, mut note: MailboxEnvelope, connect: impl Fn() 
     let frame = &rest.frames()[0];
     assert_eq!(frame.records().len(), 1);
     assert_eq!(frame.records()[0].delivery_id(), second);
-    assert_eq!(
-        pull.commit_through(peer, rest.start(), frame.end())
-            .unwrap(),
-        CommitOutcome::Committed
-    );
+    let interval = rest.start()..frame.end();
+    let committed = pull.commit_through(peer, interval, frame.receipt());
+    assert_eq!(committed.unwrap(), CommitOutcome::Committed);
     drop(pull);
     let reopened = connect().try_receive().unwrap().unwrap();
     let end = reopened.unread_frames(peer).unwrap();

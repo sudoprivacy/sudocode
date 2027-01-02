@@ -388,19 +388,20 @@ fn restore_and_receive(
         assert_eq!(frame.records().len(), 1);
         assert_eq!(frame.records()[0].envelope(), pending.envelope());
         assert_eq!(frame.records()[0].delivery_id(), pending.delivery_id());
+        frame.receipt().unwrap().clone()
     };
-    check(&first);
+    let old = check(&first);
     drop(first);
     let resumed = receive();
-    assert_eq!(
-        resumed.commit_through("sender", 2, 3).unwrap(),
-        CommitOutcome::Refused(CommitRefusalReason::PositionMoved)
-    );
-    check(&resumed);
-    assert_eq!(
-        resumed.commit_through("sender", 2, 3).unwrap(),
-        CommitOutcome::Committed
-    );
+    let refused = CommitOutcome::Refused(CommitRefusalReason::PositionMoved);
+    let commit = |receipt| resumed.commit_through("sender", 2..3, receipt).unwrap();
+    assert_eq!(commit(Some(&old)), refused);
+    let fresh = check(&resumed);
+    assert_ne!(old, fresh);
+    assert_eq!(commit(Some(&old)), refused);
+    assert_eq!(commit(None), refused);
+    assert_eq!(check(&resumed), fresh);
+    assert_eq!(commit(Some(&fresh)), CommitOutcome::Committed);
     drop(resumed);
     let Err(kernel::kernel::KernelError::NotCommitted(reason)) = restore() else {
         panic!("expected a clean refusal of the stale snapshot");

@@ -263,7 +263,7 @@ impl StreamActor {
         let old = legacy.try_receive().unwrap().expect("released receiver");
         assert!(streams.try_receive().unwrap().is_none());
         let read = old.unread_frames(&peer.name).expect_err("legacy replay");
-        let write = old.commit_through(&peer.name, 0, 1).unwrap_err();
+        let write = old.commit_through(&peer.name, 0..1, None).unwrap_err();
         for error in [read, write] {
             assert!(error.contains("legacy reader requires"), "{error}");
         }

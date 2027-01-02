@@ -72,13 +72,43 @@ describes.
 
 | Component | Holds | Does |
 |---|---|---|
-| Nexus mailbox | Each message as a record in a conversation transcript. Per conversation, this Agent's reader register: a frame offset fenced by its own conditional write, written under the Agent's one receiver seat | The only durable copy of a peer message and of how far each conversation was read |
-| Owned scode session | The mailbox reader, its credentials and the Agent's acknowledgement key | Offers whole frames, verifies acknowledgement tokens and commits register prefixes. Starts no turn (`peerInput` version 3) |
+| Nexus mailbox | Conversation transcripts and each participant's durable position | Stores messages and conditionally advances consumption under the Agent's receiver lease |
+| Owned scode session | The mailbox reader, its credentials and the Agent's acknowledgement key | Offers whole frames, verifies acknowledgement tokens and commits contiguous prefixes. Starts no turn (`peerInput` version 3) |
 | Codex attachment (shared owner) | Per bound thread: the binding and its delivery submission log | Submits budgeted deliveries into the thread's queue; verifies native history and commits the frame |
 | Claude Code bridge | Per session: the binding, its delivery submission log and its spool | Appends budgeted deliveries to the spool; verifies the session transcript and commits the frame |
 | Native Codex / Claude Code | The thread or session, its turns and its input queue | Runs the thread or session |
 
+## Cohost control
+
+`nexusd-cohost` supplies the embedded SudoCode runtime to
+`nexus_cluster::service_decls`. The cluster retains its managed child
+profile checks and the authenticated authority for revocable ACP control.
+Only the original host can decide a pending request. Sending text between
+the same two actors leaves the request pending. Revocation closes the
+request and leaves the ordinary transcript intact.
+
 ## Outbound writes during migration
+
+Nexus A2A defines the message encoding. The runtime re-exports
+`a2a::PeerEnvelope` as `MailboxEnvelope` and `a2a::PeerDeliveryMode` as
+`InputDelivery`. JSONL adds a newline to the same bytes. Both the history
+view and the delivery reader decode each original line. Neither substitutes
+text for an invalid UTF-8 sequence. Keep field order and the omission of
+default values stable because the delivery ID covers the encoded envelope.
+
+Rust callers use `runtime::agent_mailbox::to_prompt(&envelope, verified)`
+in place of the former envelope method. Only the receiving host supplies
+`verified` and decides how to render a message. This does not change ACP
+or add a model tool.
+
+Nexus A2A's `ConversationLayout` validates both names, derives one address
+for the pair and publishes the transcript after both contact indexes.
+If the second index fails, either participant can finish setup on retry.
+The receiver can see a contact before any message exists. It derives the
+transcript from the pair and treats the contact as a discovery hint.
+The host backend supplies its namespace and storage operations. On disk,
+concurrent setup creates the log exclusively and reuses an existing
+regular file without truncating a first append.
 
 The model makes one `send` call. ACP and native tools both use the runtime
 mailbox. For an ordinary peer message the sender stamps one timestamp and one
@@ -92,11 +122,76 @@ protocol before submission.
 | Fresh stream send queued offline | Reserve a local outbox name. After reconnecting, bind the first observed stream tail and fresh nonce once, under the local queue lock. |
 | Submitted stream request | Reuse the stored frame bytes and issued ID on the same transcript with the same sender. Only a VFS receipt confirms the append, including offset zero. |
 
+### Reconciling a frozen legacy outbox
+
+After a successful offline pair restore, keep both stores isolated. Preserve
+the original outboxes. On a staging copy from the same namespace, call
+`SendOutbox::reconcile_restored` with the original sender's authenticated
+embedded backend and the peer name. This explicit step can settle a lost
+legacy reply without submitting a write to either transcript.
+
+The check examines only the oldest pending send to that peer. It looks up
+the writer's receipt in the restored WAL and checks the frame at that exact
+offset against the queued envelope, including its timestamp. A match returns
+the send ID and records the normal delivered report with the original
+attempt count. Repeat for the next head only after a match. No reader
+position advances. A send may have reached the WAL and still be unread.
+
+`None` leaves any remaining work pending. A missing receipt cannot justify
+a resend. A changed message, a wrong identity or a read error stops the
+check. Reconcile every unresolved entry before admitting traffic. Keep
+keyed and never-submitted entries on their original recovery paths. The
+normal retry worker cannot use this offline step to cross protocols.
+
+### Retry order and recovery
+
 Before the first keyed call, the outbox stores the exact frame and its
 VFS ticket. The local reservation stays the same for reporting even if
 the sender was offline at creation. A caller-supplied ID is always opaque
 to the mailbox. Reopening or retrying never replaces an existing wire ID.
-The lock protects local binding only and is released before the RPC.
+The lock covers local file transitions and is released before each RPC.
+Two sessions may have observed the same pending send before either received
+a reply. A retry can update only the request it observed. A successful
+receipt for the exact request can still settle it after another timeout.
+A late timeout or expiry cannot recreate an entry, replace a newer request
+or overwrite a result that another session already reported.
+
+Pending records in one sender's local outbox carry their insertion order.
+Admission and retry read the same locked snapshot. A send to a peer with
+an unresolved predecessor waits without spending an append attempt. A
+fresh nonce gets its wire ticket only at the head. Other peers can still
+send. No outbox file lock spans a network request. The sequence can restart
+when the outbox drains. It has no role in the VFS transcript order.
+
+Each send resolves the connection once. It uses that connection to retry
+older sends to the same peer, append the new message and classify failures.
+An independent retry pass resolves only if it has work. Replacing the
+connection invalidates cached contact provisioning. The replacement must
+still address the same namespace. This does not migrate outstanding sends
+or consumer positions between stores.
+
+Records written before this change form a prefix in their historical
+order. Their original same-second order cannot be reconstructed. Drain
+the queue before rolling back to a version with a strict older decoder.
+Only regular `.json` files participate. A non-regular entry with that
+extension, a failed inspection or an invalid record prevents a complete
+snapshot. Staging files ending in `.json.tmp` are outside the queue.
+Assigned sequence numbers must be positive and unique, with gaps allowed.
+On recovery, the VFS ticket of a submitted offline reservation must carry
+its original nonce. A caller-supplied opaque ID has no reservation.
+An inconsistent snapshot blocks admission and retry for that outbox.
+Sending health reports `fail` with an unknown count and age. Receiving
+health is independent. Restoring the original records allows the next
+scan to proceed without replacing a request or discarding an older one.
+An unknown outcome can still represent a late commit. Local scheduling
+does not impose a total order across machines or concurrent legacy calls.
+
+The sender first replaces the pending file with the small final report,
+then moves that report to the existing `settled/` directory. After an
+interruption, a report in either place is ready for collection. It carries
+no payload to retransmit. Sessions sharing the outbox serialize collection.
+An exit after collection can still lose the on-screen notification. The
+authoritative append and consumption records remain in VFS.
 
 If VFS explicitly reports `StreamReceiptExpired`, retire the queued
 request and report delivery unknown. Never sample a new tail, mint a
@@ -112,12 +207,39 @@ envelope field and skip newer records they cannot interpret. Pending sends
 remain in the existing local outbox during a link outage. VFS alone retains
 the durable record of successful keyed writes.
 
-The released dependency pin still selects the legacy writer. Activating the
-remote adapter requires the qualified VFS release, a durable stream and a
-coordinated cutover with old writers drained and legacy history reconciled.
-This change grants no new authority over ACP session control or reader
-progress. An append receipt establishes storage only. A host must independently
-confirm consumption.
+Each broadcast recipient gets an independent send ID. The sender resolves
+the directory before writing and stops at the first error. The error
+names the affected recipient, preserves the storage or retry diagnostic
+and separates confirmed appends from addresses still untried. A confirmed
+append proves storage only. Repeating the broadcast would issue fresh IDs
+to every recipient. Send individually to the untried addresses and let
+the host retry any queued request with its original ID. A lost bridge
+response leaves the outcome unknown even if the host wrote some messages.
+
+The [node record and client opt-in](nexus-peer-attach.md#vfs-peer-streams-on-an-isolated-node)
+select the storage contract for both sending and receiving. The attachment
+profile independently selects the host's recovery tools. Changing a profile
+does not convert the mailbox.
+
+This candidate needs the paired VFS source to build. The released dependency
+pin lacks the stream receipt and receiver APIs. Keep the stream experiment
+on isolated nodes until a compatible release is qualified, old writers have
+drained and legacy history has been reconciled. An append receipt proves
+storage only. The host must independently confirm consumption.
+
+For a frozen legacy VFS pair, Nexus A2A's `FrozenStream::capture` takes
+the two reader contexts and an independently established tail. It reads
+the old evidence under each original identity. The host supplies no file
+names for progress or recent deliveries. The migration test feeds it a real
+native commit, a pull acknowledgement, a retransmission and a pending send.
+It checks the two positions against the unique sends after closing the
+source. With the test-only `a2a_restore` cfg and the stream experiment
+enabled, the same test restores that capture twice to an isolated Raft
+WAL. The cohost retries the outstanding send using its original ID.
+A replacement receiver must read the same input with the same delivery
+identity before it can commit. A subsequent restore must refuse to move
+either reader backwards. This offline check grants no authority to
+switch a live mailbox or promote unauthenticated history.
 
 ## One receiving instance for push and pull
 
@@ -126,6 +248,15 @@ The native worker and the ACP offer loop acquire the same kind of
 and commit. The background worker shares that instance with all its tails.
 Each tail rechecks it before entering the consumer, including after waiting
 for another offer to finish. Loss of ownership stops further handoffs.
+
+On a legacy mailbox, a new contact link can arrive before the transcript.
+Native discovery, ACP inventory and pending-message scans defer that contact
+if the first lookup of its canonical transcript returns `NotFound`. Other
+contacts remain eligible. The next scan checks again. A successful lookup
+avoids repeated metadata calls on the same connection. It confers no
+write authority and cannot replace the sender's check of both links.
+Permission errors, transport failures and reader errors still surface.
+Durable streams use the receiver service's existing missing-head result.
 
 If a native consumer is still running, a successor waits for its answer.
 If it unwinds before answering, the interrupted offer becomes eligible for
@@ -138,19 +269,32 @@ same uncommitted batch. After a process exit, delivery resumes from durable
 progress. A host that performed a side effect before confirming an input
 must tolerate seeing that input again.
 
-With the released dependency, native tails still claim conditional reader
-registers and remember committed send IDs in the legacy store. Those calls
-must stay confined to the legacy branch during migration.
+The stream adapter keeps each participant's position on the transcript.
+Both push and pull take the same authenticated head and commit the same
+proof. Neither needs a separate register or a history of recent send IDs.
+Nexus returns the half-open interval and a local receipt for each delivery.
+The host passes both back unchanged after consumption. Nexus checks the
+receipt and both bounds against the retained head. A replacement receiver
+must read again and match the stable delivery identity against host evidence.
+Even an identical frame at the same position has a fresh local receipt.
+The receipt never enters the journal, ACP token or model input.
 
-The opt-in stream adapter is a separate follow-up pending a compatible VFS
-release. It takes the same authenticated head and commits the same proof
-for either delivery style. Native push and ACP use one VFS wait for
-contact discovery and the streams observed empty in the scan. The wait
-checks for changes across registration and carries no message bytes or
-commit authority. A hint, timeout or failed wait leads to another scan.
-No stream tail writes a reader register or a seen file. An incompatible
-head holds only that contact. A new owner must recover the durable
-position before accepting more input.
+For byte logs, Nexus A2A owns the legacy register format, conditional
+claims, commit reconciliation and the native receiver's best-effort
+history of recent sends. The runtime supplies filesystem operations and
+confirms the receiver lease. A present JSON register must include its
+offset and contain only recognized fields, just as for offline import.
+Invalid records stop the claim without overwriting progress. A missing or
+empty legacy register still represents an uninitialized reader. The old
+history write is separate from the position update and cannot guarantee
+deduplication across a crash.
+
+Native push and ACP use one VFS wait for contact discovery and the
+streams observed empty in the scan. The wait checks for changes across
+registration and carries no message bytes or commit authority. A hint,
+timeout or failed wait leads to another scan. An incompatible head holds
+only that contact. A new owner must recover the durable position before
+accepting more input.
 
 The remote A2A service defines the receiver lifetime. A claim names that
 exact interval so that an older client cannot keep using a shorter grant.
@@ -302,6 +446,20 @@ no consumption. A new route releases the previous receiver so that
 proofs for now-excluded senders cannot fill the new route's inventory.
 If all slots remain occupied, a new contact still waits for capacity.
 
+On the durable stream path, the host selects eligible contacts before
+asking the authenticated inbox for empty positions. Both the ACP inventory
+and native discovery use the same inspection. Each batch releases the
+dispatcher before requesting the next one. Native discovery excludes
+workers that already own a conversation. The inbox excludes outstanding
+proofs, including unconfirmed commits. All remaining names without a
+positive empty result take the normal head path, also when an older
+service cannot answer the advisory query.
+
+An empty position is valid for this scan only. It cannot authorize a
+commit or suppress the armed watch recheck. An append between inspection
+and registration is visible at that recheck. Direct reads always use the
+normal head path. Legacy byte logs retain their own framing and reads.
+
 Native push hands each nonempty head directly to a worker for that
 conversation. A slow consumer keeps its worker while other conversations
 proceed. A drained worker exits. The next scan checks its stream again
@@ -336,11 +494,12 @@ supplies it, so the host sends the original request on that connection.
 ## Offers and acknowledgements
 
 A frame is the mailbox's commit unit. On a stream backend it is one committed
-append, which may hold several records. On a file backend it is one line. The
-reader register is the offset of the end of a frame. A frame's `frameId` is its
-conversation, start and end. A message's `deliveryId` resolves to the frame
+append, which may hold several records. On a file backend it is one line.
+The durable position marks the start of the next unread frame. The `frameId`
+combines conversation, start and end. A message's `deliveryId` resolves to the frame
 that contains it, and every read and acknowledgement is of whole frames.
-Frames have no size limit: a large frame is read in windows.
+An accepted frame can span multiple presentation windows. A window alone
+cannot advance the position through a partial frame.
 
 Profile 2 reads and confirms frames inside the adapter. The following manual
 recovery protocol applies to profile 1. After delivery, the model can use
@@ -349,11 +508,11 @@ next frames. It selects its binding from the native host's thread or session,
 like every attachment tool. It takes an optional `ack` list of tokens and does
 two things:
 
-1. It commits what `ack` covers. For each conversation, scode advances the
-   register over the longest run of frames, starting at the register, whose
-   tokens are all in `ack`.
+1. It commits what `ack` covers. For each conversation, scode advances over
+   the longest run of frames starting at the durable position whose tokens
+   are all in `ack`.
 2. It offers the next frames. For each conversation with unread frames, it
-   returns whole frames after the register while the whole encoded result
+   returns whole frames from the updated position while the whole encoded result
    stays within `maxBytes`: every conversation, header, token, record field
    and escape counts. If the first peer frame would require windows, scode
    checks the first unread frame of each conversation in directory order.
@@ -502,8 +661,8 @@ session the worker releases the seat. A replacement checks durable progress
 even when the unread count has stayed the same. An in-flight presentation
 can be repeated after ownership changes.
 
-Under that same seat a commit advances a register only from the start of the
-acknowledged run. A register at or beyond the end already covers the run.
+Under that same seat a commit advances the position only from the start of the
+acknowledged run. A position at or beyond the end already covers the run.
 Another position or loss of ownership refuses advancement. Each conversation
 commits independently. If ownership lapses during a call, the response must
 withhold the body and preserve any confirmed conversation outcomes.
@@ -515,15 +674,28 @@ further calls while the original request is outstanding. A late, valid offer
 allows a fresh call. A timed-out caller still has an unknown outcome.
 The bridge never resends a request on timeout.
 
-The original ACP request can also finish with a structured
-`mailbox_unavailable` error. Some conversations may already have advanced,
-even when the error carries no commit reports. After this error on an ACK,
-only a fresh inventory read may proceed. A failed scan keeps this restriction.
+Before releasing an ACK, the bridge checks its result against the refreshed
+inventory. Each conversation can report one nonempty range, backed by at
+least one distinct submitted token. Unmatched tokens can yield no report.
+The first unread frame of a conversation must start at or beyond its
+`committed` or `already` end. A refused range can still appear unread.
+The count can exceed the number of frames shown when the budget hides
+more mail, but a positive count must present at least one frame. These
+checks apply to manual and automatic ACKs, including late replies.
+A contradictory result leaves the owner blocked and cannot clear host input.
+
+Some conversations may already have advanced when an ACK returns an error,
+even without commit reports. For example, an ACK combined with a read of
+the same frame can commit it and then fail with `frame_acknowledged` during
+presentation. After a structured `mailbox_unavailable`, a rejected input
+at preparation or a recognized target or budget error at presentation,
+only a fresh inventory read may proceed. This rule applies before and after
+the caller's deadline. A failed scan keeps this restriction.
 A successful scan returns the current heads. The automatic adapter must
 reconcile those heads with durable host input before sending any new ACK.
-The error itself proves no consumption. A timed-out ACK with no terminal
-reply, a malformed response or an unrecognized error keeps that owner
-blocked. A closed connection cannot resume.
+The error itself proves no consumption. An ACK with no terminal reply, a
+malformed response, an identity mismatch or an unrecognized error keeps
+that owner blocked. A closed connection cannot resume.
 The redelivery flag describes an earlier offer on this route. Even an
 adapter inventory can set it before a model sees the message. scode forgets
 a frame ID when the observed position for that conversation covers its end.
@@ -681,8 +853,12 @@ Paginated threads supply turn headers and item pages. For a legacy thread,
 the live list may include events absent from durable storage. The owner
 compares the complete descending list with the chronological replay from
 `thread/read` with turns included. Both must explicitly return full views
-and agree on turn identities, order, status and ordered user items. Missing
-page boundaries or inconsistent views prevent a commit. Untagged histories
+and agree on turn identities, order, status and ordered user items. A
+completed continuation with no user input can be passed over only when
+both full legacy views contain the same nonempty items with item IDs.
+It can delimit a later submission, but supplies no receipt and does not
+renew the budget. Missing page boundaries or inconsistent views prevent
+a commit. Untagged histories
 retain manual recovery. The same receipt rules apply to both projections.
 This check supplies no authority to adopt a thread. A resumed legacy thread
 with unknown `threadSource` remains ineligible for automatic attachment.
@@ -797,8 +973,12 @@ through the observed file end in asynchronous 256 KiB pages. If any attempt
 has no boundary, or the earliest boundary no longer matches, it starts at byte
 zero. A receipt may span pages. The owner checks every page for duplicates,
 including entries far from the current end. It can skip unrelated large
-records without retaining them. An incomplete last line or a potential
-receipt record over 2 MiB leaves the scan unconfirmed.
+records without retaining them. A tool trace can contain JSON escapes
+for terminal colours. For records over 2 MiB the scanner looks for the
+whole receipt header, allowing each ASCII byte to appear literally or as
+a Unicode escape. It keeps enough overlap for a fully escaped header
+split between pages. A possible header in such a record or an incomplete
+last line leaves the scan unconfirmed. This filter cannot certify input.
 
 It requires a complete UTF-8 JSONL record with the
 session ID, native message UUID, primary session identity and the exact
@@ -828,6 +1008,19 @@ old and its process lives, and otherwise takes over by creating the next
 generation. Before submission `n`, the writer appends `(k, n)` and syncs. It
 then sends that `(k, n)` once, with `thread/queue/add`, `turn/steer` or as a spool entry,
 and never again. A restarted writer continues after the highest logged `n`.
+
+Both bridges record `reservedAt` in UTC just before syncing the attempt.
+It is diagnostic only. It is outside the key and cannot establish arrival,
+acceptance or consumption. Older entries have no timestamp. Reopening a log
+preserves those entries and their counts without inferring times from the file.
+
+Codex reports `waiting` with the pending request method until the native
+server replies. A successful reply means `submitted`. A lost reply leaves
+the outcome uncertain. The next native observation can distinguish input
+still in the queue from input in an active turn, using the same client ID.
+Neither observation commits the frame. At exhaustion the last reservation
+identifies the attempt to check in native history.
+
 The cost contract follows from this:
 
 - Owner submissions per key are at most three. This is the design's only
@@ -853,6 +1046,19 @@ Each submission's state is read from native by its client ID:
 | finished | a history turn whose input `clientId` is the ID has a terminal status |
 | unresolved | logged and not observed in any of the above |
 
+The bridge checks every inventory through an explicit final page, including
+before a manual-profile wake. The journal identifies this binding's own
+queued and running inputs for both wake scheduling and manual recovery.
+A prefix alone does not hold delivery. A foreign queue entry retains its
+place and prevents steering and idle recovery. If a queued or running ID
+equals the very next unreserved ID, stop before recording or sending it.
+Paginated history and matching full legacy views use the same idle check.
+An unfinished input newer than the last completed human turn holds recovery
+even when the input has no client ID. Older unfinished inputs retain their
+IDs for reconciliation. Only an ID in this binding's journal still holds
+recovery after that human turn. Incomplete legacy views cannot establish
+this ordering and retain the conservative check.
+
 On Codex, native notifications, unread hints, inbox reads and the follow-up
 after a commit can confirm stored inputs and submit a new key. They cannot
 retry a key that already has a submission. A wake can itself generate all
@@ -866,6 +1072,14 @@ the next number for the current key when all of these hold:
 - no submission of the binding is queued or running;
 - the previous submission is finished, or has stayed unresolved while the
   thread was idle with an empty queue for 60 s.
+
+Completing a user turn opens a new budget even if a queue request from the
+previous turn is still in flight. For automatic input the owner checks the
+latest submission of each selected receipt across all epochs. While any of
+these submissions is unresolved, the owner waits for native evidence or
+the same 60 s idle recovery check. It can still submit a different
+conversation. A retry uses the queue even if a new turn could accept a
+steer. Manual slots have no per-frame receipts for this cross-epoch check.
 
 The 60 s is a policy delay, not proof of non-acceptance. A late submission is
 one already counted. A snapshot that misses a submission moving from queued to
@@ -898,8 +1112,12 @@ replying to a peer cannot supply this evidence. The owner never starts,
 cancels, edits or deletes a user's turn or queued input.
 
 The owner evaluates on scode's unread notification, on `turn/completed`,
-`thread/status/changed` and `thread/queue/changed`, and every 60 s. An
-unloaded thread's frames wait unread. When the thread loads again, its binding
+`thread/status/changed` and `thread/queue/changed`, and on a single recovery
+timer. The timer normally waits 60 s between checks. If it fires before a
+pending input has had 60 s of observed idle time, it schedules the next
+check for the remaining time. Each check rereads native state. A timer
+alone cannot authorize submission or consumption.
+An unloaded thread's frames wait unread. When the thread loads again, its binding
 evaluates. The Claude Code bridge evaluates on scode's unread notification,
 when it attaches to its scode session, and every 60 s. The early receipt
 check does not change these triggers or the ten-minute redelivery spacing.
@@ -1004,7 +1222,7 @@ Response:
 }
 ```
 
-- `commits[].status` is `committed`, `already` (the register is past the
+- `commits[].status` is `committed`, `already` (the position covers the
   range) or `refused`. A refusal has a `reason`: `lease_lost` or
   `position_moved`.
 - An `ack` token that matches no unread frame and no entry in `legacy`
@@ -1053,7 +1271,7 @@ Errors are JSON-RPC errors with `data.reason`:
 
 An error observed at a known point includes `data.phase`. The values are
 `prepare` (request and binding setup), `read` (initial unread scan), `commit`
-(register advancement), `refresh` (unread scan after ACK processing), and
+(position advancement), `refresh` (unread scan after ACK processing), and
 `present` (rendering the requested offer or window). An interrupted worker or
 transport may have no phase.
 
@@ -1063,11 +1281,12 @@ conversation and range. A missing report leaves that range unconfirmed.
 
 Two mailbox operations back it:
 
-- `offer_frames(peer, max_bytes)` reads whole frames after the register
+- `offer_frames(peer, max_bytes)` reads whole frames from the durable position
   without moving it, and keeps each record's `MailboxRecord` identity
   (`deliveryId` and position).
-- `commit_through(peer, start, end)` performs the lease-held conditional
-  advance described above.
+- `MailboxReceiver::commit_through(peer, start..end, receipt)` performs
+  the lease-held conditional advance described above. Legacy registers
+  take `None`. A stream requires the matching local receipt.
 
 Version 1 (one notification per record) is unchanged.
 
@@ -1117,6 +1336,7 @@ loopback model endpoint:
 | client ID correlation | A submitted `clientUserMessageId` appears as the queue item's `clientUserMessageId` and as the history turn input's `clientId`; the queue item's own `id` is distinct |
 | delivery reply lost | The submission is found by ID; nothing further is submitted while it is queued or running |
 | delivery request lost | The submission stays unresolved; after 60 s idle the next number follows; submissions stay within three |
+| user turn completes with a queue request unresolved | Reopening the owner and processing the completion event leave the input pending. Another peer can proceed. A delayed original can commit once. If the request never reached Codex, a recovery check after at least 60 s of idle time can resubmit it |
 | owner stops after logging | The logged submission counts; the restarted owner continues with the next number |
 | native stops between start and delete | Whether the native server starts the item again is measured and recorded with the qualification |
 | interior truncation | A tool limit above one window and below the offer cuts the offer's middle: the model request shows the truncation notice; reading that message alone returns it whole |

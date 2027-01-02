@@ -321,7 +321,7 @@ fn envelopes_in(data: &[u8]) -> Vec<MailboxEnvelope> {
 }
 
 /// The A2A reader supplies the envelope and its stable host receipt identity.
-pub use a2a::PeerRecord as MailboxRecord;
+pub use a2a::{PeerReceipt, PeerRecord as MailboxRecord};
 
 /// One committed unit of a conversation transcript: a stream append, or one
 /// JSONL line of a byte log. A reader register always sits on a frame
@@ -330,6 +330,7 @@ pub use a2a::PeerRecord as MailboxRecord;
 pub struct MailboxFrame {
     start: u64,
     end: u64,
+    receipt: Option<PeerReceipt>,
     records: Vec<MailboxRecord>,
 }
 
@@ -345,6 +346,12 @@ impl MailboxFrame {
     #[must_use]
     pub fn end(&self) -> u64 {
         self.end
+    }
+
+    /// Local confirmation for this stream read. Legacy registers use offsets.
+    #[must_use]
+    pub fn receipt(&self) -> Option<&PeerReceipt> {
+        self.receipt.as_ref()
     }
 
     /// The frame's delivery records, in transcript order. One stream frame can
@@ -463,8 +470,13 @@ impl StreamSeat {
         result
     }
 
-    fn commit(&self, peer: &str, start: u64, end: u64) -> Result<CommitOutcome, String> {
-        if self.call(|inbox| inbox.commit(peer, start..end))? {
+    fn commit(
+        &self,
+        peer: &str,
+        interval: std::ops::Range<u64>,
+        receipt: Option<&PeerReceipt>,
+    ) -> Result<CommitOutcome, String> {
+        if self.call(|inbox| inbox.commit(peer, interval, receipt))? {
             Ok(CommitOutcome::Committed)
         } else {
             Ok(CommitOutcome::Refused(CommitRefusalReason::PositionMoved))
@@ -520,6 +532,7 @@ impl StreamSeat {
                 frames: vec![MailboxFrame {
                     start,
                     end,
+                    receipt: Some(offer.receipt),
                     records: vec![offer.record],
                 }],
             }))
@@ -757,23 +770,27 @@ impl MailboxReceiver {
 
     /// Apply the same conditional commit as [`Mailbox::commit_through`]
     /// without acquiring a second receiver seat. For a stream, pass back
-    /// both bounds of the frame returned by this receiver.
+    /// the exact interval and local receipt returned by this receiver.
     ///
     /// # Errors
     /// Returns an error on a storage failure while ownership still holds.
     pub fn commit_through(
         &self,
         peer: &str,
-        start: u64,
-        end: u64,
+        interval: std::ops::Range<u64>,
+        receipt: Option<&PeerReceipt>,
     ) -> Result<CommitOutcome, String> {
         if let Some(streams) = &self.streams {
             if !self.is_valid() {
                 return Ok(CommitOutcome::Refused(CommitRefusalReason::LeaseLost));
             }
-            return streams.commit(peer, start, end);
+            return streams.commit(peer, interval, receipt);
         }
-        self.mailbox.commit_seated(&self.seat, peer, start, end)
+        if receipt.is_some() {
+            return Ok(CommitOutcome::Refused(CommitRefusalReason::PositionMoved));
+        }
+        self.mailbox
+            .commit_seated(&self.seat, peer, interval.start, interval.end)
     }
 }
 
@@ -795,7 +812,7 @@ pub enum CommitRefusalReason {
     /// lost before the write.
     LeaseLost,
     /// The register is neither at `start` nor past `end`, or the stream
-    /// interval does not match the receiver's outstanding frame.
+    /// interval or receipt does not match the receiver's outstanding frame.
     PositionMoved,
 }
 
@@ -2470,6 +2487,7 @@ impl Mailbox {
                     out.push(MailboxFrame {
                         start: cursor,
                         end: next,
+                        receipt: None,
                         records,
                     });
                 }
@@ -2483,6 +2501,7 @@ impl Mailbox {
                         out.push(MailboxFrame {
                             start,
                             end,
+                            receipt: None,
                             records: vec![MailboxRecord::json_line(env, path, start)],
                         });
                     }
@@ -4135,6 +4154,7 @@ enum TailProgress<'a> {
 struct TailPage {
     start: u64,
     end: u64,
+    receipt: Option<PeerReceipt>,
     records: Vec<MailboxRecord>,
 }
 
@@ -4160,6 +4180,7 @@ impl TailProgress<'_> {
                 return Ok(TailPage {
                     start,
                     end,
+                    receipt: None,
                     records,
                 });
             }
@@ -4186,6 +4207,7 @@ impl TailProgress<'_> {
             return Ok(TailPage {
                 start,
                 end: frame.end,
+                receipt: frame.receipt,
                 records: frame.records,
             });
         }
@@ -4195,6 +4217,7 @@ impl TailProgress<'_> {
         Ok(TailPage {
             start,
             end: start,
+            receipt: None,
             records: Vec::new(),
         })
     }
@@ -4203,10 +4226,11 @@ impl TailProgress<'_> {
         match self {
             Self::Register(reader) => reader.commit(page.end, &page.records),
             Self::Stream(_) => {
-                match tail
+                let interval = page.start..page.end;
+                let result = tail
                     .receiver
-                    .commit_through(&tail.peer, page.start, page.end)
-                {
+                    .commit_through(&tail.peer, interval, page.receipt.as_ref());
+                match result {
                     Ok(CommitOutcome::Committed | CommitOutcome::Already) => Ok(()),
                     other => Err(CommitRefusal {
                         loss: tail.receiver.seat.loss(),
@@ -4800,6 +4824,8 @@ mod tests {
         for name in &contacts[..128] {
             assert_eq!(owner.unread_frames(name).unwrap().frames().len(), 1);
         }
+        let held_page = owner.unread_frames(&contacts[1]).unwrap();
+        let receipt = held_page.frames()[0].receipt();
         let stop = crate::HookAbortSignal::new();
         let (tx, rx) = std::sync::mpsc::channel();
         let held = stop.clone();
@@ -4847,7 +4873,7 @@ mod tests {
         received(128, "initial");
         queued(&[129, 0]);
         assert_eq!(
-            owner.commit_through(&contacts[1], 1, 2).unwrap(),
+            owner.commit_through(&contacts[1], 1..2, receipt).unwrap(),
             CommitOutcome::Committed
         );
         received(129, "initial");
@@ -4879,7 +4905,7 @@ mod tests {
             assert_eq!(frame.records()[0].envelope().body, expected);
             assert_eq!(
                 resumed
-                    .commit_through(peer, page.start(), frame.end())
+                    .commit_through(peer, page.start()..frame.end(), frame.receipt())
                     .unwrap(),
                 CommitOutcome::Committed
             );

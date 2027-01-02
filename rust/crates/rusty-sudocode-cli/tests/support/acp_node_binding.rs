@@ -526,7 +526,9 @@ fn check_passive_hint(
     let frame = &page.frames()[0];
     assert_eq!(frame.records()[0].envelope().body, incoming);
     assert_eq!(
-        owner.commit_through(&peer.name, 2, frame.end()).unwrap(),
+        owner
+            .commit_through(&peer.name, 2..frame.end(), frame.receipt())
+            .unwrap(),
         runtime::mailbox::CommitOutcome::Committed
     );
     drop(owner);
@@ -674,7 +676,7 @@ async fn crash_before_commit(
         }
         assert_eq!(
             owner
-                .commit_through(&peer.name, start, frame.end())
+                .commit_through(&peer.name, start..frame.end(), frame.receipt())
                 .unwrap(),
             runtime::mailbox::CommitOutcome::Committed
         );
@@ -725,19 +727,25 @@ fn fill_receiver(actor: &node_home::StreamActor) -> Vec<String> {
     // Control: directory-first reads refill the same vacancy twice. The
     // waiting contacts never obtain a proof even though progress is made.
     for start in 0..=2 {
+        let mut receipt = None;
         for (i, name) in contacts.iter().enumerate() {
             let page = owner.inspect_unread(name).unwrap();
             if i < 128 {
                 let page = page.unwrap();
                 assert_eq!(page.start(), if i == 0 { start } else { 0 });
                 assert_eq!(page.frames().len(), 1);
+                if name == hot {
+                    receipt = page.frames()[0].receipt().cloned();
+                }
             } else {
                 assert!(page.is_none());
             }
         }
         if start < 2 {
             assert_eq!(
-                owner.commit_through(hot, start, start + 1).unwrap(),
+                owner
+                    .commit_through(hot, start..start + 1, receipt.as_ref())
+                    .unwrap(),
                 CommitOutcome::Committed
             );
         }
@@ -980,7 +988,9 @@ async fn check_native_pair(
     assert_eq!(envelope.to, claude.name);
     assert_eq!(envelope.body, sent["message"].as_str().unwrap());
     assert_eq!(
-        owner.commit_through(&codex.name, 4, frame.end()).unwrap(),
+        owner
+            .commit_through(&codex.name, 4..frame.end(), frame.receipt())
+            .unwrap(),
         runtime::mailbox::CommitOutcome::Committed
     );
     drop(owner);

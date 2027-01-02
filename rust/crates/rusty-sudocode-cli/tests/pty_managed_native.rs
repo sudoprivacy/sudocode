@@ -1658,7 +1658,8 @@ async fn native_control_handshake(
     let capabilities = if observe_tasks {
         json!({"_meta":{"sudocode":{
             "tasks":{"version":1}, "sessionCron":{"version":1},
-            "memoryManagement":{"version":1}, "vaultApproval":{"version":1}
+            "memoryManagement":{"version":1}, "vaultApproval":{"version":1},
+            "ownerBrowser":{"version":1, "port":8844, "sessionId":sid}
         }}})
     } else {
         json!({})
@@ -1682,6 +1683,7 @@ async fn native_control_handshake(
         "memoryManagement",
         "hostSkills",
         "vaultApproval",
+        "ownerBrowser",
     ] {
         assert!(meta.get(capability).is_none(), "{meta}");
     }

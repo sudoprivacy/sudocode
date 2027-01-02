@@ -785,3 +785,82 @@ fn assert_background_child_approval(automatic: bool, cancel_parent: bool) {
     });
     host.close();
 }
+
+#[path = "common/python.rs"]
+mod python;
+
+#[test]
+fn local_browser_bearer_stays_out_of_the_restored_session_transport() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    struct Fixture(std::process::Child);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let env = TestEnv::new_mock("owner-browser");
+    let sid = {
+        let mut host = Host::with_permissions(&env, false);
+        host.close();
+        host.session.clone()
+    };
+    let proof = env.workspace_root().join("browser-receipts.jsonl");
+    let script =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/http_mcp.py");
+    let mut server = Fixture(
+        Command::new(python::resolve_python())
+            .arg("-u")
+            .arg(script)
+            .arg(&proof)
+            .arg("--owner-browser")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut endpoint = String::new();
+    BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut endpoint)
+        .unwrap();
+    let port: u16 = endpoint
+        .trim()
+        .strip_prefix("http://127.0.0.1:")
+        .unwrap()
+        .strip_suffix("/mcp")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let caps =
+        json!({"_meta":{"sudocode":{"ownerBrowser":{"version":1,"port":port,"sessionId":sid}}}});
+    let mut previous = String::new();
+    for _ in 0..2 {
+        let (mut host, init) = Host::connect(&env, false, &[], &caps);
+        let meta = &init["_meta"]["sudocode"];
+        assert_eq!(meta["sessionRecovery"]["version"], 1);
+        let offer = &meta["ownerBrowser"];
+        let digest = offer["tokenSha256"].as_str().unwrap();
+        assert_eq!(offer.as_object().unwrap().len(), 2);
+        assert_eq!(digest.len(), 64);
+        assert_ne!(digest, previous);
+        host.request(
+            "session/load",
+            &json!({"cwd":env.workspace_root(),"sessionId":sid,"mcpServers":[]}),
+        );
+        assert!(!host.last_read.contains("Bearer "));
+        host.session.clone_from(&sid);
+        let receipts = fs::read_to_string(&proof).unwrap();
+        let matched = receipts
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(|item| item["method"] == "tools/list" && item["tokenSha256"] == digest);
+        assert!(
+            matched,
+            "local server did not receive the engine's negotiated authorization"
+        );
+        host.close();
+        previous = digest.to_owned();
+    }
+}

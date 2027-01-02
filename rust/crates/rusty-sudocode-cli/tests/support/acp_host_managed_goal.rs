@@ -21,10 +21,14 @@ fn workspace(env: &TestEnv) -> Value {
 }
 
 fn connect(env: &TestEnv) -> Host {
+    connect_with(env, &capabilities())
+}
+
+fn connect_with(env: &TestEnv, offered: &Value) -> Host {
     let mut host = Host::spawn(env, false, &[(FLAG, "1")]);
     let init = host.request(
         "initialize",
-        &json!({"protocolVersion":1,"clientCapabilities":capabilities()}),
+        &json!({"protocolVersion":1,"clientCapabilities":offered}),
     );
     assert_eq!(
         init["_meta"]["sudocode"],
@@ -233,7 +237,12 @@ fn cancellation_before_delivery_and_receipts_survive_rebinding() {
     host.close();
     drop(host);
 
-    let mut resumed = connect(&env);
+    // The private host has no HTTP MCP. An unnegotiated offer for another
+    // session must not leave a hidden browser binding on the restore path.
+    let mut offered = capabilities();
+    offered["_meta"]["sudocode"]["ownerBrowser"] =
+        json!({"version":1, "port":8844, "sessionId":"unrelated"});
+    let mut resumed = connect_with(&env, &offered);
     let mut load = workspace(&env);
     load["sessionId"] = json!(sid);
     resumed.request("session/load", &load);

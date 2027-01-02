@@ -41,6 +41,25 @@ impl Host {
         extra_env: &[(&str, &str)],
         capabilities: &Value,
     ) -> Self {
+        let (mut host, _) = Self::connect(env, allow_tools, extra_env, capabilities);
+        let created = host.request(
+            "session/new",
+            &json!({"cwd":env.workspace_root(),"mcpServers":[]}),
+        );
+        created["sessionId"]
+            .as_str()
+            .unwrap()
+            .clone_into(&mut host.session);
+        assert_eq!(host.runtime_status()["foreground"], json!({"state":"idle"}));
+        host
+    }
+
+    pub(crate) fn connect(
+        env: &TestEnv,
+        allow_tools: bool,
+        extra_env: &[(&str, &str)],
+        capabilities: &Value,
+    ) -> (Self, Value) {
         let mut host = Self::spawn(env, allow_tools, extra_env);
         let init = host.request(
             "initialize",
@@ -55,16 +74,7 @@ impl Host {
                 .filter(|v| *v == 1),
         );
         assert_eq!(init["_meta"]["sudocode"]["attention"]["version"], 1);
-        let created = host.request(
-            "session/new",
-            &json!({"cwd":env.workspace_root(),"mcpServers":[]}),
-        );
-        created["sessionId"]
-            .as_str()
-            .unwrap()
-            .clone_into(&mut host.session);
-        assert_eq!(host.runtime_status()["foreground"], json!({"state":"idle"}));
-        host
+        (host, init)
     }
 
     pub(crate) fn spawn(env: &TestEnv, allow_tools: bool, extra_env: &[(&str, &str)]) -> Self {

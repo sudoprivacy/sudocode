@@ -342,6 +342,21 @@ state.
 A refused tool call names the command and its own thread, without local paths.
 `--observe-codex-owner` prints the exact command as `recovery`.
 
+The Codex window tells the user without a tool call. Setup installs a
+`UserPromptSubmit` hook (`--codex-notice`) in `$CODEX_HOME/hooks.json`. For a
+`recovery_required` thread it returns a `systemMessage`, which Codex shows below
+the prompt: it starts no turn and does not enter the model's history. It shows
+once per enrollment operation (`<threadId>.notice` beside the binding keeps the
+operation ID). `pending` and `provisioning` show nothing, since they can still
+finish. The hook reads local files only, and prints nothing for anything it
+cannot read. Codex trusts a hook by its command text and its position in the
+file, so the command names a script at a fixed path, an update rewrites only the
+script, and a new hook goes last. An update does not put back a hook the user
+removed. Codex skips an untrusted hook without waiting in `codex exec` and for
+app-server clients; only its TUI asks. The notice is optional: when it cannot be
+installed, setup says so and completes. Measured with native Codex 0.180.0 on
+macOS, in its own process and through a shared app server. Windows has no hook yet.
+
 When the issuer has already completed the original operation under a new
 Node operator, `--original-grant FILE` lets the same command finish the SDK
 stages of a held enrollment while the shared owner is stopped. Both SDK grants must select the same store.

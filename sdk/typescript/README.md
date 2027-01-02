@@ -337,7 +337,11 @@ stops nothing itself. Codex starts an MCP server without `CODEX_HOME`, so a home
 selected that way is stored in the registration (`--env CODEX_HOME=…`), and
 setup refuses to register unless `codex app-server daemon version` names the
 same server socket in the environment the bridge will get. An attachment it did not make is refused with the steps to remove
-it. The steps below remain the way to set up Windows or a pinned environment.
+it. On macOS and Linux setup also adds a `UserPromptSubmit` hook to Codex's
+`hooks.json`: it tells the user once, in the window, when a conversation could
+not join the agent network. Codex asks once to trust it, and
+skips it until then. To remove it, delete its entry from `hooks.json` and keep
+`stuck-notice.sh`: an update then does not put the hook back. The steps below remain the way to set up Windows or a pinned environment.
 
 ### One installation command for a prepared machine
 

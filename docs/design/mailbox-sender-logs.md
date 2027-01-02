@@ -38,6 +38,7 @@ recipient index in the replicas it holds.
    checks that a log comes from the zone A is bound to. Nexus provides both.
 2. **A read position names the exact log.** Its key is the source zone, the
    canonical path and the stream's generation. A new generation starts at zero.
+   Generations are new with this layout; old transcripts have none.
 3. **One name, one machine.** The binding is its own record in the control zone,
    with the node and a generation. The lease is local to a machine, so only the
    binding keeps a second machine from receiving under the same name: that
@@ -88,17 +89,25 @@ the new layout. Two layouts never run side by side.
    reported to its sender as unknown.
 2. **Stop.** Every session on every machine ends, including those on older pinned
    scode copies and the Codex and Claude Code bridges.
-3. **Freeze.** All nodes are upgraded and refuse appends to old transcripts. Each
-   machine checks that its replica holds every old transcript to its end.
-4. **Carry over.** Each reader's position in an old transcript is copied to its
+3. **Back up.** Each machine copies its Nexus data directory before the upgrade.
+4. **Freeze.** All nodes are upgraded. They refuse appends to old transcripts, and
+   also refuse to delete, recreate or trim them.
+5. **Check every machine.** Once all nodes refuse those appends, read the commit
+   index `L` from the leader of the old zone. A machine passes when its applied
+   index is at least `L` and it has read every unread frame of its agents once.
+   The index alone is not enough: the body of a message moved to cold storage may
+   be missing on a machine. A leader index cached before the freeze does not count.
+6. **Carry over.** Each reader's position in an old transcript is copied to its
    home. An old transcript is one more source log there, so nothing writes to the
-   old zone any more.
-5. **Start.** A reader finishes the old transcript before it delivers from the new
+   old zone any more. Old streams have no generation: zone, canonical path and
+   offset identify the position, which is why step 4 forbids recreating them.
+7. **Start.** A reader finishes the old transcript before it delivers from the new
    log of the same peer. The old end is fixed, so nothing is skipped or repeated.
 
-Until the first append to a new log, going back means starting the old versions.
-After it, going back would lose those messages. Step 3 is therefore checked on
-every machine before any session starts.
+Going back means restoring the backups of all machines and starting the old
+versions, because an old Nexus may be unable to open upgraded data. After the
+first append to a new log, going back loses what was written since. No session
+therefore starts before every machine has passed step 5.
 
 The price is that all machines must be online at the same time, and agents are
 down during the cutover. A machine that is missing postpones it.
@@ -144,8 +153,8 @@ Two real nodes, real scode processes, no mocks:
 - Cut the link, send both ways, restore it: every message arrives once, and both
   sides show the same history.
 - Cut one machine off: two agents on it keep talking.
-- Rehearse the cutover with unread messages in old transcripts, and go back once
-  before the first new append.
+- Rehearse the cutover with unread messages in old transcripts, some of them in
+  cold storage, and go back once from the backups.
 - Kill the reader after acceptance and before its position is committed.
 - Start an old scode after the cutover: it is refused and says why.
 - Write to an agent that never heard from the sender: it finds the message.
@@ -164,8 +173,8 @@ Two real nodes, real scode processes, no mocks:
 
 1. **How long logs are kept.** Nobody else can shorten A's log. Proposed: keep
    everything at first, and decide limits with real sizes.
-2. **Paths of read position and lease,** and whether a stream's generation is
-   already exposed to scode.
+2. **Paths of read position and lease,** and how the old read positions are read
+   out at the cutover.
 3. **Reply link.** Whether a frame should name the message it answers. Without it,
    nothing tells an answer from an unrelated later message.
 4. **Groups.** A sender's log could serve several readers. Not part of this step.

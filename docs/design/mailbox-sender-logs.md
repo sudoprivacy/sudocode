@@ -49,7 +49,8 @@ recipient index in the replicas it holds.
    machine are still kept apart by the lease. This layout must not be enabled
    without the binding.
 4. **Delivery follows one log.** B receives A's messages in the order A wrote
-   them. Nothing orders messages from different senders.
+   them. Nothing orders messages from different senders. After a failure a message
+   can be offered again. It is then marked with `redelivery: true`.
 
 ## Showing one conversation from two logs
 
@@ -99,7 +100,8 @@ the new layout. Two layouts never run side by side.
    scode copies and the Codex and Claude Code bridges.
 3. **Back up.** All nodes are shut down, then each machine copies its Nexus data
    directory. Nodes stop one after another, so the copies are not automatically
-   from the same point: the frozen end of every zone is compared across them.
+   from the same point: the end of every zone is compared across them before the
+   upgrade.
 4. **Freeze.** All nodes are upgraded. They refuse appends to old transcripts, and
    also refuse to delete, recreate or trim them.
 5. **Check every machine.** Once all nodes refuse those appends, read the commit
@@ -123,10 +125,10 @@ the new layout. Two layouts never run side by side.
 Going back means restoring the backups and starting the old versions, because an
 old Nexus may be unable to open upgraded data. All machines go back together,
 never one alone: a single voter with old data has forgotten log entries and votes
-it already confirmed, which Raft does not allow. After the
-first append to a new log, going back loses what was written since, including new
-read positions and changes of permissions. No session
-therefore starts before every machine has passed step 5.
+it already confirmed, which Raft does not allow. After the first append to a new
+log, going back loses what was written since, including new read positions and
+changes of permissions. No session therefore starts before every machine has
+passed steps 5 and 6.
 
 The price is that all machines must be online at the same time, and agents are
 down during the cutover. A machine that is missing postpones it.
@@ -145,9 +147,9 @@ and then start the new one.
 replicas hold, mark the old log as unfinished and start the new log at once. If
 the old machine returns, it learns from the control zone that the name has moved.
 It then refuses further writes under that name and closes the old log. Readers
-deliver the rest of the old log after checking it against the history of the name's
-bindings. Each of these messages names the old machine
-and the time it was written, and none is mixed into the new log.
+check the rest of the old log against the history of the name's bindings and
+deliver it. Each of these messages names the old machine and the time it was
+written, and none is mixed into the new log.
 
 **A machine removed from the cluster,** for example because it was stolen, can
 deliver nothing any more, late messages included.
@@ -161,21 +163,16 @@ generation and to the reader's earlier binding.
 - A read error is not "no position". The reader waits or reports it.
 - History that was trimmed is reported. Delivery never jumps over a gap.
 
-## Who changes what
+## What changes where
 
-| Part | Owner |
+| Repository | Parts |
 |---|---|
-| Home zones, binding of names, write rule, paths, recipient index | nexus-vfs |
-| Read progress, frame identity, replay recognition, old positions | `nexus-win-codex`, in nexus-vfs |
-| Handing over host consumption, `mailbox.rs`, offers, SDK adapters, default names | `nexus-win-codex`, in sudocode |
-| This document, the migration, review | `sudocode-4` |
+| nexus-vfs | Home zones, binding of names, write rule, paths, recipient index, read progress, frame identity, replay recognition, old positions |
+| sudocode | Handing over host consumption, `mailbox.rs`, offers, SDK adapters, default names |
 
 Order: names are bound; Nexus gets paths, index and write rule; read positions
 move to the reader's home before their format reaches production; scode gets the
 new layout; then the cutover.
-
-No failure is promised to be invisible: a message can be offered twice, and is then
-marked with `redelivery: true`.
 
 ## Checks before production
 

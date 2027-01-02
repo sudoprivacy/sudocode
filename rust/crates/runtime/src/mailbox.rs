@@ -4227,9 +4227,9 @@ impl TailProgress<'_> {
             Self::Register(reader) => reader.commit(page.end, &page.records),
             Self::Stream(_) => {
                 let interval = page.start..page.end;
-                let result = tail
-                    .receiver
-                    .commit_through(&tail.peer, interval, page.receipt.as_ref());
+                let result =
+                    tail.receiver
+                        .commit_through(&tail.peer, interval, page.receipt.as_ref());
                 match result {
                     Ok(CommitOutcome::Committed | CommitOutcome::Already) => Ok(()),
                     other => Err(CommitRefusal {

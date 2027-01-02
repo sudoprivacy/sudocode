@@ -377,11 +377,12 @@ fn zone_presence(root: &Path, runtime: &tokio::runtime::Handle) -> io::Result<Zo
     lib::rt::block_on_via(runtime, async {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         // One deadline bounds the entire directory, including peers not yet polled.
-        let mut responses = stream::iter(&entries)
+        // Own each in-flight probe while retaining the snapshot for the final check.
+        let mut responses = stream::iter(entries.iter().cloned())
             .map(|entry| async move {
                 tokio::time::timeout_at(deadline, async {
                     let mut stream = TcpStream::connect(entry.endpoint).await?;
-                    write_frame(&mut stream, entry).await?;
+                    write_frame(&mut stream, &entry).await?;
                     read_frame::<ZonePresence>(&mut stream).await
                 })
                 .await

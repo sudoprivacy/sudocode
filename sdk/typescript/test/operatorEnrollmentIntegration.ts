@@ -3,7 +3,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { execFile, execFileSync, spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { once } from 'node:events';
 import { createServer } from 'node:net';
@@ -13,6 +13,20 @@ import { WebSocketServer } from 'ws';
 import type { CodexAgentClaim } from '../src/codexAutojoin';
 const sdk=path.resolve(__dirname,'../..');
 const {BRIDGE_STATUS_URI,codexMailboxAdmission,connectCodexAutojoin,enrollCodexAgent,readBridgeStatus,refreshCodexProfiles,sendScodeMessage}=require(path.join(sdk,'dist/index.cjs')) as typeof import('../src/index');
+
+// These journeys share one event loop. Blocking on even an unrelated operator
+// process keeps an in-flight MCP status read from receiving its response.
+const execute=promisify(execFile);
+async function commandOutput(argv: string[],input?: string){
+  const command=execute(argv[0],argv.slice(1),{encoding:'utf8'});
+  command.child.stdin?.end(input);
+  return (await command).stdout;
+}
+async function refreshFromCli(file: string){
+  const output=await commandOutput([process.execPath,path.join(sdk,'dist/server.cjs'),'--refresh-codex-profiles','--config',file]);
+  return output.trim().split('\n').map(line=>JSON.parse(line)) as {actor:string;outcome:string}[];
+}
+
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'codex-operator-'));
 const workspace=path.join(root,'project');fs.mkdirSync(workspace);
 fs.mkdirSync(path.join(workspace,'.nexus/sudocode'),{recursive:true});
@@ -97,8 +111,8 @@ async function main(){
     assert.equal(ready.actor,replay.actor);assert.equal(mintRows().length,2);
     // Exercise the actual public operator entry, not only its exported function.
     const publicClaim=claim();
-    const result=JSON.parse(execFileSync(process.execPath,[path.join(sdk,'dist/server.cjs'),'--enroll-codex','--config',grantFile],
-      {input:JSON.stringify(publicClaim),encoding:'utf8'}));
+    const result=JSON.parse(await commandOutput([process.execPath,path.join(sdk,'dist/server.cjs'),'--enroll-codex','--config',grantFile],
+      JSON.stringify(publicClaim)));
     assert.equal(result.workspaceBinding.threadId,publicClaim.threadId);
     const before=mintRows().length;
     const lostGrant=path.join(root,'lost-grant.json');
@@ -174,8 +188,7 @@ async function main(){
     assert.equal(profileOf(resumed.actor).scodeArgv[0],currentExecutable);
     assert.equal(profileOf(resumed.actor).acpSessionId,savedSession);
     assert.deepEqual(['operation.json','result.json','session.json'].map(name=>fs.readFileSync(path.join(grant.stateDirectory,resumed.actor,name))),recordsBefore);
-    const refreshed=JSON.parse('['+execFileSync(process.execPath,[path.join(sdk,'dist/server.cjs'),'--refresh-codex-profiles','--config',grantFile],
-      {encoding:'utf8'}).trim().split('\n').join(',')+']') as {actor:string;outcome:string}[];
+    const refreshed=await refreshFromCli(grantFile);
     assert.equal(refreshed.find(row=>row.actor===resumed.actor)?.outcome,'replaced');
     assert.equal(refreshed.find(row=>row.actor===lost.actor)?.outcome,'in_flight','an operation in flight picks the policy up when it resumes');
     assert.ok(refreshed.every(row=>row.outcome!=='refused'),JSON.stringify(refreshed));
@@ -236,11 +249,11 @@ async function main(){
     fs.writeFileSync(runtime,JSON.stringify({version:1,mode:'codex-autojoin',native:config.native,
       stateDirectory:recoveryDirectory,peers:[],peerInputVersion:3,auditLog:path.join(root,'recovery.jsonl'),
       endpoint:{port:port.port,token:'0'.repeat(64)},enrollmentArgv:[process.execPath,entry,'--enroll-codex','--config',grantFile]}));
-    const recover=(...options: string[])=>JSON.parse(execFileSync(process.execPath,[entry,'--recover-codex-binding',selected.threadId,'--config',runtime,...options],
-      {encoding:'utf8',stdio:['ignore','pipe','pipe']}));
+    const recover=async(...options: string[])=>JSON.parse(await commandOutput(
+      [process.execPath,entry,'--recover-codex-binding',selected.threadId,'--config',runtime,...options]));
     try {
-      assert.throws(()=>recover('--original-grant',grantFile),/owner is already running/);
-      const waiting=recover();
+      await assert.rejects(()=>recover('--original-grant',grantFile),/owner is already running/);
+      const waiting=await recover();
       assert.equal(waiting.state,'completed','an occupied endpoint is not proof that an owner settled the binding');
       assert.equal(fs.readFileSync(recoveryFile,'utf8'),heldBytes,'the command writes no binding beside an owner');
     }
@@ -250,10 +263,10 @@ async function main(){
     const beforeRefusals=mintRows().length;
     fs.unlinkSync(sdkResult.file);
     try {
-      assert.throws(()=>recover('--original-grant',lostGrant),/another Node operator command/);
-      assert.throws(()=>recover('--original-grant',grantFile),/--receipt-only support/);
-      assert.throws(()=>recover('--original-grant','relative'),/absolute SDK grant file/);
-      assert.throws(()=>recover('--original-grant',grantFile,'--enroll-codex'),/requires an absolute SDK grant/);
+      await assert.rejects(()=>recover('--original-grant',lostGrant),/another Node operator command/);
+      await assert.rejects(()=>recover('--original-grant',grantFile),/--receipt-only support/);
+      await assert.rejects(()=>recover('--original-grant','relative'),/absolute SDK grant file/);
+      await assert.rejects(()=>recover('--original-grant',grantFile,'--enroll-codex'),/requires an absolute SDK grant/);
       assert.equal(mintRows().length,beforeRefusals);
       assert.deepEqual(fs.readFileSync(savedReservation.file),savedReservation.bytes);
       assert.equal(fs.readFileSync(recoveryFile,'utf8'),heldBytes);
@@ -268,13 +281,13 @@ async function main(){
         const sessionCount=sessionsCreated();
         const frozen=JSON.stringify({...selected,state:'recovery_required'});
         fs.writeFileSync(recoveryFile,frozen);
-        assert.throws(()=>recover('--original-grant',grantFile),/missing its completed SDK result/);
+        await assert.rejects(()=>recover('--original-grant',grantFile),/missing its completed SDK result/);
         assert.equal(fs.readFileSync(recoveryFile,'utf8'),frozen);
         fs.writeFileSync(recoveryFile,heldBytes);
 
         // This native process rejects the supplied arguments before producing a receipt.
         fs.copyFileSync(process.execPath,verifier,fs.constants.COPYFILE_FICLONE);
-        assert.throws(()=>recover('--original-grant',grantFile),/receipt-only.*exited.*without a response/i);
+        await assert.rejects(()=>recover('--original-grant',grantFile),/receipt-only.*exited.*without a response/i);
         assert.equal(fs.existsSync(sdkResult.file),false);
         assert.equal(fs.readFileSync(recoveryFile,'utf8'),heldBytes);
         assert.equal(sessionsCreated(),sessionCount);
@@ -283,7 +296,7 @@ async function main(){
           fs.copyFileSync(path.join(sdk,'test/fixtures/operatorMint.cjs'),verifier);
           fs.chmodSync(verifier,0o700);
           fs.writeFileSync(nodeGrant,JSON.stringify({receipt:path.join(root,'absent-receipt')}));
-          assert.throws(()=>recover('--original-grant',grantFile),/No issued receipt/);
+          await assert.rejects(()=>recover('--original-grant',grantFile),/No issued receipt/);
           assert.equal(fs.existsSync(sdkResult.file),false);
           assert.equal(fs.readFileSync(recoveryFile,'utf8'),heldBytes);
           const savedReceipt=path.join(root,'operations',selected.actor+'.receipt');
@@ -292,7 +305,7 @@ async function main(){
           fs.writeFileSync(nodeGrant,JSON.stringify({receipt:wrongReceipt}));
           for(const mismatch of [{actor:readyBindings[1].binding.actor},{operationId:randomUUID()}]){
             fs.writeFileSync(wrongReceipt,JSON.stringify({...issued,...mismatch}));
-            assert.throws(()=>recover('--original-grant',grantFile),/another operation or credential/);
+            await assert.rejects(()=>recover('--original-grant',grantFile),/another operation or credential/);
             assert.equal(fs.existsSync(sdkResult.file),false);
             assert.equal(fs.readFileSync(recoveryFile,'utf8'),heldBytes);
             assert.equal(sessionsCreated(),sessionCount);
@@ -301,14 +314,14 @@ async function main(){
           const savedSession=readyBindings[0].records.find(row=>path.basename(row.file)==='session.json')!;
           fs.unlinkSync(savedSession.file);
           try {
-            assert.throws(()=>recover('--original-grant',grantFile),/lacks its saved ACP session/);
+            await assert.rejects(()=>recover('--original-grant',grantFile),/lacks its saved ACP session/);
             assert.equal(fs.existsSync(sdkResult.file),false);
             assert.equal(fs.readFileSync(recoveryFile,'utf8'),heldBytes);
             assert.equal(sessionsCreated(),sessionCount);
           } finally {fs.writeFileSync(savedSession.file,savedSession.bytes);}
-          const restored=recover('--original-grant',grantFile);
+          const restored=await recover('--original-grant',grantFile);
           assert.equal(restored.acpSessionId,acp.sessionId);
-          assert.deepEqual(recover('--original-grant',grantFile),restored);
+          assert.deepEqual(await recover('--original-grant',grantFile),restored);
           assert.equal(sessionsCreated(),sessionCount);
           assert.equal(mintRows().length,beforeRefusals);
           assert.deepEqual(fs.readFileSync(sdkResult.file),sdkResult.bytes);
@@ -319,25 +332,24 @@ async function main(){
     const saved=readyBindings[0].records.find(row=>path.basename(row.file)==='session.json')!;
     fs.writeFileSync(saved.file,JSON.stringify({...JSON.parse(saved.bytes.toString()),sessionId:randomUUID()}));
     try {
-      assert.throws(recover,/saved actor workspace or ACP session/);
+      await assert.rejects(recover,/saved actor workspace or ACP session/);
       assert.equal(fs.readFileSync(recoveryFile,'utf8'),heldBytes);
     } finally {fs.writeFileSync(saved.file,saved.bytes);}
     const mintCount=mintRows().length,sessionCount=sessionsCreated();
-    const settled=recover();
+    const settled=await recover();
     assert.deepEqual(settled,{state:'ready',threadId:selected.threadId,actor:selected.actor,
       operationId:selected.operationId,acpSessionId:acp.sessionId});
     const settledBytes=fs.readFileSync(recoveryFile);
     assert.deepEqual(JSON.parse(settledBytes.toString()),selected);
-    assert.deepEqual(recover(),settled);
-    assert.deepEqual(recover('--original-grant',grantFile),settled);
+    assert.deepEqual(await recover(),settled);
+    assert.deepEqual(await recover('--original-grant',grantFile),settled);
     assert.deepEqual(fs.readFileSync(recoveryFile),settledBytes);
     assert.equal(mintRows().length,mintCount);
     assert.equal(sessionsCreated(),sessionCount);
     fs.writeFileSync(policyGrant,JSON.stringify({...grant,scode:{...currentPolicy,
       env:{HYDRA_DIRECT_FIXTURE_JOURNAL:currentJournal}}}));
     const mintsBeforeRefresh=mintRows().length;
-    const readyRefresh=JSON.parse('['+execFileSync(process.execPath,[path.join(sdk,'dist/server.cjs'),'--refresh-codex-profiles','--config',policyGrant],
-      {encoding:'utf8'}).trim().split('\n').join(',')+']') as {actor:string;outcome:string}[];
+    const readyRefresh=await refreshFromCli(policyGrant);
     for(const {binding} of readyBindings)assert.equal(readyRefresh.find(row=>row.actor===binding.actor)?.outcome,'replaced');
     assert.ok(!fs.existsSync(currentJournal),'refresh does not launch ACP');
     let reenrollments=0;
@@ -442,12 +454,20 @@ async function claudeRecoveryJourney(clients: Client[]){
       env:{...process.env,CLAUDE_CODE_ENTRYPOINT:'cli',CLAUDE_CODE_SESSION_ID:sessionId,CLAUDE_PROJECT_DIR:workspace} as Record<string,string>});
     const client=new Client({name:'claude-recovery',version:'1'});clients.push(client);await client.connect(transport);
     const text=async(name: string,args={})=>((await client.callTool({name,arguments:args})).content as Array<{text:string}>)[0].text;
-    return {client,pid:transport.pid!,text,status:()=>readBridgeStatus(client)};
+    let reads=0;
+    const status=async()=>{
+      const number=++reads,started=Date.now();
+      try {return await readBridgeStatus(client);}
+      catch(cause){
+        throw new Error(`Claude ${path.basename(file)} status read ${number} failed after ${Date.now()-started}ms`,{cause});
+      }
+    };
+    return {client,pid:transport.pid!,text,status};
   };
   const until=async(done: ()=>boolean|Promise<boolean>,ms: number,failure: string)=>{
     for(const end=Date.now()+ms;!await done();await new Promise(resolve=>setTimeout(resolve,50)))if(Date.now()>end)assert.fail(failure);
   };
-  const recover=(argv: string[])=>JSON.parse(execFileSync(argv[0],argv.slice(1),{encoding:'utf8',stdio:['ignore','pipe','pipe']}));
+  const recover=async(argv: string[])=>JSON.parse(await commandOutput(argv));
   const recoveryCommand=(value: unknown,id: string,file: string): string[]=>{
     const expected=[process.execPath,server,'--recover-claude-binding',id,'--config',file];
     assert.deepEqual(value,expected,'recovery must target the original bridge, session and profile');
@@ -472,16 +492,21 @@ async function claudeRecoveryJourney(clients: Client[]){
     assert.ok(refused.includes(BRIDGE_STATUS_URI)&&!refused.includes(usual.file)&&!refused.includes(server));
     // The killed bridge's adapter still hangs in agent_list when the command runs beside it.
     const lists=()=>rows(recoveryJournal).filter(row=>row.method==='_sudocode/a2a/agent_list').length,before=lists();
-    const running=promisify(execFile)(recovery[0],recovery.slice(1));
-    try {await until(()=>lists()>before,20000,'the command resumes the operation beside the first adapter');}
-    finally {fs.writeFileSync(release,'');}
-    const recovered=JSON.parse((await running).stdout);
+    const checkPending=async()=>{
+      try {
+        await until(()=>lists()>before,20000,'the command resumes the operation beside the first adapter');
+        // Require a live status response before the blocked CLI can exit.
+        assert.equal((await bridge.status()).notifications,'recovery-required');
+        console.log('PASS Claude status: answered while the original recovery command was pending');
+      } finally {fs.writeFileSync(release,'');}
+    };
+    const [recovered]=await Promise.all([recover(recovery),checkPending()]);
     assert.equal(recovered.state,'ready');assert.equal(recovered.sessionId,sessionId);
     await until(async()=>(await bridge.status()).closed===false,20000,'the running bridge attaches without a restart');
     const attached=await bridge.status();
     assert.equal(attached.acpSessionId,recovered.acpSessionId);
     assert.equal(attached.recovery,undefined);assert.equal(attached.notifications,'recovering-same-session');
-    assert.deepEqual(recover(recovery),recovered,'recovering again changes nothing');
+    assert.deepEqual(await recover(recovery),recovered,'recovering again changes nothing');
     assert.equal(rows(path.join(home,'mint.jsonl')).filter(row=>row.threadId===sessionId).length,1,'recovery issues no second credential');
     assert.equal(rows(usual.audit).filter(row=>row.phase==='attach_error'&&row.recovery).length,1,'a wait for recovery is logged once');
   } finally {fs.writeFileSync(release,'');await bridge.client.close();await other.client.close();}
@@ -550,7 +575,7 @@ async function claudeRecoveryJourney(clients: Client[]){
     const lateGrant=path.join(home,'late-grant.json'),policy=JSON.parse(fs.readFileSync(lateGrant,'utf8'));
     delete policy.scode.env.SCODE_DIRECT_FIXTURE_LIST_GATE;delete policy.scode.env.SCODE_DIRECT_FIXTURE_LIST_REFUSED;
     fs.writeFileSync(lateGrant,JSON.stringify(policy));
-    assert.equal(recover(recoveryCommand((await next.status()).recovery,lateId,late.file)).state,'ready');
+    assert.equal((await recover(recoveryCommand((await next.status()).recovery,lateId,late.file))).state,'ready');
     fs.writeFileSync(lateHeld,'');await slowExit;
     assert.equal(late.state(lateId),'ready','a late outcome cannot replace a completed enrollment');
     await until(async()=>(await next.status()).closed===false,30000,'the next bridge attaches');
@@ -561,7 +586,7 @@ async function claudeRecoveryJourney(clients: Client[]){
   try {
     await until(async()=>(await unknown.status()).notifications==='recovery-required',20000,'a lost answer requires recovery');
     const before=minted();
-    assert.throws(()=>recover([process.execPath,server,'--recover-claude-binding',lostId,'--config',lost.file]),
+    await assert.rejects(()=>recover([process.execPath,server,'--recover-claude-binding',lostId,'--config',lost.file]),
       error=>/original issuance may have committed/.test(String((error as {stderr:string}).stderr)));
     assert.equal(lost.state(lostId),'recovery_required');assert.equal(minted(),before,'an uncertain issuance is never resubmitted');
   } finally {await unknown.client.close();}
@@ -596,7 +621,7 @@ async function codexRecovery(version: 1|2){
     endpoint:{port:ownerAddress.port,token:'0'.repeat(64)}}));
   const rows=(file: string)=>fs.existsSync(file)?fs.readFileSync(file,'utf8').trim().split('\n').map(line=>JSON.parse(line)):[];
   const binding=(id: string)=>JSON.parse(fs.readFileSync(path.join(state,id+'.json'),'utf8'));
-  const run=async(argv: string[])=>JSON.parse((await promisify(execFile)(argv[0],argv.slice(1))).stdout);
+  const run=async(argv: string[])=>JSON.parse(await commandOutput(argv));
   const observed=async(id: string)=>(await run([process.execPath,entry,'--observe-codex-owner','--config',runtime]).catch(()=>undefined))
     ?.agents.find((row: {threadId:string})=>row.threadId===id);
   const until=async(id: string,wanted: string)=>{
@@ -652,7 +677,7 @@ async function codexRecovery(version: 1|2){
     // The operation was completed while no owner ran, and nobody settled it: the next owner does.
     receipt(third);
     const {actor,operationId,threadId,workspace:cwd}=binding(third);
-    execFileSync(enrollmentArgv[0],enrollmentArgv.slice(1),{input:JSON.stringify({version:1,actor,operationId,threadId,workspace:cwd})});
+    await commandOutput(enrollmentArgv,JSON.stringify({version:1,actor,operationId,threadId,workspace:cwd}));
     assert.equal(binding(third).state,'recovery_required');
     owner=start();
     for(const id of threads)await until(id,'connected');

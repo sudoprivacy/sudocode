@@ -89,7 +89,8 @@ the new layout. Two layouts never run side by side.
    reported to its sender as unknown.
 2. **Stop.** Every session on every machine ends, including those on older pinned
    scode copies and the Codex and Claude Code bridges.
-3. **Back up.** Each machine copies its Nexus data directory before the upgrade.
+3. **Back up.** All nodes are shut down. Only then does each machine copy its Nexus
+   data directory, so that all copies are from the same point.
 4. **Freeze.** All nodes are upgraded. They refuse appends to old transcripts, and
    also refuse to delete, recreate or trim them.
 5. **Check every machine.** Once all nodes refuse those appends, read the commit
@@ -104,8 +105,10 @@ the new layout. Two layouts never run side by side.
 7. **Start.** A reader finishes the old transcript before it delivers from the new
    log of the same peer. The old end is fixed, so nothing is skipped or repeated.
 
-Going back means restoring the backups of all machines and starting the old
-versions, because an old Nexus may be unable to open upgraded data. After the
+Going back means restoring the backups and starting the old versions, because an
+old Nexus may be unable to open upgraded data. All machines go back together,
+never one alone: a single voter with old data has forgotten log entries and votes
+it already confirmed, which Raft does not allow. After the
 first append to a new log, going back loses what was written since. No session
 therefore starts before every machine has passed step 5.
 
@@ -154,7 +157,7 @@ Two real nodes, real scode processes, no mocks:
   sides show the same history.
 - Cut one machine off: two agents on it keep talking.
 - Rehearse the cutover with unread messages in old transcripts, some of them in
-  cold storage, and go back once from the backups.
+  cold storage, and go back once, with all machines, from the backups.
 - Kill the reader after acceptance and before its position is committed.
 - Start an old scode after the cutover: it is refused and says why.
 - Write to an agent that never heard from the sender: it finds the message.

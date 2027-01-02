@@ -8,9 +8,9 @@ mod question;
 pub(crate) mod reasoning;
 pub(crate) mod receipt;
 pub(crate) mod todo;
-use crate::render::TextRole;
+use crate::render::{left_frame, TextRole};
 pub(crate) use a2a::agent_row;
-pub(super) use a2a::summary_preview;
+pub(super) use a2a::{message_detail, summary_preview, MESSAGE_PREVIEW_COLS};
 
 use std::fmt::Write as _;
 
@@ -20,7 +20,7 @@ use std::time::Duration;
 use unicode_width::UnicodeWidthStr;
 
 pub(crate) use crate::render::text_layout::display_width;
-use crate::render::text_layout::{truncate_to_width, wrap_ansi_to_width};
+use crate::render::text_layout::truncate_to_width;
 
 use crate::render::StyledLine;
 use crate::render::{ansi_bold_fg, ansi_fg, theme, BOLD, DIM, PROMPT_PREFIX, RESET};
@@ -715,12 +715,8 @@ pub(crate) fn tool_card_content(
     match ToolKind::from_name(name) {
         Some(ToolKind::Bash) => shell_card("Bash", input, output, view, width),
         Some(ToolKind::PowerShell) => shell_card("PowerShell", input, output, view, width),
-        Some(ToolKind::Send) => {
-            let mut content = a2a::send_card(input, output, status);
-            content.wrap_header = true;
-            content
-        }
-        Some(ToolKind::AgentList) => a2a::agent_list_card(input, output, status),
+        Some(ToolKind::Send) => a2a::send_card(input, output, status).wrap_header(),
+        Some(ToolKind::AgentList) => a2a::agent_list_card(input, output, status).wrap_header(),
         Some(ToolKind::WritePlan) => plan::card(output, status),
         Some(ToolKind::AskUserQuestion) => question::card(input, output),
         Some(ToolKind::AgentSpawn | ToolKind::PidFork) => {
@@ -799,7 +795,9 @@ pub(crate) struct ToolCardContent {
     /// Unabridged identity; layout fits it to the terminal at paint time.
     pub header: String,
     /// Wrap identities that must stay exact instead of clipping their title.
-    wrap_header: bool,
+    header_layout: left_frame::HeaderLayout,
+    /// Extra context for a one-row preview, computed once when the call arrives.
+    pending_detail: Option<String>,
     /// Optional multi-line body, already styled/highlighted, with **no**
     /// leading prefix — `render_tool_card` owns the frame.
     pub body: Option<String>,
@@ -816,13 +814,14 @@ impl ToolCardContent {
             .strip_prefix("📝 ")
             .or_else(|| self.header.strip_prefix("✏️ "))
             .unwrap_or(&self.header);
-        crate::render::left_frame::single_line_header(label)
+        left_frame::single_line_header(label)
     }
 
     fn header_only(header: String) -> Self {
         Self {
             header,
-            wrap_header: false,
+            header_layout: left_frame::HeaderLayout::Clip,
+            pending_detail: None,
             body: None,
             command: None,
         }
@@ -830,11 +829,14 @@ impl ToolCardContent {
 
     fn new(header: String, body: String) -> Self {
         Self {
-            header,
-            wrap_header: false,
             body: Some(body),
-            command: None,
+            ..Self::header_only(header)
         }
+    }
+
+    fn wrap_header(mut self) -> Self {
+        self.header_layout = left_frame::HeaderLayout::Wrap;
+        self
     }
 }
 
@@ -881,7 +883,10 @@ pub(crate) fn pending_tool_row(
     };
     let color = ansi_fg(tool_status_color(status, is_pulse_low));
     let title = content.row_header();
-    let row = format!("{RESET}{color}{marker}{RESET} {title}");
+    let mut row = format!("{RESET}{color}{marker}{RESET} {title}");
+    if let Some(detail) = &content.pending_detail {
+        let _ = write!(row, " · {detail}");
+    }
     format!("{}{RESET}", truncate_to_width(&row, width))
 }
 
@@ -907,8 +912,6 @@ pub(crate) fn render_tool_card_with_width(
     term_width: usize,
     is_pulse_low: bool,
 ) -> String {
-    use crate::render::left_frame;
-
     let color = tool_status_color(status, is_pulse_low);
     let tail = if matches!(status, ToolStatus::Queued | ToolStatus::Running) {
         left_frame::Tail::Open
@@ -923,19 +926,11 @@ pub(crate) fn render_tool_card_with_width(
         .as_ref()
         .filter(|command| is_truncated || command.contains(['\n', '\r', '\t']))
         .map(|command| command_body_preamble(command, term_width));
-    let header_rows = content
-        .wrap_header
-        .then(|| wrap_ansi_to_width(&header, left_frame::header_width(term_width).max(1)));
-    let title = header_rows
-        .as_ref()
-        .and_then(|rows| rows.first())
-        .map_or(header.as_ref(), String::as_str);
     left_frame::render(
-        title,
-        header_rows
+        &header,
+        content.header_layout,
+        command
             .iter()
-            .flat_map(|rows| rows.iter().skip(1))
-            .chain(command.iter())
             .chain(content.body.iter())
             .map(String::as_str),
         term_width,

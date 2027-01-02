@@ -94,6 +94,44 @@ fn replay(env: &TestEnv, source: &Session, marker: &str, widths: &[u16], check: 
 }
 
 #[test]
+fn narrow_peer_headers_keep_sender_verification_and_directory_counts() {
+    let env = TestEnv::new_mock("peer-header-wrap");
+    let mut source = Session::new().with_workspace_root(env.workspace_root());
+    add(
+        &mut source,
+        "directory",
+        "agent_list",
+        &json!({"active_only": true}),
+        &json!({"agents":[]}),
+        false,
+    );
+    source
+        .push_user_text(concat!(
+            "<mailbox-message from=\"reviewer-验证-0123456789\" verified=\"true\" summary=\"Ready\">\n",
+            "Peer body\n</mailbox-message>"
+        ))
+        .unwrap();
+    source
+        .push_message(ConversationMessage::assistant(vec![ContentBlock::Text {
+            text: "Replay complete.".into(),
+        }]))
+        .unwrap();
+    replay(&env, &source, "Replay complete.", &[32, 100], |screen| {
+        for expected in [
+            "AgentList · active only · 0 agents",
+            "Message from reviewer-验证-0123456789 · verified",
+            "Summary: Ready",
+            "Peer body",
+        ] {
+            assert!(
+                common::screen_contains(screen, expected),
+                "missing {expected}: {screen}"
+            );
+        }
+    });
+}
+
+#[test]
 fn send_replay_keeps_receipts_addresses_errors_and_bounded_previews() {
     let env = TestEnv::new_mock("send-card-history");
     let mut source = Session::new().with_workspace_root(env.workspace_root());

@@ -490,11 +490,10 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
     }
     const hasLauncher = launcherStanding(launcher) === 'current';
 
-    // Windows has no hook yet: only the POSIX script is tested.
-    const notice = process.platform === 'win32' ? undefined : installCodexNotice({ node, entry: options.entry, configFile,
+    const notice = installCodexNotice({ node, entry: options.entry, configFile,
       stateDirectory: path.join(codexDirectory, 'codex-agents'), codexHome, update: !!options.update });
-    if (notice?.changed.length) journalLine(journal, { frontend: 'codex', step: 'notice', changed: notice.changed });
-    changed.push(...notice?.changed ?? []);
+    if (notice.changed.length) journalLine(journal, { frontend: 'codex', step: 'notice', changed: notice.changed });
+    changed.push(...notice.changed);
 
     // Which installation this is, for a later update run from another shell. The bridge config keeps the codex command.
     recordAttachment(root, 'codex', { home: pinnedHome ?? null });
@@ -513,10 +512,10 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
       instructions.push(`Codex asks before it calls ${unapproved.join(', ')}. Until those are allowed, a message cannot wake an idle session: choose "always allow" the first time each is asked, or run the command under "next".`);
       next.push({ why: 'Allow the bridge\'s four tools now, so messages can wake an idle session', argv: [...callerArgv.filter(arg => arg !== '--approve-tools'), '--approve-tools'] });
     }
-    if (notice?.hook === 'installed') {
+    if (notice.hook === 'installed') {
       instructions.push(`Codex asks once to review a new hook, which tells you in the window when a conversation could not join the agent network. Choose "Review hooks" and trust only the one that runs: ${notice.command}. Without that trust Codex skips it and everything else works.`);
     }
-    if (notice?.problem) instructions.push(`The window notice for a conversation that could not join was not installed: ${notice.problem}.`);
+    if (notice.problem) instructions.push(`The window notice for a conversation that could not join was not installed: ${notice.problem}.`);
     if (!hasLauncher && !options.update) {
       instructions.push('If you start Codex with "-c approvals_reviewer=user", Codex runs a private server the bridge cannot see. Start it without that option'
         + (process.platform === 'win32' ? '.' : ', or run this command again with --command-entry PATH to install a launcher that removes it.'));

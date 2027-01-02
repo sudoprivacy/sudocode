@@ -1,13 +1,14 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import * as path from 'node:path';
-import { atomicWrite, shellWord, splitShellWords } from './a2aSetup';
+import { atomicWrite, shellWord } from './a2aSetup';
 import { identifier, readBinding } from './codexBindings';
 
 /** Codex runs this hook at every prompt, before the model call. Its
  * `systemMessage` shows in the window without a turn and without entering the
  * model's history. */
 const EVENT = 'UserPromptSubmit';
-const SCRIPT = 'stuck-notice.sh';
+const windows = process.platform === 'win32';
+const SCRIPT = windows ? 'stuck-notice.cmd' : 'stuck-notice.sh';
 
 /** Print the notice for a conversation whose enrollment outcome is unknown,
  * once per enrollment operation. Anything unreadable prints nothing: a notice
@@ -43,6 +44,29 @@ exit 0
 `;
 }
 
+/** Batch cannot take the conversation from the input, so Node starts while any
+ * stuck conversation has not been told. The input stays unread for Node. */
+function windowsScript(node: string, entry: string, configFile: string, stateDirectory: string): string {
+  const lines = ['@echo off',
+    'rem Written by "scode a2a setup codex". Tells the user once when a conversation could not join the agent network.',
+    'setlocal',
+    // A batch file is read in the console's code page; these paths are UTF-8.
+    'chcp 65001 >nul 2>nul',
+    `cd /d "${stateDirectory}" 2>nul || exit /b 0`,
+    `for /f "delims=" %%F in ('%SystemRoot%\\System32\\findstr.exe /m /c:"recovery_required" *.json 2^>nul') do if not exist "%%~nF.notice" goto show`,
+    'exit /b 0',
+    ':show',
+    `"${node}" "${entry}" --codex-notice --config "${configFile}" 2>nul`,
+    'exit /b 0'];
+  return lines.join('\r\n') + '\r\n';
+}
+
+/** Codex on Windows hands the command to the session's shell, PowerShell or
+ * cmd. This form means the same in both, for a path without their operators. */
+function hookCommand(file: string): string {
+  return windows ? `cmd.exe /d /c "${file}"` : `/bin/sh ${shellWord(file)}`;
+}
+
 export interface NoticeInstallation { changed: string[]; hook: 'installed' | 'present' | 'absent'; command: string; problem?: string }
 
 /** Install the hook, or move it to this package. Codex trusts a hook by its
@@ -55,9 +79,13 @@ export function installCodexNotice(options: { node: string; entry: string; confi
   const directory = path.dirname(options.configFile);
   const file = path.join(directory, SCRIPT);
   const link = path.join(options.codexHome, 'hooks.json');
-  const command = `/bin/sh ${shellWord(file)}`;
+  const command = hookCommand(file);
   let wroteFirst = false;
   try {
+    if (windows) {
+      const unusable = [file, options.node, options.entry, options.configFile, options.stateDirectory].find(name => /[%&<>()@^|'"`$!;,=]/.test(name));
+      if (unusable) throw new Error(`a Windows hook cannot name the path ${unusable}`);
+    }
     const earlier = existsSync(file);
     // A hooks file kept elsewhere, such as in a dotfiles folder, stays a link.
     const hooksFile = lstatSync(link, { throwIfNoEntry: false }) ? realpathSync.native(link) : link;
@@ -67,10 +95,9 @@ export function installCodexNotice(options: { node: string; entry: string; confi
         || (settings.hooks !== undefined && (!settings.hooks || typeof settings.hooks !== 'object' || Array.isArray(settings.hooks)))
         || (settings.hooks?.[EVENT] !== undefined && !Array.isArray(settings.hooks[EVENT]))) throw new Error('it does not have the shape of Codex hooks');
     const groups = (settings.hooks?.[EVENT] ?? []) as Array<{ hooks?: Array<{ command?: unknown }> }>;
-    const present = groups.some(group => Array.isArray(group?.hooks) && group.hooks.some(hook => typeof hook?.command === 'string'
-      && splitShellWords(hook.command)[1] === file));
+    const present = groups.some(group => Array.isArray(group?.hooks) && group.hooks.some(hook => hook?.command === command));
     if (!present && options.update && earlier) return { changed, hook: 'absent', command };
-    const wanted = script(options.node, options.entry, options.configFile, options.stateDirectory);
+    const wanted = (windows ? windowsScript : script)(options.node, options.entry, options.configFile, options.stateDirectory);
     if (!earlier || readFileSync(file, 'utf8') !== wanted) {
       atomicWrite(file, wanted, 0o700);
       wroteFirst = !earlier;

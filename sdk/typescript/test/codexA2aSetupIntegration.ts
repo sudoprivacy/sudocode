@@ -216,10 +216,15 @@ async function main(): Promise<void> {
     const id = '01a2d481-5f34-7732-b127-b9262bc7eedc', file = path.join(agents, `${id}.json`);
     const binding = { version: 2, threadId: id, actor: 'codex-notice', operationId: '11111111-1111-4111-8111-111111111111', origin: 'enrollment',
       workspace: target.home, canonicalWorkspace: target.home, state: 'recovery_required' };
+    // Codex on Windows runs the command in the session's shell, in exactly these two forms.
+    let shell = 'cmd';
     const prompt = (input = JSON.stringify({ session_id: id, prompt: 'say "session_id":"x" twice' })): string => {
-      const ran = spawnSync('/bin/sh', ['-c', command], { input, encoding: 'utf8', env: { PATH: '/usr/bin:/bin' }, timeout: 15000 });
-      assert.equal(ran.status, 0, ran.stderr);
-      assert.equal(ran.stderr, '');
+      const ran = !windows ? spawnSync('/bin/sh', ['-c', command], { input, encoding: 'utf8', env: { PATH: '/usr/bin:/bin' }, timeout: 15000 })
+        : shell === 'cmd' ? spawnSync(system('cmd.exe'), ['/C', `"${command}"`], { input, encoding: 'utf8', windowsVerbatimArguments: true, windowsHide: true, timeout: 30000 })
+          : spawnSync(system('WindowsPowerShell/v1.0/powershell.exe'), ['-NoProfile', '-Command',
+            `${command}\nif ($?) { exit 0 }\nif ($LASTEXITCODE) { exit $LASTEXITCODE }\nexit 1`], { input, encoding: 'utf8', windowsHide: true, timeout: 30000 });
+      assert.equal(ran.status, 0, `${shell}: ${ran.stderr}`);
+      assert.equal(ran.stderr, '', shell);
       return ran.stdout;
     };
     fs.mkdirSync(agents, { recursive: true });
@@ -232,13 +237,25 @@ async function main(): Promise<void> {
     assert.equal(prompt(), '', 'a damaged record');
     fs.writeFileSync(file, JSON.stringify(binding, null, 2));
     for (const input of ['', 'not json', '{"session_id":"../../x"}']) assert.equal(prompt(input), '');
+    if (windows) {
+      shell = 'powershell';
+      assert.match(prompt(), /systemMessage/);
+      assert.equal(prompt(), '', 'once, in PowerShell');
+      fs.rmSync(path.join(agents, `${id}.notice`));
+      shell = 'cmd';
+    }
+    const other = { ...binding, threadId: '01a2d481-0000-7732-b127-b9262bc7eedc' };
+    fs.writeFileSync(path.join(agents, `${other.threadId}.json`), JSON.stringify(other));
+    assert.equal(prompt(JSON.stringify({ session_id: '01a2d481-1111-7732-b127-b9262bc7eedc' })), '', 'another conversation is stuck, not this one');
+    fs.rmSync(path.join(agents, `${other.threadId}.json`));
     const shown = JSON.parse(prompt()) as { systemMessage: string };
     assert.deepEqual(Object.keys(shown), ['systemMessage'], 'nothing for the model');
     assert.match(shown.systemMessage, /start a new conversation/);
     assert(!shown.systemMessage.includes(id) && !shown.systemMessage.includes(target.home));
     assert.equal(prompt(), '', 'once per failure');
     fs.writeFileSync(file, JSON.stringify({ ...binding, operationId: '22222222-2222-4222-8222-222222222222' }));
-    assert.notEqual(prompt(), '', 'another failure is news');
+    // A binding keeps its operation, so the batch file goes by the mark alone.
+    if (!windows) assert.notEqual(prompt(), '', 'another failure is news');
     fs.rmSync(file); fs.rmSync(path.join(agents, `${id}.notice`));
 
     // The user's own hooks stay where they are: Codex trusts each by its position.
@@ -255,23 +272,26 @@ async function main(): Promise<void> {
     const backups = path.join(target.configRoot, 'codex', 'backups');
     assert(fs.readdirSync(backups).some(name => name.startsWith('hooks-') && fs.readFileSync(path.join(backups, name), 'utf8') === JSON.stringify(own)));
 
-    // Kept in a dotfiles folder that cannot be written: setup still completes, and a later run is not told that the user removed the hook.
-    const dotfiles = path.join(target.home, 'dotfiles'), kept = path.join(dotfiles, 'hooks.json');
-    const script = path.join(target.configRoot, 'codex', 'stuck-notice.sh'), record = path.join(target.configRoot, 'codex', 'attachment.json');
-    fs.mkdirSync(dotfiles);
-    fs.writeFileSync(kept, JSON.stringify(own), { mode: 0o640 });
-    fs.rmSync(hooksFile); fs.symlinkSync(kept, hooksFile);
-    fs.rmSync(script); fs.rmSync(record);
-    fs.chmodSync(dotfiles, 0o500);
-    try {
-      const unwritable = await setup(target);
-      assert(unwritable.ok && unwritable.instructions.some(line => line.includes('left as it is')), JSON.stringify(unwritable));
-      assert(fs.existsSync(record), 'the attachment is recorded all the same');
-      assert(!fs.existsSync(script), 'no script without its hook');
-    } finally { fs.chmodSync(dotfiles, 0o700); }
-    assert((await setup(target)).changed.some(line => line.includes('hook to ' + kept)));
-    assert(fs.lstatSync(hooksFile).isSymbolicLink() && fs.statSync(kept).mode % 0o1000 === 0o640);
-    assert.equal((JSON.parse(fs.readFileSync(kept, 'utf8')) as Hooks).hooks.UserPromptSubmit.length, 2);
+    // Windows links need rights a test does not have, and a read-only folder there still takes files.
+    if (!windows) {
+      // Kept in a dotfiles folder that cannot be written: setup still completes, and a later run is not told that the user removed the hook.
+      const dotfiles = path.join(target.home, 'dotfiles'), kept = path.join(dotfiles, 'hooks.json');
+      const script = path.join(target.configRoot, 'codex', windows ? 'stuck-notice.cmd' : 'stuck-notice.sh'), record = path.join(target.configRoot, 'codex', 'attachment.json');
+      fs.mkdirSync(dotfiles);
+      fs.writeFileSync(kept, JSON.stringify(own), { mode: 0o640 });
+      fs.rmSync(hooksFile); fs.symlinkSync(kept, hooksFile);
+      fs.rmSync(script); fs.rmSync(record);
+      fs.chmodSync(dotfiles, 0o500);
+      try {
+        const unwritable = await setup(target);
+        assert(unwritable.ok && unwritable.instructions.some(line => line.includes('left as it is')), JSON.stringify(unwritable));
+        assert(fs.existsSync(record), 'the attachment is recorded all the same');
+        assert(!fs.existsSync(script), 'no script without its hook');
+      } finally { fs.chmodSync(dotfiles, 0o700); }
+      assert((await setup(target)).changed.some(line => line.includes('hook to ' + kept)));
+      assert(fs.lstatSync(hooksFile).isSymbolicLink() && fs.statSync(kept).mode % 0o1000 === 0o640);
+      assert.equal((JSON.parse(fs.readFileSync(kept, 'utf8')) as Hooks).hooks.UserPromptSubmit.length, 2);
+    }
     fs.rmSync(hooksFile);
     fs.writeFileSync(hooksFile, JSON.stringify(installed, null, 2) + '\n');
     assert.deepEqual((await setup(target)).changed, []);
@@ -358,7 +378,7 @@ async function main(): Promise<void> {
     // The whole setup in one command.
     const first = await setup(fresh, ['--issuer', 'https://founder.example:2126']);
     assert.equal(first.state, 'installed', JSON.stringify(first));
-    assert.equal(first.changed.length, windows ? 6 : 7, 'grant, operator record, bridge config, background server, on Windows the scheduled task, MCP entry, elsewhere the notice script and hook');
+    assert.equal(first.changed.length, windows ? 8 : 7, 'grant, operator record, bridge config, background server, on Windows the scheduled task, MCP entry, notice script and hook');
     assertRegistered(fresh, server);
     const runtime = JSON.parse(fs.readFileSync(fresh.config, 'utf8')) as Record<string, unknown> & { endpoint: { port: number; token: string };
       native: { codexArgv: string[]; env?: Record<string, string> } };
@@ -483,13 +503,13 @@ async function main(): Promise<void> {
     assert.equal(after.enrollmentArgv[1], newerServer);
     assert.equal((await setup(fresh, [], { entry: newerServer, port: false })).state, 'already_installed');
 
-    if (!windows) {
-      const notice = await home('notice');
+    {
+      const notice = await home('notice ü 通知');
       assert.equal((await setup(notice, ['--issuer', 'https://founder.example:2126'])).state, 'installed');
       await noticeCase(notice);
       // An update moves the script and leaves the trusted hook alone. It does not put back a hook the user removed,
       // and it adds one to an attachment made before there was a notice.
-      const hooksFile = path.join(notice.codexHome, 'hooks.json'), script = path.join(notice.configRoot, 'codex', 'stuck-notice.sh');
+      const hooksFile = path.join(notice.codexHome, 'hooks.json'), script = path.join(notice.configRoot, 'codex', windows ? 'stuck-notice.cmd' : 'stuck-notice.sh');
       const hooks = fs.readFileSync(hooksFile, 'utf8');
       assert.equal((await update(notice, { entry: newerServer })).state, 'moved');
       assert.equal(fs.readFileSync(hooksFile, 'utf8'), hooks);

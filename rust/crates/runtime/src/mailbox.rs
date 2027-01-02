@@ -320,54 +320,8 @@ fn envelopes_in(data: &[u8]) -> Vec<MailboxEnvelope> {
     )
 }
 
-/// One persisted mailbox record. Its delivery identity is reader provenance,
-/// never a field accepted from a sender's envelope.
-#[derive(Clone, Debug)]
-pub struct MailboxRecord {
-    envelope: MailboxEnvelope,
-    delivery_id: String,
-}
-
-impl MailboxRecord {
-    #[must_use]
-    pub fn envelope(&self) -> &MailboxEnvelope {
-        &self.envelope
-    }
-
-    #[must_use]
-    pub fn delivery_id(&self) -> &str {
-        &self.delivery_id
-    }
-
-    fn new(
-        envelope: MailboxEnvelope,
-        path: &str,
-        framed: bool,
-        position: u64,
-        within: u64,
-    ) -> Self {
-        use sha2::{Digest, Sha256};
-        let mut hash = Sha256::new();
-        if envelope.send_id.as_deref().is_none_or(str::is_empty) {
-            // Legacy records can be byte-identical independent sends. Bind
-            // their actual committed stream position or JSONL byte position,
-            // not a batch index, timestamp, process ID or newly minted UUID.
-            hash.update(b"scode-mailbox-record-v1\0");
-            hash.update((path.len() as u64).to_be_bytes());
-            hash.update(path.as_bytes());
-            hash.update([u8::from(framed)]);
-            hash.update(position.to_be_bytes());
-            hash.update(within.to_be_bytes());
-        }
-        // Preserve the existing ID for modern logical sends, including the
-        // complete content binding. No wire format or sender identity changes.
-        hash.update(envelope.to_bytes());
-        Self {
-            envelope,
-            delivery_id: format!("{:x}", hash.finalize()),
-        }
-    }
-}
+/// The A2A reader supplies the envelope and its stable host receipt identity.
+pub use a2a::PeerRecord as MailboxRecord;
 
 /// One committed unit of a conversation transcript: a stream append, or one
 /// JSONL line of a byte log. A reader register always sits on a frame
@@ -538,7 +492,7 @@ impl StreamSeat {
             }
             #[cfg(test)]
             tests::HEAD_CALLS.set(tests::HEAD_CALLS.get() + 1);
-            let (interval, data) = match inbox.head(peer, 0) {
+            let (interval, offer) = match inbox.head(peer, 0) {
                 Err(
                     error @ (a2a::ReceiveError::MissingTranscript
                     | a2a::ReceiveError::IncompatibleFrame),
@@ -554,21 +508,19 @@ impl StreamSeat {
                 other => other?,
             };
             let start = interval.start;
-            let Some(data) = data else {
+            let Some(offer) = offer else {
                 return Ok(Some(UnreadFrames {
                     start,
                     frames: Vec::new(),
                 }));
             };
             let end = interval.end;
-            let env = MailboxEnvelope::from_bytes(data).ok_or(a2a::ReceiveError::Refused)?;
-            let record = MailboxRecord::new(env, &mailbox.transcript_path(peer), true, end, 0);
             Ok(Some(UnreadFrames {
                 start,
                 frames: vec![MailboxFrame {
                     start,
                     end,
-                    records: vec![record],
+                    records: vec![offer.record],
                 }],
             }))
         })
@@ -1467,7 +1419,7 @@ impl Mailbox {
             .filter_map(|mut frame| {
                 frame
                     .records
-                    .retain(|record| record.envelope.kind != a2a::session::SESSION_KIND);
+                    .retain(|record| record.envelope().kind != a2a::session::SESSION_KIND);
                 (!frame.records.is_empty()).then_some(frame)
             })
             .collect();
@@ -2381,7 +2333,10 @@ impl Mailbox {
     ) -> Result<(Vec<MailboxEnvelope>, u64), String> {
         let (records, next) = self.poll_conversation_records(peer, cursor, block_ms)?;
         Ok((
-            records.into_iter().map(|record| record.envelope).collect(),
+            records
+                .into_iter()
+                .map(MailboxRecord::into_envelope)
+                .collect(),
             next,
         ))
     }
@@ -2430,7 +2385,10 @@ impl Mailbox {
     ) -> Result<(Vec<MailboxEnvelope>, u64), String> {
         let (records, next) = self.poll_tail_records(path, cursor, block_ms)?;
         Ok((
-            records.into_iter().map(|record| record.envelope).collect(),
+            records
+                .into_iter()
+                .map(MailboxRecord::into_envelope)
+                .collect(),
             next,
         ))
     }
@@ -2495,14 +2453,14 @@ impl Mailbox {
                 let mut records = Vec::new();
                 if let Some(env) = MailboxEnvelope::from_bytes(&data) {
                     if delivery(&env) {
-                        records.push(MailboxRecord::new(env, path, true, next, 0));
+                        records.push(MailboxRecord::stream(env, path, next, 0));
                     }
                 } else {
                     let mut within = 0;
                     for line in data.split_inclusive(|byte| *byte == b'\n') {
                         if let Some(env) = MailboxEnvelope::from_bytes(line) {
                             if delivery(&env) {
-                                records.push(MailboxRecord::new(env, path, true, next, within));
+                                records.push(MailboxRecord::stream(env, path, next, within));
                             }
                         }
                         within += line.len() as u64;
@@ -2525,7 +2483,7 @@ impl Mailbox {
                         out.push(MailboxFrame {
                             start,
                             end,
-                            records: vec![MailboxRecord::new(env, path, false, start, 0)],
+                            records: vec![MailboxRecord::json_line(env, path, start)],
                         });
                     }
                     start = end;

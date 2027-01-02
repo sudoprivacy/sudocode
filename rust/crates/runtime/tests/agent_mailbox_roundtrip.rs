@@ -76,6 +76,11 @@ fn legacy_record_identity_survives_jsonl_batch_growth() {
     );
     assert_eq!(both[0].envelope(), both[1].envelope());
     assert_ne!(both[0].delivery_id(), both[1].delivery_id());
+    let path = receiver.transcript_path("sender");
+    for (record, start) in both.iter().zip([1, cursor]) {
+        let expected = a2a::PeerRecord::json_line(record.envelope().clone(), &path, start);
+        assert_eq!(record, &expected);
+    }
     let reopened = mailbox(&ws, "receiver");
     let (last, _) = reopened
         .poll_conversation_records("sender", cursor, 0)
@@ -107,6 +112,10 @@ fn peer_wire_preserves_original_bytes_and_delivery_identity() {
         records[0].delivery_id(),
         "eb18c698594a66fc2b675b13de8d50d1ff0fe367982210f1b0c1e78291cae1e0"
     );
+    // A matching logical send kept its host identity across storage modes.
+    let path = reader.transcript_path("b");
+    let stream = a2a::PeerRecord::stream(message, &path, 71, 0);
+    assert_eq!(records[0], stream);
     let old = br#"{"from":"b","to":"a","body":"before IDs"}"#;
     let envelope = MailboxEnvelope::from_bytes(old).unwrap();
     assert!(envelope.delivery.is_steer());

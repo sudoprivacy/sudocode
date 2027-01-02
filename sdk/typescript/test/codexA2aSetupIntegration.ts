@@ -265,6 +265,11 @@ async function main(): Promise<void> {
     const merged = JSON.parse(fs.readFileSync(hooksFile, 'utf8')) as Hooks & { description: string };
     assert.deepEqual({ ...merged, hooks: { ...merged.hooks, UserPromptSubmit: merged.hooks.UserPromptSubmit.slice(0, 1) } }, own);
     assert.equal(merged.hooks.UserPromptSubmit[1].hooks[0].command, command);
+    if (windows) {
+      const lower = { hooks: { UserPromptSubmit: [{ hooks: [{ type: 'command', command: command.toLowerCase() }] }] } };
+      fs.writeFileSync(hooksFile, JSON.stringify(lower));
+      assert.deepEqual((await setup(target)).changed, [], 'the same file in another letter case is the same hook');
+    }
     fs.writeFileSync(hooksFile, '{ broken');
     const left = await setup(target);
     assert(left.ok && left.instructions.some(line => line.includes('left as it is')), JSON.stringify(left));

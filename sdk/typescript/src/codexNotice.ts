@@ -67,6 +67,11 @@ function hookCommand(file: string): string {
   return windows ? `cmd.exe /d /c "${file}"` : `/bin/sh ${shellWord(file)}`;
 }
 
+/** Windows names one file in any letter case, and a shell may report `d:` for `D:`. */
+function same(a: string, b: string): boolean {
+  return windows ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
 export interface NoticeInstallation { changed: string[]; hook: 'installed' | 'present' | 'absent'; command: string; problem?: string }
 
 /** Install the hook, or move it to this package. Codex trusts a hook by its
@@ -95,10 +100,10 @@ export function installCodexNotice(options: { node: string; entry: string; confi
         || (settings.hooks !== undefined && (!settings.hooks || typeof settings.hooks !== 'object' || Array.isArray(settings.hooks)))
         || (settings.hooks?.[EVENT] !== undefined && !Array.isArray(settings.hooks[EVENT]))) throw new Error('it does not have the shape of Codex hooks');
     const groups = (settings.hooks?.[EVENT] ?? []) as Array<{ hooks?: Array<{ command?: unknown }> }>;
-    const present = groups.some(group => Array.isArray(group?.hooks) && group.hooks.some(hook => hook?.command === command));
+    const present = groups.some(group => Array.isArray(group?.hooks) && group.hooks.some(hook => typeof hook?.command === 'string' && same(hook.command, command)));
     if (!present && options.update && earlier) return { changed, hook: 'absent', command };
     const wanted = (windows ? windowsScript : script)(options.node, options.entry, options.configFile, options.stateDirectory);
-    if (!earlier || readFileSync(file, 'utf8') !== wanted) {
+    if (!earlier || !same(readFileSync(file, 'utf8'), wanted)) {
       atomicWrite(file, wanted, 0o700);
       wroteFirst = !earlier;
       if (earlier) changed.push(`updated the notice script ${file}`);

@@ -1,7 +1,7 @@
 # Mailbox layout: one log per sender
 
-Status: layout decided on 2027-01-02. The rules below are a proposal under
-review. Nothing here is implemented.
+Status: layout decided on 2027-01-02. Everything else here is a proposal.
+Nothing is implemented. See [Needs approval](#needs-approval).
 
 ## Why
 
@@ -21,22 +21,29 @@ A cut-off machine keeps sending, and agents on one machine keep talking.
 |---|---|---|
 | A's messages to B | `/home/<N_A>/conversations/<cid>/<A>/transcript` | A only |
 | A's contacts | `/home/<N_A>/agents/<A>/conversations/<B>` | A only |
-| How far B has read A's messages | in B's home zone; exact path open | B only |
-| B's receiving lease | in B's home zone | B only |
+| How far B has read A's messages | under `/home/<N_B>/agents/<B>/`; exact path open | B only |
+| B's receiving lease | under `/home/<N_B>/agents/<B>/`; exact path open | B only |
+| Index of A's logs by recipient | in A's home zone; written with a log's first append, can be rebuilt | A's node |
 
 Applications keep seeing `/conversations/<cid>/transcript`. The `a2a` crate
 composes that view and is the only place that builds or parses these paths.
 
+B finds a first message from an agent it has never talked to through the
+recipient index in the replicas it holds.
+
 ## Rules
 
-1. **One writer.** Only the node bound to A accepts an append to A's log, and
-   only from A. A reader also checks that a log comes from the zone A is bound
-   to. Nexus provides both checks.
+1. **One writer.** Only the node bound to A accepts writes to A's part of its home
+   zone, and only from A: log, contacts, read positions and lease. A reader also
+   checks that a log comes from the zone A is bound to. Nexus provides both.
 2. **A read position names the exact log.** Its key is the source zone, the
    canonical path and the stream's generation. A new generation starts at zero.
-3. **One name, one machine.** The receiving lease is now local to a machine, so
-   it cannot stop a second machine from receiving under the same name. Only the
-   binding of the name can. This layout must not be enabled without it.
+3. **One name, one machine.** The binding is its own record in the control zone,
+   with the node and a generation. The lease is local to a machine, so only the
+   binding keeps a second machine from receiving under the same name: that
+   machine is refused when it writes the lease. Two sessions with one name on one
+   machine are still kept apart by the lease. This layout must not be enabled
+   without the binding.
 4. **Delivery follows one log.** B receives A's messages in the order A wrote
    them. Nothing orders messages from different senders.
 
@@ -59,49 +66,46 @@ every reader computes the same way, and that order has no meaning.
 | State | Proof | What it does not mean |
 |---|---|---|
 | Written | The append is committed in the sender's home zone | It is stored on one machine only |
-| Reached the peer's machine | The peer's node has applied the log up to this frame | No agent has seen it |
 | Accepted | The peer's read position is past the frame | The peer understood it or will answer |
 | Peer wrote afterwards | A frame from the peer whose `seen` covers this message | It answers this message: frames carry no reply link today |
 | Done | Only what the peer writes in a message | The mailbox never derives this |
 
 `send` returns "written" at once, also when the peer is offline. The local
-outbox, its retries and its 24-hour limit go away for conversations on this
-layout: the log is the queue. A message that has not reached the peer's machine
-stays visible as such, with the time it was written.
+outbox, its retries and its 24-hour limit go away: the log is the queue. If this
+machine's replica of the control zone does not know the recipient, `send` fails
+with that reason and queues nothing.
 
-"Reached" needs a new answer from Nexus: up to which offset a given node has
-applied a given stream.
+"Reached the peer's machine" is not part of the first version. Nexus knows which
+part of a zone's log a peer has stored, but not which stream offset that is.
+Delivery does not depend on it.
 
-## Migration
+## Migration: one cutover
 
-Each direction of a conversation moves on its own. Moving is per agent and not
-per machine, because one machine runs several scode versions at a time.
+All machines stop their sessions, upgrade Nexus and scode together, and start on
+the new layout. Two layouts never run side by side.
 
-**Before A may move A→B**
+1. **Settle.** Every queued or unconfirmed send gets a known outcome, or is
+   reported to its sender as unknown.
+2. **Stop.** Every session on every machine ends, including those on older pinned
+   scode copies and the Codex and Claude Code bridges.
+3. **Freeze.** All nodes are upgraded and refuse appends to old transcripts. Each
+   machine checks that its replica holds every old transcript to its end.
+4. **Carry over.** Each reader's position in an old transcript is copied to its
+   home. An old transcript is one more source log there, so nothing writes to the
+   old zone any more.
+5. **Start.** A reader finishes the old transcript before it delivers from the new
+   log of the same peer. The old end is fixed, so nothing is skipped or repeated.
 
-- Both nodes have home zones, and both names are bound.
-- B has published in its home zone that it reads sender logs.
-- Every earlier send from A to the old transcript has a known outcome. One
-  unknown outcome postpones the move.
+Until the first append to a new log, going back means starting the old versions.
+After it, going back would lose those messages. Step 3 is therefore checked on
+every machine before any session starts.
 
-**The move**
+The price is that all machines must be online at the same time, and agents are
+down during the cutover. A machine that is missing postpones it.
 
-1. A creates its log.
-2. A appends `moved` to the old transcript, with the new log's zone, path and
-   generation. This is A's last record there. It needs the old zone's majority;
-   without it, A stays on the old layout.
-3. B reads the old transcript up to `moved`, then A's log from zero. The old
-   transcript has one order, so nothing is skipped or delivered twice.
-
-**After the move**
-
-- B keeps watching the old transcript until both directions have moved and both
-  read positions are past both `moved` records. It is then read-only history and
-  is shown before the two logs.
-- A downgraded scode could still write to the old transcript. B delivers such a
-  record and reports the late writer. It does not drop it.
-- Before step 2 the move can be abandoned at no cost. After it, A needs a
-  version that knows sender logs.
+Considered and not proposed: moving each direction on its own with a final
+`moved` record. It needs no downtime, but both layouts would have to work side by
+side for a long time, and an old scode could still write to a moved transcript.
 
 ## When a name moves to another machine
 
@@ -111,8 +115,10 @@ and then start the new one.
 
 **The sender moves, and the old machine is lost.** Readers deliver what their
 replicas hold, mark the old log as unfinished and start the new log at once. If
-the old machine returns, its remaining frames are delivered late and marked with
-the old binding.
+the old machine returns, what it wrote after the new binding is shown to people as
+an unknown branch of the old binding. It is not delivered to agents: that machine
+may not have known it was replaced, and its requests may be outdated or
+contradict the new one.
 
 **The reader moves.** Its positions are in the old machine's zone. The new
 machine copies those it can read from its replica. They stay valid, because
@@ -123,13 +129,13 @@ messages are offered again with `redelivery: true`.
 
 | Part | Owner |
 |---|---|
-| Home zones, binding of names, write rule, paths, "reached" | nexus-vfs |
+| Home zones, binding of names, write rule, paths, recipient index | nexus-vfs |
 | Read positions and lease in the reader's home; `mailbox.rs`, outbox, offers, SDK adapters | `nexus-win-codex` |
 | This document, the migration, review | `sudocode-4` |
 
-Order: names are bound; Nexus gets paths and the write rule; read positions move
-to the reader's home before their format reaches production; scode reads both
-layouts; then directions move one by one.
+Order: names are bound; Nexus gets paths, index and write rule; read positions
+move to the reader's home before their format reaches production; scode gets the
+new layout; then the cutover.
 
 ## Checks before production
 
@@ -138,21 +144,28 @@ Two real nodes, real scode processes, no mocks:
 - Cut the link, send both ways, restore it: every message arrives once, and both
   sides show the same history.
 - Cut one machine off: two agents on it keep talking.
-- Kill the sender between steps 1 and 2, and between 2 and its first new frame.
+- Rehearse the cutover with unread messages in old transcripts, and go back once
+  before the first new append.
 - Kill the reader after acceptance and before its position is committed.
-- Run an old and a new scode for the same pair, in both directions.
+- Start an old scode after the cutover: it is refused and says why.
+- Write to an agent that never heard from the sender: it finds the message.
 - Move a name with the old machine present, and with it lost.
 - Start the same name on two machines: the second is refused.
 
+## Needs approval
+
+1. Names bound to one machine, the write rule, and the command that moves a name.
+2. The cutover, with all machines online and agents down meanwhile.
+3. Stored formats: the recipient index, and `seen` as a new field of each frame.
+4. Messages a replaced machine wrote late: shown to people only, as proposed. The
+   alternative is to deliver them, marked with the old binding.
+
 ## Open questions
 
-1. **Lost machine returns with unread messages.** Proposed: deliver them late and
-   marked. The alternative is to ignore everything from a replaced binding,
-   which is safer if the machine was stolen.
-2. **How long logs are kept.** Nobody else can shorten A's log. Proposed: keep
+1. **How long logs are kept.** Nobody else can shorten A's log. Proposed: keep
    everything at first, and decide limits with real sizes.
-3. **Where the read position lives,** and whether its stream generation is
+2. **Paths of read position and lease,** and whether a stream's generation is
    already exposed to scode.
-4. **Reply link.** Whether a frame should name the message it answers. Without it,
+3. **Reply link.** Whether a frame should name the message it answers. Without it,
    nothing tells an answer from an unrelated later message.
-5. **Groups.** A sender's log could serve several readers. Not part of this step.
+4. **Groups.** A sender's log could serve several readers. Not part of this step.

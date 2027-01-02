@@ -360,7 +360,10 @@ macOS, in its own process and through a shared app server.
 On Windows Codex runs a hook in the session's shell, PowerShell or cmd, so the
 command starts `cmd.exe` on a batch file, which reads the same in both. Batch
 does not parse the input: it starts Node while any stuck thread has no
-`.notice` file, and Node decides for the current one.
+`.notice` file, and Node decides for the current one. Starting the shell takes
+about 0.3 s, so on Windows the hook is a `Stop` hook: it runs after the reply
+instead of delaying it. An `async` hook is no alternative: native Codex 0.180.0
+did not deliver its `systemMessage`.
 
 When the issuer has already completed the original operation under a new
 Node operator, `--original-grant FILE` lets the same command finish the SDK

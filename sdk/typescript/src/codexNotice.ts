@@ -3,11 +3,11 @@ import * as path from 'node:path';
 import { atomicWrite, shellWord } from './a2aSetup';
 import { identifier, readBinding } from './codexBindings';
 
-/** Codex runs this hook at every prompt, before the model call. Its
- * `systemMessage` shows in the window without a turn and without entering the
- * model's history. */
-const EVENT = 'UserPromptSubmit';
 const windows = process.platform === 'win32';
+/** Codex waits for this hook in every turn. Its `systemMessage` shows in the
+ * window without a turn and without entering the model's history. Windows needs
+ * about 0.3 s to start the shell, so there it runs after the reply. */
+const EVENT = windows ? 'Stop' : 'UserPromptSubmit';
 const SCRIPT = windows ? 'stuck-notice.cmd' : 'stuck-notice.sh';
 
 /** Print the notice for a conversation whose enrollment outcome is unknown,

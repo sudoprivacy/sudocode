@@ -209,8 +209,9 @@ async function main(): Promise<void> {
   const noticeCase = async (target: Home): Promise<void> => {
     type Hooks = { hooks: Record<string, Array<{ hooks: Array<{ command: string }> }>> };
     const hooksFile = path.join(target.codexHome, 'hooks.json');
+    const event = windows ? 'Stop' : 'UserPromptSubmit';
     const installed = JSON.parse(fs.readFileSync(hooksFile, 'utf8')) as Hooks;
-    const { command } = installed.hooks.UserPromptSubmit[0].hooks[0];
+    const { command } = installed.hooks[event][0].hooks[0];
     assert(!command.includes(server), 'the trusted command does not change with the package');
     const agents = path.join(target.configRoot, 'codex', 'codex-agents');
     const id = '01a2d481-5f34-7732-b127-b9262bc7eedc', file = path.join(agents, `${id}.json`);
@@ -263,10 +264,10 @@ async function main(): Promise<void> {
     fs.writeFileSync(hooksFile, JSON.stringify(own));
     assert((await setup(target)).instructions.some(line => line.includes('trust only the one that runs: ' + command)));
     const merged = JSON.parse(fs.readFileSync(hooksFile, 'utf8')) as Hooks & { description: string };
-    assert.deepEqual({ ...merged, hooks: { ...merged.hooks, UserPromptSubmit: merged.hooks.UserPromptSubmit.slice(0, 1) } }, own);
-    assert.equal(merged.hooks.UserPromptSubmit[1].hooks[0].command, command);
+    assert.deepEqual({ ...merged, hooks: { ...merged.hooks, [event]: merged.hooks[event].slice(0, 1) } }, own);
+    assert.equal(merged.hooks[event][1].hooks[0].command, command);
     if (windows) {
-      const lower = { hooks: { UserPromptSubmit: [{ hooks: [{ type: 'command', command: command.toLowerCase() }] }] } };
+      const lower = { hooks: { [event]: [{ hooks: [{ type: 'command', command: command.toLowerCase() }] }] } };
       fs.writeFileSync(hooksFile, JSON.stringify(lower));
       assert.deepEqual((await setup(target)).changed, [], 'the same file in another letter case is the same hook');
     }
@@ -295,7 +296,7 @@ async function main(): Promise<void> {
       } finally { fs.chmodSync(dotfiles, 0o700); }
       assert((await setup(target)).changed.some(line => line.includes('hook to ' + kept)));
       assert(fs.lstatSync(hooksFile).isSymbolicLink() && fs.statSync(kept).mode % 0o1000 === 0o640);
-      assert.equal((JSON.parse(fs.readFileSync(kept, 'utf8')) as Hooks).hooks.UserPromptSubmit.length, 2);
+      assert.equal((JSON.parse(fs.readFileSync(kept, 'utf8')) as Hooks).hooks[event].length, 2);
     }
     fs.rmSync(hooksFile);
     fs.writeFileSync(hooksFile, JSON.stringify(installed, null, 2) + '\n');

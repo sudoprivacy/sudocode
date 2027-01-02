@@ -1140,10 +1140,11 @@ pub(crate) fn shell_card(
         "bash"
     };
     let (mut header, highlighted) = if view == ToolResultView::Interactive && output.is_some() {
-        receipt::command(label, language, input, width)
+        (receipt::shell_title(label, input, width), None)
     } else {
         command_identity(label, language, input, output.is_some())
     };
+    let title_end = header.len();
 
     let Some(output) = output else {
         // Staging: no result yet — identity only.
@@ -1188,7 +1189,12 @@ pub(crate) fn shell_card(
     {
         let _ = write!(content.header, " {DIM}· saved output · Ctrl+O{RESET}");
     }
-    content.command = highlighted;
+    if view == ToolResultView::Interactive {
+        // Reserve the outcome (including an exit code) before fitting the source.
+        receipt::add_command(&mut content, title_end, language, input, width);
+    } else {
+        content.command = highlighted;
+    }
     content
 }
 

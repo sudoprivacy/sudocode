@@ -612,7 +612,8 @@ Short results use `✓` for success, `✗` for failure and `•` for a backgroun
 launch. A wrapped title or output gets a continuous left border in the same
 status color. Without color, the mark stays in the frame title. A background
 launch identifies the task. Shell commands show their purpose when supplied,
-a highlighted command preview and a few lines of output. Failures prioritize
+a highlighted command preview and a few lines of output. If the command
+would break across title rows, it starts on its own `$` row. Failures prioritize
 diagnostics. Unified patches keep additional context. Approvals still show the
 proposed operation before execution.
 

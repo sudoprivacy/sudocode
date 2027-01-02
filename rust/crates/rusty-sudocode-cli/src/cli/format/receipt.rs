@@ -2,11 +2,9 @@
 //! counters survive until the next visible block, never a pending transcript.
 use std::{borrow::Cow, collections::HashSet, fmt::Write as _};
 
-use super::{
-    ansi_fg, display_width, plural, Color, ToolCardContent, ToolKind, ToolStatus, DIM, RESET,
-};
-use crate::render::left_frame;
+use super::{ansi_fg, display_width, plural, ToolCardContent, ToolKind, ToolStatus, DIM, RESET};
 use crate::render::text_layout::{single_line, truncate_to_width};
+use crate::render::{left_frame, ColorSupport};
 use serde_json::Value;
 
 pub(crate) struct Receipt {
@@ -162,7 +160,7 @@ pub(super) fn render(
     {
         format!("{RESET}{}{marker}{RESET} {header}{RESET}", ansi_fg(color))
     } else {
-        if color == Color::Reset {
+        if frame_has_mark() {
             header = Cow::Owned(format!("{marker} {header}"));
         }
         left_frame::render(
@@ -177,37 +175,63 @@ pub(super) fn render(
     Receipt { text, exploration }
 }
 
-/// Keep purpose adjacent to literal source. Bound work before syntax
-/// highlighting: long scripts remain available in the inspector.
-pub(super) fn command(
-    label: &str,
+fn frame_has_mark() -> bool {
+    ColorSupport::detect() == ColorSupport::NoColor
+}
+
+fn framed_title_width(width: usize) -> usize {
+    left_frame::header_width(width).saturating_sub(if frame_has_mark() { 2 } else { 0 })
+}
+
+pub(super) fn shell_title(label: &str, input: &Value, width: usize) -> String {
+    let tool = super::tool_label(label);
+    if let Some(purpose) = super::text(input, "description") {
+        // Leave space for the separator and tool name even in a framed title.
+        let cols = framed_title_width(width).saturating_sub(3 + label.len());
+        let purpose = truncate_to_width(&single_line(purpose.trim()), cols.max(1));
+        format!("{purpose} {DIM}·{RESET} {tool}")
+    } else {
+        tool
+    }
+}
+
+/// Fit the whole command beside its purpose or start a shell row. Never split
+/// the highlighted preview at the last few cells of a long title.
+pub(super) fn add_command(
+    content: &mut ToolCardContent,
+    title_end: usize,
     language: &str,
     input: &Value,
     width: usize,
-) -> (String, Option<String>) {
+) {
     let raw = super::text(input, "command").unwrap_or_default();
-    let label = super::tool_label(label);
-    let mut title = if let Some(purpose) = super::text(input, "description") {
-        let purpose = truncate_to_width(
-            &single_line(purpose.trim()),
-            width.saturating_sub(10).max(1),
-        );
-        format!("{purpose} {DIM}·{RESET} {label}")
-    } else {
-        label
-    };
     let renderer = crate::render::TerminalRenderer::new();
     let mut lines = raw.lines();
     let head: Vec<_> = lines.by_ref().take(4).collect();
     if head.len() <= 1 {
-        if !raw.is_empty() {
-            let visible = truncate_to_width(&single_line(raw), width.saturating_sub(12).max(8));
-            let _ = write!(title, "({})", renderer.highlight_code(&visible, language));
-            if visible != raw.trim_end_matches(['\r', '\n']) {
-                let _ = write!(title, " {DIM}· Ctrl+O{RESET}");
-            }
+        let Some(line) = head.first() else { return };
+        let source = single_line(line);
+        let cols = if content.body.is_some() {
+            framed_title_width(width)
+        } else {
+            left_frame::body_width(width)
+        };
+        let budget = left_frame::body_width(width).saturating_sub(2); // "$ "
+        let source_cols = display_width(&source);
+        let (visible, hint) = if source_cols > budget {
+            let hint = " · Ctrl+O";
+            let limit = budget.saturating_sub(display_width(hint)).max(1);
+            (Cow::Owned(truncate_to_width(&source, limit)), hint)
+        } else {
+            (source, "")
+        };
+        let code = renderer.highlight_code(&visible, language);
+        if display_width(&content.header) + 2 + source_cols <= cols {
+            content.header.insert_str(title_end, &format!("({code})"));
+        } else {
+            content.command = Some(format!("{DIM}${RESET} {code}{DIM}{hint}{RESET}"));
         }
-        return (title, None);
+        return;
     }
     let extra = lines.count();
     let cols = width.saturating_sub(6).max(1);
@@ -226,5 +250,5 @@ pub(super) fn command(
         let _ = writeln!(body, "{DIM}… Ctrl+O for full command{RESET}");
     }
     body.pop();
-    (title, Some(body))
+    content.command = Some(body);
 }

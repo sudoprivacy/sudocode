@@ -364,15 +364,9 @@ fn saved_tool_history(env: &TestEnv) -> std::path::PathBuf {
     path
 }
 
-/// A purpose and a single command can occupy two physical rows even when
-/// there is no stdout. Keep both inside one frame, with no dangling header.
-#[test]
-fn empty_shell_result_uses_actual_title_width_for_the_frame() {
+fn seed_shell_layout(env: &TestEnv, path: &std::path::Path) {
     use serde_json::json;
-    use unicode_width::UnicodeWidthStr;
 
-    let env = TestEnv::new_mock("tool-title-wrap");
-    let path = env.workspace_root().join("title.jsonl");
     let mut saved = Session::new().with_workspace_root(env.workspace_root());
     saved.push_user_text("Check the workspace").unwrap();
     push_call(
@@ -380,6 +374,13 @@ fn empty_shell_result_uses_actual_title_width_for_the_frame() {
         "bash",
         &json!({"description":"Inspect 仓库 changes","command":"git status --short"}),
         &json!({"stdout":"","exit_code":0}),
+        false,
+    );
+    push_call(
+        &mut saved,
+        "bash",
+        &json!({"description":"Find process","command":format!("pgrep -af {}", "long-name".repeat(12))}),
+        &json!({"stdout":"PROCESS_LIST_END","exit_code":101}),
         false,
     );
     for (command, result) in [
@@ -399,8 +400,18 @@ fn empty_shell_result_uses_actual_title_width_for_the_frame() {
             text: "Checks complete.".into(),
         }]))
         .unwrap();
-    saved.save_to_path(&path).unwrap();
+    saved.save_to_path(path).unwrap();
+}
 
+/// A purpose and a single command can occupy two physical rows even when
+/// there is no stdout. Keep both inside one frame, with no dangling header.
+#[test]
+fn empty_shell_result_uses_actual_title_width_for_the_frame() {
+    use unicode_width::UnicodeWidthStr;
+
+    let env = TestEnv::new_mock("tool-title-wrap");
+    let path = env.workspace_root().join("title.jsonl");
+    seed_shell_layout(&env, &path);
     let title = "Inspect 仓库 changes · Bash(git status --short)";
     let fits = u16::try_from(format!("✓ {title}").width()).unwrap();
     let mut success_color = None;
@@ -437,11 +448,26 @@ fn empty_shell_result_uses_actual_title_width_for_the_frame() {
                 } else {
                     "╭─ ✓ "
                 };
-                let head = rows[start].strip_prefix(lead).unwrap();
-                let tail = rows[start + 1].strip_prefix("│ ").unwrap();
-                assert_eq!(format!("{head}{tail}"), title, "{rows:?}");
+                assert_eq!(
+                    rows[start],
+                    format!("{lead}Inspect 仓库 changes · Bash"),
+                    "{rows:?}"
+                );
+                assert_eq!(rows[start + 1], "│ $ git status --short", "{rows:?}");
                 assert_eq!(rows[start + 2], "╰─", "{rows:?}");
             }
+            let failed = rows
+                .iter()
+                .position(|row| row.contains("Find process"))
+                .unwrap();
+            assert!(
+                rows[failed].ends_with("Find process · Bash exit 101"),
+                "{rows:?}"
+            );
+            assert!(rows[failed + 1].starts_with("│ $ pgrep -af "), "{rows:?}");
+            assert!(rows[failed + 1].ends_with("… · Ctrl+O"), "{rows:?}");
+            assert_eq!(rows[failed + 2], "│ PROCESS_LIST_END", "{rows:?}");
+            assert_eq!(rows[failed + 3], "╰─", "{rows:?}");
             for label in ["✗ Bash(false) exit 1", "• Bash(watch) backgrounded (T1)"] {
                 assert!(rows.iter().any(|line| line == label), "{rows:?}");
             }

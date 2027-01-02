@@ -2,11 +2,9 @@
 //! counters survive until the next visible block, never a pending transcript.
 use std::{collections::HashSet, fmt::Write as _};
 
-use super::{
-    plural, theme, wrap_ansi_to_width, TextRole, ToolCardContent, ToolKind, ToolStatus, DIM, RESET,
-};
+use super::{plural, theme, TextRole, ToolCardContent, ToolKind, ToolStatus, DIM, RESET};
 use crate::render::left_frame;
-use crate::render::text_layout::{single_line, truncate_to_width};
+use crate::render::text_layout::{single_line, truncate_to_width, wrap_ansi_to_width};
 use serde_json::Value;
 
 pub(crate) struct Receipt {

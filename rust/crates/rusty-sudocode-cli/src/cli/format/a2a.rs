@@ -20,6 +20,21 @@ pub(crate) fn summary_preview(text: &str) -> String {
     )
 }
 
+pub(crate) const MESSAGE_PREVIEW_COLS: usize = 512;
+
+/// Incoming and outgoing queue rows prefer the supplied summary, falling
+/// back to the first nonempty body line. Never carry styling into live chrome.
+pub(crate) fn message_detail(summary: Option<&str>, body: &str) -> Option<String> {
+    use crate::render::text_layout::{single_line, truncate_to_width};
+    let line = summary
+        .into_iter()
+        .chain([body])
+        .flat_map(str::lines)
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    Some(truncate_to_width(&single_line(line), MESSAGE_PREVIEW_COLS))
+}
+
 /// Bound the message body independently of its concise summary and address.
 #[inline]
 fn message_preview(text: &str) -> String {
@@ -73,7 +88,8 @@ pub(super) fn send_card(
     };
     let mut header = format!("{} → {target}", tool_label("send"));
     let mut body = Vec::new();
-    if let Some(summary) = text(input, "summary") {
+    let summary = text(input, "summary");
+    if let Some(summary) = summary {
         body.push(summary_preview(summary));
     }
     if let Some(message) = input.get("message") {
@@ -138,7 +154,11 @@ pub(super) fn send_card(
             body.push(format!("Request: {id}"));
         }
     }
-    ToolCardContent::new(header, body.join("\n"))
+    let mut card = ToolCardContent::new(header, body.join("\n"));
+    if output.is_none() {
+        card.pending_detail = message_detail(summary, body.first().map_or("", String::as_str));
+    }
+    card
 }
 
 pub(super) fn agent_list_card(

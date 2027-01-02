@@ -358,6 +358,65 @@ fn writer_barrier_waits_for_all_reads_and_next_read_sees_write() {
 }
 
 #[test]
+fn queued_sends_to_one_peer_keep_distinct_intent_and_then_show_receipts() {
+    use runtime::mailbox::{local_pair_root_in, Mailbox};
+
+    let env = TestEnv::new_mock("parallel-send-preview");
+    let peer =
+        Mailbox::workspace_local(&local_pair_root_in(env.config_home()), "review-peer".into());
+    peer.ensure_presence().unwrap();
+    fifo(&env, "gate.fifo");
+    let sess = start(
+        &env,
+        &[
+            bash("gate", &fifo_read("gate.fifo")),
+            json!({"id":"one", "name":"send", "input":{
+                "to":"review-peer", "summary":"核对构建", "message":"Build details"
+            }}),
+            json!({"id":"two", "name":"send", "input":{
+                "to":"review-peer", "summary":"Check rollback", "message":"Keep previous build"
+            }}),
+            json!({"id":"team", "name":"send", "input":{
+                "to":"*", "message":"Team update\nMore details"
+            }}),
+        ],
+        "1",
+    );
+    let gate = writer(&env, "gate.fifo", &sess);
+    common::expect_screen(
+        &sess,
+        |screen| {
+            screen.contains(concat!(
+                "○ Send → review-peer · 核对构建\n",
+                "○ Send → review-peer · Check rollback\n",
+                "○ Send → * · Team update"
+            ))
+        },
+        common::DEFAULT_TIMEOUT,
+        "direct sends prefer their summaries and a broadcast falls back to its first line",
+    );
+    release(gate, "READY");
+    done(&sess);
+    sess.render(|screen| {
+        let text = screen.contents();
+        assert_eq!(
+            text.matches("Send → review-peer · Sent to inbox").count(),
+            2,
+            "{text}"
+        );
+        for expected in [
+            "│ Summary: 核对构建",
+            "│ Build details",
+            "│ Keep previous build",
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
+    });
+    assert_result_order(&env, &["gate", "one", "two", "team"]);
+    finish(sess);
+}
+
+#[test]
 fn five_live_rows_follow_real_parallel_readers_across_a_writer() {
     let env = TestEnv::new_mock("parallel-five-rows");
     for name in [

@@ -776,6 +776,12 @@ Once the stream has delivered answer text, signed or redacted thinking, or a
 tool call, Sudo Code preserves that progress and any finished tool results
 for continuation. Session totals include usage reported on failed attempts.
 
+In a batch, each outgoing `Send` row shows its recipient followed by the
+summary, or the first nonempty message line if there is no summary. This
+preview fits one terminal row. In scrollback and on `--resume`, long send,
+incoming message and agent directory titles wrap so addresses, verification
+labels and counts stay visible.
+
 Incoming peer messages appear in a separate `Message from <peer>` frame with
 muted framing and a blue peer name. Sender-supplied `Summary:` text appears above
 the complete body and is preferred in the one-line queued preview. Live display

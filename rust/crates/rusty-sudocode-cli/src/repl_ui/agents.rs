@@ -53,14 +53,14 @@ impl PeerTab {
             theme.fg_seq(TextRole::Brand),
             RESET
         )];
+        let room = max_rows.saturating_sub(lines.len() + 1).min(18);
         if let Some(notice) = &self.notice {
             lines.push(format!(
                 "{}{notice}{RESET}",
                 theme.fg_seq(TextRole::Warning)
             ));
-        }
-        let room = max_rows.saturating_sub(lines.len() + 1).min(18);
-        if !self.loaded {
+            lines.push("  Peer activity unknown".into());
+        } else if !self.loaded {
             lines.push("  Reading agent directory…".into());
         } else if self.rows.is_empty() {
             lines.push("  No peers in this snapshot".into());

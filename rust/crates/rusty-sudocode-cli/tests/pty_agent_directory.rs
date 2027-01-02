@@ -22,7 +22,6 @@ fn peer_refresh_distinguishes_exit_from_an_incomplete_or_unknown_report() {
         cli
     };
     let peer = "directory-writer";
-    let mut writer = start(peer);
     let mut reader = start("directory-reader");
     reader.send("\x1b[D").unwrap();
     common::expect_screen(
@@ -32,6 +31,18 @@ fn peer_refresh_distinguishes_exit_from_an_incomplete_or_unknown_report() {
         "subagents tab",
     );
     reader.send("\x1b[C").unwrap();
+    common::expect_screen(
+        &reader,
+        |s| {
+            s.contains("No peers in this snapshot")
+                && !s.contains("Peer activity unknown")
+                && !s.contains("unavailable")
+        },
+        env.timeout(),
+        "a successful empty snapshot",
+    );
+    let mut writer = start(peer);
+    reader.send("r").unwrap();
     common::expect_screen(
         &reader,
         |s| s.contains("directory-writer · online"),
@@ -57,6 +68,7 @@ fn peer_refresh_distinguishes_exit_from_an_incomplete_or_unknown_report() {
     });
     std::fs::write(routes.join("partial.json"), entry.to_string()).unwrap();
     for (report, expected) in [
+        (Value::Null, "Directory unavailable"),
         (
             json!({"version":2,"zone_id":"root","complete":false,"agents":[]}),
             "incomplete zone directory",
@@ -70,7 +82,13 @@ fn peer_refresh_distinguishes_exit_from_an_incomplete_or_unknown_report() {
         answer_directory_probe(&route, &entry, &report, env.timeout());
         common::expect_screen(
             &reader,
-            |s| s.contains(expected) && !s.contains(peer) && !s.contains("other-peer"),
+            |s| {
+                s.contains(expected)
+                    && s.contains("Peer activity unknown")
+                    && !s.contains("No peers in this snapshot")
+                    && !s.contains(peer)
+                    && !s.contains("other-peer")
+            },
             env.timeout(),
             expected,
         );
@@ -86,6 +104,7 @@ fn peer_refresh_distinguishes_exit_from_an_incomplete_or_unknown_report() {
             s.contains("directory-writer · unknown peer activity")
                 && s.contains("other-peer · online")
                 && !s.contains("directory-writer · online")
+                && !s.contains("Peer activity unknown")
                 && !s.contains("unavailable")
         },
         env.timeout(),
@@ -141,6 +160,10 @@ fn answer_directory_probe(
     let mut body = vec![0; len];
     socket.read_exact(&mut body).unwrap();
     assert_eq!(&serde_json::from_slice::<Value>(&body).unwrap(), entry);
+    if report.is_null() {
+        // The route is still owned, but the connection closes before its reply.
+        return;
+    }
     let bytes = serde_json::to_vec(report).unwrap();
     let size = u32::try_from(bytes.len()).unwrap();
     socket.write_all(&size.to_be_bytes()).unwrap();

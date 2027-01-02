@@ -86,6 +86,8 @@ interface Owner {
   recoveryCheckAt?: number;
 }
 export interface CodexAutojoin {
+  /** An empty status list is conclusive only with a live native inventory. */
+  readonly inventoryAvailable: boolean;
   /** True only after closure or authoritative inventory with no qualified roots. */
   readonly canRetire: boolean;
   /** Host-supplied MCP metadata selects an already loaded root, never arguments. */
@@ -349,9 +351,11 @@ export async function connectCodexAutojoin(config: CodexAutojoinConfig): Promise
     }
   })();
 
+  const inventoryAvailable = () => !closed && native.connected && inventoryError === undefined;
   const connectionFor = (threadId: unknown): ScodeConnection => {
     if (!identifier(threadId)) throw new ScodeA2aError('Native MCP threadId metadata is required; no sender argument or cwd inference', 'not_submitted');
-    if(inventoryError)throw new ScodeA2aError(`Native root inventory unavailable: ${inventoryError}`,'not_submitted');
+    if(!closed && !inventoryAvailable())throw new ScodeA2aError(
+      `Native root inventory unavailable: ${inventoryError ?? 'proxy disconnected'}`,'not_submitted');
     const owner = owners.get(threadId);
     // Names the command and this thread only: the local paths are for the operator.
     if (!closed && config.completedAgent && owner?.error && owner.binding.state === 'recovery_required') {
@@ -365,7 +369,8 @@ export async function connectCodexAutojoin(config: CodexAutojoinConfig): Promise
     return owner.connection;
   };
   return {
-    get canRetire() {return closed || (!inventoryError && owners.size === 0);},
+    get inventoryAvailable() {return inventoryAvailable();},
+    get canRetire() {return closed || (inventoryAvailable() && owners.size === 0);},
     refresh,
     connectionFor,
     mailboxFor(threadId) {
@@ -382,7 +387,7 @@ export async function connectCodexAutojoin(config: CodexAutojoinConfig): Promise
           : owner.connection?.closed ? 'disconnected'
           : mailbox?.state==='blocked' ? 'delivery_blocked'
           : mailbox?.state==='delivery_exhausted' ? 'delivery_exhausted'
-          : !native.connected || inventoryError ? 'native_unavailable'
+          : !inventoryAvailable() ? 'native_unavailable'
           : input?.inputOwner==='session' && ['paused','error'].includes(input.state) ? 'input_blocked'
           : owner.verified ? 'connected' : 'connecting',error:owner.error,
         ...(owner.connection&&input?{receiver:{pid:owner.connection.pid,executable:owner.connection.executable,

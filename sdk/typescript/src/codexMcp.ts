@@ -461,7 +461,8 @@ export async function runCodexMcpOwner(file: string, mailbox?: CodexMailboxAdmis
         // binding or mailbox presentation can turn a frontend into an observer.
         registerBridgeStatus(server, () => ({
           mode: 'codex-autojoin', ownerPid: process.pid, agents: network?.status() ?? [],
-          state: waitingForProxyExitPid !== undefined ? 'waiting_for_proxy_exit' : network ? 'observing' : 'connecting',
+          state: waitingForProxyExitPid !== undefined ? 'waiting_for_proxy_exit'
+            : !network ? 'connecting' : network.inventoryAvailable ? 'observing' : 'native_unavailable',
           waitingForProxyExitPid, frontendPresence: 'not inferred; ownership follows loaded native roots',
         }));
       } else {

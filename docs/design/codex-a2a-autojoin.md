@@ -326,7 +326,11 @@ Operators can sample an already listening owner with
 with the registered configuration and reads `scode://bridge/status` once.
 The local handshake binds both sides to a frontend or observer role. An observer
 has no tools and cannot hold the owner open. A frontend cannot read the shared
-inventory. Old handshakes are rejected, so use the running owner's package
+inventory. If the native proxy disconnects or listing loaded threads fails,
+the observer reports `native_unavailable` even when there are no agent rows.
+An empty list in that state gives no evidence that the owner can retire.
+After a successful refresh the observer returns to `observing`.
+Old handshakes are rejected, so use the running owner's package
 for diagnosis during a migration. The observation names
 each actor, thread, delivery state, verified receiver attachment, input owner and
 running build when available. A stopped owner causes the command to exit with an

@@ -46,9 +46,11 @@ const handovers=()=>fs.readFileSync(journal,'utf8').trim().split('\n').map(line=
 const claim=(): CodexAgentClaim=>({version:1,actor:'codex-'+randomUUID().replaceAll('-',''),operationId:randomUUID(),threadId:randomUUID(),workspace});
 async function main(){
   await once(server,'listening');const address=server.address();assert.ok(address&&typeof address!=='string');
+  const startupErrors: string[]=[];
   const config={native:{codexArgv:[process.execPath,path.join(sdk,'test/fixtures/codex-stdio-proxy.mjs'),String(address.port),'normal'],
     socket:'fixture-native.sock',env:{...Object.fromEntries(Object.entries(process.env).filter(([key,value])=>key!=='CODEX_THREAD_ID'&&value!==undefined)),SCODE_NATIVE_ENV_SENTINEL:'owned-proxy'},
     closeTimeoutMs:600},stateDirectory:path.join(root,'bindings'),peers:[],pollIntervalMs:100000,mailbox:codexMailboxAdmission(),
+    onError:(error: unknown)=>{startupErrors.push(String(error));},
     resolveAgent:async(input: CodexAgentClaim)=>{
       const result=await enrollCodexAgent(grantFile,input);
       if(input.threadId===gatedId){
@@ -60,7 +62,9 @@ async function main(){
     }};
   let network=await connectCodexAutojoin(config);
   try {
-    assert.equal(network.status().filter(row=>row.state==='connected').length,2,JSON.stringify(network.status()));
+    assert.equal(network.status().filter(row=>row.state==='connected').length,2,
+      JSON.stringify({agents:network.status(),inventoryAvailable:network.inventoryAvailable,calls,startupErrors}));
+    assert.equal(network.inventoryAvailable,true);
     assert.equal(new Set(network.status().map(row=>row.actor)).size,2,'same project has distinct actual actors');
     for(const row of network.status())assert.match(row.actor,/^codex-project-[0-9a-f]{8}$/,'a new actor names its workspace folder');
     const sid=network.connectionFor(ids[0]).sessionId;

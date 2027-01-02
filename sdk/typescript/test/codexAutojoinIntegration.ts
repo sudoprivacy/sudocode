@@ -35,6 +35,7 @@ let auditFailureOwner: ChildProcess | undefined;
 let windowsOwnerTask: ReturnType<typeof import('../src/codexMcp')['prepareWindowsCodexOwner']> | undefined;
 let holdReads = false;
 let initialNativeOffline = true;
+let refuseInventory = false;
 let nativeMailbox = false;
 let retiringRead: {id: string; absent: boolean} | undefined;
 const pendingReads: Array<()=>void> = [];
@@ -46,6 +47,10 @@ server.on('connection',socket=>socket.on('message',bytes=>{
   const call=JSON.parse(bytes.toString());calls.push(call);
   if(call.id===undefined)return;
   if(initialNativeOffline) { socket.terminate(); return; }
+  if(refuseInventory && call.method==='thread/loaded/list') {
+    socket.send(JSON.stringify({jsonrpc:'2.0',id:call.id,error:{code:-32603,message:'fixture inventory unavailable'}}));
+    return;
+  }
   // A native server without the thread-scoped mailbox methods refuses them.
   if(!nativeMailbox && ['thread/queue/list','thread/turns/list','thread/queue/add'].includes(call.method)) {
     socket.send(JSON.stringify({jsonrpc:'2.0',id:call.id,error:{code:-32601,message:`Method not found: ${call.method}`}}));
@@ -95,11 +100,13 @@ async function main() {
     },
   };
   owner=await connectCodexAutojoin(config);
+  assert.equal(owner.inventoryAvailable,false,'no inventory was read from the failed proxy');
   assert.equal(owner.canRetire, false, 'startup connection failure is not an empty-root observation');
   assert.equal(enrollments.length, 0, 'offline startup cannot invent a new agent');
   assert.throws(()=>owner!.connectionFor(ids[0]), /inventory unavailable/);
   initialNativeOffline=false;
   await new Promise(resolve=>setTimeout(resolve,1100)); await owner.refresh();
+  assert.equal(owner.inventoryAvailable,true,'inventory may be available before mailbox admission');
   assert.equal(enrollments.length,0,'a native server without the mailbox methods cannot enroll or receive peer input');
   assert.equal(owner.canRetire,false,'an unqualified root is not an empty native inventory');
   assert.equal(rows().length,0,'an unqualified native server starts no Scode receiver');
@@ -259,6 +266,7 @@ async function main() {
     {encoding: 'utf8', timeout: 12000, stdio: ['ignore','pipe','pipe']}));
   assert.throws(observeOwner, /ECONNREFUSED/);
   assert.equal(fs.existsSync(path.join(directory,'mcp-audit.jsonl')), false);
+  refuseInventory=true;
   firstMcpOwner=spawn(process.execPath,[entry,'--codex-owner','--config',mcpConfig],{stdio:'ignore'});
   const firstExit=once(firstMcpOwner,'exit');
   const auditPath=path.join(directory,'mcp-audit.jsonl');
@@ -273,12 +281,29 @@ async function main() {
   await mcp.connect(transport);
   const readyDeadline=Date.now()+10000;
   for(;;){
+    const snapshot=await readCodexOwnerStatus(mcpConfig);
+    if(snapshot.state==='native_unavailable'){
+      assert.equal(snapshot.ownerPid,firstMcpOwner.pid);
+      assert.deepEqual(snapshot.agents,[]);
+      assert.equal(observeOwner().state,'native_unavailable');
+      break;
+    }
+    assert.notEqual(snapshot.state,'observing','failed listing cannot present a healthy empty inventory');
+    assert.ok(Date.now()<readyDeadline,'owner did not expose the refused native inventory');
+    await new Promise(resolve=>setTimeout(resolve,25));
+  }
+  refuseInventory=false;
+  for(;;){
     if ((await readCodexOwnerStatus(mcpConfig)).state === 'observing') break;
     assert.ok(Date.now()<readyDeadline,'MCP owner did not attach its native observer');
     await new Promise(resolve=>setTimeout(resolve,25));
   }
   assert.ok((await mcp.listTools()).tools.some(tool=>tool.name==='scode_inbox'),'the bridge presents the mailbox tool');
-  assert.deepEqual(observeOwner().agents, []);
+  const recoveredInventory=observeOwner();
+  assert.equal(recoveredInventory.ownerPid,firstMcpOwner.pid);
+  assert.equal(recoveredInventory.state,'observing');
+  assert.deepEqual(recoveredInventory.agents, []);
+  console.log('PASS Codex observer: unavailable inventory distinguished from verified empty inventory');
   if(process.platform!=='win32') {
     for(const client of server.clients)client.terminate();
     const deadline=Date.now()+15000;

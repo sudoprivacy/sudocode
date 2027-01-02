@@ -23,24 +23,7 @@ fn peer_refresh_distinguishes_exit_from_an_incomplete_or_unknown_report() {
     };
     let peer = "directory-writer";
     let mut reader = start("directory-reader");
-    reader.send("\x1b[D").unwrap();
-    common::expect_screen(
-        &reader,
-        |s| s.contains("No subagents in this session"),
-        env.timeout(),
-        "subagents tab",
-    );
-    reader.send("\x1b[C").unwrap();
-    common::expect_screen(
-        &reader,
-        |s| {
-            s.contains("No peers in this snapshot")
-                && !s.contains("Peer activity unknown")
-                && !s.contains("unavailable")
-        },
-        env.timeout(),
-        "a successful empty snapshot",
-    );
+    open_empty_peer_tab(&mut reader, env.timeout());
     let mut writer = start(peer);
     reader.send("r").unwrap();
     common::expect_screen(
@@ -130,6 +113,27 @@ fn peer_refresh_distinguishes_exit_from_an_incomplete_or_unknown_report() {
     common::expect_input_line_cleared(&reader, env.timeout(), "back to editor");
     reader.send("/exit\r").unwrap();
     assert_eq!(reader.expect_eof().unwrap(), 0);
+}
+
+fn open_empty_peer_tab(reader: &mut pty_expect::PtySession, timeout: Duration) {
+    reader.send("\x1b[D").unwrap();
+    common::expect_screen(
+        reader,
+        |s| s.contains("No subagents in this session"),
+        timeout,
+        "subagents tab",
+    );
+    reader.send("\x1b[C").unwrap();
+    common::expect_screen(
+        reader,
+        |s| {
+            s.contains("No peers in this snapshot")
+                && !s.contains("Peer activity unknown")
+                && !s.contains("unavailable")
+        },
+        timeout,
+        "a successful empty snapshot",
+    );
 }
 
 fn answer_directory_probe(

@@ -244,7 +244,7 @@ async function main(): Promise<void> {
     // The user's own hooks stay where they are: Codex trusts each by its position.
     const own = { description: 'mine', hooks: { Stop: [{ hooks: [{ type: 'command', command: 'true' }] }], UserPromptSubmit: [{ hooks: [{ type: 'command', command: 'echo mine' }] }] } };
     fs.writeFileSync(hooksFile, JSON.stringify(own));
-    assert((await setup(target)).instructions.some(line => line.includes('trust a new hook')));
+    assert((await setup(target)).instructions.some(line => line.includes('trust only the one that runs: ' + command)));
     const merged = JSON.parse(fs.readFileSync(hooksFile, 'utf8')) as Hooks & { description: string };
     assert.deepEqual({ ...merged, hooks: { ...merged.hooks, UserPromptSubmit: merged.hooks.UserPromptSubmit.slice(0, 1) } }, own);
     assert.equal(merged.hooks.UserPromptSubmit[1].hooks[0].command, command);
@@ -252,6 +252,27 @@ async function main(): Promise<void> {
     const left = await setup(target);
     assert(left.ok && left.instructions.some(line => line.includes('left as it is')), JSON.stringify(left));
     assert.equal(fs.readFileSync(hooksFile, 'utf8'), '{ broken');
+    const backups = path.join(target.configRoot, 'codex', 'backups');
+    assert(fs.readdirSync(backups).some(name => name.startsWith('hooks-') && fs.readFileSync(path.join(backups, name), 'utf8') === JSON.stringify(own)));
+
+    // Kept in a dotfiles folder that cannot be written: setup still completes, and a later run is not told that the user removed the hook.
+    const dotfiles = path.join(target.home, 'dotfiles'), kept = path.join(dotfiles, 'hooks.json');
+    const script = path.join(target.configRoot, 'codex', 'stuck-notice.sh'), record = path.join(target.configRoot, 'codex', 'attachment.json');
+    fs.mkdirSync(dotfiles);
+    fs.writeFileSync(kept, JSON.stringify(own), { mode: 0o640 });
+    fs.rmSync(hooksFile); fs.symlinkSync(kept, hooksFile);
+    fs.rmSync(script); fs.rmSync(record);
+    fs.chmodSync(dotfiles, 0o500);
+    try {
+      const unwritable = await setup(target);
+      assert(unwritable.ok && unwritable.instructions.some(line => line.includes('left as it is')), JSON.stringify(unwritable));
+      assert(fs.existsSync(record), 'the attachment is recorded all the same');
+      assert(!fs.existsSync(script), 'no script without its hook');
+    } finally { fs.chmodSync(dotfiles, 0o700); }
+    assert((await setup(target)).changed.some(line => line.includes('hook to ' + kept)));
+    assert(fs.lstatSync(hooksFile).isSymbolicLink() && fs.statSync(kept).mode % 0o1000 === 0o640);
+    assert.equal((JSON.parse(fs.readFileSync(kept, 'utf8')) as Hooks).hooks.UserPromptSubmit.length, 2);
+    fs.rmSync(hooksFile);
     fs.writeFileSync(hooksFile, JSON.stringify(installed, null, 2) + '\n');
     assert.deepEqual((await setup(target)).changed, []);
   };
@@ -478,7 +499,7 @@ async function main(): Promise<void> {
       assert(!fs.existsSync(hooksFile), 'a removed hook stays removed');
       fs.rmSync(script);
       const added = await update(notice, { entry: newerServer });
-      assert(added.instructions.some(line => line.includes('trust a new hook')), JSON.stringify(added));
+      assert(added.instructions.some(line => line.includes('trust only the one')), JSON.stringify(added));
       assert.equal(fs.readFileSync(hooksFile, 'utf8'), hooks);
     }
 

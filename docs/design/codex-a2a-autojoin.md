@@ -352,8 +352,10 @@ finish. The hook reads local files only, and prints nothing for anything it
 cannot read. Codex trusts a hook by its command text and its position in the
 file, so the command names a script at a fixed path, an update rewrites only the
 script, and a new hook goes last. An update does not put back a hook the user
-removed. Measured with native Codex 0.180.0 on macOS, in its own process and
-through a shared app server. Windows has no hook yet.
+removed. Codex skips an untrusted hook without waiting in `codex exec` and for
+app-server clients; only its TUI asks. The notice is optional: when it cannot be
+installed, setup says so and completes. Measured with native Codex 0.180.0 on
+macOS, in its own process and through a shared app server. Windows has no hook yet.
 
 When the issuer has already completed the original operation under a new
 Node operator, `--original-grant FILE` lets the same command finish the SDK

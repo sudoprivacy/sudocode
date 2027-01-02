@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import * as path from 'node:path';
 import { atomicWrite, shellWord, splitShellWords } from './a2aSetup';
 import { identifier, readBinding } from './codexBindings';
@@ -9,23 +9,23 @@ import { identifier, readBinding } from './codexBindings';
 const EVENT = 'UserPromptSubmit';
 const SCRIPT = 'stuck-notice.sh';
 
-/** What the hook prints for a conversation whose enrollment outcome is
- * unknown, once per enrollment operation. Anything unreadable prints nothing:
- * a notice must never hold up a prompt. */
-export function codexNotice(configFile: string, input: string): string | undefined {
+/** Print the notice for a conversation whose enrollment outcome is unknown,
+ * once per enrollment operation. Anything unreadable prints nothing: a notice
+ * must never hold up a prompt. */
+export function codexNotice(configFile: string, input: string, print: (output: string) => void): void {
   try {
     const { session_id: threadId } = JSON.parse(input) as { session_id?: unknown };
     const { stateDirectory } = JSON.parse(readFileSync(configFile, 'utf8')) as { stateDirectory?: unknown };
-    if (!identifier(threadId) || typeof stateDirectory !== 'string' || !path.isAbsolute(stateDirectory)) return undefined;
+    if (!identifier(threadId) || typeof stateDirectory !== 'string' || !path.isAbsolute(stateDirectory)) return;
     const binding = readBinding(stateDirectory, `${threadId}.json`);
-    if (binding.state !== 'recovery_required') return undefined;
+    if (binding.state !== 'recovery_required') return;
     const shown = path.join(stateDirectory, `${threadId}.notice`);
-    try { if (readFileSync(shown, 'utf8') === binding.operationId) return undefined; } catch { /* Not shown yet. */ }
-    // Without the mark the notice repeats, which is better than losing it.
-    try { writeFileSync(shown, binding.operationId, { mode: 0o600 }); } catch { /* Shown again next time. */ }
-    return JSON.stringify({ systemMessage: 'This conversation is not on the agent network: joining it did not finish, so other agents\' messages do not arrive here. '
-      + 'Everything else works. To exchange messages with other agents, start a new conversation.' });
-  } catch { return undefined; }
+    try { if (readFileSync(shown, 'utf8') === binding.operationId) return; } catch { /* Not shown yet. */ }
+    print(JSON.stringify({ systemMessage: 'This conversation is not on the agent network: joining it did not finish, so other agents\' messages do not arrive here. '
+      + 'Everything else works. To exchange messages with other agents, start a new conversation.' }) + '\n');
+    // Marked only once printed: a repeated notice is better than a lost one.
+    writeFileSync(shown, binding.operationId, { mode: 0o600 });
+  } catch { /* No notice, or it shows again next time. */ }
 }
 
 /** The shell answers for a healthy conversation and for one already told, so
@@ -43,38 +43,55 @@ exit 0
 `;
 }
 
-export interface NoticeInstallation { changed: string[]; hook: 'installed' | 'present' | 'absent'; problem?: string }
+export interface NoticeInstallation { changed: string[]; hook: 'installed' | 'present' | 'absent'; command: string; problem?: string }
 
 /** Install the hook, or move it to this package. Codex trusts a hook by its
  * command text and its position in the file, so the command names a script at a
  * fixed path and a new hook goes last: an update asks the user nothing again.
- * An update adds the hook once; one the user removed stays removed. */
+ * An update adds the hook once; one the user removed stays removed. The notice
+ * is optional, so a failure is reported as `problem` and never thrown. */
 export function installCodexNotice(options: { node: string; entry: string; configFile: string; stateDirectory: string; codexHome: string; update: boolean }): NoticeInstallation {
   const changed: string[] = [];
-  const file = path.join(path.dirname(options.configFile), SCRIPT);
-  const hooksFile = path.join(options.codexHome, 'hooks.json');
+  const directory = path.dirname(options.configFile);
+  const file = path.join(directory, SCRIPT);
+  const link = path.join(options.codexHome, 'hooks.json');
   const command = `/bin/sh ${shellWord(file)}`;
-  const earlier = existsSync(file);
-  let settings: { hooks?: Record<string, unknown> } = {};
+  let wroteFirst = false;
   try {
-    if (existsSync(hooksFile)) settings = JSON.parse(readFileSync(hooksFile, 'utf8')) as typeof settings;
+    const earlier = existsSync(file);
+    // A hooks file kept elsewhere, such as in a dotfiles folder, stays a link.
+    const hooksFile = lstatSync(link, { throwIfNoEntry: false }) ? realpathSync.native(link) : link;
+    const before = existsSync(hooksFile) ? readFileSync(hooksFile) : undefined;
+    const settings = (before ? JSON.parse(before.toString('utf8')) : {}) as { hooks?: Record<string, unknown> };
     if (!settings || typeof settings !== 'object' || Array.isArray(settings)
         || (settings.hooks !== undefined && (!settings.hooks || typeof settings.hooks !== 'object' || Array.isArray(settings.hooks)))
-        || (settings.hooks?.[EVENT] !== undefined && !Array.isArray(settings.hooks[EVENT]))) throw new Error('unexpected shape');
-  } catch { return { changed, hook: 'absent', problem: `${hooksFile} could not be read as Codex hooks, so it was left as it is` }; }
-  const groups = (settings.hooks?.[EVENT] ?? []) as Array<{ hooks?: Array<{ command?: unknown }> }>;
-  const present = groups.some(group => Array.isArray(group?.hooks) && group.hooks.some(hook => typeof hook?.command === 'string'
-    && splitShellWords(hook.command)[1] === file));
-  const wanted = script(options.node, options.entry, options.configFile, options.stateDirectory);
-  if (!present && options.update && earlier) return { changed, hook: 'absent' };
-  if (!earlier || readFileSync(file, 'utf8') !== wanted) {
-    mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    atomicWrite(file, wanted, 0o700);
-    changed.push(`${earlier ? 'updated' : 'wrote'} the notice script ${file}`);
+        || (settings.hooks?.[EVENT] !== undefined && !Array.isArray(settings.hooks[EVENT]))) throw new Error('it does not have the shape of Codex hooks');
+    const groups = (settings.hooks?.[EVENT] ?? []) as Array<{ hooks?: Array<{ command?: unknown }> }>;
+    const present = groups.some(group => Array.isArray(group?.hooks) && group.hooks.some(hook => typeof hook?.command === 'string'
+      && splitShellWords(hook.command)[1] === file));
+    if (!present && options.update && earlier) return { changed, hook: 'absent', command };
+    const wanted = script(options.node, options.entry, options.configFile, options.stateDirectory);
+    if (!earlier || readFileSync(file, 'utf8') !== wanted) {
+      atomicWrite(file, wanted, 0o700);
+      wroteFirst = !earlier;
+      if (earlier) changed.push(`updated the notice script ${file}`);
+    }
+    if (present) return { changed, hook: 'present', command };
+    let backup: string | undefined;
+    if (before) {
+      const backups = path.join(directory, 'backups');
+      mkdirSync(backups, { recursive: true, mode: 0o700 });
+      backup = path.join(backups, `hooks-${new Date().toISOString().replace(/[:.]/g, '')}.json`);
+      writeFileSync(backup, before, { flag: 'wx', mode: 0o600 });
+    }
+    const next = { ...settings, hooks: { ...settings.hooks, [EVENT]: [...groups, { hooks: [{ type: 'command', command, timeout: 5 }] }] } };
+    atomicWrite(hooksFile, JSON.stringify(next, null, 2) + '\n', before ? statSync(hooksFile).mode & 0o777 : 0o600);
+    if (wroteFirst) changed.push(`wrote the notice script ${file}`);
+    changed.push(`added a ${EVENT} hook to ${hooksFile}${backup ? ` (previous copy: ${backup})` : ''}`);
+    return { changed, hook: 'installed', command };
+  } catch (error) {
+    // A script without its hook would read as a hook the user removed.
+    if (wroteFirst) { try { unlinkSync(file); } catch { /* Reported below. */ } }
+    return { changed, hook: 'absent', command, problem: `${link} was left as it is: ${error instanceof Error ? error.message : String(error)}` };
   }
-  if (present) return { changed, hook: 'present' };
-  const next = { ...settings, hooks: { ...settings.hooks, [EVENT]: [...groups, { hooks: [{ type: 'command', command, timeout: 5 }] }] } };
-  atomicWrite(hooksFile, JSON.stringify(next, null, 2) + '\n', existsSync(hooksFile) ? lstatSync(hooksFile).mode & 0o777 : 0o600);
-  changed.push(`added a ${EVENT} hook to ${hooksFile}`);
-  return { changed, hook: 'installed' };
 }

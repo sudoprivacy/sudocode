@@ -228,8 +228,7 @@ async function main(): Promise<void> {
   }
   if(values['codex-notice']){
     if(Object.entries(values).some(([key,value])=>value!==undefined&&!['config','codex-notice'].includes(key)))throw new Error('--codex-notice takes only --config');
-    const output=codexNotice(values.config,await hookInput());
-    if(output)console.log(output);
+    codexNotice(values.config,await hookInput(),output=>{fs.writeSync(1,output);});
     return;
   }
   if(values.claude){

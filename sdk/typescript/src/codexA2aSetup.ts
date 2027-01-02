@@ -514,7 +514,7 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
       next.push({ why: 'Allow the bridge\'s four tools now, so messages can wake an idle session', argv: [...callerArgv.filter(arg => arg !== '--approve-tools'), '--approve-tools'] });
     }
     if (notice?.hook === 'installed') {
-      instructions.push('Codex asks once to trust a new hook. It tells you in the window when a conversation could not join the agent network; choose "Trust all and continue", or skip it and do without that notice.');
+      instructions.push(`Codex asks once to review a new hook, which tells you in the window when a conversation could not join the agent network. Choose "Review hooks" and trust only the one that runs: ${notice.command}. Without that trust Codex skips it and everything else works.`);
     }
     if (notice?.problem) instructions.push(`The window notice for a conversation that could not join was not installed: ${notice.problem}.`);
     if (!hasLauncher && !options.update) {

@@ -2,8 +2,8 @@
 
 use super::{NodeBinding, NodeState};
 use runtime::runtime_status::{
-    OnlineAgents, PublishRuntimeRequest, RegisterRuntimeRequest, RuntimeInstanceId,
-    RuntimeInstanceRequest, RuntimeObservationHost, RuntimeStatusSource,
+    PresenceRequest, PublishRuntimeRequest, RegisterRuntimeRequest, RuntimeInstanceId,
+    RuntimeInstanceRequest, RuntimeObservationHost, RuntimeStatusSource, ZonePresence,
 };
 use serde::de::DeserializeOwned;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -259,11 +259,11 @@ impl RuntimeObservationHost for NodeRuntimeHost {
         instance
     }
 
-    fn online_agents(&self) -> Result<OnlineAgents, String> {
+    fn zone_presence(&self) -> Result<ZonePresence, String> {
         // A directory read may be the first operation after the node bundle
         // arrives. Resolve the same binding as send and preserve its error
         // while pending. Only teardown must avoid opening a connection.
-        RemotePresence(self.binding.runtime_client(true)?).online_agents()
+        RemotePresence(self.binding.runtime_client(true)?).zone_presence()
     }
 }
 
@@ -286,23 +286,20 @@ impl RuntimeObservationHost for RemotePresence {
         None
     }
 
-    fn online_agents(&self) -> Result<OnlineAgents, String> {
+    fn zone_presence(&self) -> Result<ZonePresence, String> {
         // RustService responses are raw JSON, unlike the generic result envelope.
+        // Allow for the server's three-second fan-out plus the client hop.
+        let query = PresenceRequest::default();
+        let request = serde_json::to_vec(&query).map_err(|error| error.to_string())?;
         let client = &self.0;
         let payload = client
             .call_with_deadline(
-                // Older nodes reject this field. Never retry as partial presence.
-                "runtime_directory.presence_v1",
-                br#"{"require_complete":true}"#,
+                "runtime_directory.presence_v2",
+                &request,
                 "",
-                Duration::from_secs(2),
+                Duration::from_secs(5),
             )
             .map_err(|error| error.to_string())?;
-        let online: OnlineAgents =
-            serde_json::from_slice(&payload).map_err(|error| error.to_string())?;
-        if online.version != 1 {
-            return Err("unsupported presence version".into());
-        }
-        Ok(online)
+        serde_json::from_slice(&payload).map_err(|error| error.to_string())
     }
 }

@@ -2420,23 +2420,43 @@ fn directory_rows(
     fs: &dyn FsBackend,
     host: Option<&dyn runtime::runtime_status::RuntimeObservationHost>,
 ) -> Result<Vec<AgentListRow>, String> {
-    let online = match host {
-        Some(host) => {
-            let presence = host
-                .online_agents()
-                .map_err(|error| format!("agent presence unavailable: {error}"))?;
-            if presence.version != 1 {
-                return Err("unsupported agent presence version".into());
-            }
-            presence.online.into_iter().collect()
-        }
-        None if runtime::mailbox::sending_mailbox().authenticates_senders() => {
+    use runtime::runtime_status::{AgentPresenceState, ZonePresence};
+
+    let Some(host) = host else {
+        if runtime::mailbox::sending_mailbox().authenticates_senders() {
             return Err("agent presence unavailable for the authenticated mailbox".into());
         }
         // Standalone filesystem mailboxes have no online observation source.
-        None => std::collections::BTreeSet::new(),
+        return collect_agent_list(&BTreeSet::new(), fs);
     };
-    collect_agent_list(&online, fs)
+    let presence = host
+        .zone_presence()
+        .map_err(|error| format!("agent presence unavailable: {error}"))?;
+    if presence.version != ZonePresence::VERSION || presence.zone_id.trim().is_empty() {
+        return Err("invalid agent presence response".into());
+    }
+    // A boolean directory must not turn a missing member into offline peers.
+    if !presence.complete {
+        return Err("agent presence unavailable: incomplete zone directory".into());
+    }
+    let mut online = BTreeSet::new();
+    let mut unknown = BTreeSet::new();
+    for agent in presence.agents {
+        if agent.state == AgentPresenceState::Unknown {
+            unknown.insert(agent.name);
+        } else {
+            online.insert(agent.name);
+        }
+    }
+    let rows = collect_agent_list(&online, fs)?;
+    // An expired registration outside our address book cannot affect discovery.
+    if rows
+        .iter()
+        .any(|row| row.kind == "peer" && unknown.contains(&row.send_to))
+    {
+        return Err("agent presence unavailable: unknown peer activity".into());
+    }
+    Ok(rows)
 }
 
 #[allow(clippy::needless_pass_by_value)]

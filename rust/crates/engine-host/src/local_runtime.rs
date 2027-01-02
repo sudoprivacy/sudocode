@@ -1,7 +1,7 @@
 //! A process-local read-only directory. Disk contains routing, never engine state.
 
 use futures::{stream, StreamExt};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io;
 use std::net::SocketAddr;
@@ -11,8 +11,7 @@ use std::time::Duration;
 
 use kernel::core::agents::registry::{AgentInstance, AgentRegistry, RuntimeRegistryHost};
 use runtime::runtime_status::{
-    online_agent_names, OnlineAgents, RuntimeInstanceId, RuntimeObservationHost,
-    RuntimeStatusSource,
+    AgentPresence, RuntimeInstanceId, RuntimeObservationHost, RuntimeStatusSource, ZonePresence,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -26,7 +25,7 @@ type WeakStatusSource =
     Weak<dyn Fn() -> Option<runtime::runtime_status::RuntimeFacts> + Send + Sync>;
 type Registries = Arc<Mutex<HashMap<String, (Weak<AgentRegistry>, WeakStatusSource)>>>;
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct IndexEntry {
     version: u32,
@@ -69,7 +68,7 @@ impl LocalDirectory {
         let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
         let entry = IndexEntry {
-            version: 1,
+            version: ZonePresence::VERSION,
             directory_id: uuid::Uuid::new_v4().to_string(),
             endpoint: listener.local_addr()?,
             token: uuid::Uuid::new_v4().to_string(),
@@ -106,11 +105,7 @@ impl LocalDirectory {
                     let _slot = slot;
                     let _ = tokio::time::timeout(Duration::from_secs(1), async {
                         let request: IndexEntry = read_frame(&mut stream).await?;
-                        if request.version != 1
-                            || request.directory_id != expected.directory_id
-                            || request.token != expected.token
-                            || request.endpoint != expected.endpoint
-                        {
+                        if request != expected {
                             return Err(io::Error::new(
                                 io::ErrorKind::PermissionDenied,
                                 "invalid runtime reader",
@@ -126,12 +121,8 @@ impl LocalDirectory {
                             .iter()
                             .map(|registry| registry.runtime_inventory(Some(OWNER), ZONE))
                             .collect();
-                        let online = OnlineAgents {
-                            version: 1,
-                            zone_id: ZONE.into(),
-                            online: online_agent_names(&inventories),
-                        };
-                        write_frame(&mut stream, &online).await
+                        let report = ZonePresence::merge(ZONE.into(), true, &inventories);
+                        write_frame(&mut stream, &report).await
                     })
                     .await;
                 });
@@ -285,9 +276,9 @@ impl RuntimeObservationHost for LocalRuntimeHost {
     fn instance(&self) -> Option<RuntimeInstanceId> {
         self.host.instance()
     }
-    fn online_agents(&self) -> Result<OnlineAgents, String> {
+    fn zone_presence(&self) -> Result<ZonePresence, String> {
         self.instance().ok_or("local runtime retired")?;
-        online_agents(&self.root, self.kernel.runtime().handle()).map_err(|error| error.to_string())
+        zone_presence(&self.root, self.kernel.runtime().handle()).map_err(|error| error.to_string())
     }
 }
 
@@ -336,7 +327,7 @@ fn read_routing_payload(path: &Path) -> io::Result<IndexEntry> {
     }
     let metadata = std::io::Read::take(File::open(path)?, 4097);
     let entry: IndexEntry = serde_json::from_reader(metadata)?;
-    if entry.version != 1
+    if entry.version != ZonePresence::VERSION
         || !entry.endpoint.ip().is_loopback()
         || path.file_stem().and_then(|name| name.to_str()) != Some(&entry.directory_id)
     {
@@ -348,9 +339,7 @@ fn read_routing_payload(path: &Path) -> io::Result<IndexEntry> {
     Ok(entry)
 }
 
-/// A held route with a failed probe makes the snapshot incomplete. Retired
-/// routes are excluded by the ownership check in `read_entry`.
-fn online_agents(root: &Path, runtime: &tokio::runtime::Handle) -> io::Result<OnlineAgents> {
+fn live_entries(root: &Path) -> io::Result<Vec<IndexEntry>> {
     let mut routes = BTreeSet::new();
     for (index, path) in std::fs::read_dir(root)?.enumerate() {
         if index >= MAX_INDEX {
@@ -376,16 +365,24 @@ fn online_agents(root: &Path, runtime: &tokio::runtime::Handle) -> io::Result<On
             entries.push(entry);
         }
     }
-    let mut online = BTreeSet::new();
+    Ok(entries)
+}
+
+/// A held route must answer. As on the node, if membership changes during
+/// the read, a missing name cannot establish that its owner has gone away.
+fn zone_presence(root: &Path, runtime: &tokio::runtime::Handle) -> io::Result<ZonePresence> {
+    let entries = live_entries(root)?;
+    let mut agents = BTreeMap::new();
+    let mut complete = true;
     lib::rt::block_on_via(runtime, async {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         // One deadline bounds the entire directory, including peers not yet polled.
-        let mut responses = stream::iter(entries)
+        let mut responses = stream::iter(&entries)
             .map(|entry| async move {
                 tokio::time::timeout_at(deadline, async {
                     let mut stream = TcpStream::connect(entry.endpoint).await?;
-                    write_frame(&mut stream, &entry).await?;
-                    read_frame::<OnlineAgents>(&mut stream).await
+                    write_frame(&mut stream, entry).await?;
+                    read_frame::<ZonePresence>(&mut stream).await
                 })
                 .await
             })
@@ -397,19 +394,29 @@ fn online_agents(root: &Path, runtime: &tokio::runtime::Handle) -> io::Result<On
                     "runtime presence deadline exceeded",
                 )
             })??;
-            if answer.version != 1 || answer.zone_id != ZONE {
+            if answer.version != ZonePresence::VERSION || answer.zone_id != ZONE {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "invalid runtime presence response",
                 ));
             }
-            online.extend(answer.online);
+            complete &= answer.complete;
+            // Only process summaries cross the socket. The order of the
+            // Nexus state type also handles one name in several processes.
+            for AgentPresence { name, state } in answer.agents {
+                let known = agents.entry(name).or_insert(state);
+                *known = state.min(*known);
+            }
         }
         Ok::<(), io::Error>(())
     })?;
-    Ok(OnlineAgents {
-        version: 1,
+    Ok(ZonePresence {
+        version: ZonePresence::VERSION,
         zone_id: ZONE.into(),
-        online: online.into_iter().collect(),
+        complete: complete && entries == live_entries(root)?,
+        agents: agents
+            .into_iter()
+            .map(|(name, state)| AgentPresence { name, state })
+            .collect(),
     })
 }

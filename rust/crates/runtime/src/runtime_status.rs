@@ -5,11 +5,11 @@
 //! activity from transcripts, output or elapsed time.
 
 pub use contracts::runtime_status::{
-    online_agent_names, BackgroundTaskSummary, ForegroundState, InputReason, ListRuntimesRequest,
-    OnlineAgents, PresenceRequest, PublishRuntimeRequest, RegisterRuntimeRequest,
+    AgentPresence, AgentPresenceState, BackgroundTaskSummary, ForegroundState, InputReason,
+    ListRuntimesRequest, PresenceRequest, PublishRuntimeRequest, RegisterRuntimeRequest,
     RuntimeAvailability, RuntimeFacts, RuntimeIdentity, RuntimeInstanceId, RuntimeInstanceRequest,
     RuntimeInventory, RuntimeInventoryScope, RuntimeObservation, RuntimeObservationHost,
-    RuntimePresence, RuntimeStatus, RuntimeStatusSource, RuntimeStatusUpdate,
+    RuntimePresence, RuntimeStatus, RuntimeStatusSource, RuntimeStatusUpdate, ZonePresence,
 };
 
 /// A non-owning engine observation. Missing facts must remain unavailable.

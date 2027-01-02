@@ -708,11 +708,15 @@ A peer is active when its zone reports at least one fresh registration.
 A subagent task needs a live message endpoint. A saved task with no endpoint
 cannot receive. An offline peer can still receive durable mail. A failed
 presence lookup makes discovery fail without returning false activity bits.
-The Node client sends `{"require_complete":true}` to the existing
-`runtime_directory.presence_v1`. Upgrade the Node service first. A legacy
-service rejects the field and the client never silently retries a partial
-lookup. Older callers can still request best-effort presence by omitting
-the field. Hosts with only a filesystem mailbox have no observed online peers.
+The Node client calls `runtime_directory.presence_v2` in its authenticated
+zone. The client allows five seconds for the round trip, including the
+node's three-second fan-out. A complete response can establish that a
+missing peer is offline. An incomplete response or an explicit `unknown`
+for an addressable peer prevents a boolean result. An expired registration
+outside the address book does not invalidate an otherwise complete list.
+Use matching node and client versions. Discovery never retries an older
+protocol or changes the mailbox selected for sending. Hosts with only a
+filesystem mailbox have no observed online peers.
 
 A selected Nexus node answers presence from its registry and its zone's
 peers, through its existing authenticated client. Standalone hosts answer it

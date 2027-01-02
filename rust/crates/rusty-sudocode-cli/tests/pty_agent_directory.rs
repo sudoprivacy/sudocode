@@ -12,6 +12,122 @@ const BODY: &str = "hello from the discovered agent address";
 const EARLIER: &str = "Earlier queued send previous to old-peer: delivery unknown";
 
 #[test]
+fn peer_refresh_distinguishes_exit_from_an_incomplete_or_unknown_report() {
+    let env = TestEnv::new_mock("agent-directory-presence");
+    let start = |name| {
+        common::node_home::pin_agent_name(env.workspace_root(), name);
+        let mut cli = spawn_interactive(&env, &["--permission-mode", "read-only"]);
+        cli.resize(32, 110).unwrap();
+        common::expect_input_line_cleared(&cli, env.timeout(), "directory ready");
+        cli
+    };
+    let peer = "directory-writer";
+    let mut writer = start(peer);
+    let mut reader = start("directory-reader");
+    reader.send("\x1b[D").unwrap();
+    common::expect_screen(
+        &reader,
+        |s| s.contains("No subagents in this session"),
+        env.timeout(),
+        "subagents tab",
+    );
+    reader.send("\x1b[C").unwrap();
+    common::expect_screen(
+        &reader,
+        |s| s.contains("directory-writer · online"),
+        env.timeout(),
+        "second process is attending",
+    );
+    writer.send("/exit\r").unwrap();
+    assert_eq!(writer.expect_eof().unwrap(), 0);
+
+    // A third route owns its entry but cannot establish this peer's state.
+    // Drive the same socket protocol as the second process above.
+    let routes = local_pair_root_in(env.config_home()).join("runtime-instances");
+    let route = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    route.set_nonblocking(true).unwrap();
+    let owner = std::fs::File::create_new(routes.join("partial.owner.lock")).unwrap();
+    owner.try_lock().unwrap();
+    let entry = json!({
+        "version": 2, "directory_id": "partial",
+        "endpoint": route.local_addr().unwrap(), "token": "fixture"
+    });
+    std::fs::write(routes.join("partial.json"), entry.to_string()).unwrap();
+    for (report, expected) in [
+        (
+            json!({"version":2,"zone_id":"root","complete":false,"agents":[]}),
+            "incomplete zone directory",
+        ),
+        (
+            json!({"version":2,"zone_id":"root","complete":true,
+                "agents":[{"name":peer,"state":"unknown"}]}),
+            "unknown peer activity",
+        ),
+        (
+            json!({"version":1,"zone_id":"root","complete":true,"agents":[]}),
+            "invalid runtime presence response",
+        ),
+    ] {
+        reader.send("r").unwrap();
+        answer_directory_probe(&route, &entry, &report, env.timeout());
+        common::expect_screen(
+            &reader,
+            |s| s.contains(expected) && !s.contains(peer),
+            env.timeout(),
+            expected,
+        );
+    }
+    // The retired route's leftover entry is no longer part of the snapshot.
+    drop(owner);
+    reader.send("r").unwrap();
+    common::expect_screen(
+        &reader,
+        |s| s.contains(peer) && !s.contains(" · online") && !s.contains("unavailable"),
+        env.timeout(),
+        "the address remains after exit without an online indicator",
+    );
+    assert!(env.captured_message_bodies().is_empty());
+    reader.send("\x1b").unwrap();
+    common::expect_input_line_cleared(&reader, env.timeout(), "back to editor");
+    reader.send("/exit\r").unwrap();
+    assert_eq!(reader.expect_eof().unwrap(), 0);
+}
+
+fn answer_directory_probe(
+    listener: &std::net::TcpListener,
+    entry: &Value,
+    report: &Value,
+    timeout: Duration,
+) {
+    use std::io::{Read, Write};
+
+    let start = std::time::Instant::now();
+    let mut socket = loop {
+        match listener.accept() {
+            Ok((socket, _)) => break socket,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && start.elapsed() < timeout => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("expected a directory probe: {e}"),
+        }
+    };
+    socket.set_nonblocking(false).unwrap();
+    socket.set_read_timeout(Some(timeout)).unwrap();
+    socket.set_write_timeout(Some(timeout)).unwrap();
+    let mut size = [0; 4];
+    socket.read_exact(&mut size).unwrap();
+    let len = u32::from_be_bytes(size) as usize;
+    assert!(len <= 4096);
+    let mut body = vec![0; len];
+    socket.read_exact(&mut body).unwrap();
+    assert_eq!(&serde_json::from_slice::<Value>(&body).unwrap(), entry);
+    let bytes = serde_json::to_vec(report).unwrap();
+    let size = u32::try_from(bytes.len()).unwrap();
+    socket.write_all(&size.to_be_bytes()).unwrap();
+    socket.write_all(&bytes).unwrap();
+}
+
+#[test]
 fn peer_navigation_uses_empty_input_and_refreshes_without_starting_a_turn() {
     let env = TestEnv::new("agent-directory-navigation");
     let pair_root = local_pair_root_in(env.config_home());

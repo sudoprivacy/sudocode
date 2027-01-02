@@ -291,20 +291,46 @@ grpcurl_bin() {
   printf '%s' "$cache"
 }
 
+# Keep the client's real exit status. Its stdout can contain a session
+# credential, so diagnostics only name the method and the status.
+session_mint_rpc() {
+  local method="$1" status
+  shift
+  "$GRPCURL" -import-path "$(dirname "$SESSION_MINT_PROTO")" -proto raft-session-mint.proto \
+    "$@" "nexus.raft.ZoneApiService/$method" || {
+      status=$?
+      echo "!! $method grpcurl exited $status" >&2
+      return "$status"
+    }
+}
+
 # Add `agent_id` to the daemon's session-mint allow-list, as the node itself
 # (the operator path: the node cert the data dir already holds).
 allow_session_minter() {
   local endpoint="$1" data_dir="$2" agent_id="$3"
   local resp
-  resp="$("$GRPCURL" -import-path "$(dirname "$SESSION_MINT_PROTO")" -proto raft-session-mint.proto \
+  resp="$(session_mint_rpc AllowSessionMinter \
     -cacert "$data_dir/tls/ca.pem" \
     -cert "$data_dir/tls/node.pem" -key "$data_dir/tls/node-key.pem" \
     -servername "$("$JQ" -r .server_name "$data_dir/agents/$agent_id/credential.json")" \
     -d "{\"agentId\": \"$agent_id\"}" \
-    "${endpoint#https://}" nexus.raft.ZoneApiService/AllowSessionMinter)" \
-    || { echo "!! AllowSessionMinter rpc failed" >&2; return 1; }
+    "${endpoint#https://}")" || return $?
   "$JQ" -e '.success == true' >/dev/null <<<"$resp" \
     || { echo "!! AllowSessionMinter refused: $resp" >&2; return 1; }
+}
+
+# The gRPC listener can lag zone registration. Only the idempotent allow-list
+# operation has a startup loop. grpcurl uses 1 for dial failures and 64 plus
+# the gRPC status for RPC errors. A local failure such as exit 2 or a signal
+# must survive the loop, even if another process would have succeeded.
+wait_session_minter() {
+  local attempt status
+  for ((attempt=1; attempt<=30; attempt++)); do
+    if allow_session_minter "$@"; then return 0; else status=$?; fi
+    if ((status != 1 && (status < 65 || status > 80))); then return "$status"; fi
+    sleep 2
+  done
+  return "$status"
 }
 
 # Mint a session credential through the (already allow-listed) front-door
@@ -313,15 +339,14 @@ allow_session_minter() {
 mint_session_bundle() {
   local endpoint="$1" frontdoor="$2" owner="$3" out_dir="$4"
   local resp subject server_name
-  resp="$("$GRPCURL" -import-path "$(dirname "$SESSION_MINT_PROTO")" -proto raft-session-mint.proto \
+  resp="$(session_mint_rpc MintSessionAgent \
     -cacert "$frontdoor/ca.pem" \
     -cert "$frontdoor/agent.pem" -key "$frontdoor/agent-key.pem" \
     -servername "$("$JQ" -r .server_name "$frontdoor/credential.json")" \
     -d "{\"ownerId\": \"$owner\", \"validitySecs\": 86400}" \
-    "${endpoint#https://}" nexus.raft.ZoneApiService/MintSessionAgent)" \
-    || { echo "!! MintSessionAgent rpc failed" >&2; return 1; }
+    "${endpoint#https://}")" || return $?
   "$JQ" -e '.success == true' >/dev/null <<<"$resp" \
-    || { echo "!! MintSessionAgent refused: $resp" >&2; return 1; }
+    || { echo "!! MintSessionAgent refused" >&2; return 1; }
   mkdir -p "$out_dir" || return 1
   # Native jq on Windows otherwise writes CRLF into the decoder. Even a
   # partial decode must stop before the credential manifest is published.

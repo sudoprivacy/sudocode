@@ -112,6 +112,14 @@ jobs:
           grep -Fxq 'PASS Codex binding recovery profile=2 tools=2 owner=live,stopped,restarted' "$log"
           grep -Fq 'Operator enrollment process integration PASS:' "$log"
 
+      - name: Check process failure and readiness through the original shell entry points
+        working-directory: scode
+        run: |
+          set -euo pipefail
+          export PATH="/usr/bin:$PATH"
+          bash e2e/nexus-a2a/session-mint-process.sh | tee "$RUNNER_TEMP/session-mint-check.log"
+          grep -Fxq 'SESSION_MINT_PROCESS_OK fatal=2 readiness=3 mint_once=2' "$RUNNER_TEMP/session-mint-check.log"
+
   distribution:
     needs: formatting
     runs-on: windows-2022

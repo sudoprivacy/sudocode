@@ -90,15 +90,8 @@ authon_boot
 authon_wait_log "Zone '$AUTHON_ZONE' registered" 45
 authon_wait_log 'VFS data plane ready' 45
 session_mint_tools_init
-allowed=
-for _ in $(seq 1 30); do
-  if allow_session_minter "$ENDPOINT" "$AUTHON_DATA_DIR/data" "$FRONTDOOR_ID"; then
-    allowed=1
-    break
-  fi
-  sleep 2
-done
-[ -n "$allowed" ] || { tail -40 "$AUTHON_DATA_DIR/daemon.log" >&2; exit 1; }
+wait_session_minter "$ENDPOINT" "$AUTHON_DATA_DIR/data" "$FRONTDOOR_ID" \
+  || { status=$?; tail -40 "$AUTHON_DATA_DIR/daemon.log" >&2; exit "$status"; }
 SESSION_BUNDLE="$(mint_session_bundle "$ENDPOINT" "$(shell_path "$FRONTDOOR_BUNDLE")" \
   operator "$AUTHON_DATA_DIR/session-bundle")"
 

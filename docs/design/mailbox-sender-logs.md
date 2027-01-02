@@ -61,7 +61,7 @@ every reader computes the same way, and that order has no meaning.
 | Written | The append is committed in the sender's home zone | It is stored on one machine only |
 | Reached the peer's machine | The peer's node has applied the log up to this frame | No agent has seen it |
 | Accepted | The peer's read position is past the frame | The peer understood it or will answer |
-| Answered | A frame from the peer names this message as its `reply_to` | The work is finished |
+| Peer wrote afterwards | A frame from the peer whose `seen` covers this message | It answers this message: frames carry no reply link today |
 | Done | Only what the peer writes in a message | The mailbox never derives this |
 
 `send` returns "written" at once, also when the peer is offline. The local
@@ -153,4 +153,6 @@ Two real nodes, real scode processes, no mocks:
    everything at first, and decide limits with real sizes.
 3. **Where the read position lives,** and whether its stream generation is
    already exposed to scode.
-4. **Groups.** A sender's log could serve several readers. Not part of this step.
+4. **Reply link.** Whether a frame should name the message it answers. Without it,
+   nothing tells an answer from an unrelated later message.
+5. **Groups.** A sender's log could serve several readers. Not part of this step.

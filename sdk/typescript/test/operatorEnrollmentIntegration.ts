@@ -444,6 +444,11 @@ async function claudeRecoveryJourney(clients: Client[]){
     for(const end=Date.now()+ms;!await done();await new Promise(resolve=>setTimeout(resolve,50)))if(Date.now()>end)assert.fail(failure);
   };
   const recover=(argv: string[])=>JSON.parse(execFileSync(argv[0],argv.slice(1),{encoding:'utf8',stdio:['ignore','pipe','pipe']}));
+  const recoveryCommand=(value: unknown,id: string,file: string): string[]=>{
+    const expected=[process.execPath,server,'--recover-claude-binding',id,'--config',file];
+    assert.deepEqual(value,expected,'recovery must target the original bridge, session and profile');
+    return expected;
+  };
   // A bridge is killed while its adapter runs. Another session starts meanwhile and leaves that enrollment alone.
   const usual=install('usual'),sessionId=randomUUID();
   const killed=await open(usual.file,sessionId);
@@ -454,10 +459,10 @@ async function claudeRecoveryJourney(clients: Client[]){
   const bridge=await open(usual.file,sessionId);
   try {
     await until(async()=>(await bridge.status()).notifications==='recovery-required',10000,'the status says that recovery is required');
-    const {recovery,outcome,error}=await bridge.status();
-    assert.ok(typeof error==='string' && Array.isArray(recovery) && recovery.every(value=>typeof value==='string'));
+    const {recovery:command,outcome,error}=await bridge.status();
+    const recovery=recoveryCommand(command,sessionId,usual.file);
+    assert.ok(typeof error==='string');
     assert.equal(outcome,'not_submitted');assert.match(error,/outcome of this session's enrollment is unknown/);
-    assert.deepEqual(recovery.slice(1),[server,'--recover-claude-binding',sessionId,'--config',usual.file]);
     const refused=await bridge.text('scode_agent_list');
     assert.ok(refused.includes('--recover-claude-binding')&&!refused.includes('continues in the background'),refused);
     assert.ok(refused.includes(BRIDGE_STATUS_URI)&&!refused.includes(usual.file)&&!refused.includes(server));
@@ -541,7 +546,7 @@ async function claudeRecoveryJourney(clients: Client[]){
     const lateGrant=path.join(home,'late-grant.json'),policy=JSON.parse(fs.readFileSync(lateGrant,'utf8'));
     delete policy.scode.env.SCODE_DIRECT_FIXTURE_LIST_GATE;delete policy.scode.env.SCODE_DIRECT_FIXTURE_LIST_REFUSED;
     fs.writeFileSync(lateGrant,JSON.stringify(policy));
-    assert.equal(recover((await next.status()).recovery).state,'ready');
+    assert.equal(recover(recoveryCommand((await next.status()).recovery,lateId,late.file)).state,'ready');
     fs.writeFileSync(lateHeld,'');await slowExit;
     assert.equal(late.state(lateId),'ready','a late outcome cannot replace a completed enrollment');
     await until(async()=>(await next.status()).closed===false,30000,'the next bridge attaches');

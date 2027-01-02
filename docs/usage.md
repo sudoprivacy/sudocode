@@ -57,9 +57,12 @@ when there is no room for a frame and its padding, information appears unboxed.
 
 ## Persistent peer descriptions
 
-Model-backed compaction publishes a short description of each peer's ongoing
-work. This is always on; a leftover `experimental.peerDescriptions` setting is
-accepted and ignored.
+Model-backed compaction publishes what each peer wants other agents to know
+about its current work, so that they can tell whether to coordinate, avoid
+overlapping work, or ask it something. The agent decides what matters; the text
+is one paragraph of at most 600 characters, and longer text is shortened. This
+is always on; a leftover `experimental.peerDescriptions` setting is accepted and
+ignored.
 
 The existing compaction call produces optional description metadata alongside
 its checkpoint. It adds no separate summarizer or repair request. Tool-output pruning, skipped or

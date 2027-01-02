@@ -83,7 +83,7 @@ impl ProsePreview {
             PreviewUpdate::Append { delta, position } => {
                 // Hold the last complete bounded preview once the preview's
                 // limit is reached. Never split a delta's grapheme sequence or
-                // discard canonical source: MarkdownStreamState retains it.
+                // discard canonical source held by the stream renderer.
                 if self.is_frozen {
                     return;
                 }
@@ -152,18 +152,22 @@ impl ProsePreview {
             self.width = width;
             self.is_dirty = false;
             self.rendered = StyledText::default();
-            let markdown = if has_ambiguous_width(&self.source) {
+            let content = if has_ambiguous_width(&self.source) {
                 None
+            } else if self.position.is_some_and(|p| p.response.is_reasoning()) {
+                // Render a copy with the same dim style and literal characters
+                // as history. Only the committed line consumes the ✻ lead.
+                Some(crate::cli::format::reasoning::line(&self.source))
             } else {
                 self.code.render(&self.source, &self.renderer).or_else(|| {
                     self.renderer
                         .render_prose_preview(&self.source, width.saturating_sub(2))
                 })
             };
-            if let (Some(position), Some(markdown)) = (self.position, markdown) {
+            if let (Some(position), Some(content)) = (self.position, content) {
                 let mut glyph = ResponseGlyphState::from_position(width, position.response);
                 self.rendered.plain(&self.gap);
-                self.rendered.append(&glyph.apply_styled(&markdown));
+                self.rendered.append(&glyph.apply_styled(&content));
                 // MixedText's measure uses str::lines: the last terminator
                 // advances the cursor but owns no extra row. Keep both
                 // paragraph terminators so history and the canvas each own

@@ -9,7 +9,7 @@ permissions:
 # Only this disposable runner creates a preview tag. Neither checkout
 # has push credentials. The production tag, install pins and services stay put.
 env:
-  VFS_HEAD: 'f98c2f6b210a0451c602052e7809c262f38dce11'
+  VFS_HEAD: '6b7809f9ff5615bfb33a1bf0f68ce90fab073a83'
 
 jobs:
   formatting:
@@ -121,6 +121,34 @@ jobs:
           bash e2e/nexus-a2a/session-mint-process.sh | tee "$RUNNER_TEMP/session-mint-check.log"
           grep -Fxq 'SESSION_MINT_PROCESS_OK fatal=2 readiness=3 mint_once=2' "$RUNNER_TEMP/session-mint-check.log"
 
+  setup:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [attachments, owners]
+    defaults:
+      run:
+        working-directory: sdk/typescript
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify Codex setup and migration on Windows
+        env:
+          GROUP: ${{ matrix.group }}
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts --no-audit --no-fund
+          log="$RUNNER_TEMP/codex-setup-$GROUP.log"
+          npm test -- "$GROUP" | tee "$log"
+          grep -Fxq "{\"codexA2aSetupIntegration\":true,\"group\":\"$GROUP\"}" "$log"
+
   distribution:
     needs: formatting
     runs-on: windows-2022
@@ -209,7 +237,7 @@ jobs:
           compression-level: 0
           if-no-files-found: error
   pair:
-    needs: distribution
+    needs: [distribution, setup]
     runs-on: windows-latest
     timeout-minutes: 120
     env:

@@ -35,13 +35,21 @@ pub(crate) enum Tail {
     Open,
 }
 
-/// Clip the title to one row and keep every body continuation inside the
-/// gutter. There is no right border, so ANSI, tabs and wide text share the
-/// same copyable layout. Keep every frame stroke at regular weight: some
+/// Exact addresses and delivery metadata must survive narrow terminals.
+/// Other calls can clip the title and show the full command in the body.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum HeaderLayout {
+    Clip,
+    Wrap,
+}
+
+/// Keep title and body continuations inside the same gutter. There is no
+/// right border. Keep every frame stroke at regular weight: some
 /// terminal fonts shift bold rounded corners relative to the vertical bar.
-pub(crate) fn render<'a>(
+pub(crate) fn render(
     header: &str,
-    bodies: impl IntoIterator<Item = &'a str>,
+    layout: HeaderLayout,
+    bodies: impl IntoIterator<Item = impl AsRef<str>>,
     width: usize,
     color: Color,
     tail: Tail,
@@ -49,13 +57,25 @@ pub(crate) fn render<'a>(
     // Content may leave bold or dim active; the frame owns its font weight.
     let frame = format!("{RESET}{}", ansi_fg(color));
     let header = single_line_header(header);
-    let mut out = format!(
-        "{frame}╭─{RESET} {}",
-        truncate_to_width(&header, header_width(width))
-    );
+    let mut out = format!("{frame}╭─{RESET} ");
+    let cols = header_width(width);
+    match layout {
+        HeaderLayout::Clip => out.push_str(&truncate_to_width(&header, cols)),
+        HeaderLayout::Wrap => {
+            for (index, row) in wrap_ansi_to_width(&header, cols.max(1)).iter().enumerate() {
+                if index == 0 {
+                    out.push_str(row);
+                } else {
+                    append_row(&mut out, row, &frame);
+                }
+            }
+        }
+    }
     for body in bodies {
-        for line in body.split('\n') {
-            append_body_line(&mut out, line, width, &frame);
+        for line in body.as_ref().split('\n') {
+            for row in wrap_ansi_to_width(line, body_width(width)) {
+                append_row(&mut out, &row, &frame);
+            }
         }
     }
     let tail = match tail {
@@ -66,10 +86,6 @@ pub(crate) fn render<'a>(
     out
 }
 
-/// Pending previews and completed rows must wrap at the same column.
-/// In particular, moving a highlighted hunk must not move its background.
-pub(crate) fn append_body_line(out: &mut String, line: &str, width: usize, frame: &str) {
-    for row in wrap_ansi_to_width(line, body_width(width)) {
-        let _ = write!(out, "\n{frame}│{RESET} {row}");
-    }
+fn append_row(out: &mut String, row: &str, frame: &str) {
+    let _ = write!(out, "\n{frame}│{RESET} {row}");
 }

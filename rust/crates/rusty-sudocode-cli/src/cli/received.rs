@@ -167,6 +167,7 @@ impl ReceivedMessage<'_> {
             .map(super::format::summary_preview);
         let output = left_frame::render(
             &self.title(),
+            left_frame::HeaderLayout::Wrap,
             summary
                 .as_deref()
                 .into_iter()
@@ -225,17 +226,14 @@ pub(crate) fn queued_preview(prompt: &str) -> String {
     let Some(PromptPart::Peer(message)) = prompt_parts(prompt).into_iter().next() else {
         return String::new();
     };
-    let first = message
-        .header
-        .summary
-        .as_deref()
-        .filter(|summary| !summary.trim().is_empty())
-        .unwrap_or(message.body)
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or("");
-    let first = StyledText::from_ansi(first).text.replace(['\r', '\t'], " ");
-    let preview = truncate_to_width(&format!("{}: {first}", message.title()), 512);
+    let mut preview = message.title();
+    if let Some(detail) =
+        super::format::message_detail(message.header.summary.as_deref(), message.body)
+    {
+        preview.push_str(": ");
+        preview.push_str(&detail);
+    }
+    let preview = truncate_to_width(&preview, super::format::MESSAGE_PREVIEW_COLS);
     if ColorSupport::detect() == ColorSupport::NoColor {
         StyledText::from_ansi(&preview).text
     } else {

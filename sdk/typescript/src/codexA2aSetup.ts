@@ -12,6 +12,7 @@ import { mcpToolNames } from './mcpTools';
 import { CURRENT_MAILBOX_PROFILE, usesManualInbox } from './mailboxPresentation';
 import { codexMcpInstallationCommands, mailboxProfileDefect, observeCodexOwner, prepareCodexMcp, unpresentedPeerMessageCheck,
   type CodexMcpConfig } from './codexMcp';
+import { installCodexNotice } from './codexNotice';
 import { checkCodexNative } from './codexSetup';
 import { OWNER_RECOVERY } from './codexMcpRelay';
 import { prepareWindowsOwnerTask, registerWindowsOwnerTask, systemExecutable, windowsOwnerAction, windowsOwnerTaskName,
@@ -488,6 +489,11 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
     }
     const hasLauncher = launcherStanding(launcher) === 'current';
 
+    const notice = installCodexNotice({ node, entry: options.entry, configFile,
+      stateDirectory: path.join(codexDirectory, 'codex-agents'), codexHome, update: !!options.update });
+    if (notice.changed.length) journalLine(journal, { frontend: 'codex', step: 'notice', changed: notice.changed });
+    changed.push(...notice.changed);
+
     // Which installation this is, for a later update run from another shell. The bridge config keeps the codex command.
     checkSetupProfile(configFile, saved);
     recordAttachment(root, 'codex', { home: pinnedHome ?? null });
@@ -508,6 +514,10 @@ export async function setupCodex(options: CodexSetupOptions): Promise<SetupResul
       next.push({ why: manualInbox ? 'Allow the bridge\'s messaging and recovery tools without prompting'
           : 'Allow agent discovery and messaging without prompting', argv: [...callerArgv.filter(arg => arg !== '--approve-tools'), '--approve-tools'] });
     }
+    if (notice.hook === 'installed') {
+      instructions.push(`Codex asks once to review a new hook, which tells you in the window when a conversation could not join the agent network. Choose "Review hooks" and trust only the one that runs: ${notice.command}. Without that trust Codex skips it and everything else works.`);
+    }
+    if (notice.problem) instructions.push(`The window notice for a conversation that could not join was not installed: ${notice.problem}.`);
     if (!hasLauncher && !options.update) {
       instructions.push('If you start Codex with "-c approvals_reviewer=user", Codex runs a private server the bridge cannot see. Start it without that option'
         + (process.platform === 'win32' ? '.' : ', or run this command again with --command-entry PATH to install a launcher that removes it.'));

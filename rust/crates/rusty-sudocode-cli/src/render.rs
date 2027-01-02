@@ -700,6 +700,7 @@ impl TerminalRenderer {
             "\n{}\n",
             left_frame::render(
                 &format!("Plan · {state}"),
+                left_frame::HeaderLayout::Clip,
                 [path.as_str(), "", text.as_str()]
                     .into_iter()
                     .skip(if plan_file.is_empty() { 2 } else { 0 }),

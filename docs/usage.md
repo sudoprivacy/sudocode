@@ -643,9 +643,12 @@ returning. Consecutive successful reads and searches share a short summary.
 Match totals appear only when all searches supplied counts. Each operation
 appears immediately, even if another tool is still running.
 
-A check mark indicates success and a cross indicates an error. A background
+Short results use `✓` for success, `✗` for failure and `•` for a background
+launch. A wrapped title or output gets a continuous left border in the same
+status color. Without color, the mark stays in the frame title. A background
 launch identifies the task. Shell commands show their purpose when supplied,
-a highlighted command preview and a few lines of output. Failures prioritize
+a highlighted command preview and a few lines of output. If the command
+would break across title rows, it starts on its own `$` row. Failures prioritize
 diagnostics. Unified patches keep additional context. Approvals still show the
 proposed operation before execution.
 
@@ -810,6 +813,12 @@ Providers without replay support may run and bill the request again.
 Once the stream has delivered answer text, signed or redacted thinking, or a
 tool call, Sudo Code preserves that progress and any finished tool results
 for continuation. Session totals include usage reported on failed attempts.
+
+In a batch, each outgoing `Send` row shows its recipient followed by the
+summary, or the first nonempty message line if there is no summary. This
+preview fits one terminal row. In scrollback and on `--resume`, long send,
+incoming message and agent directory titles wrap so addresses, verification
+labels and counts stay visible.
 
 Incoming peer messages appear in a separate `Message from <peer>` frame with
 muted framing and a blue peer name. Sender-supplied `Summary:` text appears above

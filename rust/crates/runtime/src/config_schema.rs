@@ -348,6 +348,11 @@ pub const SETTINGS_SCHEMA: &[FieldSchema] = &[
     ),
     FieldSchema::leaf("language", FieldType::String, "Language replies use"),
     FieldSchema::leaf(
+        "nonblockingInteractions",
+        FieldType::Bool,
+        "Keep chat available during questions, plan reviews and tool approvals (default: true)",
+    ),
+    FieldSchema::leaf(
         "autoCompactEnabled",
         FieldType::Bool,
         "Compact the session automatically as it approaches the context limit (default: true)",
@@ -389,10 +394,7 @@ const EDITOR_MODE_OPTIONS: &[&str] = &["default", "vim", "emacs"];
 
 const TEAMMATE_MODE_OPTIONS: &[&str] = &["tmux", "in-process", "auto"];
 
-/// Children of `experimental`. MUST mirror
-/// `runtime::experiments::Experiment::ALL` plus `RETIRED_KEYS` —
-/// `parse_optional_experiments` rejects keys outside both, so a key listed
-/// here but missing there would validate and then fail to load.
+/// Active experiments, retired keys and aliases normalized before merging.
 const EXPERIMENTAL_CHILDREN: &[FieldSchema] = &[
     FieldSchema::leaf(
         "hostManagedGoal",
@@ -402,7 +404,7 @@ const EXPERIMENTAL_CHILDREN: &[FieldSchema] = &[
     FieldSchema::leaf(
         "nonblockingInteractions",
         FieldType::Bool,
-        "Session-owned pending interactions (experimental)",
+        "Compatibility alias for the top-level nonblockingInteractions setting",
     ),
     FieldSchema::leaf(
         "promptViewport",

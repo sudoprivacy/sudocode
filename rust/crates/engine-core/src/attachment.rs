@@ -369,6 +369,10 @@ impl EngineDelegate for DeferredDelegate {
             delegate.set_question_prompter(prompter);
         }
     }
+    fn allows_nonblocking_interactions(&self) -> bool {
+        self.get()
+            .is_ok_and(|delegate| delegate.allows_nonblocking_interactions())
+    }
     fn interaction_journal(
         &self,
     ) -> Result<Option<Arc<runtime::session_interactions::InteractionJournal>>, String> {

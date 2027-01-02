@@ -309,6 +309,16 @@ fn exit(sess: &mut PtySession) {
     assert_eq!(sess.expect_eof().expect("exit cleanly"), 0);
 }
 
+fn open_review(session: &mut pty_expect::PtySession) {
+    common::expect_screen(
+        session,
+        |screen| screen.contains("Shift+← to answer"),
+        common::LIVE_TURN_BUDGET,
+        "pending question preview",
+    );
+    session.send("\x1bq").unwrap();
+}
+
 fn question_prompt(env: &TestEnv, id: &str, input: &serde_json::Value) -> String {
     if env.is_mock() {
         return env.tool_batch_prompt(&serde_json::json!([{
@@ -400,6 +410,7 @@ fn question_title_resets_restore_terminal_foreground_not_parent_color() {
             "complete style question prompt",
         );
         sess.send("\r").unwrap();
+        open_review(&mut sess);
         common::expect_screen(
             &sess,
             |screen| screen.contains("Choose style answer") && screen.contains("[1] Accept style"),
@@ -471,6 +482,7 @@ fn question_focus_surface_moves_without_recoloring_ordinary_text() {
                 "complete surface question prompt",
             );
             sess.send("\r").unwrap();
+            open_review(&mut sess);
             let first_marker = if option_count == 2 {
                 "> [1]"
             } else {

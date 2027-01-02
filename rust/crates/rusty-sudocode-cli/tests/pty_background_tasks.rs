@@ -996,7 +996,7 @@ fn stopping_one_background_task_keeps_its_sibling_running() {
 #[test]
 fn task_updates_do_not_take_keyboard_ownership_from_questions() {
     let (env, _release) = task_env("background-and-question");
-    let mut session = start(
+    let mut session = start_with_env(
         &env,
         &[
             shell(
@@ -1006,6 +1006,7 @@ fn task_updates_do_not_take_keyboard_ownership_from_questions() {
             ),
             json!({"id":"question","name":"AskUserQuestion","input":{"questions":[{"id":"choice","prompt":"Select the second answer","options":[{"label":"First","value":"First","description":"First option"},{"label":"Second","value":"Second","description":"Second option"}]}]}}),
         ],
+        &[("SUDOCODE_NONBLOCKING_INTERACTIONS", "0")],
     );
     expect_stable_region(
         &session,

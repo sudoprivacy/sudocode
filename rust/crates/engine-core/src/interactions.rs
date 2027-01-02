@@ -308,12 +308,8 @@ impl SessionInteractions {
         sink: &EventSink,
         running: bool,
     ) -> Result<(), String> {
-        if enabled
-            && !runtime::experiments::is_enabled(
-                runtime::experiments::Experiment::NonblockingInteractions,
-            )
-        {
-            return Err("nonblockingInteractions is experimental and disabled".into());
+        if enabled && !delegate.allows_nonblocking_interactions() {
+            return Err("nonblockingInteractions is disabled for this session".into());
         }
         if running {
             return Err("configure interactions before starting a turn".into());

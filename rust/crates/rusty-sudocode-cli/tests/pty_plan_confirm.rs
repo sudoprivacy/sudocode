@@ -46,12 +46,15 @@ fn choose_plan_action(name: &str, choice: &str, expected: &str, is_error: bool) 
         env.timeout()
     };
 
-    let mut sess = env.spawn(&[
-        "--permission-mode",
-        "workspace-write",
-        "--allowedTools",
-        "write_plan",
-    ]);
+    let mut sess = env.spawn_with_env(
+        &[
+            "--permission-mode",
+            "workspace-write",
+            "--allowedTools",
+            "write_plan",
+        ],
+        &[("SUDOCODE_NONBLOCKING_INTERACTIONS", "0")],
+    );
     common::expect_input_line_cleared(&sess, budget, "plan REPL ready");
 
     let prompt = env.prompt(
@@ -134,12 +137,15 @@ fn write_plan_comment_row_is_reachable_and_revises() {
         return;
     }
 
-    let mut sess = env.spawn(&[
-        "--permission-mode",
-        "workspace-write",
-        "--allowedTools",
-        "write_plan",
-    ]);
+    let mut sess = env.spawn_with_env(
+        &[
+            "--permission-mode",
+            "workspace-write",
+            "--allowedTools",
+            "write_plan",
+        ],
+        &[("SUDOCODE_NONBLOCKING_INTERACTIONS", "0")],
+    );
     common::expect_input_line_cleared(&sess, LIVE_TURN_BUDGET, "plan REPL ready");
 
     let prompt = env.prompt(

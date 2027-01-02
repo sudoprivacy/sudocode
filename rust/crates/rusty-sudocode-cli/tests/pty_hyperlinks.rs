@@ -183,6 +183,7 @@ fn browser_terminal_links_and_interaction() {
         ],
         "browser-links",
         json!({
+            "env":{"SUDOCODE_NONBLOCKING_INTERACTIONS":"0"},
             "prompt":prose, "question":question, "cols":80, "rows":38,
             "streamWindowPlan":stream_window_plan,
             "report":std::env::var("SCODE_GUI_REPORT").ok(),

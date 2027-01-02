@@ -15,13 +15,12 @@ use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
 const METHOD: &str = "_sudocode/session/interactions";
-const ENABLED: &[(&str, &str)] = &[("SUDOCODE_EXPERIMENT_NONBLOCKING_INTERACTIONS", "1")];
 const CAPTURE_REQUEST_BODIES: (&str, &str) = (telemetry::LOG_BODIES_ENV, "1");
 
 #[test]
 fn questions_command_uses_help_completion_and_explicit_cancellation() {
     let env = TestEnv::new_mock("interaction-command-registry");
-    let mut terminal = env.spawn_with_env(&["--permission-mode", "danger-full-access"], ENABLED);
+    let mut terminal = env.spawn(&["--permission-mode", "danger-full-access"]);
     terminal.resize(60, 140).unwrap();
     common::expect_input_line_cleared(&terminal, env.timeout(), "command registry ready");
     submit(&mut terminal, "/help");
@@ -130,7 +129,7 @@ fn pending_multi_select_restores_choices_and_delivers_each_value() {
         ]),
         "",
     );
-    let mut terminal = env.spawn_with_env(&["--permission-mode", "read-only"], ENABLED);
+    let mut terminal = env.spawn(&["--permission-mode", "read-only"]);
     terminal.resize(60, 140).unwrap();
     common::expect_input_line_cleared(&terminal, env.timeout(), "chat ready");
     let turn = common::turn_status_marker(&terminal);
@@ -177,6 +176,117 @@ fn pending_multi_select_restores_choices_and_delivers_each_value() {
     );
     submit(&mut terminal, "/exit");
     assert_eq!(terminal.expect_eof().unwrap(), 0);
+}
+
+#[test]
+fn interaction_setting_respects_workspace_and_environment_precedence() {
+    let env = TestEnv::new_mock("interaction-setting");
+    let global = env.config_home().join("settings.json");
+    let project = env.workspace_root().join(".nexus/sudocode");
+    std::fs::create_dir_all(&project).unwrap();
+    let local = project.join("settings.local.json");
+    let check = |overrides: &[(&str, &str)], enabled: bool| {
+        let mut terminal = env.spawn_with_env(&[], overrides);
+        common::expect_input_line_cleared(&terminal, env.timeout(), "settings loaded");
+        submit(&mut terminal, "/questions");
+        terminal
+            .expect(if enabled {
+                "No matching question is waiting for an answer"
+            } else {
+                "/questions requires nonblockingInteractions to be enabled"
+            })
+            .unwrap();
+        submit(&mut terminal, "/exit");
+        assert_eq!(terminal.expect_eof().unwrap(), 0);
+    };
+    std::fs::write(&global, r#"{"nonblockingInteractions":false}"#).unwrap();
+    check(&[], false);
+    std::fs::write(
+        &local,
+        r#"{"experimental":{"nonblockingInteractions":true}}"#,
+    )
+    .unwrap();
+    check(&[], true);
+    std::fs::write(&global, r#"{"nonblockingInteractions":true}"#).unwrap();
+    std::fs::write(
+        &local,
+        r#"{"experimental":{"nonblockingInteractions":false}}"#,
+    )
+    .unwrap();
+    check(&[], false);
+    check(
+        &[("SUDOCODE_EXPERIMENT_NONBLOCKING_INTERACTIONS", "1")],
+        true,
+    );
+    std::fs::write(
+        &local,
+        r#"{"nonblockingInteractions":true,"experimental":{"nonblockingInteractions":false}}"#,
+    )
+    .unwrap();
+    check(&[], true);
+    check(
+        &[
+            ("SUDOCODE_NONBLOCKING_INTERACTIONS", "0"),
+            ("SUDOCODE_EXPERIMENT_NONBLOCKING_INTERACTIONS", "1"),
+        ],
+        false,
+    );
+    assert_eq!(env.captured_message_bodies(), Vec::<String>::new());
+}
+
+#[test]
+fn acp_interactions_require_host_binding_and_respect_each_workspace() {
+    let env = TestEnv::new_mock("interaction-acp-workspace");
+    let mut host = Host::spawn(&env, true, &[]);
+    let init = host.request(
+        "initialize",
+        &json!({"protocolVersion":1,"clientCapabilities":{}}),
+    );
+    assert_eq!(init["_meta"]["sudocode"]["interactions"]["version"], 1);
+    for allowed in [false, true] {
+        let cwd = env.workspace_root().join(format!("workspace-{allowed}"));
+        let config = cwd.join(".nexus/sudocode");
+        std::fs::create_dir_all(&config).unwrap();
+        if !allowed {
+            std::fs::write(
+                config.join("settings.local.json"),
+                r#"{"nonblockingInteractions":false}"#,
+            )
+            .unwrap();
+        }
+        let created = host.request("session/new", &json!({"cwd":cwd,"mcpServers":[]}));
+        created["sessionId"]
+            .as_str()
+            .unwrap()
+            .clone_into(&mut host.session);
+        let unbound = host.response(
+            METHOD,
+            &json!({"sessionId":host.session,"action":"snapshot"}),
+        );
+        assert!(
+            unbound["error"]
+                .to_string()
+                .contains("have not been configured"),
+            "{unbound}"
+        );
+        let response = host.response(
+            METHOD,
+            &json!({
+                "sessionId":host.session,"action":"configure","enabled":true
+            }),
+        );
+        if allowed {
+            assert_eq!(response["result"]["requests"], json!([]), "{response}");
+        } else {
+            assert!(
+                response["error"]
+                    .to_string()
+                    .contains("nonblockingInteractions is disabled"),
+                "{response}"
+            );
+        }
+        host.close();
+    }
 }
 
 #[test]
@@ -256,7 +366,6 @@ fn delegated_interaction(permission: bool, close_before_reply: bool) {
         &env,
         false,
         &[
-            ENABLED[0],
             ("SUDOCODE_AGENT_AUTO_BG_SECS", "0"),
             ("SUDOCODE_AGENT_STORE", store.to_str().unwrap()),
             CAPTURE_REQUEST_BODIES,
@@ -425,7 +534,6 @@ fn direct_approval(approved: bool) {
         &env,
         false,
         &[
-            ENABLED[0],
             CAPTURE_REQUEST_BODIES,
             ("SCODE_LOG_PATH", log.to_str().unwrap()),
         ],
@@ -497,7 +605,6 @@ fn direct_approval(approved: bool) {
         &env,
         false,
         &[
-            ENABLED[0],
             CAPTURE_REQUEST_BODIES,
             ("SCODE_LOG_PATH", log.to_str().unwrap()),
         ],
@@ -611,7 +718,7 @@ fn ask(env: &TestEnv, host: &mut Host) -> Value {
 #[test]
 fn legacy_prompt_accepts_a_durable_reply_while_its_tool_is_running() {
     let env = TestEnv::new_mock("legacy-prompt-durable-reply");
-    let mut host = Host::with_options(&env, true, ENABLED);
+    let mut host = Host::new(&env);
     control(&mut host, json!({"action":"configure", "enabled":true}));
     let prompted = host.request(
         "session/prompt",
@@ -735,7 +842,6 @@ fn plan_review(action: &str) {
         &env,
         true,
         &[
-            ENABLED[0],
             ("SUDOCODE_PLAN_FILE", plan_file.to_str().unwrap()),
             CAPTURE_REQUEST_BODIES,
             ("SCODE_LOG_PATH", log.to_str().unwrap()),
@@ -939,7 +1045,6 @@ fn plan_preview_uses_the_saved_document_and_a_distinct_surface() {
         let mut terminal = env.spawn_with_env_at_size(
             &["--permission-mode", "workspace-write"],
             &[
-                ENABLED[0],
                 ("SUDOCODE_PLAN_FILE", plan.to_str().unwrap()),
                 ("TERM", "xterm-256color"),
                 ("COLORTERM", "truecolor"),
@@ -1010,7 +1115,7 @@ fn plan_preview_uses_the_saved_document_and_a_distinct_surface() {
 #[test]
 fn long_review_preview_stays_on_one_line_and_leaves_with_its_request() {
     let env = TestEnv::new_mock("bounded-review-preview");
-    let mut terminal = env.spawn_with_env_at_size(&[], ENABLED, 32, 60);
+    let mut terminal = env.spawn_with_env_at_size(&[], &[], 32, 60);
     let question = format!("Which\nrelease? {} EndMarker", "🦀".repeat(60));
     let prompt = tool_batch(
         &env,
@@ -1060,19 +1165,32 @@ fn long_review_preview_stays_on_one_line_and_leaves_with_its_request() {
     assert_eq!(terminal.expect_eof().unwrap(), 0);
 }
 
+fn expect_blocking_resume_refused(env: &TestEnv, journal: &std::path::Path) {
+    let original = std::fs::read(journal).unwrap();
+    let requests = env.captured_message_bodies();
+    let initial = requests.last().unwrap();
+    assert_eq!(initial.matches("Do not ask again in chat").count(), 2);
+    assert!(!initial.contains("Alt+Q"));
+    let mut disabled = env.spawn_with_env(
+        &["--permission-mode", "workspace-write", "--resume"],
+        &[("SUDOCODE_NONBLOCKING_INTERACTIONS", "0")],
+    );
+    disabled.expect("Resolve outstanding interactions").unwrap();
+    assert_ne!(disabled.expect_eof().unwrap(), 0);
+    assert_eq!(std::fs::read(journal).unwrap(), original);
+    assert_eq!(env.captured_message_bodies(), requests);
+}
+
 #[test]
 fn resumed_reviews_share_one_preview_and_only_explicit_plan_approval_unlocks_writes() {
     let env = TestEnv::new_mock("resumed-review-slot");
     let plan = env.workspace_root().join("review.md");
     let effect = env.workspace_root().join("audit.txt");
-    let flags = [ENABLED[0], ("SUDOCODE_PLAN_FILE", plan.to_str().unwrap())];
+    let flags = [("SUDOCODE_PLAN_FILE", plan.to_str().unwrap())];
     publish_terminal_reviews(&env, &flags);
-    let requests = env.captured_message_bodies();
-    let initial = requests.last().unwrap();
-    assert_eq!(initial.matches("Do not ask again in chat").count(), 2);
-    assert!(!initial.contains("Alt+Q"));
     let journals = interaction_journals(&env);
     assert_eq!(journals.len(), 1);
+    expect_blocking_resume_refused(&env, &journals[0]);
     let journal =
         || serde_json::from_slice::<Value>(&std::fs::read(&journals[0]).unwrap()).unwrap();
     let original = journal();
@@ -1211,7 +1329,7 @@ fn request_permission(env: &TestEnv, host: &mut Host) -> Value {
 #[test]
 fn permission_reply_resumes_the_captured_operation_once_without_a_model_retry() {
     let env = TestEnv::new("nonblocking-permission-approve");
-    let mut host = Host::with_options(&env, false, ENABLED);
+    let mut host = Host::with_permissions(&env, false);
     let pending = request_permission(&env, &mut host);
     let reply = json!({
         "action":"reply", "interaction_id":pending["id"], "revision":pending["revision"],
@@ -1235,7 +1353,7 @@ fn permission_reply_resumes_the_captured_operation_once_without_a_model_retry() 
     drop(host);
     // Reopening with the same restrictive permission mode retains the completed
     // decision; even an identical repeated approval cannot append another time.
-    let mut host = Host::with_options(&env, false, ENABLED);
+    let mut host = Host::with_permissions(&env, false);
     host.close();
     host.request(
         "session/load",
@@ -1255,7 +1373,7 @@ fn permission_reply_resumes_the_captured_operation_once_without_a_model_retry() 
 #[test]
 fn approval_saved_during_tool_pause_resumes_only_when_control_is_returned() {
     let env = TestEnv::new("nonblocking-permission-paused");
-    let mut host = Host::with_options(&env, false, ENABLED);
+    let mut host = Host::with_permissions(&env, false);
     let pending = request_permission(&env, &mut host);
     let paused = host.request(
         "_sudocode/session/pause_tools",
@@ -1295,7 +1413,7 @@ fn approval_saved_during_tool_pause_resumes_only_when_control_is_returned() {
 #[test]
 fn denied_permission_never_executes_the_captured_operation() {
     let env = TestEnv::new("nonblocking-permission-deny");
-    let mut host = Host::with_options(&env, false, ENABLED);
+    let mut host = Host::with_permissions(&env, false);
     let pending = request_permission(&env, &mut host);
     control(
         &mut host,
@@ -1312,7 +1430,7 @@ fn denied_permission_never_executes_the_captured_operation() {
 #[test]
 fn interrupted_permission_claim_is_reported_without_repeating_its_effect() {
     let env = TestEnv::new("nonblocking-permission-uncertain");
-    let mut host = Host::with_options(&env, false, ENABLED);
+    let mut host = Host::with_permissions(&env, false);
     let pending = request_permission(&env, &mut host);
     let session = host.session.clone();
     host.close();
@@ -1346,7 +1464,7 @@ fn interrupted_permission_claim_is_reported_without_repeating_its_effect() {
     )
     .unwrap();
 
-    let mut host = Host::with_options(&env, false, ENABLED);
+    let mut host = Host::with_permissions(&env, false);
     host.close();
     host.request(
         "session/load",
@@ -1369,7 +1487,7 @@ fn interrupted_permission_claim_is_reported_without_repeating_its_effect() {
 #[test]
 fn terminal_permission_review_preserves_the_draft_and_executes_only_after_approval() {
     let env = TestEnv::new("nonblocking-terminal-permission");
-    let mut terminal = env.spawn_with_env(&["--permission-mode", "workspace-write"], ENABLED);
+    let mut terminal = env.spawn(&["--permission-mode", "workspace-write"]);
     terminal.resize(60, 140).unwrap();
     common::expect_input_line_cleared(&terminal, env.timeout(), "permission chat ready");
     let prompt = tool_batch(&env, &json!([
@@ -1439,7 +1557,6 @@ fn terminal_cancel_before_reply_commit_retains_it_without_repeating_the_operatio
     let mut terminal = env.spawn_with_env(
         &["--permission-mode", "workspace-write"],
         &[
-            ENABLED[0],
             CAPTURE_REQUEST_BODIES,
             ("SCODE_LOG_PATH", log.to_str().unwrap()),
         ],
@@ -1544,7 +1661,6 @@ fn terminal_question_preserves_chat_draft_and_cursor_until_explicit_review() {
     let mut terminal = env.spawn_with_env(
         &["--permission-mode", "danger-full-access"],
         &[
-            ENABLED[0],
             CAPTURE_REQUEST_BODIES,
             ("SCODE_LOG_PATH", log.to_str().unwrap()),
         ],
@@ -1747,7 +1863,7 @@ fn answer(pending: &Value) -> Value {
 #[test]
 fn unanswered_question_allows_continuation_and_reply_is_consumed_once() {
     let env = TestEnv::new("nonblocking-question-reply");
-    let mut host = Host::with_options(&env, true, ENABLED);
+    let mut host = Host::new(&env);
     let pending = ask(&env, &mut host);
 
     let mut stale = answer(&pending);
@@ -1847,7 +1963,7 @@ fn question_reply_and_later_chat_survive_a_refused_queued_compaction() {
     let env = TestEnv::new_mock("interaction-queued-compaction");
     let mut terminal = env.spawn_with_env(
         &["--permission-mode", "danger-full-access"],
-        &[ENABLED[0], ("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")],
+        &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")],
     );
     terminal.resize(60, 140).unwrap();
     common::expect_input_line_cleared(&terminal, env.timeout(), "initial chat input");
@@ -2023,7 +2139,7 @@ fn lock_interaction_writer(
 #[test]
 fn chat_sent_while_a_reply_is_being_saved_waits_and_runs() {
     let env = TestEnv::new_mock("interaction-chat-waits-for-reply");
-    let mut terminal = env.spawn_with_env(&["--permission-mode", "danger-full-access"], ENABLED);
+    let mut terminal = env.spawn(&["--permission-mode", "danger-full-access"]);
     terminal.resize(60, 140).unwrap();
     common::expect_input_line_cleared(&terminal, env.timeout(), "initial chat input");
     let marker = common::turn_status_marker(&terminal);
@@ -2119,7 +2235,7 @@ fn chat_sent_while_a_reply_is_being_saved_waits_and_runs() {
 #[test]
 fn contended_interaction_storage_keeps_status_and_chat_responsive_with_bounded_controls() {
     let env = TestEnv::new_mock("interaction-storage-contention");
-    let mut host = Host::with_options(&env, true, ENABLED);
+    let mut host = Host::new(&env);
     let pending = ask(&env, &mut host);
     let lock = lock_interaction_writer(&env, &host.session);
     let mut reply = answer(&pending);
@@ -2224,7 +2340,7 @@ fn contended_turn_admission_preserves_queued_input_on_explicit_cancel() {
 
 fn contended_turn_admission(explicit_cancel: bool) {
     let env = TestEnv::new_mock("interaction-turn-storage-contention");
-    let mut host = Host::with_options(&env, true, ENABLED);
+    let mut host = Host::new(&env);
     let pending = ask(&env, &mut host);
     let lock = lock_interaction_writer(&env, &host.session);
     let before = env.captured_message_bodies().len();
@@ -2316,10 +2432,7 @@ fn restoring_an_older_context_recovers_receipts_committed_in_another_context() {
     use runtime::history::{HistoryEvent, HistoryGraph, HistoryLog, HistoryRecord, RecordOutcome};
 
     let env = TestEnv::new("interaction-older-context");
-    let flags = [
-        ENABLED[0],
-        ("SUDOCODE_EXPERIMENT_SHARED_SESSION_HISTORY", "1"),
-    ];
+    let flags = [("SUDOCODE_EXPERIMENT_SHARED_SESSION_HISTORY", "1")];
     let mut host = Host::with_options(&env, true, &flags);
     let pending = ask(&env, &mut host);
     let journal_path = interaction_journals(&env)
@@ -2409,7 +2522,7 @@ fn restoring_an_older_context_recovers_receipts_committed_in_another_context() {
 }
 
 fn resume(env: &TestEnv, session: &str) -> Host {
-    let mut resumed = Host::with_options(env, true, ENABLED);
+    let mut resumed = Host::new(env);
     resumed.close();
     resumed.request(
         "session/load",
@@ -2422,10 +2535,7 @@ fn resume(env: &TestEnv, session: &str) -> Host {
 #[test]
 fn another_loaded_context_cannot_overwrite_a_committed_answer() {
     let env = TestEnv::new("nonblocking-question-writer-conflict");
-    let flags = [
-        ENABLED[0],
-        ("SUDOCODE_EXPERIMENT_SHARED_SESSION_HISTORY", "1"),
-    ];
+    let flags = [("SUDOCODE_EXPERIMENT_SHARED_SESSION_HISTORY", "1")];
     let mut first = Host::with_options(&env, true, &flags);
     let pending = ask(&env, &mut first);
     let mut stale = Host::with_options(&env, true, &flags);
@@ -2473,7 +2583,7 @@ fn another_loaded_context_cannot_overwrite_a_committed_answer() {
 #[test]
 fn unanswered_question_survives_session_close_and_load() {
     let env = TestEnv::new("nonblocking-question-resume");
-    let mut first = Host::with_options(&env, true, ENABLED);
+    let mut first = Host::new(&env);
     let pending = ask(&env, &mut first);
     let session = first.session.clone();
     first.close();
@@ -2497,7 +2607,7 @@ fn unanswered_question_survives_session_close_and_load() {
 }
 
 #[test]
-fn nonblocking_interactions_require_explicit_experimental_enablement() {
+fn legacy_environment_opt_out_rejects_acp_configuration() {
     let env = TestEnv::new("nonblocking-question-disabled");
     let mut host = Host::with_options(
         &env,
@@ -2533,10 +2643,7 @@ fn shared_answer_consumption(cancel_before_consumption: bool) {
     } else {
         "interaction-steering-context"
     });
-    let flags = [
-        ENABLED[0],
-        ("SUDOCODE_EXPERIMENT_SHARED_SESSION_HISTORY", "1"),
-    ];
+    let flags = [("SUDOCODE_EXPERIMENT_SHARED_SESSION_HISTORY", "1")];
     let mut first = Host::with_options(&env, true, &flags);
     let pending = ask(&env, &mut first);
     let mut other = Host::with_options(&env, true, &flags);
@@ -2690,7 +2797,6 @@ fn independently_loaded_context_checks_the_current_plan_before_writing() {
     let plan_path = env.workspace_root().join("shared-review.md");
     let log = env.workspace_root().join("shared-plan-requests.jsonl");
     let flags = [
-        ENABLED[0],
         ("SUDOCODE_EXPERIMENT_SHARED_SESSION_HISTORY", "1"),
         ("SUDOCODE_PLAN_FILE", plan_path.to_str().unwrap()),
         CAPTURE_REQUEST_BODIES,
@@ -2791,10 +2897,7 @@ fn independently_loaded_context_checks_the_current_plan_before_writing() {
 )]
 fn a_live_permission_claim_cannot_be_retired_as_an_interruption_by_another_context() {
     let env = TestEnv::new("interaction-live-permission-owner");
-    let flags = [
-        ENABLED[0],
-        ("SUDOCODE_EXPERIMENT_SHARED_SESSION_HISTORY", "1"),
-    ];
+    let flags = [("SUDOCODE_EXPERIMENT_SHARED_SESSION_HISTORY", "1")];
     std::fs::write(
         env.workspace_root().join("shared-plan-reference.txt"),
         "IndependentPermissionOwnerRead",
@@ -2960,7 +3063,6 @@ fn dismissed_plan_keeps_write_gate(cancel: bool) {
     )
     .unwrap();
     let flags = [
-        ENABLED[0],
         ("SUDOCODE_PLAN_FILE", plan.to_str().unwrap()),
         CAPTURE_REQUEST_BODIES,
         ("SCODE_LOG_PATH", log.to_str().unwrap()),
@@ -3032,7 +3134,6 @@ fn superseded_plan_preserves_later_chat(prune: bool) {
     let plan = env.workspace_root().join("superseded-plan.md");
     let log = env.workspace_root().join("superseded-plan-requests.jsonl");
     let flags = [
-        ENABLED[0],
         ("SUDOCODE_EXPERIMENT_SHARED_SESSION_HISTORY", "1"),
         ("SUDOCODE_PLAN_FILE", plan.to_str().unwrap()),
         CAPTURE_REQUEST_BODIES,
@@ -3259,7 +3360,6 @@ fn deferred_approval_uses_current_policy_and_hooks(case: ApprovalFreshnessCase) 
         &env,
         false,
         &[
-            ENABLED[0],
             CAPTURE_REQUEST_BODIES,
             ("SCODE_LOG_PATH", log.to_str().unwrap()),
         ],
@@ -3382,7 +3482,7 @@ fn failed_interaction_setup_preserves_plan_gate(wrong_workspace: bool) {
         "interaction-binding-malformed"
     });
     let plan = env.workspace_root().join("binding-recovery-plan.md");
-    let flags = [ENABLED[0], ("SUDOCODE_PLAN_FILE", plan.to_str().unwrap())];
+    let flags = [("SUDOCODE_PLAN_FILE", plan.to_str().unwrap())];
     let mut host = Host::with_options(&env, true, &flags);
     control(&mut host, json!({"action":"configure","enabled":true}));
     let pending = publish_plan_review(
@@ -3518,10 +3618,7 @@ fn mismatched_interaction_workspace_blocks_work_and_recovers_without_losing_appr
 #[test]
 fn disabling_interactions_checks_requests_from_another_loaded_context() {
     let env = TestEnv::new_mock("interaction-disable-shared-context");
-    let flags = [
-        ENABLED[0],
-        ("SUDOCODE_EXPERIMENT_SHARED_SESSION_HISTORY", "1"),
-    ];
+    let flags = [("SUDOCODE_EXPERIMENT_SHARED_SESSION_HISTORY", "1")];
     let mut first = Host::with_options(&env, true, &flags);
     control(&mut first, json!({"action":"configure", "enabled":true}));
     let mut stale = Host::with_options(&env, true, &flags);

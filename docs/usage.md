@@ -681,9 +681,9 @@ and text questions always accept typed answers. The terminal shows a `[+]` row
 for short lists. Searchable lists use Enter to select a match, or submit the
 filter text when no option matches and custom input is allowed.
 
-The experimental `nonblockingInteractions` setting lets questions, plan reviews,
-and model tool permissions return pending requests while the agent continues
-independent work. It is off by default and still undergoing acceptance.
+In the interactive terminal, questions, plan reviews and tool permissions
+stay pending by default. You can keep typing and the agent can continue
+independent work while you decide. Actions that need your answer still wait.
 A highlighted preview above the input shows the next pending request even
 while the agent is working. It shows the plan objective or heading, the first
 question, or the tool name for a permission request. It uses up to three rows,
@@ -719,6 +719,20 @@ that live worker; the parent never executes the child's operation. Closing
 the session or cancelling the worker retires its outstanding requests. After
 a process loss, an orphaned worker request cannot authorize a new execution.
 
+To use immediate, blocking prompts, set `"nonblockingInteractions": false`
+in your user `settings.json` or the project's `.nexus/sudocode/settings.local.json`
+and restart `scode`. For a single launch, set
+`SUDOCODE_NONBLOCKING_INTERACTIONS=0`. Use `true` or `1` to enable the feature.
+The earlier `experimental.nonblockingInteractions` key and
+`SUDOCODE_EXPERIMENT_NONBLOCKING_INTERACTIONS` variable still work.
+Environment values override files. More specific files override broader
+ones. Within the same file or environment the new name takes precedence.
+
+The managed terminal retains its shared first-valid-answer protocol with
+the attached controller. Standalone ACP clients must explicitly
+[configure session interactions](acp.md#session-interactions-experimental-v1)
+before the first turn. One-shot commands have no interactive review panel.
+
 With interactions enabled, an ACP direct host call that needs permission
 returns `pendingInteraction` and releases the host's session lane. Answer it
 through `_sudocode/session/interactions`, then use the same method with
@@ -726,11 +740,11 @@ through `_sudocode/session/interactions`, then use the same method with
 retains the original call identity and does not invoke a model. A pending
 receipt is not evidence that the operation executed.
 
-Delegated and direct routes are implemented experimentally; their acceptance,
-shared-context ownership, and the Mosswork consumer remain incomplete. Keep
-the experiment disabled in production until those checks pass.
+ACP hosts should opt in only when they can display and resolve outstanding
+requests. A pending review is part of the saved session. Resolve or cancel
+outstanding requests before resuming it with blocking prompts.
 
-With the experiment disabled, `AskUserQuestion` can wait alongside independent reads. Questions and permission
+With blocking prompts, `AskUserQuestion` can wait alongside independent reads. Questions and permission
 requests share one input queue, so only one prompt owns the editor at a time;
 other results continue to render while it waits. When one call asks several
 questions, ← or Shift+Tab returns to the previous question with its answer

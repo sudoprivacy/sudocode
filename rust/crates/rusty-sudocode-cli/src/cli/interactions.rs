@@ -149,6 +149,7 @@ pub(crate) enum ReviewTarget {
 }
 
 pub(crate) struct Questions {
+    enabled: bool,
     session_id: Option<String>,
     snapshot: Option<InteractionSnapshot>,
     focused: Option<FocusedQuestion>,
@@ -158,8 +159,9 @@ pub(crate) struct Questions {
 }
 
 impl Questions {
-    pub(crate) fn new(requests: engine_core::CommandRequests) -> Self {
+    pub(crate) fn new(requests: engine_core::CommandRequests, enabled: bool) -> Self {
         Self {
+            enabled,
             session_id: None,
             snapshot: None,
             focused: None,
@@ -176,6 +178,9 @@ impl Questions {
     }
 
     pub(crate) fn configure(&mut self, commands: &Sender<EngineCommand>) {
+        if !self.enabled {
+            return;
+        }
         self.send(
             InteractionAction::Configure {
                 enabled: true,
@@ -185,21 +190,13 @@ impl Questions {
         );
     }
 
-    pub(crate) fn refresh(
-        &mut self,
-        session_id: String,
-        commands: &Sender<EngineCommand>,
-        ui: &UiCommandSender,
-    ) {
-        if runtime::experiments::is_enabled(
-            runtime::experiments::Experiment::NonblockingInteractions,
-        ) {
-            if self.session_id.as_ref() != Some(&session_id) {
-                self.session_id = Some(session_id);
-                self.snapshot = None;
-                self.dismiss(ui);
-            }
-            self.send(InteractionAction::Snapshot, commands);
+    /// The engine rebinds the journal when the lifecycle lease is released.
+    /// While a picker holds that lease, only retire the old projection.
+    pub(crate) fn select_session(&mut self, session_id: &str, ui: &UiCommandSender) {
+        if self.enabled && self.session_id.as_deref() != Some(session_id) {
+            self.session_id = Some(session_id.to_owned());
+            self.snapshot = None;
+            self.dismiss(ui);
         }
     }
 
@@ -254,6 +251,13 @@ impl Questions {
         }
     }
 
+    fn review_available(&self, output: &OutputSender) -> bool {
+        if !self.enabled {
+            output.println("/questions requires nonblockingInteractions to be enabled.");
+        }
+        self.enabled
+    }
+
     pub(crate) fn open(
         &mut self,
         target: ReviewTarget,
@@ -261,6 +265,9 @@ impl Questions {
         ui: &UiCommandSender,
         output: &OutputSender,
     ) {
+        if !self.review_available(output) {
+            return;
+        }
         if self.snapshot.is_none() {
             self.pending_review = Some(target);
             self.send(InteractionAction::Snapshot, commands);
@@ -363,6 +370,9 @@ impl Questions {
         ui: &UiCommandSender,
         output: &OutputSender,
     ) {
+        if !self.review_available(output) {
+            return;
+        }
         let Some(request) = self
             .snapshot
             .iter()

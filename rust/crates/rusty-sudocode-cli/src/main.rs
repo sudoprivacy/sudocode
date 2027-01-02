@@ -3187,10 +3187,14 @@ fn run_repl_iocraft_dispatch(
     // iocraft owns stdin. The engine decides what Esc does with pending input.
     // Ctrl+C always sends Cancel.
     let commands = cli.engine_handle.commands.clone();
-    let mut questions = cli::interactions::Questions::new(cli.engine_handle.command_requests());
-    if runtime::experiments::is_enabled(runtime::experiments::Experiment::NonblockingInteractions) {
-        questions.configure(&commands);
-    }
+    // Managed terminals share first-valid answers with an ACP controller
+    // through its existing request IDs. Only a standalone terminal owns
+    // delivery without negotiating that protocol.
+    let mut questions = cli::interactions::Questions::new(
+        cli.engine_handle.command_requests(),
+        cli.native_host.is_none() && cli.lifecycle.nonblocking_interactions(),
+    );
+    questions.configure(&commands);
     let _ = commands.send(EngineCommand::BackgroundTask {
         action: engine_events::BackgroundTaskAction::Watch,
     });
@@ -3790,13 +3794,7 @@ fn run_repl_iocraft_dispatch(
                         cancel,
                     })) = &parsed
                     {
-                        if !runtime::experiments::is_enabled(
-                            runtime::experiments::Experiment::NonblockingInteractions,
-                        ) {
-                            repl_output.println(
-                                "/questions requires nonblockingInteractions to be enabled.",
-                            );
-                        } else if pending_slash_selection.is_none()
+                        if pending_slash_selection.is_none()
                             && pending_question_answer.lock().unwrap().is_none()
                         {
                             if *cancel {
@@ -4028,11 +4026,7 @@ fn run_repl_iocraft_dispatch(
                     if is_slash {
                         (session_display, effort_resolver) =
                             picker_context(&cli_shared.lock().expect("LiveCli mutex poisoned"));
-                        questions.refresh(
-                            session_display.session_id.clone(),
-                            &commands,
-                            &repl_ui_cmd,
-                        );
+                        questions.select_session(&session_display.session_id, &repl_ui_cmd);
                         if pending_slash_selection.is_some() {
                             selection_lease = lease;
                         }
@@ -4085,12 +4079,8 @@ fn run_repl_iocraft_dispatch(
                             repl_ui_cmd.begin_turn();
                         }
                         repl_ui_cmd.set_cache_tip(cli.cache_ttl_tip());
-                        questions.refresh(
-                            cli.lifecycle.session_handle().id,
-                            &commands,
-                            &repl_ui_cmd,
-                        );
                         (session_display, effort_resolver) = picker_context(&cli);
+                        questions.select_session(&session_display.session_id, &repl_ui_cmd);
                         if pending_slash_selection.is_none() {
                             selection_lease = None;
                         }

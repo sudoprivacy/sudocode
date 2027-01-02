@@ -30,12 +30,15 @@ fn permission_prompt_allow_runs_the_tool() {
 
     // workspace-write + a bash command → bash requires danger-full-access →
     // the REPL asks for approval.
-    let mut sess = env.spawn(&[
-        "--permission-mode",
-        "workspace-write",
-        "--allowedTools",
-        "bash",
-    ]);
+    let mut sess = env.spawn_with_env(
+        &[
+            "--permission-mode",
+            "workspace-write",
+            "--allowedTools",
+            "bash",
+        ],
+        &[("SUDOCODE_NONBLOCKING_INTERACTIONS", "0")],
+    );
     common::expect_input_line_cleared(&sess, LIVE_TIMEOUT, "REPL input ready");
     let marker = common::turn_status_marker(&sess);
     sess.send("Run the bash command `echo perm_prompt_ok` and report its output.\r")

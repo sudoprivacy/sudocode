@@ -19,6 +19,7 @@ fn long_plan_is_fully_reviewable_with_visible_controls() {
             "write_plan",
         ],
         &[
+            ("SUDOCODE_NONBLOCKING_INTERACTIONS", "0"),
             ("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue"),
             ("SUDOCODE_PLAN_FILE", plan_path_text.as_str()),
         ],

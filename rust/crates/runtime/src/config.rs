@@ -202,6 +202,7 @@ pub struct RuntimeFeatureConfig {
     provider_fallbacks: ProviderFallbackConfig,
     /// Enable extended thinking for models that support it (default: true).
     thinking: bool,
+    nonblocking_interactions: Option<bool>,
     response_recording: crate::response_archive::ResponseRecordingConfig,
     /// `experimental` section: feature-flag key -> enabled. Keys are
     /// validated against `crate::experiments::Experiment` at parse time.
@@ -1007,6 +1008,16 @@ impl ConfigLoader {
             {
                 parsed.object.remove("model");
             }
+            // Normalize the former experiment per file so a project opt-out
+            // overrides a user default written with either spelling.
+            if let Some(JsonValue::Object(flags)) = parsed.object.get_mut("experimental") {
+                if let Some(value) = flags.remove("nonblockingInteractions") {
+                    parsed
+                        .object
+                        .entry("nonblockingInteractions".to_owned())
+                        .or_insert(value);
+                }
+            }
             deep_merge_objects(&mut merged, &parsed.object);
             loaded_entries.push(entry);
         }
@@ -1053,6 +1064,11 @@ impl ConfigLoader {
             sandbox: parse_optional_sandbox_config(&merged_value)?,
             provider_fallbacks: parse_optional_provider_fallbacks(&merged_value)?,
             thinking: parse_optional_thinking(&merged_value),
+            nonblocking_interactions: optional_bool(
+                &merged,
+                "nonblockingInteractions",
+                "merged settings",
+            )?,
             response_recording: crate::response_archive::ResponseRecordingConfig::parse(
                 merged.get("responseRecording"),
             )?,
@@ -1297,6 +1313,14 @@ impl RuntimeConfig {
 }
 
 impl RuntimeFeatureConfig {
+    /// Resolve the setting for this session's workspace, including older launchers.
+    #[must_use]
+    pub fn nonblocking_interactions(&self) -> bool {
+        crate::session_interactions::environment_override()
+            .or(self.nonblocking_interactions)
+            .unwrap_or(true)
+    }
+
     #[must_use]
     pub fn response_recording(&self) -> &crate::response_archive::ResponseRecordingConfig {
         &self.response_recording

@@ -1559,9 +1559,14 @@ for the next idle wake. Unattended controllers must deny approval requests.
 
 ## Session interactions (experimental v1)
 
-This extension is experimental and disabled by default. When
-`nonblockingInteractions` is enabled, initialization advertises
-`_meta.sudocode.interactions: {"version":1,"experimental":true}`.
+Initialization advertises the experimental v1 protocol as
+`_meta.sudocode.interactions: {"version":1,"experimental":true}` unless
+disabled by a process environment override. This indicates protocol support.
+Delivery stays off until the client calls `configure` on a specific session.
+The engine checks that session's workspace settings at configuration time.
+`nonblockingInteractions` defaults to true. An explicit false rejects enablement
+and keeps ordinary question and permission requests available. See the
+[terminal settings](usage.md) for precedence and compatibility aliases.
 
 The loaded session owns requests and decisions. A controller projects this
 state and sends explicit replies; it must not turn ordinary chat into an

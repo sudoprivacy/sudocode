@@ -84,7 +84,10 @@ fn dialpad_custom_input_row_accepts_typed_text_in_place() {
             "--allowedTools",
             "write_plan",
         ],
-        &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")],
+        &[
+            ("SUDOCODE_NONBLOCKING_INTERACTIONS", "0"),
+            ("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue"),
+        ],
     );
     sess.expect("❯").expect("should see REPL prompt");
 
@@ -147,7 +150,10 @@ fn dialpad_custom_input_row_accepts_bracketed_paste() {
             "--allowedTools",
             "write_plan",
         ],
-        &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")],
+        &[
+            ("SUDOCODE_NONBLOCKING_INTERACTIONS", "0"),
+            ("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue"),
+        ],
     );
     sess.expect("❯").expect("should see REPL prompt");
 

@@ -224,7 +224,10 @@ fn cancelled_session_picker_does_not_consume_the_next_agent_answer() {
     }
     let mut child = env.spawn_with_env(
         &["--permission-mode", "read-only"],
-        &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")],
+        &[
+            ("SUDOCODE_NONBLOCKING_INTERACTIONS", "0"),
+            ("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue"),
+        ],
     );
     common::expect_input_line_cleared(&child, env.timeout(), "initial prompt");
     child.send("/session\r").unwrap();

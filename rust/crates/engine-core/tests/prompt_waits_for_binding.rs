@@ -4,7 +4,7 @@
 //! a real one.
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex, Once};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use engine_core::{DirectToolError, EngineDelegate, EngineHandle, EngineSession};
@@ -146,11 +146,7 @@ struct Binding {
 
 impl Binding {
     fn start(label: &str) -> Self {
-        static EXPERIMENT: Once = Once::new();
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        EXPERIMENT.call_once(|| {
-            std::env::set_var("SUDOCODE_EXPERIMENT_NONBLOCKING_INTERACTIONS", "1");
-        });
         let scratch = Scratch(std::env::temp_dir().join(format!(
             "engine-binding-{label}-{}-{}",
             std::process::id(),

@@ -393,6 +393,7 @@ pub struct RuntimeConfig {
 }
 
 pub struct BuiltRuntime {
+    pub(crate) nonblocking_interactions: bool,
     pub(crate) agent_directory: runtime::attention::AgentDirectoryReader,
     runtime: Option<ConversationRuntime<EngineApiClient, CliToolExecutor>>,
     plugin_registry: PluginRegistry,
@@ -417,6 +418,7 @@ impl BuiltRuntime {
 
     pub fn new(
         agent_directory: runtime::attention::AgentDirectoryReader,
+        nonblocking_interactions: bool,
         runtime: ConversationRuntime<EngineApiClient, CliToolExecutor>,
         plugin_registry: PluginRegistry,
         plugin_load_outcome: PluginLoadOutcome,
@@ -424,6 +426,7 @@ impl BuiltRuntime {
     ) -> Self {
         Self {
             agent_directory,
+            nonblocking_interactions,
             runtime: Some(runtime),
             plugin_registry,
             plugin_load_outcome,
@@ -1029,6 +1032,7 @@ pub(crate) fn build_runtime_with_plugin_state(
     cleanup_mcp_on_error(plugin_registry.initialize(), mcp_state.as_deref())?;
     Ok(BuiltRuntime::new(
         agent_directory,
+        feature_config.nonblocking_interactions(),
         runtime,
         plugin_registry,
         plugin_load_outcome,

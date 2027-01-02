@@ -122,7 +122,11 @@ pub(super) async fn serve(
             .map_err(|_| Error::internal_error())?;
         return Ok(json!({"sessionId":sid,"bindingId":req.binding_id,"journalId":journal}));
     }
-    let Outcome { mut view, claimed } = bound.apply(req.operation).await.map_err(|e| match e {
+    let Outcome {
+        mut view,
+        claimed,
+        created_cron_id,
+    } = bound.apply(req.operation).await.map_err(|e| match e {
         Failure::Invalid(message) => Error::invalid_params().data(message),
         Failure::Storage(_) => Error::internal_error(),
     })?;
@@ -154,7 +158,12 @@ pub(super) async fn serve(
         }
         run = json!({"id":job.last_fire_id,"cron_id":job.cron_id,"status":result,"prompt":job.prompt});
     }
-    Ok(json!({"sessionId":sid,"bindingId":req.binding_id,"snapshot":view,"run":run}))
+    let mut response =
+        json!({"sessionId":sid,"bindingId":req.binding_id,"snapshot":view,"run":run});
+    if let Some(id) = created_cron_id {
+        response["createdCronId"] = Value::String(id);
+    }
+    Ok(response)
 }
 
 /// Only a foreground prompt with a live host binding may receive an inline

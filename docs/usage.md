@@ -599,24 +599,49 @@ diagrams already committed to native scrollback do not reflow on resize.
 The default system prompt advertises when a diagram helps and how to stay within
 this subset. Explicit system-prompt replacement still replaces those defaults.
 
-The live UI retains the existing formatter colors and supported text styles:
-tool-card borders show status without extra icons: muted while waiting for
-hooks, approval, or an execution slot; amber while running; the code theme's
-green on success; and red on failure. Frame strokes use normal weight without
-dimming so corners align with vertical borders across terminal fonts.
+### Tool history
+
+Each completed Read shows its path and, for partial reads, the returned range.
+Grep and Glob show the pattern, explicit scope and filters, and the filenames
+the tool returned. They cannot enumerate files the backend scanned without
+returning. Consecutive successful reads and searches share a short summary.
+Match totals appear only when all searches supplied counts. Each operation
+appears immediately, even if another tool is still running.
+
+Short results use `✓` for success, `✗` for failure and `•` for a background
+launch. A wrapped title or output gets a continuous left border in the same
+status color. Without color, the mark stays in the frame title. A background
+launch identifies the task. Shell commands show their purpose when supplied,
+a highlighted command preview and a few lines of output. If the command
+would break across title rows, it starts on its own `$` row. Failures prioritize
+diagnostics. Unified patches keep additional context. Approvals still show the
+proposed operation before execution.
+
+Press `Ctrl+O` in the composer or type `/inspect` to browse completed calls
+in the current history, newest first. Type to filter the displayed page,
+choose **Older calls** for the next page, or use `/inspect <text>` to search
+across pages by action or input. Select with the arrows and press Enter for
+saved arguments, output and any recorded patch. Esc closes the picker.
+Short details print inline. Long output uses the same `$PAGER` as `/diff`.
+A draft stays in the composer. During document review, `Ctrl+O` still shows
+the review document.
+
+Inspection also works after `--resume`. It reads separately stored results
+only on selection. If the attachment is unavailable the inspector labels the
+remaining preview. A compacted-away call or data the tool never retained
+cannot be recovered by the inspector.
+
 Colors adapt to dark/light backgrounds and terminal
 color depth. `ColorTheme` resolves semantic text roles into complete styles for
 transcript, chrome and input surfaces. Brand accents and the activity logo use
 Sudoprivacy amber (#F59E0B), with a darker shade on light backgrounds. Error and
 success roles use the terminal's regular red and green slots, as Codex does;
 the emulator owns their exact RGB values. Informational marks and successful
-tool borders share the syntax theme's soft green. Thinking/Reasoning labels use
+tool marks share the syntax theme's soft green. Thinking/Reasoning labels use
 the terminal foreground; stalled activity uses the warning role. Syntax-backed
 roles and terminal capabilities are resolved once and cached.
-Tool names use the shared Codex blue accent. Titles occupy one
-row and use an ellipsis when they exceed the available width. Running titles
-reflow on resize; completed titles remain as printed in terminal scrollback.
-Bash commands that cannot fit the title are preserved in the card body. Long
+Tool names use the shared Codex blue accent. Live previews adapt to the
+current width. Completed records stay in native scrollback. Long
 list items keep their continuation lines aligned with the item text, including
 in session replay. Replayed message blocks have one blank separator.
 
@@ -714,13 +739,22 @@ other results continue to render while it waits. When one call asks several
 questions, ← or Shift+Tab returns to the previous question with its answer
 selected, so an answer can be changed before the last one is given. MCP tools
 can overlap when they declare `readOnlyHint` and use stdio or Streamable HTTP;
-other MCP transports and resource/prompt wrappers remain serial. A visible
-tool card may still be queued: the amber border marks actual execution.
-Until its result arrives, a card stays open with a dashed `╎` tail; the
-completed card closes with `╰─`. While a call runs, its border breathes between
-amber and a fainter shade about once a second; with 16 colors or `NO_COLOR`
-it stays steady.
-Completed results appear immediately, even while another call is still running.
+other MCP transports and resource/prompt wrappers remain serial.
+
+When several calls are pending, each gets one line. `●` means running and `○`
+means queued, even with `NO_COLOR`. The status row shows counts such as
+`2 running · 3 queued` unless a tool is reporting progress. A batch can run
+one call at a time. For example, `Send`, a file-writing command, `Monitor`
+startup and `TodoWrite` each wait for earlier calls to finish.
+The ten-row preview reserves space for messages, then running tools, then
+queued tools. Visible rows keep their arrival order. A count shows how many
+calls were folded.
+
+A single call keeps its open frame with a dashed `╎` tail when it fits.
+The running marker or frame pulses amber and stays steady with 16 colors or
+`NO_COLOR`. When a call finishes, its live row disappears and its result
+appears immediately in [tool history](#tool-history), even while another
+call is still running.
 Captured stdout/stderr belongs to that Bash invocation; a concurrently spawned
 sibling cannot keep its output pipes open after the command exits.
 Cancellation or a broken provider stream stops unfinished calls and preserves
@@ -744,6 +778,12 @@ Providers without replay support may run and bill the request again.
 Once the stream has delivered answer text, signed or redacted thinking, or a
 tool call, Sudo Code preserves that progress and any finished tool results
 for continuation. Session totals include usage reported on failed attempts.
+
+In a batch, each outgoing `Send` row shows its recipient followed by the
+summary, or the first nonempty message line if there is no summary. This
+preview fits one terminal row. In scrollback and on `--resume`, long send,
+incoming message and agent directory titles wrap so addresses, verification
+labels and counts stay visible.
 
 Incoming peer messages appear in a separate `Message from <peer>` frame with
 muted framing and a blue peer name. Sender-supplied `Summary:` text appears above

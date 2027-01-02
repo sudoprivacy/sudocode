@@ -192,15 +192,15 @@ fn expect_resumed_metadata(sess: &PtySession, muted: &str) -> [String; 3] {
     }
 }
 
-/// `tail` is how the frame ends: `╎` while a call is in flight, `╰─` once
-/// it is finished.
+/// Measure the in-flight frame and the completed receipt at their actual markers.
 fn expect_frame_caps(sess: &PtySession, color: &str, tail: &str) {
+    let start = "╭─";
     // Bold corners shift inside their cells in Menlo even though plain text
     // and column positions match. This contract also covers live overlays.
     if let Some(root) = std::env::var_os("SCODE_FRAME_SNAPSHOT_DIR") {
         common::expect_screen(
             sess,
-            |screen| screen.contains("╭─") && screen.contains(tail),
+            |screen| screen.contains(start) && screen.contains(tail),
             common::DEFAULT_TIMEOUT,
             "complete frame before raster capture",
         );
@@ -225,7 +225,7 @@ fn expect_frame_caps(sess: &PtySession, color: &str, tail: &str) {
         )
         .unwrap();
     }
-    for cap in ["╭─", tail] {
+    for cap in [start, tail] {
         expect_style(sess, cap, (color, false, false));
     }
 }

@@ -609,38 +609,37 @@ fn expect_bash_sample(sess: &PtySession, sample: &Value, prefix: &str, no_color:
     );
 }
 
-/// `tail` is how the frame ends: `╎` while the call is in flight, `╰─` once
-/// its result is committed.
+/// Check the actual grid, including wrapped titles and both corner cells.
+/// A bold cap shifts visually in some terminal fonts even when its column is correct.
 fn expect_tool_border(sess: &PtySession, header: &str, foreground: &str, tail: &str) {
+    let title = format!("╭─ {header}");
     common::expect_screen(
         sess,
         |_| {
             sess.render(|screen| {
                 let raw = screen.raw();
                 let rows: Vec<_> = raw.rows(0, raw.size().1).collect();
-                let Some(start) = rows.iter().rposition(|row| row.contains(header)) else {
+                let Some(start) = rows.iter().rposition(|row| row.trim_end() == title) else {
                     return false;
                 };
-                // No new icon or column: the original opening frame precedes
-                // the tool name, and every following row shares its column.
-                if !rows[start].starts_with(&format!("╭─ {header}")) {
+                let end = start
+                    + 1
+                    + rows[start + 1..]
+                        .iter()
+                        .take_while(|line| line.starts_with('│'))
+                        .count();
+                if rows.get(end).is_none_or(|line| line.trim() != tail)
+                    || (tail == "╰─" && end == start + 1)
+                {
                     return false;
                 }
-                let Some(end) = (start + 1..rows.len()).find(|&row| rows[row].starts_with(tail))
-                else {
-                    return false;
-                };
                 (start..=end).all(|row| {
-                    let strokes = if row == start {
+                    let columns = if row == start || (row == end && tail == "╰─") {
                         2
-                    } else if row == end {
-                        u16::try_from(tail.chars().count()).unwrap()
-                    } else if rows[row].starts_with('│') {
-                        1
                     } else {
-                        return false;
+                        1
                     };
-                    (0..strokes).all(|col| {
+                    (0..columns).all(|col| {
                         let cell = raw.cell(u16::try_from(row).unwrap(), col).unwrap();
                         format!("{:?}", cell.fgcolor()) == foreground
                             && format!("{:?}", cell.bgcolor()) == "Default"
@@ -651,7 +650,7 @@ fn expect_tool_border(sess: &PtySession, header: &str, foreground: &str, tail: &
             })
         },
         common::DEFAULT_TIMEOUT,
-        "tool status color and regular frame strokes",
+        "tool status color and aligned regular strokes",
     );
 }
 
@@ -665,13 +664,14 @@ fn expect_completed_bash_borders(sess: &PtySession, light: bool, no_color: bool)
             .as_str()
             .unwrap()
     };
+    let title = if no_color { "✓ Bash" } else { "Bash" };
     expect_tool_border(
         sess,
-        &format!("Bash({})", mock_anthropic_service::CODEX_BASH_SINGLE),
+        &format!("{title}({})", mock_anthropic_service::CODEX_BASH_SINGLE),
         success,
         "╰─",
     );
-    expect_tool_border(sess, "Bash(# Shell colors", success, "╰─");
+    expect_tool_border(sess, title, success, "╰─");
 }
 
 fn assert_running_title_resizes(sess: &mut PtySession, header: &str, light: bool, no_color: bool) {
@@ -845,7 +845,7 @@ fn no_color_bash_commands_preserve_plain_source_and_output() {
 }
 
 #[test]
-fn denied_tool_keeps_a_red_border_without_a_new_status_icon() {
+fn denied_tool_has_a_red_frame_and_evidence() {
     let env = TestEnv::new_mock("tool-border-denied");
     let mut sess = env.spawn_with_env(
         &["--permission-mode", "read-only"],
@@ -1045,7 +1045,7 @@ fn bash_diff_handles_new_deleted_and_truncated_files() {
     }
     assert!(sess
         .render(|s| s.raw().contents())
-        .contains("full output preserved in session"));
+        .contains("Ctrl+O details"));
     finish(&mut sess);
 }
 

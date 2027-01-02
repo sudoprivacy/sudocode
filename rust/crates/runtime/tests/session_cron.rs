@@ -60,6 +60,9 @@ fn session_cron_is_bound_and_claims_survive_restart() {
     assert!(again.claimed.is_none());
     assert_eq!(again.view.crons[0].last_status.as_deref(), Some("unknown"));
     assert!(again.view.next_run_at.is_none());
+    assert_eq!(json!(again.view)["crons"][0]["schedule_state"], "finished");
+    let enable = json!({"op":"update","cron_id":id,"changes":{"enabled":true}});
+    assert!(resumed.apply(binding, operation(enable.clone())).is_err());
     let trigger = json!({"op":"trigger","cron_id":id,"request_id":Uuid::new_v4()});
     let manual = resumed
         .apply(binding, operation(trigger.clone()))
@@ -75,6 +78,20 @@ fn session_cron_is_bound_and_claims_survive_restart() {
     let after = resumed.finish(binding, &claim, "error").unwrap();
     assert_eq!(after.crons[0].last_status.as_deref(), Some("ok"));
     assert_eq!(after.crons[0].run_count, 2);
+    assert_eq!(json!(after)["crons"][0]["schedule_state"], "finished");
+    let edit_zone = json!({"op":"update","cron_id":id,"changes":{"tz":"Asia/Tokyo"}});
+    let edited = resumed.apply(binding, operation(edit_zone)).unwrap();
+    assert_eq!(json!(edited.view)["crons"][0]["schedule_state"], "finished");
+    assert!(resumed.apply(binding, operation(enable.clone())).is_err());
+    let same_time = format!("0{}", after.crons[0].schedule);
+    let retry = json!({"op":"update","cron_id":id,"changes":{"schedule":same_time,"enabled":true}});
+    assert!(resumed.apply(binding, operation(retry)).is_err());
+    let reschedule = json!({"op":"update","cron_id":id,"changes":{"schedule":"4102444800"}});
+    let changed = resumed.apply(binding, operation(reschedule)).unwrap();
+    assert_eq!(json!(changed.view)["crons"][0]["schedule_state"], "paused");
+    let enabled = resumed.apply(binding, operation(enable)).unwrap();
+    assert_eq!(json!(enabled.view)["crons"][0]["schedule_state"], "active");
+    assert_eq!(enabled.view.crons[0].last_status.as_deref(), Some("ok"));
 }
 
 #[test]

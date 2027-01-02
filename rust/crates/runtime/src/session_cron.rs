@@ -87,12 +87,33 @@ pub enum Operation {
 
 #[derive(Serialize)]
 pub struct View {
+    #[serde(serialize_with = "serialize_jobs")]
     pub crons: Vec<CronEntry>,
     pub next_run_at: Option<u64>,
 }
 
+// Project the state only on the wire. The durable snapshot and journal
+// continue to carry a single copy of the scheduler's source fields.
+fn serialize_jobs<S: serde::Serializer>(
+    jobs: &[CronEntry],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct Job<'a> {
+        #[serde(flatten)]
+        entry: &'a CronEntry,
+        schedule_state: cron_schedule::ScheduleState,
+    }
+    serializer.collect_seq(jobs.iter().map(|entry| Job {
+        entry,
+        schedule_state: cron_schedule::state(entry),
+    }))
+}
+
 pub struct Outcome {
     pub view: View,
+    /// A create or its replay resolved to this live job in the same snapshot.
+    pub created_cron_id: Option<String>,
     pub claimed: Option<CronEntry>,
 }
 
@@ -100,6 +121,7 @@ impl Snapshot {
     fn apply(&mut self, action: Operation, now: u64) -> Result<Outcome, String> {
         let registry = CronRegistry::from_snapshot(self.counter, std::mem::take(&mut self.jobs));
         let mut claimed = None;
+        let mut created_cron_id = None;
         match action {
             Operation::List => (),
             Operation::Provision => return Err("Use the registered provision operation".into()),
@@ -114,7 +136,9 @@ impl Snapshot {
             } => {
                 normalize(&mut cron)?;
                 let id = format!("cron_{request_id}");
-                if registry.get(&id).is_none() && self.remember(request_id) {
+                if let Some(existing) = registry.get(&id) {
+                    created_cron_id = Some(existing.cron_id);
+                } else if self.remember(request_id) {
                     if registry.len() >= 128 {
                         return Err("Too many scheduled messages".into());
                     }
@@ -138,6 +162,7 @@ impl Snapshot {
                     if cron.enabled == Some(false) {
                         registry.disable(&job.cron_id)?;
                     }
+                    created_cron_id = Some(job.cron_id);
                 }
             }
             Operation::Update {
@@ -184,6 +209,7 @@ impl Snapshot {
         }
         Ok(Outcome {
             view: self.view(&registry),
+            created_cron_id,
             claimed,
         })
     }

@@ -251,12 +251,12 @@ fn assert_list_continuations(sess: &PtySession, margin: usize) {
 }
 
 #[test]
-fn resumed_cards_keep_full_commands_and_one_blank_separator() {
+fn resumed_receipts_keep_commands_and_one_blank_separator() {
     resumed_card_layout(false);
 }
 
 #[test]
-fn resumed_failed_card_keeps_the_full_command() {
+fn resumed_failure_keeps_the_purpose_command_and_error() {
     resumed_card_layout(true);
 }
 
@@ -323,39 +323,41 @@ fn resumed_card_layout(is_error: bool) {
         let rows: Vec<_> = screen.raw().rows(0, screen.raw().size().1).collect();
         let start = rows
             .iter()
-            .position(|row| row.starts_with("╭─ Bash("))
+            .position(|row| row.starts_with("╭─ Inspect full input"))
             .unwrap();
-        assert!(
-            rows[start].ends_with('…'),
-            "one-row clipped header: {rows:?}"
-        );
+        assert!(rows[start].contains("Bash"), "purpose and action: {rows:?}");
         assert!(
             rows[start + 1].starts_with("│ $ printf"),
-            "body starts immediately after title"
+            "command starts immediately after title: {rows:?}"
         );
         let before = rows
             .iter()
             .position(|row| row.trim_start() == "Before tool.")
             .unwrap();
-        assert_eq!(start, before + 2, "one blank row before card: {rows:?}");
-        let end = (start + 1..rows.len())
-            .find(|&row| rows[row].starts_with("╰─"))
+        assert_eq!(start, before + 2, "one blank row before action: {rows:?}");
+        let end = rows
+            .iter()
+            .position(|row| row.contains("OUTPUT_END"))
             .unwrap();
         let after = rows
             .iter()
             .position(|row| row.trim_start() == "After tool.")
             .unwrap();
-        assert_eq!(after, end + 2, "one blank row after card: {rows:?}");
-        let body: String = rows[start + 1..end]
-            .iter()
-            .map(|row| row.strip_prefix("│ ").unwrap())
-            .collect();
+        assert_eq!(rows[end + 1].trim(), "╰─", "{rows:?}");
+        assert_eq!(after, end + 3, "one blank row after frame: {rows:?}");
         assert!(
-            body.contains("$ printf 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz'"),
-            "full first command: {body}"
+            rows[start + 1..end].iter().all(|row| row.starts_with("│ ")),
+            "aligned evidence: {rows:?}"
         );
-        assert!(body.contains("$ echo COMMAND_END"));
-        assert!(body.contains("OUTPUT_END"));
+        assert!(rows[start + 1..end]
+            .iter()
+            .any(|line| line.contains("$ echo COMMAND_END")));
+        assert!(
+            rows[start + 1].ends_with('…')
+                || rows[start + 1..end]
+                    .iter()
+                    .any(|line| line.contains("xyz'"))
+        );
     });
     finish(&mut sess);
 }
@@ -371,44 +373,50 @@ fn unicode_columns_and_semantic_colors_light() {
 }
 
 #[test]
-fn wrapped_read_card_keeps_highlight_on_continuations() {
-    let env = TestEnv::new("wrapped-read-style");
-    std::fs::write(env.workspace_root().join("fixture.txt"), "X".repeat(160)).expect("fixture");
+fn compact_read_keeps_input_and_reveals_source_on_demand() {
+    let env = TestEnv::new_mock("inspect-read");
+    std::fs::write(env.workspace_root().join("fixture.txt"), "X".repeat(160)).unwrap();
     let mut sess = start(&env, "15;0");
     let prompt = env.prompt("Read fixture.txt with the Read tool", "read_file_roundtrip");
-    sess.send(&format!("{prompt}\r")).expect("submit read");
+    let marker = common::turn_status_marker(&sess);
+    sess.send(&format!("{prompt}\r")).unwrap();
+    common::expect_turn_complete_after(&sess, &marker, env.timeout(), "read finished");
+    let rows = sess.render(|s| s.raw().contents());
+    assert!(rows.contains("✓ Read fixture.txt"), "{rows}");
+    assert!(
+        !rows
+            .lines()
+            .any(|line| line.starts_with("│ ") && line.contains("XXXXX")),
+        "{rows}"
+    );
+    sess.send("草稿draft").unwrap();
+    common::expect_input_line(&sess, "草稿draft", env.timeout(), "draft");
+    sess.send("\x0f").unwrap();
     common::expect_screen(
         &sess,
-        |s| s.contains("XXXXX") && s.contains("ctx "),
-        Duration::from_secs(90),
-        "completed read",
+        |s| s.contains("Tool history") && s.contains("fixture.txt"),
+        env.timeout(),
+        "tool picker",
     );
-    sess.render(|screen| {
-        let contents = screen.raw().contents();
-        let mut colors = Vec::new();
-        for (row, text) in screen.raw().rows(0, screen.raw().size().1).enumerate() {
-            if text.starts_with("│ ") {
-                if let Some(col) = text.find("XXXXX") {
-                    let col = text[..col].width();
-                    colors.push(format!(
-                        "{:?}",
-                        screen
-                            .raw()
-                            .cell(u16::try_from(row).unwrap(), u16::try_from(col).unwrap())
-                            .unwrap()
-                            .fgcolor()
-                    ));
-                }
-            }
-        }
-        assert!(colors.len() >= 4, "wrapped card rows: {contents}");
-        assert!(
-            colors
-                .iter()
-                .all(|color| color != "Default" && color == &colors[0]),
-            "continuation styles: {colors:?}"
-        );
-    });
+    sess.send("\x1b").unwrap();
+    common::expect_input_line(&sess, "草稿draft", env.timeout(), "draft after Escape");
+    sess.send("\x0f").unwrap();
+    common::expect_screen(
+        &sess,
+        |s| s.contains("Tool history"),
+        env.timeout(),
+        "reopen",
+    );
+    sess.send("fixture\r").unwrap();
+    common::expect_screen(
+        &sess,
+        |s| s.contains("totalLines") && s.contains("XXXXX"),
+        env.timeout(),
+        "unfolded read source",
+    );
+    common::expect_input_line(&sess, "草稿draft", env.timeout(), "draft after inspecting");
+    sess.send("\x15").unwrap();
+    common::expect_input_line_cleared(&sess, env.timeout(), "clear draft");
     finish(&mut sess);
 }
 

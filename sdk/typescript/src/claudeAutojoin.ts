@@ -1,10 +1,9 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { assertWorkspace, bindProfile, boundProfile, claimBinding, identifier, provisionBinding, readBinding, readBindings, readProfile,
-  settleInterruptedBindings, writeBinding, type CodexBinding } from './codexBindings';
+import { assertBindingContinuation, assertWorkspace, boundProfile, claimBinding, completedBinding, identifier,
+  provisionBinding, readBinding, readBindings, settleInterruptedBindings, writeBinding } from './codexBindings';
 import { retryableEnrollment } from './codexAutojoin';
 import { enroll, requireSdkEnrollment } from './codexMcp';
 import { ScodeRecoveryRequiredError, serveScodeMcp } from './mcp';
@@ -92,16 +91,19 @@ export async function runClaudeMcp(file: string, environment: NodeJS.ProcessEnv 
     spool: claudeWakeSpool(config, sessionId) });
   try {
     await serveScodeMcp({ auditLog: config.auditLog, claude: delivery }, async () => {
-      if (binding.state === 'recovery_required') {
+      if (binding.state !== 'ready') {
         // The file has the outcome once --recover-claude-binding has finished, or
         // once this session's previous bridge has: a stopping bridge still waits
         // for its adapter, and `pending` says that the operation may run again.
         const saved = readBinding(bindingDirectory, `${sessionId}.json`);
-        if (saved.state !== 'ready' && saved.state !== 'pending') {
+        if (binding.state === 'recovery_required' && saved.state !== 'ready' && saved.state !== 'pending') {
           throw new ScodeRecoveryRequiredError('The outcome of this session\'s enrollment is unknown, so it is not repeated automatically',
             [process.execPath, path.resolve(process.argv[1]), '--recover-claude-binding', sessionId, '--config', path.resolve(file)]);
         }
-        Object.assign(binding, saved);
+        if (saved.state === 'ready' || binding.state === 'recovery_required') {
+          assertBindingContinuation(binding, saved);
+          Object.assign(binding, saved);
+        }
       }
       // A retryable failure keeps the binding pending, so the next attempt drives the same operation.
       await provisionBinding(bindingDirectory, binding, workspace, claim => enroll(config.enrollmentArgv, claim),
@@ -187,15 +189,12 @@ export async function recoverClaudeBinding(file: string, sessionId: string) {
         if (!retryableEnrollment(error)) throw error;
         throw new Error(`The enrollment did not finish; run the same command again. ${String(error)}`, { cause: error });
       });
-    if (result.actor !== actor || !path.isAbsolute(result.configFile)) throw new Error('Enrollment returned another actor or a nonabsolute profile');
-    const restored: CodexBinding = { ...binding, state: 'ready', configFile: result.configFile };
-    bindProfile(restored, readProfile(result.configFile), result.workspaceBinding);
-    if ((binding.configFile !== undefined && binding.configFile !== restored.configFile)
-        || (binding.acp !== undefined && !isDeepStrictEqual(binding.acp, restored.acp))
-        || (binding.workspaceBinding !== undefined && !isDeepStrictEqual(binding.workspaceBinding, restored.workspaceBinding))) {
-      throw new Error('Completed enrollment differs from a previously frozen binding');
-    }
-    await writeBinding(directory, restored);
+    const restored = completedBinding(binding, result);
+    // Enrollment can outlive a predecessor. Recheck the current claim before
+    // publishing and preserve an identical result that it already saved.
+    const current = readBinding(directory, `${sessionId}.json`);
+    assertBindingContinuation(current, restored);
+    if (current.state !== 'ready') await writeBinding(directory, restored);
     ready = restored;
   }
   return { state: 'ready', sessionId, actor, operationId, acpSessionId: ready.acp!.sessionId };

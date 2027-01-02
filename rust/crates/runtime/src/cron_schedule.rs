@@ -46,6 +46,23 @@ pub fn validate(kind: CronKind, schedule: &str, tz: Option<&str>) -> Result<(), 
     }
 }
 
+/// A zone only changes a calendar expression. For absolute deadlines and
+/// intervals, changing the display zone or number formatting cannot re-arm them.
+pub(crate) fn requires_rearm(
+    current: &CronEntry,
+    kind: CronKind,
+    schedule: &str,
+    zone: Option<&str>,
+) -> Result<bool, String> {
+    if kind == current.kind && schedule == current.schedule && zone == current.tz.as_deref() {
+        return Ok(false);
+    }
+    validate(kind, schedule, zone)?;
+    Ok(kind != current.kind
+        || kind == CronKind::Cron
+        || schedule.trim().parse::<u64>() != current.schedule.trim().parse::<u64>())
+}
+
 /// Next fire time (unix secs) strictly AFTER `after_secs`, or `None` if
 /// the entry can never fire again (e.g. a one-shot already in the past,
 /// or an unparseable schedule).
@@ -79,6 +96,27 @@ pub fn first_run_at(entry: &CronEntry, now_secs: u64) -> Option<u64> {
     match entry.kind {
         CronKind::At => entry.schedule.trim().parse::<u64>().ok(),
         _ => next_run_after(entry, now_secs),
+    }
+}
+
+/// A schedule's lifecycle is independent of the result of its last delivery.
+/// A missed or interrupted one-shot also needs a new deadline to run again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ScheduleState {
+    Active,
+    Paused,
+    Finished,
+}
+
+#[must_use]
+pub(crate) fn state(entry: &CronEntry) -> ScheduleState {
+    if is_one_shot(entry) && entry.last_fire_id.is_some() && entry.next_run_at.is_none() {
+        ScheduleState::Finished
+    } else if entry.enabled {
+        ScheduleState::Active
+    } else {
+        ScheduleState::Paused
     }
 }
 

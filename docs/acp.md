@@ -1580,6 +1580,21 @@ to the normal input queue. A crash before confirmation leaves the result
 `unknown`. Refresh before retrying and reuse the same request ID. The most
 recent 256 creation and trigger keys are retained.
 
+When the negotiated `sessionCron` also advertises `projection: 1`, each
+`snapshot.crons[]` entry has a derived `schedule_state`. Use `active`, `paused`
+or `finished` to display the schedule separately from `last_status`. A one-shot
+is finished once claimed, including missed or uncertain attempts. Choose a new
+time before enabling it again. Changing the display timezone alone cannot
+re-arm an absolute deadline or reset an interval. A recurring job stays active after success
+unless explicitly paused.
+
+A create response with this capability includes `createdCronId` only when the
+request resolves to a live job in that snapshot, including a retry of a live
+creation. A remembered request replayed after removal has no such receipt and
+does not recreate the job. Treat job IDs as opaque. Confirm membership in the
+returned snapshot before recording an import. Never infer an ID from a request
+UUID or submit another creation to resolve an uncertain result.
+
 Include `_meta.sudocode.cronBindingId` on a foreground `session/prompt` to
 admit a due `steer` message at a safe boundary. Ordinary `queue` messages wait
 for the next idle wake. Unattended controllers must deny approval requests.

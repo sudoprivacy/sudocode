@@ -324,17 +324,51 @@ each actor, thread, delivery state, verified receiver attachment, input owner an
 running build when available. A stopped owner causes the command to exit with an
 error. A receiver on an older owner can have unknown attachment or build.
 
-After the configured enrollment operator completes the original claim, run
-`--recover-codex-binding THREAD_ID --config GLOBAL_FILE` with the shared
-owner stopped. Recovery holds the owner's exclusive endpoint while it checks
-the saved claim, workspace mapping, actor settings, profile and ACP session
-and publishes the ready binding. Missing records or conflicting frozen
-fields leave the binding in its prior state. Running it again verifies the
-ready binding without issuing credentials or starting ACP.
+`--recover-codex-binding THREAD_ID --config GLOBAL_FILE` finishes a thread's
+original enrollment, whether or not the shared owner runs. It first completes
+the operation through the configured adapter, unless a completed result
+exists; an operation the Node operator never received is issued then, for the
+first time. Then the one writer settles the binding after checking the saved
+claim, workspace mapping, actor settings, profile and ACP session: the command
+while it holds the owner's exclusive endpoint, or else the running owner. The
+owner reads the local records of a loaded `recovery_required` thread every 5 s
+and at every start, without contacting the Node, and logs an unchanged answer
+once. The command reports `ready`, or `completed` if no owner has settled the
+binding within 10 s. Conflicting fields leave the binding in its prior state.
+Running it again verifies the ready binding without issuing credentials or
+starting ACP. A `ready` binding is final: no writer can replace it with another
+state.
+
+A refused tool call names the command and its own thread, without local paths.
+`--observe-codex-owner` prints the exact command as `recovery`.
+
+The Codex window tells the user without a tool call. Setup installs a
+`UserPromptSubmit` hook (`--codex-notice`) in `$CODEX_HOME/hooks.json`. For a
+`recovery_required` thread it returns a `systemMessage`, which Codex shows below
+the prompt: it starts no turn and does not enter the model's history. It shows
+once per enrollment operation (`<threadId>.notice` beside the binding keeps the
+operation ID). `pending` and `provisioning` show nothing, since they can still
+finish. The hook reads local files only, and prints nothing for anything it
+cannot read. Codex trusts a hook by its whole entry, timeout included, and its
+position in the file, so the command names a script at a fixed path, an update rewrites only the
+script, and a new hook goes last. An update does not put back a hook the user
+removed. Codex skips an untrusted hook without waiting in `codex exec` and for
+app-server clients; only its TUI asks. The notice is optional: when it cannot be
+installed, setup says so and completes. Measured with native Codex 0.180.0 on
+macOS, in its own process and through a shared app server.
+
+On Windows Codex runs a hook in the session's shell, PowerShell or cmd, so the
+command starts `cmd.exe` on a batch file, which reads the same in both. Batch
+does not parse the input: it starts Node while any stuck thread has no
+`.notice` file, and Node decides for the current one. Starting the shell takes
+about 0.3 s, so on Windows the hook is a `Stop` hook: it runs after the reply
+instead of delaying it. Its timeout is 60 s, because Codex shows an error when a
+hook runs out of time and a first PowerShell start can be slow. An `async` hook is no alternative: native Codex 0.180.0
+did not deliver its `systemMessage`.
 
 When the issuer has already completed the original operation under a new
 Node operator, `--original-grant FILE` lets the same command finish the SDK
-stages of a held enrollment. Both SDK grants must select the same store.
+stages of a held enrollment while the shared owner is stopped. Both SDK grants must select the same store.
 The saved reservation authenticates the original grant (legacy hash or
 recorded Node command). The current native operator must return its verified
 offline receipt for that actor and operation. Only then can the SDK start or

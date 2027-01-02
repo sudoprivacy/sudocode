@@ -191,6 +191,18 @@ fn slash_command_names_match_known_commands_and_suggest_nearby_unknown_ones() {
     let help_stdout = String::from_utf8(help_output.stdout).expect("stdout should be utf8");
     assert!(help_stdout.contains("Interactive slash commands:"));
     assert!(help_stdout.contains("/status"));
+    let mut listed: Vec<&str> = help_stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("  /")?.split_whitespace().next())
+        .collect();
+    let total = listed.len();
+    listed.sort_unstable();
+    listed.dedup();
+    assert_eq!(
+        listed.len(),
+        total,
+        "a command is listed twice:\n{help_stdout}"
+    );
 
     assert!(
         !unknown_output.status.success(),

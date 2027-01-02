@@ -85,7 +85,7 @@ fn screen_rows(sess: &pty_expect::PtySession) -> Vec<String> {
 ///
 /// Anchors are chosen to be absent from the echoed prompt: the prompt
 /// contains `printf 'alpha from bash'`, so `alpha from bash` would match the
-/// echo — `╭─`, `│`, and `· turn ` cannot.
+/// echo — `✓`, `│`, and `· turn ` cannot.
 #[test]
 fn bash_turn_uses_crlf_and_does_not_staircase() {
     let env = TestEnv::new("raw-lf-bash");
@@ -100,8 +100,7 @@ fn bash_turn_uses_crlf_and_does_not_staircase() {
     // Raw-stream assertions double as sync points: with a bare LF (the bug)
     // `[^\n]*` cannot reach a `\r\n` and the expect times out.
     //
-    // Both the command header and the result render as the same L-frame card:
-    // a header line opening with `╭─` and body lines with `│`, each written
+    // The completed frame has a title, body and closing cap, each written
     // through `split_for_iocraft` so every line must be CRLF-terminated. The
     // frame glyph is followed by an ANSI reset before the space, so the anchors
     // intentionally do not require a literal following space.
@@ -109,6 +108,8 @@ fn bash_turn_uses_crlf_and_does_not_staircase() {
         .expect("tool card header line should end with CRLF, not a bare LF");
     sess.expect("│[^\n]*\r\n")
         .expect("tool card body line should end with CRLF, not a bare LF");
+    sess.expect("╰─[^\n]*\r\n")
+        .expect("completed tool frame should end with CRLF");
     // The status line and the separator are CHROME — drawn by the renderer, not
     // appended to a log — so they are waited for on the SCREEN. Asking the byte
     // stream for them asks about redraw timing instead: matching the status line
@@ -130,6 +131,7 @@ fn bash_turn_uses_crlf_and_does_not_staircase() {
     );
 
     let mut box_indents = indents_of_rows_containing(&sess, "╭─ ");
+    box_indents.extend(indents_of_rows_containing(&sess, "╰─"));
     box_indents.extend(indents_of_rows_containing(&sess, "│ "));
     assert!(
         !box_indents.is_empty(),

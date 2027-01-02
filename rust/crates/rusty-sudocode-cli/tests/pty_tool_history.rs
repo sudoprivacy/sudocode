@@ -275,3 +275,370 @@ fn assert_resumed_tool_requests(dump: &std::path::Path, target: &str) {
         "the selected model received the continued history"
     );
 }
+
+/// Build a real saved transcript without depending on model output ordering.
+/// Reuse the same provider call ID in different assistant messages.
+fn push_call(session: &mut Session, name: &str, input: &Value, result: &Value, offload: bool) {
+    let id = "repeat";
+    session
+        .push_message(ConversationMessage::assistant(vec![
+            ContentBlock::ToolUse {
+                id: id.into(),
+                name: name.into(),
+                input: input.to_string(),
+                thought_signature: None,
+            },
+        ]))
+        .unwrap();
+    let result = result.to_string();
+    let stored = if offload {
+        let (_, size) = session.offload_tool_result(id, result.as_bytes()).unwrap();
+        let key = session.tool_output_id(id);
+        format!("<persisted-output bytes={size} id=\"{key}\">\nPreview only\n</persisted-output>")
+    } else {
+        result
+    };
+    session
+        .push_message(ConversationMessage::tool_result(id, name, stored, false))
+        .unwrap();
+}
+
+fn saved_tool_history(env: &TestEnv) -> std::path::PathBuf {
+    use serde_json::json;
+    let root = env.workspace_root();
+    let path = root.join("receipts.jsonl");
+    let mut saved = Session::new()
+        .with_workspace_root(root)
+        .with_persistence_path(&path);
+    saved.push_user_text("Explore the repo").unwrap();
+    for filename in ["src/中文.rs", "src/main.rs"] {
+        push_call(
+            &mut saved,
+            "read_file",
+            &json!({"path": filename}),
+            &json!({"file":{"content":"READ_SOURCE_HIDDEN","totalLines":90,"startLine":4,"numLines":12}}),
+            false,
+        );
+    }
+    push_call(
+        &mut saved,
+        "grep_search",
+        &json!({"pattern":"bind","path":"src","glob":"*.rs"}),
+        &json!({"numMatches":12,"numFiles":2,"filenames":["src/lib.rs","src/event.rs"]}),
+        false,
+    );
+    push_call(
+        &mut saved,
+        "bash",
+        &json!({"description":"Verify workspace","command":"cargo test\nline2\nline3\nline4\nONLY_IN_COMMAND"}),
+        &json!({"stdout":"first\nsecond\nthird\nONLY_IN_OUTPUT\n","exit_code":0}),
+        true,
+    );
+    push_call(
+        &mut saved,
+        "bash",
+        &json!({"command":"make test"}),
+        &json!({"stdout":"Building\nRunning tests\nNOISY_MIDDLE\nPassed 79 tests\n","exit_code":0}),
+        false,
+    );
+    push_call(
+        &mut saved,
+        "grep_search",
+        &json!({"pattern":"older","path":"src/cache"}),
+        &json!({"numFiles":1,"filenames":["src/cache/storage.rs"]}),
+        false,
+    );
+    push_call(
+        &mut saved,
+        "bash",
+        &json!({"command":"cargo check"}),
+        &json!({"stdout":"NOISY\n".repeat(40),"stderr":"E1001: immediate diagnosis","returnCodeInterpretation":"exit_code:101"}),
+        false,
+    );
+    saved
+        .push_message(ConversationMessage::assistant(vec![ContentBlock::Text {
+            text: "Inspection ready.".into(),
+        }]))
+        .unwrap();
+    saved.save_to_path(&path).unwrap();
+    path
+}
+
+fn seed_shell_layout(env: &TestEnv, path: &std::path::Path) {
+    use serde_json::json;
+
+    let mut saved = Session::new().with_workspace_root(env.workspace_root());
+    saved.push_user_text("Check the workspace").unwrap();
+    push_call(
+        &mut saved,
+        "bash",
+        &json!({"description":"Inspect 仓库 changes","command":"git status --short"}),
+        &json!({"stdout":"","exit_code":0}),
+        false,
+    );
+    push_call(
+        &mut saved,
+        "bash",
+        &json!({"description":"Find process","command":format!("pgrep -af {}", "long-name".repeat(12))}),
+        &json!({"stdout":"PROCESS_LIST_END","exit_code":101}),
+        false,
+    );
+    for (command, result) in [
+        ("false", json!({"exit_code":1})),
+        ("watch", json!({"backgroundTaskId":"T1"})),
+    ] {
+        push_call(
+            &mut saved,
+            "bash",
+            &json!({"command":command}),
+            &result,
+            false,
+        );
+    }
+    saved
+        .push_message(ConversationMessage::assistant(vec![ContentBlock::Text {
+            text: "Checks complete.".into(),
+        }]))
+        .unwrap();
+    saved.save_to_path(path).unwrap();
+}
+
+/// A purpose and a single command can occupy two physical rows even when
+/// there is no stdout. Keep both inside one frame, with no dangling header.
+#[test]
+fn empty_shell_result_uses_actual_title_width_for_the_frame() {
+    use unicode_width::UnicodeWidthStr;
+
+    let env = TestEnv::new_mock("tool-title-wrap");
+    let path = env.workspace_root().join("title.jsonl");
+    seed_shell_layout(&env, &path);
+    let title = "Inspect 仓库 changes · Bash(git status --short)";
+    let fits = u16::try_from(format!("✓ {title}").width()).unwrap();
+    let mut success_color = None;
+    for (width, no_color) in [(fits, ""), (fits - 1, ""), (fits - 1, "1")] {
+        let mut cli = env.spawn_with_env_at_size(
+            &["--resume", path.to_str().unwrap()],
+            &[
+                ("NO_COLOR", no_color),
+                ("TERM", "xterm-256color"),
+                ("COLORTERM", "truecolor"),
+            ],
+            50,
+            width,
+        );
+        common::expect_input_line_cleared(&cli, env.timeout(), "replay ready");
+        cli.render(|screen| {
+            let raw = screen.raw();
+            let rows: Vec<_> = raw.rows(0, raw.size().1).collect();
+            let start = rows
+                .iter()
+                .position(|row| row.contains("Inspect 仓库"))
+                .unwrap();
+            if no_color.is_empty() {
+                let cue = raw.cell(u16::try_from(start).unwrap(), 0).unwrap();
+                let color = cue.fgcolor();
+                assert_eq!(*success_color.get_or_insert(color), color, "{rows:?}");
+            }
+            if width == fits {
+                assert_eq!(rows[start], format!("✓ {title}"), "{rows:?}");
+                assert!(!rows[start + 1].starts_with('╰'), "{rows:?}");
+            } else {
+                let lead = if no_color.is_empty() {
+                    "╭─ "
+                } else {
+                    "╭─ ✓ "
+                };
+                assert_eq!(
+                    rows[start],
+                    format!("{lead}Inspect 仓库 changes · Bash"),
+                    "{rows:?}"
+                );
+                assert_eq!(rows[start + 1], "│ $ git status --short", "{rows:?}");
+                assert_eq!(rows[start + 2], "╰─", "{rows:?}");
+            }
+            let failed = rows
+                .iter()
+                .position(|row| row.contains("Find process"))
+                .unwrap();
+            assert!(
+                rows[failed].ends_with("Find process · Bash exit 101"),
+                "{rows:?}"
+            );
+            assert!(rows[failed + 1].starts_with("│ $ pgrep -af "), "{rows:?}");
+            assert!(rows[failed + 1].ends_with("… · Ctrl+O"), "{rows:?}");
+            assert_eq!(rows[failed + 2], "│ PROCESS_LIST_END", "{rows:?}");
+            assert_eq!(rows[failed + 3], "╰─", "{rows:?}");
+            for label in ["✗ Bash(false) exit 1", "• Bash(watch) backgrounded (T1)"] {
+                assert!(rows.iter().any(|line| line == label), "{rows:?}");
+            }
+        });
+        cli.send("/exit\r").unwrap();
+        assert_eq!(cli.expect_eof().unwrap(), 0);
+    }
+}
+
+#[test]
+fn inspect_resumed_calls_by_scope_without_a_visible_index() {
+    let env = TestEnv::new_mock("tool-inspect");
+    let path = saved_tool_history(&env);
+    let mut cli = env.spawn_with_env_at_size(
+        &["--resume", path.to_str().unwrap()],
+        &[("PAGER", ""), ("NO_COLOR", "1")],
+        80,
+        110,
+    );
+    common::expect_input_line_cleared(&cli, env.timeout(), "ready");
+    let screen = cli.render(|screen| screen.raw().contents());
+    for needle in [
+        "Read src/中文.rs",
+        "Read src/main.rs",
+        "lines 4–15",
+        "╭─ ✓ Grep(bind)",
+        "in src",
+        "glob *.rs",
+        "src/lib.rs",
+        "src/event.rs",
+        "2 files read · 1 search · 12 matches",
+        "Verify workspace",
+        "Passed 79 tests",
+        "src/cache/storage.rs",
+        "╭─ ✗ Bash(cargo check) exit 101",
+        "E1001: immediate diagnosis",
+        "Ctrl+O",
+    ] {
+        assert!(screen.contains(needle), "missing {needle}: {screen}");
+    }
+    for hidden in [
+        "ONLY_IN_COMMAND",
+        "NOISY_MIDDLE",
+        "READ_SOURCE_HIDDEN",
+        "ONLY_IN_OUTPUT",
+        "0 matches",
+        "#26",
+    ] {
+        assert!(!screen.contains(hidden), "unexpected {hidden}: {screen}");
+    }
+    assert_eq!(
+        screen.matches("files read").count(),
+        1,
+        "a shell ends the read group"
+    );
+    cli.send("/inspect workspace").unwrap();
+    common::expect_input_line(&cli, "/inspect workspace", env.timeout(), "filter");
+    cli.send("\r").unwrap();
+    common::expect_screen(
+        &cli,
+        |s| s.contains("Tool history") && s.contains("1 item  "),
+        env.timeout(),
+        "one matching command",
+    );
+    cli.send("\r").unwrap();
+    common::expect_screen(
+        &cli,
+        |s| s.contains("ONLY_IN_COMMAND") && s.contains("ONLY_IN_OUTPUT"),
+        env.timeout(),
+        "record and saved attachment",
+    );
+    cli.send("/inspect no-such-scope\r").unwrap();
+    common::expect_screen(
+        &cli,
+        |s| s.contains("No matching completed tool calls"),
+        env.timeout(),
+        "no matches",
+    );
+    assert!(
+        env.captured_message_bodies().is_empty(),
+        "inspection must not prompt the model"
+    );
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+}
+
+#[test]
+fn count_search_and_read_stay_visible_in_one_live_group() {
+    let env = TestEnv::new_mock("inspect-live");
+    fs::write(
+        env.workspace_root().join("fixture.txt"),
+        "alpha parity line\nbeta line\ngamma parity line\n",
+    )
+    .unwrap();
+    let mut cli = env.spawn_with_env_at_size(
+        &["--permission-mode", "read-only"],
+        &[("NO_COLOR", "1")],
+        55,
+        110,
+    );
+    common::expect_input_line_cleared(&cli, env.timeout(), "ready");
+    let marker = common::turn_status_marker(&cli);
+    let prompt = env.prompt("Read and count matches", "multi_tool_turn_roundtrip");
+    cli.send(&format!("{prompt}\r")).unwrap();
+    common::expect_turn_complete_after(&cli, &marker, env.timeout(), "both tools finished");
+    let screen = cli.render(|s| s.raw().contents());
+    let (tools, answer) = screen
+        .split_once("multi-tool roundtrip complete")
+        .unwrap_or_else(|| panic!("{screen}"));
+    assert!(tools.contains("✓ Read fixture.txt"), "{screen}");
+    assert!(tools.contains("✓ Grep(parity) in fixture.txt"), "{screen}");
+    assert_eq!(
+        tools.matches("1 file read · 1 search · 2 matches").count(),
+        1,
+        "{screen}"
+    );
+    assert!(!tools.contains("alpha parity line"), "{screen}");
+    assert!(
+        answer.contains("alpha parity line"),
+        "model still received file content: {screen}"
+    );
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+}
+
+#[test]
+fn inspect_stored_output_before_an_active_turn_releases_the_session() {
+    let env = TestEnv::new_mock("inspect-active");
+    let path = saved_tool_history(&env);
+    let gate = env.workspace_root().join("stream-release");
+    fs::write(env.workspace_root().join("next.txt"), "next file").unwrap();
+    let mut cli = env.spawn_with_env_at_size(
+        &[
+            "--resume",
+            path.to_str().unwrap(),
+            "--permission-mode",
+            "read-only",
+        ],
+        &[("PAGER", ""), ("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")],
+        60,
+        110,
+    );
+    common::expect_input_line_cleared(&cli, env.timeout(), "ready");
+    let marker = common::turn_status_marker(&cli);
+    let prompt = env.tool_batch_prompt(&serde_json::json!([{
+        "id": "next-read", "name": "read_file", "input": {"path": "next.txt"},
+        "stream_wait_for": gate, "stream_pause_at": "arguments"
+    }]));
+    cli.send(&format!("{prompt}\r")).unwrap();
+    common::expect_screen(
+        &cli,
+        |_| gate.with_extension("ready").exists(),
+        env.timeout(),
+        "real turn is still streaming",
+    );
+    cli.send("/inspect workspace\r").unwrap();
+    common::expect_screen(
+        &cli,
+        |screen| screen.contains("Tool history") && screen.contains("Verify workspace"),
+        env.timeout(),
+        "can inspect earlier calls while the engine owns the turn",
+    );
+    cli.send("\r").unwrap();
+    common::expect_screen(
+        &cli,
+        |screen| screen.contains("ONLY_IN_OUTPUT"),
+        env.timeout(),
+        "the busy snapshot can read its own saved attachment",
+    );
+    fs::write(gate, "continue").unwrap();
+    common::expect_turn_complete_after(&cli, &marker, env.timeout(), "original turn finishes");
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+}

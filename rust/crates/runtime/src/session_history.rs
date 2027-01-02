@@ -240,7 +240,8 @@ pub(super) fn identify_append(
 }
 
 /// A provider call ID identifies an invocation within one assistant message.
-pub(crate) fn tool_origin<'a>(message: &'a ConversationMessage, call_id: &str) -> Option<&'a str> {
+#[must_use]
+pub fn tool_origin<'a>(message: &'a ConversationMessage, call_id: &str) -> Option<&'a str> {
     let identity = message.history.as_ref()?;
     if message.role == MessageRole::Assistant {
         Some(&identity.id)

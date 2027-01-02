@@ -321,10 +321,9 @@ fn resumed_card_layout(is_error: bool) {
     assert_list_continuations(&sess, 2);
     sess.render(|screen| {
         let rows: Vec<_> = screen.raw().rows(0, screen.raw().size().1).collect();
-        let marker = if is_error { "✗" } else { "✓" };
         let start = rows
             .iter()
-            .position(|row| row.starts_with(&format!("{marker} Inspect full input")))
+            .position(|row| row.starts_with("╭─ Inspect full input"))
             .unwrap();
         assert!(rows[start].contains("Bash"), "purpose and action: {rows:?}");
         assert!(
@@ -344,7 +343,8 @@ fn resumed_card_layout(is_error: bool) {
             .iter()
             .position(|row| row.trim_start() == "After tool.")
             .unwrap();
-        assert_eq!(after, end + 2, "one blank row after evidence: {rows:?}");
+        assert_eq!(rows[end + 1].trim(), "╰─", "{rows:?}");
+        assert_eq!(after, end + 3, "one blank row after frame: {rows:?}");
         assert!(
             rows[start + 1..end].iter().all(|row| row.starts_with("│ ")),
             "aligned evidence: {rows:?}"

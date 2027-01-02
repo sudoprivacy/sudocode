@@ -46,10 +46,10 @@ pub(crate) enum HeaderLayout {
 /// Keep title and body continuations inside the same gutter. There is no
 /// right border. Keep every frame stroke at regular weight: some
 /// terminal fonts shift bold rounded corners relative to the vertical bar.
-pub(crate) fn render<'a>(
+pub(crate) fn render(
     header: &str,
     layout: HeaderLayout,
-    bodies: impl IntoIterator<Item = &'a str>,
+    bodies: impl IntoIterator<Item = impl AsRef<str>>,
     width: usize,
     color: Color,
     tail: Tail,
@@ -72,8 +72,10 @@ pub(crate) fn render<'a>(
         }
     }
     for body in bodies {
-        for line in body.split('\n') {
-            append_body_line(&mut out, line, width, &frame);
+        for line in body.as_ref().split('\n') {
+            for row in wrap_ansi_to_width(line, body_width(width)) {
+                append_row(&mut out, &row, &frame);
+            }
         }
     }
     let tail = match tail {
@@ -82,14 +84,6 @@ pub(crate) fn render<'a>(
     };
     let _ = write!(out, "\n{frame}{tail}{RESET}");
     out
-}
-
-/// Pending previews and completed rows must wrap at the same column.
-/// In particular, moving a highlighted hunk must not move its background.
-pub(crate) fn append_body_line(out: &mut String, line: &str, width: usize, frame: &str) {
-    for row in wrap_ansi_to_width(line, body_width(width)) {
-        append_row(out, &row, frame);
-    }
 }
 
 fn append_row(out: &mut String, row: &str, frame: &str) {

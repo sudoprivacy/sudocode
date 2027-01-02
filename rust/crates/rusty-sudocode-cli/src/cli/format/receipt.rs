@@ -1,10 +1,12 @@
 //! Durable REPL rows. A completed action is printed immediately. Only the
 //! counters survive until the next visible block, never a pending transcript.
-use std::{collections::HashSet, fmt::Write as _};
+use std::{borrow::Cow, collections::HashSet, fmt::Write as _};
 
-use super::{plural, theme, TextRole, ToolCardContent, ToolKind, ToolStatus, DIM, RESET};
+use super::{
+    ansi_fg, display_width, plural, Color, ToolCardContent, ToolKind, ToolStatus, DIM, RESET,
+};
 use crate::render::left_frame;
-use crate::render::text_layout::{single_line, truncate_to_width, wrap_ansi_to_width};
+use crate::render::text_layout::{single_line, truncate_to_width};
 use serde_json::Value;
 
 pub(crate) struct Receipt {
@@ -99,6 +101,11 @@ pub(super) fn render(
     }
     let status = if shell && super::shell_status(output).is_some() {
         ToolStatus::Error
+    } else if shell
+        && status == ToolStatus::Ok
+        && (output["backgroundTaskId"].is_string() || !output.is_object())
+    {
+        ToolStatus::Neutral
     } else {
         status
     };
@@ -115,22 +122,13 @@ pub(super) fn render(
     } else {
         None
     };
-    let (symbol, role) = if status == ToolStatus::Error {
-        ("✗", TextRole::Error)
-    } else if shell && (output["backgroundTaskId"].is_string() || !output.is_object()) {
-        ("•", TextRole::Secondary)
-    } else {
-        ("✓", TextRole::Info)
-    };
-    let frame = format!("{RESET}{}", theme().fg_seq(role));
-    let cols = left_frame::body_width(width);
-    let mut header = content.row_header().into_owned();
+    let mut header = content.row_header();
     if !shell
         && output
             .as_str()
             .is_some_and(|s| s.starts_with("<persisted-output "))
     {
-        let _ = write!(header, " {DIM}· saved output · Ctrl+O{RESET}");
+        let _ = write!(header.to_mut(), " {DIM}· saved output · Ctrl+O{RESET}");
     }
     let search = matches!(kind, Some(Grep | Glob)) && status == ToolStatus::Ok;
     if search
@@ -138,30 +136,44 @@ pub(super) fn render(
             || output["appliedLimit"].is_number()
             || output["appliedOffset"].is_number())
     {
-        let _ = write!(header, " {DIM}· windowed{RESET}");
+        let _ = write!(header.to_mut(), " {DIM}· windowed{RESET}");
     }
-    let mut text = String::new();
-    for (n, row) in wrap_ansi_to_width(&header, cols).iter().enumerate() {
-        if n == 0 {
-            let _ = write!(text, "{frame}{symbol}{RESET} {row}");
-        } else {
-            let _ = write!(text, "\n  {row}");
+    // Stream only the filenames the tool actually returned. A search scope
+    // cannot tell us which other files the backend opened.
+    let files = output
+        .get("filenames")
+        .filter(|_| search)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(single_line);
+    let evidence = content
+        .command
+        .iter()
+        .chain(&content.body)
+        .flat_map(|source| source.lines())
+        .map(Cow::Borrowed);
+    let mut lines = files.chain(evidence).peekable();
+    let (marker, color) = status.style(false);
+    // The compact mark takes two columns. Only pay for a width check if
+    // there is no body to establish that the receipt needs a frame.
+    let text = if lines.peek().is_none() && display_width(&header) <= left_frame::body_width(width)
+    {
+        format!("{RESET}{}{marker}{RESET} {header}{RESET}", ansi_fg(color))
+    } else {
+        if color == Color::Reset {
+            header = Cow::Owned(format!("{marker} {header}"));
         }
-    }
-    if search {
-        if let Some(files) = output["filenames"].as_array() {
-            // Returned hits only. The scope does not tell us which other
-            // files the backend opened.
-            for path in files.iter().filter_map(Value::as_str) {
-                left_frame::append_body_line(&mut text, &single_line(path), width, &frame);
-            }
-        }
-    }
-    for source in content.command.iter().chain(content.body.iter()) {
-        for line in source.lines() {
-            left_frame::append_body_line(&mut text, line, width, &frame);
-        }
-    }
+        left_frame::render(
+            &header,
+            left_frame::HeaderLayout::Wrap,
+            lines,
+            width,
+            color,
+            left_frame::Tail::Closed,
+        )
+    };
     Receipt { text, exploration }
 }
 

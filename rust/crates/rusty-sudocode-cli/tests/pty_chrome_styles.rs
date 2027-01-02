@@ -194,7 +194,7 @@ fn expect_resumed_metadata(sess: &PtySession, muted: &str) -> [String; 3] {
 
 /// Measure the in-flight frame and the completed receipt at their actual markers.
 fn expect_frame_caps(sess: &PtySession, color: &str, tail: &str) {
-    let start = if tail == "╎" { "╭─" } else { "✓" };
+    let start = "╭─";
     // Bold corners shift inside their cells in Menlo even though plain text
     // and column positions match. This contract also covers live overlays.
     if let Some(root) = std::env::var_os("SCODE_FRAME_SNAPSHOT_DIR") {
@@ -654,7 +654,8 @@ fn info_uses_shared_green(light: bool, truecolor: bool, no_color: bool) {
     common::expect_input_line(&sess, &prompt, common::DEFAULT_TIMEOUT, "info prompt input");
     sess.send("\r").unwrap();
     common::expect_turn_complete_after(&sess, &marker, common::LIVE_TURN_BUDGET, "tool completed");
-    expect_frame_caps(&sess, green, "│");
+    expect_frame_caps(&sess, green, "╰─");
+    expect_style(&sess, "│", (green, false, false));
     exit(&mut sess);
 }
 

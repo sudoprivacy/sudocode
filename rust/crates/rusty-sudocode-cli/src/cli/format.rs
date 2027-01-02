@@ -782,8 +782,8 @@ pub(crate) enum ToolStatus {
     Ok,
     /// Failed / denied / cancelled — red frame.
     Error,
-    /// A normal review decision that requests no execution.
-    Review,
+    /// No final success or failure, e.g. a review decision or a background launch.
+    Neutral,
 }
 
 /// The *semantic* content of a tool card, free of any frame, prefix, or
@@ -806,8 +806,7 @@ pub(crate) struct ToolCardContent {
 }
 
 impl ToolCardContent {
-    /// Status occupies the first column in both the live list and history.
-    /// A second file-operation icon would shift the name as the call finishes.
+    /// Keep a single leading cue, either a status mark or a frame.
     fn row_header(&self) -> std::borrow::Cow<'_, str> {
         let label = self
             .header
@@ -851,20 +850,23 @@ pub(crate) fn render_tool_card(content: &ToolCardContent, status: ToolStatus) ->
     )
 }
 
-fn tool_status_color(status: ToolStatus, is_pulse_low: bool) -> Color {
-    let color = theme().color(match status {
-        ToolStatus::Queued => TextRole::Secondary,
-        ToolStatus::Running => TextRole::Brand,
-        ToolStatus::Ok => TextRole::Info,
-        ToolStatus::Error => TextRole::Error,
-        ToolStatus::Review => TextRole::Secondary,
-    });
-    if is_pulse_low && status == ToolStatus::Running {
-        theme()
-            .brand_pulse_low(crate::render::ColorSupport::detect())
-            .unwrap_or(color)
-    } else {
-        color
+impl ToolStatus {
+    /// One status palette for compact rows, full frames and the running pulse.
+    fn style(self, is_pulse_low: bool) -> (char, Color) {
+        let (marker, role) = match self {
+            Self::Queued => ('○', TextRole::Secondary),
+            Self::Running => ('●', TextRole::Brand),
+            Self::Ok => ('✓', TextRole::Info),
+            Self::Error => ('✗', TextRole::Error),
+            Self::Neutral => ('•', TextRole::Secondary),
+        };
+        let mut color = theme().color(role);
+        if is_pulse_low && self == Self::Running {
+            color = theme()
+                .brand_pulse_low(crate::render::ColorSupport::detect())
+                .unwrap_or(color);
+        }
+        (marker, color)
     }
 }
 
@@ -876,12 +878,8 @@ pub(crate) fn pending_tool_row(
     width: usize,
     is_pulse_low: bool,
 ) -> String {
-    let marker = if status == ToolStatus::Running {
-        "●"
-    } else {
-        "○"
-    };
-    let color = ansi_fg(tool_status_color(status, is_pulse_low));
+    let (marker, color) = status.style(is_pulse_low);
+    let color = ansi_fg(color);
     let title = content.row_header();
     let mut row = format!("{RESET}{color}{marker}{RESET} {title}");
     if let Some(detail) = &content.pending_detail {
@@ -912,7 +910,7 @@ pub(crate) fn render_tool_card_with_width(
     term_width: usize,
     is_pulse_low: bool,
 ) -> String {
-    let color = tool_status_color(status, is_pulse_low);
+    let (_, color) = status.style(is_pulse_low);
     let tail = if matches!(status, ToolStatus::Queued | ToolStatus::Running) {
         left_frame::Tail::Open
     } else {

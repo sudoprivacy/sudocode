@@ -149,7 +149,7 @@ fn assert_file_receipts(sess: &PtySession, expected: &BTreeMap<&str, usize>, fin
     let end = assistant_position(&rows, final_text);
     assert!(intro < end, "transcript out of order: {rows:#?}");
     let headers: Vec<_> = (intro + 1..end)
-        .filter(|&row| rows[row].starts_with("✓ "))
+        .filter(|&row| rows[row].starts_with("╭─ "))
         .collect();
     assert_eq!(
         headers.len(),
@@ -169,11 +169,11 @@ fn assert_file_receipts(sess: &PtySession, expected: &BTreeMap<&str, usize>, fin
             assert_gap(&rows, before, header, 1);
         }
         let first = (header + 1..end)
-            .find(|&i| rows[i].starts_with("│ "))
+            .find(|&i| rows[i].contains("_START"))
             .unwrap();
         let title = rows[header..first]
             .iter()
-            .map(|s| s.trim())
+            .map(|s| s.strip_prefix("│ ").unwrap_or(s))
             .collect::<String>();
         let marker = ["ONE", "TWO"]
             .into_iter()
@@ -187,7 +187,14 @@ fn assert_file_receipts(sess: &PtySession, expected: &BTreeMap<&str, usize>, fin
         let last = first + 3;
         assert!(rows[last].contains(&format!("{marker}_END")), "{rows:#?}");
         assert!(rows[first + 1..last].iter().all(|row| row.trim() == "│"));
-        before = last;
+        assert!(
+            rows[header + 1..=last]
+                .iter()
+                .all(|row| row.starts_with('│')),
+            "{rows:#?}"
+        );
+        assert_eq!(rows[last + 1].trim(), "╰─", "{rows:#?}");
+        before = last + 1;
     }
     assert_gap(&rows, before, end, 1);
     assert_eq!(

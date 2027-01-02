@@ -1,7 +1,7 @@
 # Mailbox layout: one log per sender
 
 Status: layout decided on 2027-01-02. Everything else here is a proposal.
-Nothing is implemented. See [Needs approval](#needs-approval).
+Nothing is implemented. See [Approval](#approval).
 
 ## Why
 
@@ -126,10 +126,13 @@ and then start the new one.
 
 **The sender moves, and the old machine is lost.** Readers deliver what their
 replicas hold, mark the old log as unfinished and start the new log at once. If
-the old machine returns, what it wrote after the new binding is shown to people as
-an unknown branch of the old binding. It is not delivered to agents: that machine
-may not have known it was replaced, and its requests may be outdated or
-contradict the new one.
+the old machine returns, it learns from the control zone that the name has moved.
+It then refuses further writes under that name and closes the old log. Readers
+deliver the rest of the old log once. Each of these messages names the old machine
+and the time it was written, and none is mixed into the new log.
+
+**A machine removed from the cluster,** for example because it was stolen, can
+deliver nothing any more, late messages included.
 
 **The reader moves.** Its positions are in the old machine's zone. The new
 machine copies those it can read from its replica. They stay valid, because
@@ -160,16 +163,19 @@ Two real nodes, real scode processes, no mocks:
 - Kill the reader after acceptance and before its position is committed.
 - Start an old scode after the cutover: it is refused and says why.
 - Write to an agent that never heard from the sender: it finds the message.
-- Move a name with the old machine present, and with it lost.
+- Move a name with the old machine present, and with it lost. When the lost one
+  returns, its late messages arrive once, marked, and it accepts no new ones.
+- Remove a machine from the cluster with unread messages in its log: none of them
+  is delivered afterwards.
 - Start the same name on two machines: the second is refused.
 
-## Needs approval
+## Approval
 
-1. Names bound to one machine, the write rule, and the command that moves a name.
-2. The cutover, with all machines online and agents down meanwhile.
-3. Stored format: the recipient index.
-4. Messages a replaced machine wrote late: shown to people only, as proposed. The
-   alternative is to deliver them, marked with the old binding.
+Approved on 2027-01-02: one machine per name with an explicit command to move it,
+the cutover with downtime, and late messages delivered with a mark.
+
+Still needed: the date of the cutover, and the stored format of the recipient
+index.
 
 ## Open questions
 

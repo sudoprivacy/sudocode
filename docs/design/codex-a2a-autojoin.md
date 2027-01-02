@@ -349,13 +349,22 @@ the prompt: it starts no turn and does not enter the model's history. It shows
 once per enrollment operation (`<threadId>.notice` beside the binding keeps the
 operation ID). `pending` and `provisioning` show nothing, since they can still
 finish. The hook reads local files only, and prints nothing for anything it
-cannot read. Codex trusts a hook by its command text and its position in the
-file, so the command names a script at a fixed path, an update rewrites only the
+cannot read. Codex trusts a hook by its whole entry, timeout included, and its
+position in the file, so the command names a script at a fixed path, an update rewrites only the
 script, and a new hook goes last. An update does not put back a hook the user
 removed. Codex skips an untrusted hook without waiting in `codex exec` and for
 app-server clients; only its TUI asks. The notice is optional: when it cannot be
 installed, setup says so and completes. Measured with native Codex 0.180.0 on
-macOS, in its own process and through a shared app server. Windows has no hook yet.
+macOS, in its own process and through a shared app server.
+
+On Windows Codex runs a hook in the session's shell, PowerShell or cmd, so the
+command starts `cmd.exe` on a batch file, which reads the same in both. Batch
+does not parse the input: it starts Node while any stuck thread has no
+`.notice` file, and Node decides for the current one. Starting the shell takes
+about 0.3 s, so on Windows the hook is a `Stop` hook: it runs after the reply
+instead of delaying it. Its timeout is 60 s, because Codex shows an error when a
+hook runs out of time and a first PowerShell start can be slow. An `async` hook is no alternative: native Codex 0.180.0
+did not deliver its `systemMessage`.
 
 When the issuer has already completed the original operation under a new
 Node operator, `--original-grant FILE` lets the same command finish the SDK

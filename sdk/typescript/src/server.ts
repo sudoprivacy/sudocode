@@ -107,7 +107,7 @@ async function main(): Promise<void> {
       + 'scode-acp-bridge --recover-claude-binding SESSION_ID --config FILE  (finish the original enrollment of a session whose scode_status says recovery-required; issues no second credential)\n'
       + 'scode-acp-bridge --claude-watch --config FILE  (Claude Code SessionStart and CwdChanged hook: watch the session\'s delivery spool)\n'
       + 'scode-acp-bridge --claude-deliver --config FILE  (Claude Code FileChanged asyncRewake hook: exit 2 with new deliveries)\n'
-      + 'scode-acp-bridge --codex-notice --config FILE  (Codex UserPromptSubmit hook: say once in the window that this conversation could not join)\n'
+      + 'scode-acp-bridge --codex-notice --config FILE  (Codex hook: say once in the window that this conversation could not join)\n'
       + 'scode-acp-bridge --launch-codex --config FILE -- NATIVE_ARGS  (ordinary foreground launch; preserves configured user review)\n'
       + 'scode-acp-bridge --install-codex --config FILE --command-entry PUBLIC_CODEX  (one-time installation of a prepared authorized machine)\n'
       + 'scode-acp-bridge --check-codex-native --config FILE  (read-only check that the runtime reaches its existing native daemon)\n'

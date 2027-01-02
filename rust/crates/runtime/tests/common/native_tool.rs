@@ -2,15 +2,22 @@
 //!
 //! Re-executing a large Rust test image makes its loader part of a simulated
 //! tool. Use the platform shell instead; the real child publishes its own PID
-//! and result. The caller's original budget covers startup and execution.
+//! and result. The caller's budget counts from the release: how long a test
+//! holds the tool is not time the tool took.
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+/// Ends a tool that is never released, so a killed test leaves no orphan.
+const HELD: Duration = Duration::from_secs(300);
+
 pub struct NativeTool {
     child: Child,
-    deadline: Instant,
+    spawned: Instant,
+    started: PathBuf,
+    release: PathBuf,
+    budget: Duration,
 }
 
 impl NativeTool {
@@ -21,7 +28,6 @@ impl NativeTool {
         content: &str,
         budget: Duration,
     ) -> io::Result<Self> {
-        let deadline = Instant::now() + budget;
         let mut command = command();
         command
             .env("SCODE_NATIVE_TOOL_STARTED", started)
@@ -33,19 +39,32 @@ impl NativeTool {
             .stderr(Stdio::inherit());
         Ok(Self {
             child: command.spawn()?,
-            deadline,
+            spawned: Instant::now(),
+            started: started.into(),
+            release: release.into(),
+            budget,
         })
     }
 
     pub fn wait(&mut self) -> io::Result<ExitStatus> {
+        let mut released = None;
         loop {
             if let Some(status) = self.child.try_wait()? {
                 return Ok(status);
             }
-            if Instant::now() >= self.deadline {
+            if released.is_none() && self.release.exists() {
+                released = Some(Instant::now());
+            }
+            let (since, limit) = released.map_or((self.spawned, HELD), |at| (at, self.budget));
+            if since.elapsed() >= limit {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "native fixture tool did not finish within its original budget",
+                    format!(
+                        "native fixture tool did not finish {:?} after its spawn (started: {}, released: {})",
+                        self.spawned.elapsed(),
+                        self.started.exists(),
+                        released.is_some()
+                    ),
                 ));
             }
             std::thread::sleep(Duration::from_millis(10));

@@ -1345,11 +1345,19 @@ def run(name, root, output, base, execute):
                     extra={"BUILD_METADATA_EVIDENCE": str(output / "build-metadata")})
             cargo("test", "--locked", "--manifest-path", "vendor/codex-mermaid/Cargo.toml", "--target-dir", str(target))
             cargo("check", "--workspace", "--benches", "--locked")
+            selection = ["--workspace", "--locked", "--features", "engine-acp/mailbox",
+                         *workspace_integration_test_targets(targets)]
+            if os.name == "nt":
+                # The first PowerShell start on a fresh hosted runner took 15-31 s under
+                # load, later ones under 1 s. Spend it between the build and the tests,
+                # not on a test's deadline.
+                cargo("test", "--no-run", *selection)
+                for shell in windows_native_shells():
+                    command(str(shell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Milliseconds 1")
             command(str(nextest_binary(output)), "nextest", "run",
                     *workspace_nextest_options(output, bool(targets),
                                               hosted_source_ready=supports_hosted_eight_workers(root)),
-                    "--workspace", "--locked", "--features", "engine-acp/mailbox",
-                    *workspace_integration_test_targets(targets), cwd=rust)
+                    *selection, cwd=rust)
             # Stable nextest excludes doctests; retain Cargo's separate path.
             cargo("test", "--workspace", "--locked", "--features", "engine-acp/mailbox", "--doc")
     elif name == "native-examples":

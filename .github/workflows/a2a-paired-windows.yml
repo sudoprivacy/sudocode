@@ -9,7 +9,7 @@ permissions:
 # Only this disposable runner creates a preview tag. Neither checkout
 # has push credentials. The production tag, install pins and services stay put.
 env:
-  VFS_HEAD: 'bd1b3a0476d98c036299b984280b30b836aed27c'
+  VFS_HEAD: 'f98c2f6b210a0451c602052e7809c262f38dce11'
 
 jobs:
   formatting:
@@ -50,6 +50,7 @@ jobs:
               "runtime/src/external_a2a.rs", "rusty-sudocode-cli/tests/support/acp_direct_fences.rs",
               "engine-host/src/peer.rs", "runtime/src/config_schema.rs", "runtime/src/experiments.rs",
               "engine-host/src/peer/runtime_observation.rs",
+              "engine-host/src/local_runtime.rs", "runtime/src/runtime_status.rs",
               "runtime/src/conversation/turn.rs",
               "runtime/src/agent_mailbox.rs", "runtime/src/fs_backend.rs", "runtime/src/hooks.rs", "runtime/src/mailbox.rs", "runtime/src/nexus_mailbox.rs",
               "runtime/src/turn_input.rs", "runtime/tests/agent_mailbox_roundtrip.rs",
@@ -557,6 +558,7 @@ jobs:
           grep -F 'test peer_descriptions_survive_compaction_restart_and_real_discovery_without_changing_prefix ... ok' "$RUNNER_TEMP/peer-description.log"
           cargo test --locked -p rusty-sudocode-cli --test pty_agent_directory -- --test-threads=1 | tee "$RUNNER_TEMP/peer-directory.log"
           grep -F 'test peer_navigation_uses_empty_input_and_refreshes_without_starting_a_turn ... ok' "$RUNNER_TEMP/peer-directory.log"
+          grep -F 'test peer_refresh_distinguishes_exit_from_an_incomplete_or_unknown_report ... ok' "$RUNNER_TEMP/peer-directory.log"
           grep -F 'test discovered_agent_list_address_delivers_to_the_peer ... ok' "$RUNNER_TEMP/peer-directory.log"
           cargo test --locked -p rusty-sudocode-cli --test pty_a2a_cards -- send_ --test-threads=1 | tee "$RUNNER_TEMP/peer-send-cards.log"
           grep -F 'test send_replay_separates_current_and_earlier_outcomes_within_the_display_budget ... ok' "$RUNNER_TEMP/peer-send-cards.log"

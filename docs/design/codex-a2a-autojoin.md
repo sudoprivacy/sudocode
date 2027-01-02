@@ -324,17 +324,27 @@ each actor, thread, delivery state, verified receiver attachment, input owner an
 running build when available. A stopped owner causes the command to exit with an
 error. A receiver on an older owner can have unknown attachment or build.
 
-After the configured enrollment operator completes the original claim, run
-`--recover-codex-binding THREAD_ID --config GLOBAL_FILE` with the shared
-owner stopped. Recovery holds the owner's exclusive endpoint while it checks
-the saved claim, workspace mapping, actor settings, profile and ACP session
-and publishes the ready binding. Missing records or conflicting frozen
-fields leave the binding in its prior state. Running it again verifies the
-ready binding without issuing credentials or starting ACP.
+`--recover-codex-binding THREAD_ID --config GLOBAL_FILE` finishes a thread's
+original enrollment, whether or not the shared owner runs. It first completes
+the operation through the configured adapter, unless a completed result
+exists; an operation the Node operator never received is issued then, for the
+first time. Then the one writer settles the binding after checking the saved
+claim, workspace mapping, actor settings, profile and ACP session: the command
+while it holds the owner's exclusive endpoint, or else the running owner. The
+owner reads the local records of a loaded `recovery_required` thread every 5 s
+and at every start, without contacting the Node, and logs an unchanged answer
+once. The command reports `ready`, or `completed` if no owner has settled the
+binding within 10 s. Conflicting fields leave the binding in its prior state.
+Running it again verifies the ready binding without issuing credentials or
+starting ACP. A `ready` binding is final: no writer can replace it with another
+state.
+
+A refused tool call names the command and its own thread, without local paths.
+`--observe-codex-owner` prints the exact command as `recovery`.
 
 When the issuer has already completed the original operation under a new
 Node operator, `--original-grant FILE` lets the same command finish the SDK
-stages of a held enrollment. Both SDK grants must select the same store.
+stages of a held enrollment while the shared owner is stopped. Both SDK grants must select the same store.
 The saved reservation authenticates the original grant (legacy hash or
 recorded Node command). The current native operator must return its verified
 offline receipt for that actor and operation. Only then can the SDK start or

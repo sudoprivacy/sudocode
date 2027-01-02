@@ -423,12 +423,15 @@ have been sent and the Node operator has no receipt for it, the command fails
 and the session stays detached. If the command says that the enrollment did not
 finish, run it again.
 
-For a Codex enrollment marked `recovery_required`, first complete the original
-operator operation. Once the shared owner exits, run
-`scode-acp-bridge --recover-codex-binding THREAD_ID --config GLOBAL_FILE`
-with its installed runtime configuration. The command verifies the completed
-operator records and saves the original actor, operation and ACP session as
-`ready`. Repeating it verifies the same binding.
+For a Codex enrollment marked `recovery_required`, run
+`scode-acp-bridge --recover-codex-binding THREAD_ID --config GLOBAL_FILE`;
+`--observe-codex-owner` prints the exact command. Codex may stay open. The command
+finishes the original enrollment and issues no second credential. `ready` means
+that the binding is settled. `completed` means that the running bridge settles
+it when that conversation is open. Repeating the command is safe. If it says
+that the original issuance may have committed, the Node has no receipt for the
+operation. Another recovery may still be running, so repeat the command once.
+After that, repeating it does not help: the Node's operator has to resolve it.
 
 If Nexus has already issued the **original operation** after a Node operator
 change and the SDK has no completed result, pass `--original-grant FILE` to

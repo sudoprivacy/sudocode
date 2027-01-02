@@ -86,7 +86,7 @@ fn peer_refresh_distinguishes_exit_from_an_incomplete_or_unknown_report() {
         env.timeout(),
         "the address remains after exit without an online indicator",
     );
-    assert!(env.captured_message_bodies().is_empty());
+    assert_eq!(env.captured_message_bodies(), Vec::<String>::new());
     reader.send("\x1b").unwrap();
     common::expect_input_line_cleared(&reader, env.timeout(), "back to editor");
     reader.send("/exit\r").unwrap();

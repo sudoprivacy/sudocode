@@ -95,6 +95,23 @@ jobs:
               raise SystemExit("rustfmt differs for " + ", ".join(changed))
           PY
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Recover original bindings on both mailbox profiles before building the pair
+        working-directory: scode/sdk/typescript
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run check
+          npm run build
+          log="$RUNNER_TEMP/a2a-enrollment.log"
+          node dist/testing/operatorEnrollmentIntegration.cjs | tee "$log"
+          grep -Fq 'PASS Claude two-tool recovery: changed operation held, original session reattached, no issuance' "$log"
+          grep -Fxq 'PASS Codex binding recovery profile=1 tools=3 owner=live,stopped,restarted' "$log"
+          grep -Fxq 'PASS Codex binding recovery profile=2 tools=2 owner=live,stopped,restarted' "$log"
+          grep -Fq 'Operator enrollment process integration PASS:' "$log"
+
   distribution:
     needs: formatting
     runs-on: windows-2022

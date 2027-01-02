@@ -41,13 +41,14 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::render::activity::{ActivityState, ToolActivity};
+use crate::render::activity::ActivityState;
 use crate::render::wake::{
     self, held_by_loop, shared_with_loop, Animating, HeldByLoop, Local, OnInput, ReadOnInput,
     SharedWithLoop, Wake, WakeListener, WakingSender,
 };
 use engine_events::{EngineState, EscapeAction};
 use iocraft::prelude::*;
+use pending::PendingView;
 
 mod agents;
 mod ansi_text;
@@ -57,6 +58,7 @@ mod footer;
 mod input_history;
 mod input_trace;
 mod layout;
+mod pending;
 mod prompt_text;
 mod queued_message;
 mod tasks;
@@ -1405,7 +1407,7 @@ impl ReplHandle {
 // ── PendingSlot — in-flight tools and queued messages ─────────────────
 
 /// One pending item awaiting the user's eye at a turn boundary: either an
-/// in-flight tool call (rendered as a running L-frame card) or a message queued
+/// in-flight tool call or a message queued
 /// for the next turn (a human `❯` line or an inbound `Message from …` line). They share
 /// one ordered list so the overlay shows exactly what arrived, in arrival order
 /// — a tool starting, then a peer message, then another tool, interleave the
@@ -1444,99 +1446,14 @@ fn is_pulse_low_now() -> bool {
         .is_ok_and(|now| now.as_millis() / PULSE_HALF_PERIOD_MS % 2 == 1)
 }
 
-/// Render the pending overlay: in-flight tool cards and queued messages in one
-/// ordered list, joined into one multi-line string. `is_pulse_low` is the
-/// running cards' frame pulse phase.
-///
-/// Queued messages take priority in the height budget — they are the thing the
-/// user is waiting to see (a queued input, an inbound A2A), and each is one
-/// line, so all of them always render, in arrival order. Tool cards fill the
-/// remaining budget in arrival order; excess tool cards collapse to a
-/// `… +N more tools` line so a busy turn can't push a message out of view.
-///
-/// A pure projection of `items` — it never commits to scrollback (the render
-/// engine commits finished tool cards; the coordinator echoes flushed messages).
-/// The layout owner budgets the resulting projection alongside all other slots.
-/// `max_lines` bounds full tool cards, not the terminal height.
+#[cfg(test)]
 fn render_pending_overlay(
     items: &[PendingItem],
     max_lines: usize,
     term_width: usize,
     is_pulse_low: bool,
 ) -> String {
-    use crate::render::{DIM, RESET};
-
-    if items.is_empty() {
-        return String::new();
-    }
-    let support = crate::render::ColorSupport::detect();
-    let theme = crate::render::theme();
-    // Messages are one line each and always shown; reserve their space first so
-    // tool cards (multi-line) can never crowd a queued message out.
-    let message_count = items
-        .iter()
-        .filter(|i| matches!(i, PendingItem::Input { .. }))
-        .count();
-    // Budget left for tool-card lines after messages take their rows. Keep at
-    // least room for the overflow marker if there are any tools.
-    let tool_budget = max_lines.saturating_sub(message_count);
-
-    let cards: Vec<_> = items
-        .iter()
-        .map(|item| match item {
-            PendingItem::Tool(card) => Some(
-                crate::cli::format::render_tool_card_with_width(
-                    &card.content,
-                    card.status,
-                    term_width,
-                    is_pulse_low,
-                )
-                .lines()
-                .map(str::to_string)
-                .collect::<Vec<_>>(),
-            ),
-            PendingItem::Input { .. } => None,
-        })
-        .collect();
-    let tool_lines: usize = cards.iter().flatten().map(Vec::len).sum();
-    let tools_total = cards.iter().flatten().count();
-    // Reserve the marker only when something really overflows. Five compact
-    // two-line cards fit in ten rows; reserving unconditionally hid the fifth.
-    let visible_budget = tool_budget.saturating_sub(usize::from(tool_lines > tool_budget));
-    let mut lines = Vec::new();
-    let mut tool_lines_used = 0;
-    let mut tools_shown = 0;
-    for (item, card_lines) in items.iter().zip(cards) {
-        match item {
-            PendingItem::Input {
-                display, delivery, ..
-            } => {
-                lines.push(queued_message::render(
-                    display,
-                    *delivery == engine_events::InputDelivery::Steer,
-                    term_width,
-                    support,
-                    *theme,
-                ));
-            }
-            PendingItem::Tool(_) => {
-                let card_lines = card_lines.expect("tool card projection");
-                if tool_lines_used + card_lines.len() <= visible_budget {
-                    tool_lines_used += card_lines.len();
-                    lines.extend(card_lines);
-                    tools_shown += 1;
-                }
-            }
-        }
-    }
-    let tools_hidden = tools_total - tools_shown;
-    if tools_hidden > 0 {
-        lines.push(crate::render::text_layout::truncate_to_width(
-            &format!("{DIM}… +{tools_hidden} more tools{RESET}"),
-            term_width,
-        ));
-    }
-    lines.join("\n")
+    PendingView::new(items).render(max_lines, term_width, is_pulse_low)
 }
 
 held_by_loop! {
@@ -2748,24 +2665,16 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         (browser.summary(), w, completed_turn, background_frame.get()),
     );
 
+    // One ordered snapshot supplies live rows, the spinner and both collapsed
+    // layouts. No queued request counts as execution before ToolStarted.
+    let pending_items = pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let pending_view = PendingView::new(&pending_items);
     // StatusSlot: Foreground > Background > TurnResult > Empty
     let status_slot = if activity_state == EngineState::Running {
-        // Reuse the existing status row and shared column layout. No additional
-        // live rows can spill into scrollback as tool output grows.
         let progress = tool_progress.read();
-        let pending = pending.lock().unwrap();
-        let mut tools = ToolActivity {
-            progress: progress.as_deref(),
-            ..Default::default()
-        };
-        for item in pending.iter() {
-            if let PendingItem::Tool(card) = item {
-                if card.status == crate::cli::format::ToolStatus::Running {
-                    tools.count += 1;
-                    tools.name.get_or_insert(&card.name);
-                }
-            }
-        }
+        let tools = pending_view.activity(progress.as_deref());
         // Format with the same iocraft width snapshot as the other chrome,
         // including the very first frame after a resize.
         StatusSlot::Active(spinner.render_frame(frame.get(), activity_state, tools, w))
@@ -2783,6 +2692,16 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     } else {
         StatusSlot::Empty
     };
+
+    let (pending_text, pending_summary) = if browser.is_panel() {
+        (String::new(), String::new())
+    } else {
+        (
+            pending_view.render(10, w, turn_active && is_pulse_low_now()),
+            pending_view.summary(),
+        )
+    };
+    drop(pending_items);
 
     // The frozen document belongs to history; both pickers retain only controls.
     let question = match &current_input_slot {
@@ -2875,24 +2794,6 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     } else {
         todo_items.lock().map_or_default(|items| items.clone())
     };
-    // PendingSlot projects tools and queued messages in arrival order. It
-    // never commits history: completed cards and flushed messages have their
-    // existing transcript owners.
-    let pending_items = if task_panel.is_some() {
-        Vec::new()
-    } else {
-        pending.lock().map_or_default(|items| items.clone())
-    };
-    let queued = pending_items
-        .iter()
-        .filter(|item| matches!(item, PendingItem::Input { .. }))
-        .count();
-    let running = pending_items.len() - queued;
-    let pending_summary = if pending_items.is_empty() {
-        String::new()
-    } else {
-        format!("{running} running · {queued} pending")
-    };
     // Decode semantic initial styles before measurement. Painting consumes the
     // same spans, so explicit resets never acquire a parent fallback color.
     let chrome_theme = crate::render::theme();
@@ -2970,6 +2871,10 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             }
         }
     };
+    let mut combined_summary = pending_summary.clone();
+    if !combined_summary.is_empty() {
+        combined_summary.push_str(" · ");
+    }
     let layout = ChromeLayout::allocate(
         w,
         term_height as usize,
@@ -2977,12 +2882,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         [
             Slot {
                 minimum_full_rows: 0,
-                full: ansi(render_pending_overlay(
-                    &pending_items,
-                    10,
-                    w,
-                    activity_state == EngineState::Running && is_pulse_low_now(),
-                )),
+                full: ansi(pending_text),
                 summary: gutter(&ansi(pending_summary)),
             },
             Slot {
@@ -3017,7 +2917,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             },
         ],
         format!(
-            "{running} tools · {queued} queued · {} todos · {}",
+            "{combined_summary}{} todos · {}",
             todos.len(),
             if matches!(status_slot, StatusSlot::Background { .. }) {
                 status_summary.text.clone()
@@ -3502,18 +3402,18 @@ mod tests {
             80,
             false,
         ));
-        assert!(plain.contains("+1 more tools"), "{plain}");
+        assert!(plain.contains("+1 more tool"), "{plain}");
     }
 
     #[test]
-    fn pending_overlay_renders_one_card_per_running_call() {
+    fn pending_overlay_renders_one_row_per_queued_call() {
         let items = vec![
             PendingItem::Tool(tool_card("1", "bash")),
             PendingItem::Tool(tool_card("2", "read_file")),
         ];
         let plain = strip_ansi(&render_pending_overlay(&items, 40, 80, false));
-        // Each in-flight call is an open L-frame card (╭─ header … ╎).
-        assert_eq!(plain.matches("╭─").count(), 2, "{plain}");
+        assert_eq!(plain.lines().count(), 2, "{plain}");
+        assert!(plain.lines().all(|row| row.starts_with("○ ")), "{plain}");
         // Headers show the canonical tool label (`Bash`, `Read`) — the SAME
         // label the completed scrollback card resolves, so a tool never
         // changes case when it finishes.
@@ -3548,10 +3448,8 @@ mod tests {
 
     #[test]
     fn pending_overlay_collapses_overflow_beyond_height_budget() {
-        // The full projection has a ten-line card budget. Each card is 3 lines
-        // (╭─ / │ / ╎ — bash with a "{}" input has a $ body line), so ~3 cards
-        // fit and the rest collapse into a "+N more pending" line.
-        let items: Vec<PendingItem> = (0..8)
+        // Keep a row for the overflow count when the batch exceeds ten.
+        let items: Vec<PendingItem> = (0..12)
             .map(|i| PendingItem::Tool(tool_card(&i.to_string(), "bash")))
             .collect();
         let plain = strip_ansi(&render_pending_overlay(&items, 10, 80, false));
@@ -3559,8 +3457,8 @@ mod tests {
             plain.contains("more tools"),
             "expected overflow summary: {plain}"
         );
-        let shown = plain.matches("╭─").count();
-        assert!((1..8).contains(&shown), "shown={shown}: {plain}");
+        assert_eq!(plain.matches("○ ").count(), 9, "{plain}");
+        assert!(plain.contains("+3 more tools"), "{plain}");
     }
 
     fn question_with_options() -> QuestionPromptView {

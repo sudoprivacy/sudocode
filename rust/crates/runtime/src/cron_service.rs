@@ -121,10 +121,7 @@ pub(crate) fn update_in(
             .clone()
             .unwrap_or_else(|| current.schedule.clone());
         let tz = change.tz.clone().or_else(|| current.tz.clone());
-        let rescheduled = kind != current.kind || schedule != current.schedule || tz != current.tz;
-        if rescheduled {
-            cron_schedule::validate(kind, &schedule, tz.as_deref())?;
-        }
+        let rescheduled = cron_schedule::requires_rearm(current, kind, &schedule, tz.as_deref())?;
         if let Some(CronTarget::Agent { name }) = &change.target {
             if name.trim().is_empty() {
                 return Err("a scheduled message needs an agent name to deliver to".into());
@@ -139,9 +136,7 @@ pub(crate) fn update_in(
         }
         if change.enabled == Some(true)
             && !rescheduled
-            && current.kind == CronKind::At
-            && current.last_fire_id.is_some()
-            && current.next_run_at.is_none()
+            && cron_schedule::state(current) == cron_schedule::ScheduleState::Finished
         {
             return Err("Choose a new time before re-enabling a completed one-shot".into());
         }

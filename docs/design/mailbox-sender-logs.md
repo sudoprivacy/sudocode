@@ -50,25 +50,24 @@ recipient index in the replicas it holds.
 
 ## Showing one conversation from two logs
 
-Each frame carries `seen`: the sender's committed read position in the other
-log, with that log's generation. History is merged by one rule: a frame comes
-after everything its `seen` covers. Two frames that do not cover each other were
-written without knowledge of each other. They are shown in a fixed order that
-every reader computes the same way, and that order has no meaning.
+Each log has its own order. Across the two logs there is no order that delivery
+depends on. History shows the frames by time, and that is a display choice only:
+clocks of two machines can disagree.
 
-- Clock times are displayed. They never decide order.
-- `seen` is a claim by the sender. It affects only how history looks. It never
-  delays delivery and never confirms a message.
-- If `seen` points past what this replica holds, the frame is shown with the
-  gap marked.
+Messages carry no read position. Read progress belongs to Nexus, which stores it
+under the receiving lease and does not hand it to applications. A field filled in
+by the sender would be a second, unchecked copy of it.
+
+If a dependable order is wanted later, Nexus can provide it: an agent's log and
+its read positions share one home zone, so Nexus could record the position
+together with each append. That is an [open question](#open-questions).
 
 ## What a sender can know
 
 | State | Proof | What it does not mean |
 |---|---|---|
 | Written | The append is committed in the sender's home zone | It is stored on one machine only |
-| Accepted | The peer's read position is past the frame | The peer understood it or will answer |
-| Peer wrote afterwards | A frame from the peer whose `seen` covers this message | It answers this message: frames carry no reply link today |
+| Accepted | Nexus reports the peer's read position past the frame | The peer understood it or will answer |
 | Done | Only what the peer writes in a message | The mailbox never derives this |
 
 `send` returns "written" at once, also when the peer is offline. The local
@@ -168,7 +167,7 @@ Two real nodes, real scode processes, no mocks:
 
 1. Names bound to one machine, the write rule, and the command that moves a name.
 2. The cutover, with all machines online and agents down meanwhile.
-3. Stored formats: the recipient index, and `seen` as a new field of each frame.
+3. Stored format: the recipient index.
 4. Messages a replaced machine wrote late: shown to people only, as proposed. The
    alternative is to deliver them, marked with the old binding.
 
@@ -178,6 +177,8 @@ Two real nodes, real scode processes, no mocks:
    everything at first, and decide limits with real sizes.
 2. **Paths of read position and lease,** and how the old read positions are read
    out at the cutover.
-3. **Reply link.** Whether a frame should name the message it answers. Without it,
+3. **Order across the two logs.** Whether Nexus records the sender's read position
+   with each append, or showing frames by time is enough.
+4. **Reply link.** Whether a frame should name the message it answers. Without it,
    nothing tells an answer from an unrelated later message.
-4. **Groups.** A sender's log could serve several readers. Not part of this step.
+5. **Groups.** A sender's log could serve several readers. Not part of this step.

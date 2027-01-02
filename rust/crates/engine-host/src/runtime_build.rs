@@ -720,6 +720,7 @@ fn runtime_prompt_snapshot(
     session: &Session,
     mut desired: runtime::SessionPromptSnapshot,
     deferred_section: String,
+    agent_section: String,
     plugin_load_outcome: &PluginLoadOutcome,
     peer: Option<&crate::peer::Peer>,
 ) -> runtime::SessionPromptSnapshot {
@@ -740,6 +741,8 @@ fn runtime_prompt_snapshot(
             .find(|section| section.starts_with("<available-deferred-tools>"))
             .map(String::as_str)
             == (!deferred_section.is_empty()).then_some(deferred_section.as_str())
+            // A resumed session must not advertise an old child tool set.
+            && snapshot.prompt.dynamic_sections().contains(&agent_section)
     }) {
         snapshot.resumed_prompt()
     } else {
@@ -765,6 +768,7 @@ fn runtime_prompt_snapshot(
         system_prompt.extend_dynamic_sections(cwd_prompt_sections(
             &host.shell_root,
             Some(plugin_load_outcome),
+            agent_section,
         ));
         // Deferred tools listing: inject `<available-deferred-tools>` so the
         // model knows which tools exist beyond the core set visible in the API
@@ -959,15 +963,18 @@ pub(crate) fn build_runtime_with_plugin_state(
             &tool_registry,
             &host.config_root,
             config.memory,
+            config.allowed_tools.as_ref(),
         ),
         mcp_state.as_deref(),
     )
     .map_err(std::io::Error::other)?;
+    let tool_registry = tool_registry.with_denials(policy.denials().clone());
     let snapshot = runtime_prompt_snapshot(
         host,
         &session,
         prompt_inputs(host, &config)?,
         tool_registry.deferred_tools_prompt_section_for(config.allowed_tools.as_ref()),
+        runtime::agent_types::render_agent_types_for(&host.shell_root, policy.denials()),
         &plugin_load_outcome,
         peer.as_ref(),
     );

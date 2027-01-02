@@ -292,6 +292,27 @@ fn todo_write_roundtrips_a_list() {
     assert_eq!(exit, 0, "todo_write turn should exit 0; got {exit}");
 }
 
+#[test]
+fn denied_tool_search_keeps_allowed_schemas_visible() {
+    let env = TestEnv::new_mock("deny-tool-search");
+    let prompt = env.prompt("Create a todo", "todo_write_roundtrip");
+    let mut cli = env.spawn_with_env(
+        &["--permission-mode", "workspace-write", &prompt],
+        &[("SUDOCODE_DENIED_TOOLS", "ToolSearch")],
+    );
+    cli.expect("todo_write roundtrip complete").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+    let first: serde_json::Value = serde_json::from_str(&env.captured_message_bodies()[0]).unwrap();
+    let tools = first["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|tool| tool["name"] == "TodoWrite"));
+    assert!(tools
+        .iter()
+        .all(|tool| tool["name"] != "ToolSearch" && tool["defer_loading"] != true));
+    assert!(!first["system"]
+        .to_string()
+        .contains("<available-deferred-tools>"));
+}
+
 /// The card for a `TodoWrite` shows the saved list as the todo panel draws it,
 /// not the result JSON. The verification nudge in the result is addressed to
 /// the model: it must reach the model and stay off the screen.

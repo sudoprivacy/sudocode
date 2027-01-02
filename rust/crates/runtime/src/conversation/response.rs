@@ -20,6 +20,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             runtime_observation: None,
             parent_assistant_message: None,
             parent_session_messages: self.session.messages.clone(),
+            search_pages: self.session.search_pages(),
             tool_results_dir: self.session.tool_results_dir(),
             progress_sink: observer
                 .as_deref()
@@ -35,6 +36,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             tool_use_id: None,
             external_a2a: None,
             parent_permission_mode: Some(self.permission_policy.active_mode()),
+            denials: self.permission_policy.denials().clone(),
             permission_sink: prompter
                 .as_deref()
                 .and_then(PermissionPrompter::delegation_sink),
@@ -83,6 +85,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                                 tool_use_id,
                                 tool_name,
                                 std::mem::take(output),
+                                || scheduler.can_read_tool_output(),
                             );
                         }
                     }

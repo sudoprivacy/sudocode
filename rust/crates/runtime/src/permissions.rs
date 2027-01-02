@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -733,6 +734,59 @@ fn resolve_permission(
     }
 }
 
+/// Delegation carries restrictions, never another session's approvals. A
+/// scoped rule must still advertise the tool for other arguments.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolDenials(Arc<[PermissionRule]>);
+
+impl ToolDenials {
+    #[must_use]
+    pub fn from_config(config: &RuntimePermissionRuleConfig) -> Self {
+        let mut rules: Vec<_> = config
+            .deny()
+            .iter()
+            .map(|rule| PermissionRule::parse(rule))
+            .collect();
+        // A host can add whole tools without replacing a project's deny array
+        // or persisting host policy in user-owned settings.
+        if let Ok(names) = std::env::var("SUDOCODE_DENIED_TOOLS") {
+            rules.extend(
+                names
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PermissionRule::parse),
+            );
+        }
+        for rule in &mut rules {
+            rule.tool_name = crate::tool_names::canonicalize_tool_name(&rule.tool_name);
+        }
+        Self(rules.into())
+    }
+
+    #[must_use]
+    pub fn excludes(&self, name: &str) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        let canonical = crate::tool_names::canonicalize_tool_name(name);
+        self.0
+            .iter()
+            .any(|rule| rule.matcher == PermissionRuleMatcher::Any && rule.tool_name == canonical)
+    }
+
+    fn matching(&self, name: &str, input: &str) -> Option<&PermissionRule> {
+        if self.0.is_empty() {
+            return None;
+        }
+        PermissionPolicy::find_matching_rule(
+            &self.0,
+            &crate::tool_names::canonicalize_tool_name(name),
+            input,
+        )
+    }
+}
+
 /// Evaluates permission mode requirements plus allow/deny/ask rules.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermissionPolicy {
@@ -741,7 +795,7 @@ pub struct PermissionPolicy {
     executor_review: Option<String>,
     allow_rules: Vec<PermissionRule>,
     memory_allow_rules: Vec<PermissionRule>,
-    deny_rules: Vec<PermissionRule>,
+    deny_rules: ToolDenials,
     ask_rules: Vec<PermissionRule>,
 }
 
@@ -754,7 +808,7 @@ impl PermissionPolicy {
             executor_review: None,
             allow_rules: Vec::new(),
             memory_allow_rules: Vec::new(),
-            deny_rules: Vec::new(),
+            deny_rules: ToolDenials::default(),
             ask_rules: Vec::new(),
         }
     }
@@ -785,16 +839,36 @@ impl PermissionPolicy {
             .iter()
             .map(|rule| PermissionRule::parse(rule))
             .collect();
-        self.deny_rules = config
-            .deny()
-            .iter()
-            .map(|rule| PermissionRule::parse(rule))
-            .collect();
+        self.deny_rules = ToolDenials::from_config(config);
         self.ask_rules = config
             .ask()
             .iter()
             .map(|rule| PermissionRule::parse(rule))
             .collect();
+        self
+    }
+
+    #[must_use]
+    pub fn denials(&self) -> &ToolDenials {
+        &self.deny_rules
+    }
+
+    #[must_use]
+    pub fn with_denials(mut self, denials: ToolDenials) -> Self {
+        self.deny_rules = denials;
+        self
+    }
+
+    /// Apply a host capability restriction to both the session and its workers.
+    #[must_use]
+    pub fn deny_tool(mut self, name: &str) -> Self {
+        if !self.deny_rules.excludes(name) {
+            let mut rules = self.deny_rules.0.to_vec();
+            rules.push(PermissionRule::parse(
+                &crate::tool_names::canonicalize_tool_name(name),
+            ));
+            self.deny_rules = ToolDenials(rules.into());
+        }
         self
     }
 
@@ -936,7 +1010,7 @@ impl PermissionPolicy {
     /// A managed tool cannot use interactive approval. An explicit local
     /// refusal or mandatory human review disallows automatic dispatch.
     pub(crate) fn blocks_automatic_tool(&self, name: &str, input: &str) -> bool {
-        Self::find_matching_rule(&self.deny_rules, name, input).is_some()
+        self.deny_rules.matching(name, input).is_some()
             || Self::find_matching_rule(&self.ask_rules, name, input).is_some()
     }
 
@@ -947,7 +1021,7 @@ impl PermissionPolicy {
         input: &str,
         context: &PermissionContext,
     ) -> PermissionEvaluation {
-        if let Some(rule) = Self::find_matching_rule(&self.deny_rules, tool_name, input) {
+        if let Some(rule) = self.deny_rules.matching(tool_name, input) {
             return PermissionEvaluation::Deny {
                 reason: format!(
                     "Permission to use {tool_name} has been denied by rule '{}'",

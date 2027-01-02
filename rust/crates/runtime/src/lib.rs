@@ -229,7 +229,7 @@ pub use permissions::{
     PermissionPromptDecision, PermissionPromptOrigin, PermissionPromptSink, PermissionPrompter,
     PermissionRequest, PromptQueue, PromptReply, PromptText, QuestionField, QuestionKind,
     QuestionOption, QuestionPresentation, QuestionPromptAnswer, QuestionPromptRequest,
-    QuestionPrompter,
+    QuestionPrompter, ToolDenials,
 };
 pub use plugin_lifecycle::{
     DegradedMode, DiscoveryResult, PluginHealthcheck, PluginLifecycle, PluginLifecycleEvent,
@@ -264,8 +264,8 @@ pub use sandbox::{
 };
 pub use session::{
     model_tool_history, ContentBlock, ConversationMessage, HostedSessionIdentity,
-    MaintenanceUsageReceipt, MessageRole, Session, SessionCompaction, SessionError, SessionFork,
-    SessionMode, SessionPromptEntry, SessionSnapshotReader,
+    MaintenanceUsageReceipt, MessageRole, SearchPages, Session, SessionCompaction, SessionError,
+    SessionFork, SessionMode, SessionPromptEntry, SessionSnapshotReader,
 };
 pub use sse::{IncrementalSseParser, SseEvent};
 pub use stale_base::{

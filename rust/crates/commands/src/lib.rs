@@ -4559,6 +4559,7 @@ pub fn skill_prompt_entries(
 pub fn cwd_prompt_sections(
     cwd: &Path,
     plugin_load_outcome: Option<&PluginLoadOutcome>,
+    agent_section: String,
 ) -> Vec<String> {
     let mut sections = Vec::new();
     // Skills first: the model should know what it can load before it is told
@@ -4566,7 +4567,7 @@ pub fn cwd_prompt_sections(
     if let Some(section) = render_skills_prompt_section(cwd, plugin_load_outcome) {
         sections.push(section);
     }
-    sections.push(runtime::agent_types::render_agent_types_prompt_section(cwd));
+    sections.push(agent_section);
     if let Some(section) = render_cli_packages_prompt_section(cwd) {
         sections.push(section);
     }

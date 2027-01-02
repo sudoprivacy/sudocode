@@ -2119,18 +2119,42 @@ fn stream_text_thinking_transitions(_request: &MessageRequest, _scenario: Scenar
 }
 
 fn stream_web_search_roundtrip(request: &MessageRequest, _scenario: Scenario) -> String {
-    match latest_tool_result(request) {
-        Some((output, is_error)) => {
-            final_text_sse(&format!("search roundtrip error={is_error}: {output}"))
-        }
-        None => tool_use_sse(
-            "toolu_web_search",
+    let request_search = |id| {
+        tool_use_sse(
+            id,
             "WebSearch",
             &[
                 r#"{"query":"Rust official website","allowed_domains":["rust-lang.org"],"blocked_domains":["blocked.rust-lang.org"]}"#,
             ],
-        ),
+        )
+    };
+    let Some((output, is_error)) = latest_tool_result(request) else {
+        return request_search("toolu_web_search");
+    };
+    if count_tool_uses_by_name(request, "WebSearch") == 1
+        && request.messages.iter().flat_map(|m| &m.content).any(
+            |b| matches!(b, InputContentBlock::Text { text } if text.contains("REPEAT_SEARCH")),
+        )
+    {
+        return request_search("toolu_web_search_again");
     }
+    if let Ok(result) = serde_json::from_str::<Value>(&output) {
+        if let Some(id) = result["results"][1]["content"][0]["bodyRef"].as_str() {
+            return tool_uses_sse(&[
+                ToolUseSse {
+                    tool_id: "page-window",
+                    tool_name: "read_tool_output",
+                    partial_json_chunks: &[&json!({"id":id,"limit":64}).to_string()],
+                },
+                ToolUseSse {
+                    tool_id: "page-seek",
+                    tool_name: "read_tool_output",
+                    partial_json_chunks: &[&json!({"id":id,"pattern":"needle"}).to_string()],
+                },
+            ]);
+        }
+    }
+    final_text_sse(&format!("search roundtrip error={is_error}: {output}"))
 }
 
 fn stream_browser_image_roundtrip(request: &MessageRequest, _scenario: Scenario) -> String {

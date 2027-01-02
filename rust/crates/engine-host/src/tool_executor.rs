@@ -106,6 +106,9 @@ impl CliToolExecutor {
                 "tool `{name}` is not enabled by the current --allowedTools setting"
             )));
         }
+        if self.tool_registry.is_denied(name) {
+            return Err(ToolError::new(format!("tool `{name}` is denied by policy")));
+        }
         Ok(())
     }
 
@@ -941,8 +944,19 @@ pub fn permission_policy(
     tool_registry: &GlobalToolRegistry,
     cwd: &std::path::Path,
     memory: runtime::memory::MemoryMode,
+    allowed_tools: Option<&AllowedToolSet>,
 ) -> Result<PermissionPolicy, String> {
-    let base = PermissionPolicy::new(mode).with_permission_rules(feature_config.permission_rules());
+    let mut base =
+        PermissionPolicy::new(mode).with_permission_rules(feature_config.permission_rules());
+    // A delegated search must not restore direct fetches or page reads the
+    // host opted out of. Other tools retain their per-worker presets.
+    if let Some(allowed) = allowed_tools {
+        for name in ["WebSearch", "WebFetch", "read_tool_output"] {
+            if !allowed.contains(name) {
+                base = base.deny_tool(name);
+            }
+        }
+    }
     let base = if crate::vault_available() && tool_registry.has_runtime_tool("vault_use") {
         base.with_executor_review("vault_use")
     } else {

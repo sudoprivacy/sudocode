@@ -1538,7 +1538,7 @@ fn peer_message_payload(
     }
     serde_json::value::to_raw_value(&json!({
         "sessionId": session_id, "deliveryId": record.delivery_id(),
-        "text": message.to_prompt(verified), "body": message.body,
+        "text": runtime::agent_mailbox::to_prompt(message, verified), "body": message.body,
         "sudocode": {"a2a": a2a},
     }))
     .expect("peer message projection is serializable")
@@ -1992,6 +1992,7 @@ fn unread_offer_frames(
     offered: &std::collections::HashSet<String>,
     input: &PeerInput,
 ) -> Result<Vec<(String, u64, Vec<crate::peer_offer::OfferFrame>)>, String> {
+    use runtime::agent_mailbox::to_prompt;
     use runtime::turn_input::InputDelivery;
 
     let (_, conversations) = input.scan_unread(receiver, |peer, start, frames, verified| {
@@ -2024,7 +2025,7 @@ fn unread_offer_frames(
                     blocks: frame
                         .records()
                         .iter()
-                        .map(|record| record.envelope().to_prompt(verified))
+                        .map(|record| to_prompt(record.envelope(), verified))
                         .collect(),
                     redelivery: false,
                 };

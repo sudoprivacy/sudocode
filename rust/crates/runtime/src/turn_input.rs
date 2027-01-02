@@ -8,20 +8,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum InputDelivery {
-    #[default]
-    Steer,
-    Queue,
-}
-
-impl InputDelivery {
-    #[must_use]
-    pub const fn is_steer(&self) -> bool {
-        matches!(self, Self::Steer)
-    }
-}
+pub use a2a::PeerDeliveryMode as InputDelivery;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -138,7 +125,7 @@ impl TurnInput {
         record: &crate::mailbox::MailboxRecord,
         verified: bool,
     ) -> Self {
-        let text = record.envelope().to_prompt(verified);
+        let text = crate::agent_mailbox::to_prompt(record.envelope(), verified);
         Self {
             id: 0,
             display: text.clone(),

@@ -3628,7 +3628,7 @@ fn run_repl_iocraft_dispatch(
             CoordinatorEvent::PeerMessage(record, ack) => {
                 let msg = record.envelope();
                 let input = if msg.kind == runtime::agent_mailbox::kinds::SCHEDULED {
-                    let text = msg.to_prompt(peer_verified);
+                    let text = runtime::agent_mailbox::to_prompt(msg, peer_verified);
                     input_queue::QueuedInput::<()>::new(
                         text.clone(),
                         text,

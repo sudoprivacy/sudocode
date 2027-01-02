@@ -9687,6 +9687,8 @@ fn check_offer_body(view: &Value, frame: &Value, original: &str) {
 /// tokens using the same records for bounded, targeted and whole reads.
 #[tokio::test]
 async fn acp_peer_inventory_rotates_only_at_visible_conversation_heads() {
+    use runtime::agent_mailbox::to_prompt;
+
     const METHOD: &str = "_sudocode/session/peer_offer";
     const AGENT: &str = "rotating-receiver";
     let server = MockAnthropicService::spawn().await.expect("model fixture");
@@ -9709,7 +9711,7 @@ async fn acp_peer_inventory_rotates_only_at_visible_conversation_heads() {
     for (peer, body) in peers.iter().copied().zip(&bodies) {
         let envelope = peer_envelope(peer, AGENT, body);
         let sender = runtime::mailbox::Mailbox::workspace_local(&root, peer.to_owned());
-        originals.push(envelope.to_prompt(sender.authenticates_senders()));
+        originals.push(to_prompt(&envelope, sender.authenticates_senders()));
         sender.send(envelope).unwrap();
     }
     let (mut client, session) = open_offer_session(&workspace, AGENT).await;

@@ -30,7 +30,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+pub use a2a::PeerEnvelope as MailboxEnvelope;
 
 /// The reply half of the agent-to-agent contract, part of the one section every
 /// host renders ([`a2a_prompt_section`]).
@@ -97,124 +97,46 @@ const PEER_FRAMING: &str = "Messages from other agents are delivered into this \
      reaches another agent: nothing else you write is delivered to it. Whether and how \
      to reply is your decision.";
 
-/// Unified mailbox envelope — the ONE envelope type for all inter-agent
-/// messaging (local JSONL + nexus `DT_STREAM` A2A).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MailboxEnvelope {
-    /// Scheduling intent; it never grants permission to cancel the recipient.
-    #[serde(
-        default,
-        skip_serializing_if = "crate::turn_input::InputDelivery::is_steer"
-    )]
-    pub delivery: crate::turn_input::InputDelivery,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub from: String,
-    #[serde(default)]
-    pub to: String,
-    /// Message body. For `kind == "message"` this is user-facing text.
-    /// For structured `kind` values it is the JSON-encoded payload.
-    #[serde(default)]
-    pub body: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary: Option<String>,
-    /// Unix seconds, stamped by the sender at write time on every path —
-    /// [`crate::mailbox::Mailbox::send`] for both conventions, and
-    /// [`append_envelope_via`] for a caller that writes a line directly.
-    ///
-    /// Load-bearing for a receiver, not decoration. Inbox delivery is
-    /// at-least-once (see [`crate::mailbox::spawn_inbox_poller`]: the cursor is
-    /// one offset, so a batch the consumer did not fully accept is re-read), and
-    /// a re-delivered frame is byte-identical to the one already in the
-    /// receiving model's history. The timestamp is what separates the two cases
-    /// it must tell apart: the same bytes handed over twice carry the SAME
-    /// timestamp, while a peer genuinely repeating itself carries a later one.
-    ///
-    /// `0` therefore means "unstamped", which after this is only a frame from a
-    /// writer that predates the stamp — it deserialises to 0 by `default` and is
-    /// omitted from the wire by `is_zero`, so an old reader is unaffected.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub timestamp: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub color: Option<String>,
-    /// Wire kind. Historical control labels are retained for decoding only.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub kind: String,
-    /// Correlator for shutdown/plan-approval request/response pairs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub request_id: Option<String>,
-    /// Identity of one logical send, set by [`crate::mailbox::Mailbox::send`]
-    /// when absent. A retransmission of the same envelope keeps it; a new send
-    /// of the same words gets a new one. Unlike `timestamp` (whole seconds)
-    /// and `request_id` (question/reply correlation), it tells two sends of
-    /// identical bytes apart, which is what lets a sender whose append
-    /// returned an error find out whether THIS send committed, and a receiver
-    /// drop a retry of a send it has already delivered.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub send_id: Option<String>,
-}
-
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "Serde's skip_serializing_if callback borrows the field."
-)]
-fn is_zero(v: &u64) -> bool {
-    *v == 0
-}
-
-impl MailboxEnvelope {
-    /// The ONE wrapper a peer message gets as model input, on every host.
-    ///
-    /// An XML-shaped `<mailbox-*>` block, so the model can tell where a message
-    /// starts and ends, who sent it, and the sender's summary. Attributes are
-    /// escaped and the body neutralized, so an envelope cannot close the frame
-    /// or pass itself off as harness markup.
-    ///
-    /// `verified` is the reading mailbox's fact, never the envelope's: it is true
-    /// only when the transport authenticated every writer
-    /// ([`crate::mailbox::Mailbox::authenticates_senders`]), and it is the one
-    /// attribute a sender cannot set.
-    #[must_use]
-    pub fn to_prompt(&self, verified: bool) -> String {
-        let body = neutralize_untrusted_markup(&self.body);
-        let summary = self.summary.as_deref().filter(|s| !s.trim().is_empty());
-        let tag = match self.kind.as_str() {
-            kinds::SCHEDULED => "scheduled-message",
-            _ => "mailbox-message",
-        };
-        let mut header = format!("<{tag} from=\"{}\"", xml_attr_escape(&self.from));
-        if verified {
-            header.push_str(" verified=\"true\"");
-        }
-        if let Some(id) = &self.request_id {
-            let _ = write!(header, " request-id=\"{}\"", xml_attr_escape(id));
-        }
-        if let Some(summary) = summary {
-            let _ = write!(header, " summary=\"{}\"", xml_attr_escape(summary));
-        }
-        format!("{header}>\n{body}\n</{tag}>")
+/// The ONE wrapper a peer message gets as model input, on every host.
+///
+/// An XML-shaped `<mailbox-*>` block, so the model can tell where a message
+/// starts and ends, who sent it, and the sender's summary. Attributes are
+/// escaped and the body neutralized, so an envelope cannot close the frame
+/// or pass itself off as harness markup.
+///
+/// `verified` is the reading mailbox's fact, never the envelope's: it is true
+/// only when the transport authenticated every writer
+/// ([`crate::mailbox::Mailbox::authenticates_senders`]), and it is the one
+/// attribute a sender cannot set.
+#[must_use]
+pub fn to_prompt(envelope: &MailboxEnvelope, verified: bool) -> String {
+    let body = neutralize_untrusted_markup(&envelope.body);
+    let summary = envelope.summary.as_deref().filter(|s| !s.trim().is_empty());
+    let tag = match envelope.kind.as_str() {
+        kinds::SCHEDULED => "scheduled-message",
+        _ => "mailbox-message",
+    };
+    let mut header = format!("<{tag} from=\"{}\"", xml_attr_escape(&envelope.from));
+    if verified {
+        header.push_str(" verified=\"true\"");
     }
-
-    /// Serialise to JSON bytes (the nexus `DT_STREAM` wire format).
-    #[must_use]
-    pub fn to_bytes(&self) -> Vec<u8> {
-        serde_json::to_vec(self).unwrap_or_default()
+    if let Some(id) = &envelope.request_id {
+        let _ = write!(header, " request-id=\"{}\"", xml_attr_escape(id));
     }
-
-    /// Parse from JSON bytes. Returns `None` on non-JSON content.
-    #[must_use]
-    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        serde_json::from_slice(bytes).ok()
+    if let Some(summary) = summary {
+        let _ = write!(header, " summary=\"{}\"", xml_attr_escape(summary));
     }
+    format!("{header}>\n{body}\n</{tag}>")
 }
 
 /// Compose an ordered batch of peer messages into one input, each in the one
-/// wrapper [`MailboxEnvelope::to_prompt`] gives it, separated by a blank line.
+/// wrapper [`to_prompt`] gives it, separated by a blank line.
 /// `verified` is whether the mailbox they were read from authenticates senders.
 #[must_use]
 pub fn compose_next_turn_from_envelopes(envelopes: &[MailboxEnvelope], verified: bool) -> String {
     envelopes
         .iter()
-        .map(|envelope| envelope.to_prompt(verified))
+        .map(|envelope| to_prompt(envelope, verified))
         .collect::<Vec<_>>()
         .join("\n\n")
 }
@@ -336,8 +258,8 @@ static WRITE_LOCK: Mutex<()> = Mutex::new(());
 ///
 /// # Errors
 ///
-/// Returns a `String` error when the parent directory can't be created, the JSON
-/// encoding fails, or the append fails. The critical section is guarded by
+/// Returns a `String` error when the parent directory can't be created
+/// or the append fails. The critical section is guarded by
 /// [`WRITE_LOCK`] so concurrent calls to the same file cannot produce partial
 /// lines.
 pub fn append_envelope_via(
@@ -353,14 +275,13 @@ pub fn append_envelope_via(
             .create_dir_all(&parent.to_string_lossy())
             .map_err(|e| format!("create mailbox dir: {e}"))?;
     }
-    let mut line =
-        serde_json::to_string(&envelope).map_err(|e| format!("serialize envelope: {e}"))?;
-    line.push('\n');
+    let mut line = envelope.to_bytes();
+    line.push(b'\n');
     let _guard = WRITE_LOCK
         .lock()
         .map_err(|_| "mailbox write lock poisoned".to_string())?;
     backend
-        .append(path, line.as_bytes())
+        .append(path, &line)
         .map_err(|e| format!("write mailbox {path}: {e}"))
 }
 
@@ -371,14 +292,9 @@ pub fn append_envelope_via(
 /// "what a mailbox line is" is answered once.
 #[must_use]
 pub fn parse_envelope_lines(bytes: &[u8]) -> Vec<MailboxEnvelope> {
-    String::from_utf8_lossy(bytes)
-        .lines()
-        .filter_map(|line| {
-            let trimmed = line.trim();
-            (!trimmed.is_empty())
-                .then(|| serde_json::from_str::<MailboxEnvelope>(trimmed).ok())
-                .flatten()
-        })
+    bytes
+        .split(|byte| *byte == b'\n')
+        .filter_map(MailboxEnvelope::from_bytes)
         .collect()
 }
 

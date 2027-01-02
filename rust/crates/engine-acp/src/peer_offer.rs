@@ -486,7 +486,7 @@ impl AckKey {
 // ---------------------------------------------------------------------------
 
 /// One unread mailbox frame, as plain data: its conversation, its register
-/// range and its records' rendered blocks (`MailboxEnvelope::to_prompt`).
+/// range and its records' rendered blocks (`runtime::agent_mailbox::to_prompt`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OfferFrame {
     pub conversation: String,

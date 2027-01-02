@@ -361,7 +361,7 @@ impl MailboxRecord {
         }
         // Preserve the existing ID for modern logical sends, including the
         // complete content binding. No wire format or sender identity changes.
-        hash.update(serde_json::to_vec(&envelope).expect("mailbox envelope serializes"));
+        hash.update(envelope.to_bytes());
         Self {
             envelope,
             delivery_id: format!("{:x}", hash.finalize()),
